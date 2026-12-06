@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::complete::CompletionResult;
 
 const MAX_HISTORY_ENTRIES: usize = 2000;
+const MAX_HISTORY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Persistent deduplicated command history (encodes newlines as `\n` on disk so multiline entries
 /// round-trip cleanly across sessions).
@@ -21,6 +22,9 @@ impl History {
     pub fn load(path: Option<PathBuf>) -> Self {
         let mut entries = Vec::new();
         if let Some(ref p) = path
+            && fs::metadata(p)
+                .ok()
+                .is_some_and(|m| m.len() <= MAX_HISTORY_FILE_BYTES)
             && let Ok(text) = fs::read_to_string(p)
         {
             for line in text.lines() {
@@ -56,7 +60,14 @@ impl History {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(p) {
                 let _ = writeln!(f, "{}", escape_history_line(trimmed));
             }
         }

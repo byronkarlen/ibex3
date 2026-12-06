@@ -37,6 +37,12 @@ fn real_main() -> Result<(), String> {
             "--no-freeze-global" => {
                 cfg.sandbox_config.freeze_global_this = false;
             }
+            "--hardened-va-cage" => {
+                cfg.sandbox_config.hardened_va_cage = true;
+            }
+            "--no-hardened-va-cage" => {
+                cfg.sandbox_config.hardened_va_cage = false;
+            }
             "--selftest" => {
                 selftest = true;
             }
@@ -190,6 +196,8 @@ fn print_help() {
            --deterministic-crypto-rng    Seed Web Crypto from session RNG (test/replay only)\n\
            --prelude-ibc <name=path>     Preload AOT .ibc prelude onto globalThis.prelude.<name>\n\
            --sandbox-os[=auto|strict]    Enable layered Linux x86_64 seccomp-bpf allowlist\n\
+           --hardened-va-cage            Force 44 GiB PROT_NONE guard VA cage (default on 64-bit Unix)\n\
+           --no-hardened-va-cage         Disable 44 GiB PROT_NONE guard VA cage\n\
            --selftest                    Verify OS sandbox enforcement and exit\n\
            --session-id <id>             Host-supplied globally unique session ID\n\
            --js                          Disable TypeScript type stripping"

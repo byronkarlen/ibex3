@@ -482,3 +482,57 @@ fn cli_binary_piped_session_and_eval_flag() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pass4_security_history_permissions_json_depth_and_uncatchable_eval_fuel() {
+    let dir = make_temp_dir("pass4_sec");
+
+    // 1. Persistent history file created with 0o600 permissions on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hist_path = dir.join("secret_history");
+        let mut hist = ibex_repl::line_editor::History::load(Some(hist_path.clone()));
+        hist.push("const apiKey = 'sk-secret';");
+        let mode = fs::metadata(&hist_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "history file must be 0o600, got {mode:o}");
+    }
+
+    // 2. Deeply nested malicious package.json must fail cleanly without stack overflow.
+    let bad_pkg = dir.join("node_modules").join("evil-pkg");
+    fs::create_dir_all(&bad_pkg).unwrap();
+    let deep_json = format!("{}{}", "[".repeat(400), "]".repeat(400));
+    fs::write(bad_pkg.join("package.json"), deep_json).unwrap();
+    let resolver = ibex_repl::module_loader::FsModuleResolver::new(dir.clone());
+    assert!(
+        resolver
+            .resolve_path("evil-pkg", None, ibex_compile::ImportKind::Esm)
+            .is_err()
+    );
+    // Path traversal inside bare node_modules package name is rejected cleanly.
+    assert!(
+        resolver
+            .resolve_path("@scope/../../etc", None, ibex_compile::ImportKind::Esm)
+            .is_err()
+    );
+
+    // 3. `eval("while(true){}")` exhausting fuel inside `try/catch` MUST NOT be caught!
+    let mut repl = Repl::new(ReplConfig {
+        cwd: dir.clone(),
+        fuel_budget: 10_000,
+        color: false,
+        ..ReplConfig::default()
+    })
+    .unwrap();
+    match repl.eval("let caught = false; try { eval('while(true){}'); } catch (e) { caught = true; } caught") {
+        EvalOutcome::Error(msg) => {
+            assert!(
+                msg.contains("fuel") || msg.contains("budget") || msg.contains("Budget"),
+                "expected fuel/budget error, got: {msg}"
+            );
+        }
+        other => panic!("expected uncatchable budget error from eval(), got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -432,27 +432,32 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                 idx = 0;
                 iter_epoch = cur_epoch;
             }
-            let mut i = (idx as usize) * 2;
+            let mut i = (idx as usize).saturating_mul(2);
             let mut found = None;
             if !entries.is_null() {
                 let raw = vm.heap.ptr_to_raw(entries);
-                let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                let slots = unsafe {
-                    core::slice::from_raw_parts(
-                        raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                        len,
-                    )
-                };
+                let cell = unsafe { &*(raw as *const SmallValueArrayCell) };
+                let len = (cell.len as usize).min(cell.header.extra as usize);
+                let mut skips = 0u64;
                 while i + 2 <= len {
-                    if slots[i] != SmallValue::EMPTY {
+                    let (sv_k, sv_v) = unsafe {
+                        let base = raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                            as *const SmallValue;
+                        (*base.add(i), *base.add(i + 1))
+                    };
+                    if sv_k != SmallValue::EMPTY {
                         found = Some((
-                            vm.unpack_small_value(slots[i]),
-                            vm.unpack_small_value(slots[i + 1]),
+                            vm.unpack_small_value(sv_k),
+                            vm.unpack_small_value(sv_v),
                             (i / 2 + 1) as u32,
                         ));
                         break;
                     }
                     i += 2;
+                    skips += 1;
+                    if skips.is_multiple_of(64) && vm.charge_runtime_fuel(4).is_err() {
+                        return Err(Value::UNDEFINED);
+                    }
                 }
             }
             let Some((k, v, ni)) = found else {
@@ -509,19 +514,24 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             let mut found = None;
             if !entries.is_null() {
                 let raw = vm.heap.ptr_to_raw(entries);
-                let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                let slots = unsafe {
-                    core::slice::from_raw_parts(
-                        raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                        len,
-                    )
-                };
+                let cell = unsafe { &*(raw as *const SmallValueArrayCell) };
+                let len = (cell.len as usize).min(cell.header.extra as usize);
+                let mut skips = 0u64;
                 while i < len {
-                    if slots[i] != SmallValue::EMPTY {
-                        found = Some((vm.unpack_small_value(slots[i]), (i + 1) as u32));
+                    let sv = unsafe {
+                        let base = raw.add(core::mem::size_of::<SmallValueArrayCell>())
+                            as *const SmallValue;
+                        *base.add(i)
+                    };
+                    if sv != SmallValue::EMPTY {
+                        found = Some((vm.unpack_small_value(sv), (i + 1) as u32));
                         break;
                     }
                     i += 1;
+                    skips += 1;
+                    if skips.is_multiple_of(64) && vm.charge_runtime_fuel(4).is_err() {
+                        return Err(Value::UNDEFINED);
+                    }
                 }
             }
             let Some((v, ni)) = found else {

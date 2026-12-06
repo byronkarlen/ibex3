@@ -34,7 +34,8 @@ int ibex_try_call_coll_fast(
             memcpy(&ht_off, col + 24, 4);
             if ((cmeta >> 16) == 0u && ent_off != 0u) {
                 const uint8_t *ent = cage + ent_off;
-                uint32_t elen; memcpy(&elen, ent + 8, 4);
+                uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+                if (elen > ecap) return 0;
                 const uint32_t *eslots = (const uint32_t *)(ent + 16);
                 uint32_t stride = (bid == 222u) ? 1u : 2u;
                 if (slow_args[0] < FIRST_TAG_BITS) {
@@ -106,7 +107,7 @@ int ibex_try_call_coll_fast(
                                 uint32_t h = 0x811c9dc5u;
                                 for (uint32_t _i = 0; _i < klen; _i++) { h ^= (uint32_t)kd[_i]; h *= 0x01000193u; }
                                 khash = h;
-                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u) memcpy(ks + 8, &khash, 4);
+                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) memcpy(ks + 8, &khash, 4);
                             }
                             const uint8_t *ht = cage + ht_off;
                             uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + 4, 4); memcpy(&hcap, ht + 8, 4);
@@ -200,7 +201,7 @@ int ibex_try_call_coll_fast(
                                 uint32_t h = 0x811c9dc5u;
                                 for (uint32_t _i = 0; _i < klen; _i++) { h ^= (uint32_t)kd_ptr[_i]; h *= 0x01000193u; }
                                 khash = h;
-                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u) memcpy(ks + 8, &khash, 4);
+                                if ((kmeta & 0xffu) == CELL_STRING_INLINE && (kmeta & FLAG_COW) == 0u && koff >= vm->nursery_start) memcpy(ks + 8, &khash, 4);
                             }
                         }
                     } else key_ok = 0;
@@ -301,8 +302,8 @@ int ibex_try_call_coll_fast(
                 uint32_t ent_off; memcpy(&ent_off, col + 12, 4);
                 if (ent_off == 0u) { *out_res = ETAG_UNDEFINED; return 1; }
                 const uint8_t *ent = cage + ent_off;
-                uint32_t elen; memcpy(&elen, ent + 8, 4);
-                if (elen <= 32u) {
+                uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+                if (elen <= 32u && elen <= ecap) {
                     const uint32_t *eslots = (const uint32_t *)(ent + 16);
                     uint32_t ksv = (uint32_t)slow_args[0];
                     for (uint32_t _i = 0; _i + 2u <= elen; _i += 2u) {
@@ -389,6 +390,9 @@ int ibex_try_call_coll_fast(
                     uint32_t tgt_sv = isl[0];
                     if ((tgt_sv & 7u) == STAG_OBJECT && (kind_raw != 6 || vm->nursery_ptr + 72u <= vm->nursery_end)) {
                         const uint8_t *col = cage + (tgt_sv & ~7u);
+                        uint32_t cmeta; memcpy(&cmeta, col, 4);
+                        uint32_t exp_kind = (kind_raw == 7) ? CELL_SET : CELL_MAP;
+                        if ((cmeta & 0xffu) != exp_kind) return 0;
                         uint32_t ent_off, cur_ep;
                         memcpy(&ent_off, col + 12, 4);
                         memcpy(&cur_ep, col + 20, 4);
@@ -400,31 +404,37 @@ int ibex_try_call_coll_fast(
                         uint32_t found = 0u;
                         if (ent_off != 0u) {
                             const uint8_t *ent = cage + ent_off;
-                            uint32_t elen; memcpy(&elen, ent + 8, 4);
+                            uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
+                            if (elen > ecap) return 0;
                             const uint32_t *eslots = (const uint32_t *)(ent + 16);
-                            for (uint32_t i = idx * stride; i + stride <= elen; i += stride) {
-                                if (eslots[i] != SV_EMPTY) {
-                                    if (kind_raw == 6) {
-                                        uint32_t sv_off = vm->nursery_ptr, ar_off = sv_off + 24u;
-                                        vm->nursery_ptr = ar_off + 24u;
-                                        uint8_t *sva = cage + sv_off, *ar = cage + ar_off;
-                                        uint64_t sh0 = (uint64_t)CELL_SV_ARRAY | (2ull << 32), sh1 = 2ull;
-                                        uint64_t sh2 = (uint64_t)eslots[i] | ((uint64_t)eslots[i + 1u] << 32);
-                                        memcpy(sva, &sh0, 8); memcpy(sva + 8, &sh1, 8); memcpy(sva + 16, &sh2, 8);
-                                        uint64_t ah0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | (2ull << 32);
-                                        uint64_t ah1 = (uint64_t)vm->array_proto | ((uint64_t)sv_off << 32);
-                                        uint64_t ah2 = ((uint64_t)vm->empty_shape_id) << 32;
-                                        memcpy(ar, &ah0, 8); memcpy(ar + 8, &ah1, 8); memcpy(ar + 16, &ah2, 8);
-                                        res_val_sv = ar_off;
-                                    } else {
-                                        res_val_sv = (kind_raw == 5) ? eslots[i + 1u] : eslots[i];
+                            uint32_t skips = 0u;
+                            if (idx <= elen / stride) {
+                                for (uint32_t i = idx * stride; i + stride <= elen; i += stride) {
+                                    if (eslots[i] != SV_EMPTY) {
+                                        if (kind_raw == 6) {
+                                            uint32_t sv_off = vm->nursery_ptr, ar_off = sv_off + 24u;
+                                            vm->nursery_ptr = ar_off + 24u;
+                                            uint8_t *sva = cage + sv_off, *ar = cage + ar_off;
+                                            uint64_t sh0 = (uint64_t)CELL_SV_ARRAY | (2ull << 32), sh1 = 2ull;
+                                            uint64_t sh2 = (uint64_t)eslots[i] | ((uint64_t)eslots[i + 1u] << 32);
+                                            memcpy(sva, &sh0, 8); memcpy(sva + 8, &sh1, 8); memcpy(sva + 16, &sh2, 8);
+                                            uint64_t ah0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | (2ull << 32);
+                                            uint64_t ah1 = (uint64_t)vm->array_proto | ((uint64_t)sv_off << 32);
+                                            uint64_t ah2 = ((uint64_t)vm->empty_shape_id) << 32;
+                                            memcpy(ar, &ah0, 8); memcpy(ar + 8, &ah1, 8); memcpy(ar + 16, &ah2, 8);
+                                            res_val_sv = ar_off;
+                                        } else {
+                                            res_val_sv = (kind_raw == 5) ? eslots[i + 1u] : eslots[i];
+                                        }
+                                        res_done_sv = SV_FALSE;
+                                        uint32_t ni = i / stride + 1u;
+                                        isl[1] = (ni << 3) | STAG_SMI;
+                                        isl[3] = (it_ep << 3) | STAG_SMI;
+                                        found = 1u;
+                                        break;
                                     }
-                                    res_done_sv = SV_FALSE;
-                                    uint32_t ni = i / stride + 1u;
-                                    isl[1] = (ni << 3) | STAG_SMI;
-                                    isl[3] = (it_ep << 3) | STAG_SMI;
-                                    found = 1u;
-                                    break;
+                                    /* Bail out to fuel-metered Rust slow path on dense tombstone runs. */
+                                    if (++skips > 64u) return 0;
                                 }
                             }
                         }

@@ -417,6 +417,11 @@ impl Heap {
         self.cage.reserved_va_len()
     }
 
+    #[inline(always)]
+    pub fn cage_len(&self) -> usize {
+        self.cage.len()
+    }
+
     /// Zero out every live `TypedArrayCell` viewing `ab_ptr` across template, nursery, and active old space.
     pub fn detach_typed_arrays_for_buffer(&mut self, ab_ptr: ibex_value::HeapPtr32) {
         let base = self.cage.base_ptr();

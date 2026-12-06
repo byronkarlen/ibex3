@@ -29,6 +29,7 @@ const OP_CLEAR_TIMEOUT: u16 = 2;
 const OP_SET_INTERVAL: u16 = 3;
 const OP_CLEAR_INTERVAL: u16 = 4;
 const OP_QUEUE_MICROTASK: u16 = 5;
+const MAX_ACTIVE_TIMERS: usize = 10_000;
 
 fn repl_native_mod_id(vm: &mut Vm) -> u16 {
     register_named_external_native(vm, "ibex_repl", repl_native_dispatch)
@@ -370,6 +371,14 @@ Object.defineProperty(globalThis, "_error", {
             .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
             vm.run_module(ibc).map_err(|e| match e {
                 VmError::Thrown(_) => vm.roots.pending_exception,
+                VmError::BudgetExceeded => {
+                    vm.state.status = ibex_vm::abi::DISPATCH_BUDGET;
+                    Value::UNDEFINED
+                }
+                VmError::OutOfMemory => {
+                    vm.state.status = ibex_vm::abi::DISPATCH_OOM;
+                    Value::UNDEFINED
+                }
                 other => vm.make_type_error(&other.to_string()),
             })?;
             let ret = vm.get_global("__ibex_repl_ret");
@@ -959,6 +968,14 @@ fn native_set_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Result<Value, 
     let dur = Duration::from_secs_f64((delay_ms / 1000.0).min(86_400.0));
     let due = Instant::now() + dur;
 
+    let host_check = with_active_host(|h| h.borrow().timers.len());
+    let Some(active_count) = host_check else {
+        return Err(vm.make_type_error("REPL timer host is not active"));
+    };
+    if active_count >= MAX_ACTIVE_TIMERS {
+        return Err(vm.make_range_error("too many active timers"));
+    }
+
     let cb_root = vm.pin_host_root(cb, 0);
     let extra_roots: Vec<HostRoot> = args
         .iter()
@@ -983,7 +1000,7 @@ fn native_set_timer(vm: &mut Vm, args: &[Value], repeat: bool) -> Result<Value, 
         });
         id
     })
-    .unwrap_or(0);
+    .unwrap();
 
     Ok(Value::from_f64(id as f64))
 }

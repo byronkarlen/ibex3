@@ -187,12 +187,30 @@ fn split_package_specifier(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
+const MAX_PKG_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 64;
+
+fn read_package_json(path: &Path) -> Option<JsonVal> {
+    if fs::metadata(path).ok()?.len() > MAX_PKG_JSON_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    JsonVal::parse(&text).ok()
+}
+
 fn resolve_node_modules(
     spec: &str,
     from_dir: &Path,
     import_kind: ImportKind,
 ) -> Option<PathBuf> {
     let (pkg_name, subpath) = split_package_specifier(spec);
+    if pkg_name.is_empty()
+        || pkg_name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
     let export_key = match subpath {
         Some(sub) => format!("./{sub}"),
         None => ".".to_string(),
@@ -229,8 +247,7 @@ fn resolve_package_dir_entry(
     import_kind: ImportKind,
 ) -> Option<PathBuf> {
     let pkg_json_path = pkg_dir.join("package.json");
-    let text = fs::read_to_string(&pkg_json_path).ok()?;
-    let json = JsonVal::parse(&text).ok()?;
+    let json = read_package_json(&pkg_json_path)?;
 
     let conditions: &[&str] = match import_kind {
         ImportKind::CjsRequire => &["require", "node", "default", "import"],
@@ -329,8 +346,7 @@ fn nearest_package_type(path: &Path) -> Option<String> {
     while let Some(cur) = dir {
         let pkg = cur.join("package.json");
         if pkg.is_file() {
-            let text = fs::read_to_string(&pkg).ok()?;
-            let json = JsonVal::parse(&text).ok()?;
+            let json = read_package_json(&pkg)?;
             if let Some(JsonVal::Str(t)) = json.get("type") {
                 return Some(t.clone());
             }
@@ -346,8 +362,7 @@ fn find_package_name(path: &Path) -> Option<String> {
     while let Some(cur) = dir {
         let pkg = cur.join("package.json");
         if pkg.is_file() {
-            let text = fs::read_to_string(&pkg).ok()?;
-            let json = JsonVal::parse(&text).ok()?;
+            let json = read_package_json(&pkg)?;
             if let Some(JsonVal::Str(name)) = json.get("name") {
                 return Some(name.clone());
             }
@@ -432,6 +447,7 @@ impl JsonVal {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         let v = p.parse_value()?;
         Ok(v)
@@ -441,6 +457,7 @@ impl JsonVal {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -541,53 +558,91 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonVal, ()> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Arr(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            let item = match self.parse_value() {
+                Ok(v) => v,
+                Err(()) => {
+                    self.depth -= 1;
+                    return Err(());
+                }
+            };
+            items.push(item);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
                 Some(&b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Arr(items));
                 }
-                _ => return Err(()),
+                _ => {
+                    self.depth -= 1;
+                    return Err(());
+                }
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<JsonVal, ()> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
         self.pos += 1;
         let mut map = HashMap::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Obj(map));
         }
         loop {
             self.skip_ws();
-            let key = self.parse_string()?;
+            let key = match self.parse_string() {
+                Ok(k) => k,
+                Err(()) => {
+                    self.depth -= 1;
+                    return Err(());
+                }
+            };
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b':') {
+                self.depth -= 1;
                 return Err(());
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = match self.parse_value() {
+                Ok(v) => v,
+                Err(()) => {
+                    self.depth -= 1;
+                    return Err(());
+                }
+            };
             map.insert(key, val);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(&b',') => self.pos += 1,
                 Some(&b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Obj(map));
                 }
-                _ => return Err(()),
+                _ => {
+                    self.depth -= 1;
+                    return Err(());
+                }
             }
         }
     }

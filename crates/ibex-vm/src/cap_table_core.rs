@@ -231,7 +231,7 @@ impl CapTableCore {
                 } else {
                     e.generation = u32::MAX;
                 }
-            } else if e.generation < 65_535 {
+            } else if e.generation <= 65_535 {
                 self.free_list.push(idx as u32);
             }
         }
@@ -250,6 +250,9 @@ impl CapTableCore {
         }
         if self.live_count >= self.max_caps {
             return Err("oom");
+        }
+        if idx < self.entries.len() && self.entries[idx].alive {
+            return Err("duplicate");
         }
         if idx >= self.entries.len() {
             let old_len = self.entries.len();
@@ -270,9 +273,6 @@ impl CapTableCore {
             self.free_list.retain(|&s| s != handle.slot);
         }
         let e = &mut self.entries[idx];
-        if e.alive {
-            return Err("duplicate");
-        }
         e.generation = handle.generation;
         e.epoch = self.epoch;
         e.alive = true;

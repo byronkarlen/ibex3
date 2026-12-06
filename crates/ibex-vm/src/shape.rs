@@ -162,7 +162,7 @@ impl ShapeTable {
         }
     }
 
-    /// Charge any uncharged `ShapeTable` growth to `Heap::charge_aux`.
+    /// Charge any uncharged `ShapeTable` growth to `Heap::charge_aux` (or release on shrink).
     #[inline]
     pub fn sync_to_heap(
         &mut self,
@@ -173,8 +173,36 @@ impl ShapeTable {
             let delta = cur - self.charged_bytes;
             heap.charge_aux(delta)?;
             self.charged_bytes = cur;
+        } else if cur < self.charged_bytes {
+            heap.release_aux(self.charged_bytes - cur);
+            self.charged_bytes = cur;
         }
         Ok(())
+    }
+
+    /// Returns `true` iff every own property on shape `id` has `PROP_WRITABLE` set
+    /// (and is not an accessor). Used by `Object.assign` fast path when `Object.prototype`
+    /// is not locked down (`--no-lockdown`).
+    pub fn all_own_props_writable(&self, id: u32) -> bool {
+        let sh = &self.shapes[id as usize];
+        if (sh.flags & SHAPE_FLAG_HAS_ACCESSOR) != 0 {
+            return false;
+        }
+        if let Some(ref map) = sh.prop_map {
+            return map
+                .values()
+                .all(|d| (d.attrs & PROP_ACCESSOR) == 0 && (d.attrs & PROP_WRITABLE) != 0);
+        }
+        let mut cur = id;
+        while cur != 0 {
+            let s = &self.shapes[cur as usize];
+            if s.key != u32::MAX && ((s.attrs & PROP_ACCESSOR) != 0 || (s.attrs & PROP_WRITABLE) == 0)
+            {
+                return false;
+            }
+            cur = s.parent;
+        }
+        true
     }
 
     #[inline(always)]
@@ -486,9 +514,15 @@ impl ShapeTable {
                 out.extend(str_non_idx);
                 out
             };
+            let str_boxed = str_keys.into_boxed_slice();
+            let sym_boxed = sym_keys.into_boxed_slice();
+            let cache_bytes = core::mem::size_of::<ShapeEnumCache>()
+                .saturating_add(str_boxed.len().saturating_mul(8))
+                .saturating_add(sym_boxed.len().saturating_mul(8));
+            self.approx_bytes = self.approx_bytes.saturating_add(cache_bytes);
             self.shapes[id as usize].enum_cache = Some(Box::new(ShapeEnumCache {
-                str_keys: str_keys.into_boxed_slice(),
-                sym_keys: sym_keys.into_boxed_slice(),
+                str_keys: str_boxed,
+                sym_keys: sym_boxed,
                 all_default_assignable: all_default,
                 has_boxed_prim,
             }));
@@ -556,7 +590,12 @@ impl ShapeTable {
         while c != 0 && self.shapes[c as usize].parent != 0 {
             let sh = &mut self.shapes[c as usize];
             sh.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);
-            sh.enum_cache = None;
+            if let Some(old_cache) = sh.enum_cache.take() {
+                let freed = core::mem::size_of::<ShapeEnumCache>()
+                    .saturating_add(old_cache.str_keys.len().saturating_mul(8))
+                    .saturating_add(old_cache.sym_keys.len().saturating_mul(8));
+                self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+            }
             if let Some(ref mut map) = sh.prop_map {
                 for desc in map.values_mut() {
                     desc.attrs &= !(PROP_WRITABLE | PROP_CONFIGURABLE);

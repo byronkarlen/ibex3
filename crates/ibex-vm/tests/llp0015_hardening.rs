@@ -601,8 +601,22 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
     let (h3, _, new3) = core.try_alloc_slot().unwrap();
     assert!(!new3 && h3.slot == h1.slot && h3.generation > h1.generation);
     assert!(!core.is_valid(h1) && core.is_valid(h3));
+    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)), Some(h3));
+    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h1.generation)), None);
     core.revoke_all();
     assert!(!core.is_valid(h2) && !core.is_valid(h3));
+    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)), None);
+    // clear() bumps epoch, invalidates all handles, and advances active slot generations:
+    core.clear();
+    assert_eq!(core.live_count(), 0);
+    // bind_prelude_meta enforces generation 1..=65_535, slot < max_caps, and no duplicate live slot:
+    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 0, generation: 0 }).is_err());
+    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 0, generation: 65_536 }).is_err());
+    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 2, generation: 1 }).is_err());
+    let p0 = ibex_vm::CapSlot { slot: 0, generation: 7 };
+    assert!(core.bind_prelude_meta(p0).is_ok());
+    assert!(core.is_valid(p0));
+    assert!(core.bind_prelude_meta(p0).is_err(), "duplicate live slot must be rejected");
 }
 
 #[test]

@@ -180,7 +180,7 @@ impl Vm {
 
     /// Read a heap string cell safely as a Rust `String` (for inspection tools).
     pub fn read_heap_string(&self, ptr: HeapPtr32) -> Option<String> {
-        if ptr.is_null() || self.heap.is_corrupt() {
+        if !self.is_valid_cell(ptr) {
             return None;
         }
         let raw = self.heap.ptr_to_raw(ptr);
@@ -375,7 +375,8 @@ impl Vm {
         let mut template_cells = Vec::new();
         {
             let mut tscan = 8u32;
-            while tscan < self.heap.template_ptr {
+            let tlimit = self.heap.template_ptr.min(self.heap.cage_len() as u32);
+            while tscan < tlimit {
                 let p = unsafe { cage_base.add(tscan as usize) };
                 let hdr = unsafe { *(p as *const CellHeader) };
                 if hdr.kind().is_none() || hdr.is_forwarded() {
@@ -383,7 +384,13 @@ impl Vm {
                 }
                 template_cells.push(HeapPtr32::new(tscan));
                 let sz = unsafe { cell_byte_size(p) };
-                tscan += align8(sz) as u32;
+                if sz == 0 {
+                    break;
+                }
+                let Some(next) = tscan.checked_add(align8(sz) as u32) else {
+                    break;
+                };
+                tscan = next;
             }
         }
 
@@ -442,7 +449,7 @@ impl Vm {
                     }
                     let eraw = self.heap.ptr_to_raw(entries);
                     let arr = unsafe { &*(eraw as *const SmallValueArrayCell) };
-                    let len = (arr.len as usize) & !1;
+                    let len = (arr.len.min(arr.header.extra) as usize) & !1;
                     let elems = unsafe {
                         core::slice::from_raw_parts(
                             eraw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
@@ -493,7 +500,7 @@ impl Vm {
                         weak_map_entries.insert(col.entries);
                         let eraw = self.heap.ptr_to_raw(col.entries);
                         let arr = unsafe { &*(eraw as *const SmallValueArrayCell) };
-                        let len = (arr.len as usize) & !1;
+                        let len = (arr.len.min(arr.header.extra) as usize) & !1;
                         let elems = unsafe {
                             core::slice::from_raw_parts(
                                 eraw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
@@ -660,6 +667,10 @@ impl Vm {
 
     fn is_valid_cell(&self, ptr: HeapPtr32) -> bool {
         if ptr.is_null() || !ptr.is_aligned() || self.heap.is_corrupt() {
+            return false;
+        }
+        let off = ptr.raw() as usize;
+        if off.saturating_add(core::mem::size_of::<CellHeader>()) > self.heap.cage_len() {
             return false;
         }
         let raw = self.heap.ptr_to_raw(ptr);
@@ -1071,7 +1082,7 @@ impl Vm {
             }
             CellKind::SmallValueArray | CellKind::DictStorage => {
                 let arr = unsafe { &*(raw as *const SmallValueArrayCell) };
-                let len = arr.len as usize;
+                let len = arr.len.min(arr.header.extra) as usize;
                 let elems = unsafe {
                     core::slice::from_raw_parts(
                         raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,

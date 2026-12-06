@@ -16,7 +16,8 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
-/// Cached per-`proto_epoch` check: `Object.prototype` has `proto == null` and no accessors.
+/// Cached per-`proto_epoch` check: `Object.prototype` has `proto == null`, no accessors, and
+/// either override-safe `immutable_proto` lockdown OR all own properties writable.
 #[inline]
 pub(crate) fn is_obj_proto_assign_clean(vm: &mut Vm) -> bool {
     let ep = vm.shapes.proto_epoch;
@@ -27,7 +28,12 @@ pub(crate) fn is_obj_proto_assign_clean(vm: &mut Vm) -> bool {
     let clean = !op.is_null()
         && unsafe {
             let cell = &*(vm.heap.ptr_to_raw(op) as *const ObjectCell);
-            cell.proto.is_null() && !vm.shapes.has_accessor(cell.header.extra)
+            let sh = cell.header.extra;
+            cell.proto.is_null()
+                && !vm.shapes.has_accessor(sh)
+                && (cell.header.has_immutable_proto()
+                    || vm.shapes.is_immutable_proto(sh)
+                    || vm.shapes.all_own_props_writable(sh))
         };
     vm.obj_proto_assign_epoch = ep;
     vm.obj_proto_assign_clean = clean;
@@ -183,11 +189,36 @@ unsafe fn read_own_slot_sv(cage: *const u8, obj_ptr: HeapPtr32, icap: u32, slot:
                 SmallValue::UNDEFINED
             } else {
                 let ov_raw = cage.add(ov.raw() as usize);
-                *(ov_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
-                    .add((slot - icap) as usize)
+                let ov_cell = &*(ov_raw as *const SmallValueArrayCell);
+                let ov_idx = slot - icap;
+                if ov_idx < ov_cell.len && ov_idx < ov_cell.header.extra {
+                    *(ov_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                        .add(ov_idx as usize)
+                } else {
+                    SmallValue::UNDEFINED
+                }
             }
         }
     }
+}
+
+fn ensure_enum_cache_charged(vm: &mut Vm, shape_id: u32) -> Result<(), Value> {
+    if vm.shapes.get(shape_id).enum_cache.is_none() {
+        let est = core::mem::size_of::<crate::shape::ShapeEnumCache>()
+            .saturating_add((vm.shapes.get(shape_id).prop_count as usize).saturating_mul(8));
+        if vm.heap.charged_bytes().saturating_add(est) > vm.heap.max_heap_bytes {
+            vm.heap.poison();
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            return Err(vm.make_range_error("Out of memory"));
+        }
+        let _ = vm.shapes.get_or_build_enum_cache(shape_id, &vm.roots.atoms);
+        if vm.shapes.sync_to_heap(&mut vm.heap).is_err() {
+            vm.heap.poison();
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            return Err(vm.make_range_error("Out of memory"));
+        }
+    }
+    Ok(())
 }
 
 /// Fast `ShapeEnumCache`-backed `Object.keys` (`0`) / `Object.values` (`1`) / `Object.entries` (`2`)
@@ -202,10 +233,14 @@ pub(crate) fn fast_object_keys_values_entries(
     if vm.shapes.is_dict(cur_sh) || (mode != 0 && vm.shapes.has_accessor(cur_sh)) {
         return Ok(None);
     }
+    ensure_enum_cache_charged(vm, cur_sh)?;
     let (n, has_boxed) = {
-        let cache = vm.shapes.get_or_build_enum_cache(cur_sh, &vm.roots.atoms);
+        let cache = vm.shapes.get(cur_sh).enum_cache.as_ref().unwrap();
         (cache.str_keys.len(), cache.has_boxed_prim)
     };
+    if n > 32 && vm.charge_runtime_fuel((n / 32) as u64).is_err() {
+        return Err(Value::UNDEFINED);
+    }
     if has_boxed {
         return Ok(None);
     }
@@ -238,7 +273,7 @@ pub(crate) fn fast_object_keys_values_entries(
             }
             st
         };
-        if storage.raw() >= vm.heap.nursery_end {
+        if !vm.heap.is_nursery(storage) {
             let str_keys = &vm.shapes.get(cur_sh).enum_cache.as_ref().unwrap().str_keys;
             for &(atom, _) in str_keys.iter() {
                 let sv = SmallValue::from_string(vm.roots.atoms.cells[atom as usize]);
@@ -272,7 +307,7 @@ pub(crate) fn fast_object_keys_values_entries(
             }
             st
         };
-        if storage.raw() >= vm.heap.nursery_end {
+        if !vm.heap.is_nursery(storage) {
             for i in 0..n {
                 let sv = unsafe {
                     let sv_cell = vm.heap.ptr_to_raw(storage);
@@ -357,14 +392,19 @@ pub(crate) fn fast_object_assign_object(
     if vm.shapes.is_dict(src_sh) {
         return Ok(false);
     }
+    ensure_enum_cache_charged(vm, src_sh)?;
     let (all_default, n_str, n_sym) = {
-        let cache = vm.shapes.get_or_build_enum_cache(src_sh, &vm.roots.atoms);
+        let cache = vm.shapes.get(src_sh).enum_cache.as_ref().unwrap();
         (
             cache.all_default_assignable,
             cache.str_keys.len(),
             cache.sym_keys.len(),
         )
     };
+    let total_keys = n_str.saturating_add(n_sym);
+    if total_keys > 32 && vm.charge_runtime_fuel((total_keys / 32) as u64).is_err() {
+        return Err(Value::UNDEFINED);
+    }
     let tgt_val = vm.root_at(tgt_root);
     if all_default && tgt_val.is_object() {
         let tgt_ptr = tgt_val.as_ptr().unwrap();
@@ -439,7 +479,7 @@ pub(crate) fn fast_object_assign_object(
                 if !ov_ptr.is_null() {
                     vm.heap.write_barrier_ptr(tgt_live, ov_ptr);
                 }
-                if tgt_live.raw() >= vm.heap.nursery_end {
+                if !vm.heap.is_nursery(tgt_live) {
                     let inline_n = prop_count.min(tgt_icap);
                     for i in 0..inline_n {
                         let sv = unsafe {
@@ -448,7 +488,7 @@ pub(crate) fn fast_object_assign_object(
                         vm.heap.write_barrier_sv(tgt_live, sv);
                     }
                 }
-                if !ov_ptr.is_null() && ov_ptr.raw() >= vm.heap.nursery_end {
+                if !ov_ptr.is_null() && !vm.heap.is_nursery(ov_ptr) {
                     for i in tgt_icap..prop_count {
                         let sv = unsafe {
                             read_own_slot_sv(vm.heap.cage_base(), tgt_live, tgt_icap as u32, i as u32)

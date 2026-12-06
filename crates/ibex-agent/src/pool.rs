@@ -414,6 +414,23 @@ impl VmPool {
         queue_bound: usize,
         max_heap_bytes: usize,
     ) -> Result<Self, VmError> {
+        Self::new_with_hardened_va(
+            template,
+            num_workers,
+            queue_bound,
+            max_heap_bytes,
+            cfg!(all(unix, target_pointer_width = "64", not(target_os = "ios"))),
+        )
+    }
+
+    /// Spawn `num_workers` OS threads with explicit control over 44 GiB `hardened_va_cage` mode.
+    pub fn new_with_hardened_va(
+        template: Arc<RealmTemplate>,
+        num_workers: usize,
+        queue_bound: usize,
+        max_heap_bytes: usize,
+        hardened_va_cage: bool,
+    ) -> Result<Self, VmError> {
         let n = num_workers.max(1);
         let bound = queue_bound.max(n);
         let (tx, rx) = mpsc::sync_channel::<WorkItem>(bound);
@@ -432,6 +449,7 @@ impl VmPool {
                 .spawn(move || {
                     let make_cfg = || VmConfig {
                         max_heap_bytes,
+                        hardened_va_cage,
                         external_natives: crate::web_core::agent_external_natives(
                             &crate::web_core::WebCoreProfile::default(),
                         ),

@@ -16,6 +16,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufWriter, Write};
 use std::time::{Duration, Instant};
 
+/// Default host-RAM defensive caps for [`Profiler`], preventing untrusted or long-running
+/// guest workloads from exhausting host memory while profiling is attached.
+pub const DEFAULT_MAX_PROFILER_NODES: usize = 65_536;
+pub const DEFAULT_MAX_PROFILER_INTERVALS: usize = 262_144;
+pub const DEFAULT_MAX_FUEL_STACKS: usize = 65_536;
+pub const DEFAULT_MAX_RESOLVED_CACHE: usize = 65_536;
+const MAX_NATIVE_LABEL_CHARS: usize = 256;
+
 /// Configuration for [`Profiler`].
 #[derive(Clone, Debug)]
 pub struct ProfilerConfig {
@@ -27,6 +35,14 @@ pub struct ProfilerConfig {
     pub record_cpu: bool,
     /// Enable deterministic `.folded` fuel recording (default: `true`).
     pub record_fuel: bool,
+    /// Hard ceiling on `.cpuprofile` call-tree nodes (default: `65_536`).
+    pub max_nodes: usize,
+    /// Hard ceiling on `.cpuprofile` sample intervals (default: `262_144`).
+    pub max_intervals: usize,
+    /// Hard ceiling on distinct `.folded` fuel stack keys; excess stacks fold into `"(overflow)"`.
+    pub max_fuel_stacks: usize,
+    /// Hard ceiling on cached `RawFrame -> ResolvedFrame` entries (default: `65_536`).
+    pub max_resolved_cache: usize,
 }
 
 impl Default for ProfilerConfig {
@@ -35,6 +51,10 @@ impl Default for ProfilerConfig {
             sample_interval_us: 100,
             record_cpu: true,
             record_fuel: true,
+            max_nodes: DEFAULT_MAX_PROFILER_NODES,
+            max_intervals: DEFAULT_MAX_PROFILER_INTERVALS,
+            max_fuel_stacks: DEFAULT_MAX_FUEL_STACKS,
+            max_resolved_cache: DEFAULT_MAX_RESOLVED_CACHE,
         }
     }
 }
@@ -54,7 +74,7 @@ enum CallFrameKey {
 
 impl CallFrameKey {
     fn folded_label(&self) -> String {
-        match self {
+        let raw = match self {
             Self::Root => "(root)".to_owned(),
             Self::Native(name) => name.clone(),
             Self::Js {
@@ -69,8 +89,22 @@ impl CallFrameKey {
                 (true, true) => format!("{fn_name} (<anonymous>:{line}:{col})"),
                 (true, false) => fn_name.clone(),
             },
-        }
+        };
+        sanitize_folded_label(&raw)
     }
+}
+
+fn sanitize_folded_label(s: &str) -> String {
+    if !s.bytes().any(|b| matches!(b, b'\n' | b'\r' | b';')) {
+        return s.to_owned();
+    }
+    s.chars()
+        .map(|c| match c {
+            '\n' | '\r' => ' ',
+            ';' => ':',
+            other => other,
+        })
+        .collect()
 }
 
 struct CallTreeNode {
@@ -111,10 +145,12 @@ pub struct Profiler {
     resolved_cache: HashMap<RawFrame, ResolvedFrame>,
     native_stack: Vec<ActiveNative>,
     nodes: Vec<CallTreeNode>,
+    overflow_node_idx: Option<usize>,
     /// Ordered execution intervals `(node_id, duration_us)`. Encoded into Chrome DevTools
     /// forward-interval format (`timeDeltas[0] = 0`, `timeDeltas[i] = intervals[i-1].duration_us`,
     /// `endTime = sum(intervals.duration_us)`) during serialization.
     intervals: Vec<SampleInterval>,
+    dropped_intervals: u64,
     fuel_stacks: BTreeMap<String, u64>,
     finalized: bool,
 }
@@ -145,7 +181,9 @@ impl Profiler {
             resolved_cache: HashMap::with_capacity(64),
             native_stack: Vec::with_capacity(8),
             nodes: vec![root],
+            overflow_node_idx: None,
             intervals: Vec::with_capacity(256),
+            dropped_intervals: 0,
             fuel_stacks: BTreeMap::new(),
             finalized: false,
         }
@@ -179,6 +217,21 @@ impl Profiler {
     /// Total deterministic fuel recorded across all stacks.
     pub fn total_fuel_recorded(&self) -> u64 {
         self.fuel_stacks.values().copied().sum()
+    }
+
+    /// Number of call-tree nodes currently interned (including the synthetic root).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Number of sample intervals currently retained.
+    pub fn interval_count(&self) -> usize {
+        self.intervals.len()
+    }
+
+    /// Number of sample intervals dropped due to [`ProfilerConfig::max_intervals`].
+    pub fn dropped_intervals(&self) -> u64 {
+        self.dropped_intervals
     }
 
     /// Total exclusive wall time (in nanoseconds) attributed to any call frame whose name
@@ -305,17 +358,22 @@ impl Profiler {
         }
 
         // Flush any remaining pending nanoseconds >= 1 µs on individual nodes.
+        let max_intervals = self.config.max_intervals.max(1);
         for idx in 1..self.nodes.len() {
             let pending = self.nodes[idx].pending_ns;
             if pending >= 1000 {
                 let us = pending / 1000;
                 self.nodes[idx].pending_ns %= 1000;
                 let node_id = self.nodes[idx].id;
-                self.intervals.push(SampleInterval {
-                    node_id,
-                    duration_us: us,
-                });
-                self.nodes[idx].hit_count += 1;
+                if self.intervals.len() < max_intervals {
+                    self.intervals.push(SampleInterval {
+                        node_id,
+                        duration_us: us,
+                    });
+                    self.nodes[idx].hit_count += 1;
+                } else {
+                    self.dropped_intervals = self.dropped_intervals.saturating_add(1);
+                }
             }
         }
 
@@ -343,17 +401,27 @@ impl Profiler {
     }
 
     fn resolve_cached(&mut self, vm: &Vm, raw: RawFrame) -> CallFrameKey {
-        let resolved = self
-            .resolved_cache
-            .entry(raw)
-            .or_insert_with(|| vm.resolve_frame(raw));
-        CallFrameKey::Js {
+        if let Some(resolved) = self.resolved_cache.get(&raw) {
+            return CallFrameKey::Js {
+                fn_name: resolved.fn_name.clone(),
+                source_file: resolved.source_file.clone(),
+                line: resolved.line,
+                col: resolved.col,
+                mod_id: resolved.mod_id,
+            };
+        }
+        let resolved = vm.resolve_frame(raw);
+        let key = CallFrameKey::Js {
             fn_name: resolved.fn_name.clone(),
             source_file: resolved.source_file.clone(),
             line: resolved.line,
             col: resolved.col,
             mod_id: resolved.mod_id,
+        };
+        if self.resolved_cache.len() < self.config.max_resolved_cache {
+            self.resolved_cache.insert(raw, resolved);
         }
+        key
     }
 
     /// Build the interleaved JS + active-native call stack from outermost to innermost.
@@ -379,11 +447,12 @@ impl Profiler {
     }
 
     fn intern_stack_node(&mut self, stack: &[CallFrameKey]) -> usize {
+        let max_nodes = self.config.max_nodes.max(2);
         let mut cur_idx = 0usize;
         for key in stack {
             if let Some(&child_idx) = self.nodes[cur_idx].children_map.get(key) {
                 cur_idx = child_idx;
-            } else {
+            } else if self.nodes.len() < max_nodes {
                 let new_idx = self.nodes.len();
                 let new_id = (new_idx + 1) as u32;
                 self.nodes.push(CallTreeNode {
@@ -398,6 +467,29 @@ impl Profiler {
                 self.nodes[cur_idx].children.push(new_id);
                 self.nodes[cur_idx].children_map.insert(key.clone(), new_idx);
                 cur_idx = new_idx;
+            } else {
+                if cur_idx > 0 {
+                    return cur_idx;
+                }
+                if let Some(ov) = self.overflow_node_idx {
+                    return ov;
+                }
+                let ov_key = CallFrameKey::Native("(overflow)".to_owned());
+                let ov_idx = self.nodes.len();
+                let ov_id = (ov_idx + 1) as u32;
+                self.nodes.push(CallTreeNode {
+                    id: ov_id,
+                    key: ov_key.clone(),
+                    hit_count: 0,
+                    children: Vec::new(),
+                    children_map: HashMap::new(),
+                    pending_ns: 0,
+                    total_self_ns: 0,
+                });
+                self.nodes[0].children.push(ov_id);
+                self.nodes[0].children_map.insert(ov_key, ov_idx);
+                self.overflow_node_idx = Some(ov_idx);
+                return ov_idx;
             }
         }
         cur_idx
@@ -418,7 +510,15 @@ impl Profiler {
             }
             folded.push_str(&frame.folded_label());
         }
-        *self.fuel_stacks.entry(folded).or_insert(0) += delta_fuel;
+        let max_stacks = self.config.max_fuel_stacks.max(1);
+        if let Some(slot) = self.fuel_stacks.get_mut(&folded) {
+            *slot = slot.saturating_add(delta_fuel);
+        } else if self.fuel_stacks.len() < max_stacks {
+            self.fuel_stacks.insert(folded, delta_fuel);
+        } else {
+            let slot = self.fuel_stacks.entry("(overflow)".to_owned()).or_insert(0);
+            *slot = slot.saturating_add(delta_fuel);
+        }
     }
 
     fn record_wall_ns(&mut self, node_idx: usize, delta_ns: u64, force_new_sample: bool) {
@@ -439,15 +539,29 @@ impl Profiler {
                 && last.node_id == node_id
             {
                 last.duration_us = last.duration_us.saturating_add(us);
-            } else {
+            } else if self.intervals.len() < self.config.max_intervals.max(1) {
                 self.intervals.push(SampleInterval {
                     node_id,
                     duration_us: us,
                 });
                 self.nodes[node_idx].hit_count += 1;
+            } else {
+                self.dropped_intervals = self.dropped_intervals.saturating_add(1);
             }
         }
     }
+}
+
+fn truncate_native_label(s: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= MAX_NATIVE_LABEL_CHARS {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn format_native_callee(vm: &Vm, callee: NativeCallee) -> String {
@@ -456,7 +570,7 @@ fn format_native_callee(vm: &Vm, callee: NativeCallee) -> String {
             if let Some(s) = vm.read_heap_string(callee.name_str)
                 && !s.is_empty()
             {
-                return format!("HostCap:{s}");
+                return format!("HostCap:{}", truncate_native_label(&s));
             }
             format!("HostCap#{}", callee.bound_cap)
         }
@@ -483,7 +597,7 @@ fn format_native_callee(vm: &Vm, callee: NativeCallee) -> String {
             if let Some(s) = vm.read_heap_string(callee.name_str)
                 && !s.is_empty()
             {
-                return s;
+                return truncate_native_label(&s);
             }
             format!("{other:?}")
         }

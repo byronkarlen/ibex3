@@ -128,6 +128,8 @@ pub struct AgentSandboxConfig {
     pub record_tainted_outputs: bool,
     /// Optional secret redactor applied to console logs and `ReplayBundle` text payloads.
     pub secret_redactor: Option<SecretRedactor>,
+    /// Reserve a 44 GiB `PROT_NONE` guard VA cage (`LLP 0015` `T1b`, default on 64-bit non-iOS Unix).
+    pub hardened_va_cage: bool,
 }
 
 impl fmt::Debug for AgentSandboxConfig {
@@ -144,6 +146,7 @@ impl fmt::Debug for AgentSandboxConfig {
             .field("web_core", &self.web_core)
             .field("session_id", &self.session_id)
             .field("max_in_flight", &self.max_in_flight)
+            .field("hardened_va_cage", &self.hardened_va_cage)
             .finish()
     }
 }
@@ -182,6 +185,7 @@ impl Default for AgentSandboxConfig {
             effect_sink: None,
             record_tainted_outputs: false,
             secret_redactor: None,
+            hardened_va_cage: cfg!(all(unix, target_pointer_width = "64", not(target_os = "ios"))),
         }
     }
 }

@@ -142,6 +142,7 @@ impl AgentSession {
         // AOT preludes -> lockdown -> capture base RealmTemplate!
         let mut vm = Vm::new(VmConfig {
             max_heap_bytes: config.max_heap_bytes,
+            hardened_va_cage: config.hardened_va_cage,
             fuel_budget: u64::MAX,
             host_env: build_host_env(
                 &driver,
@@ -302,6 +303,7 @@ impl AgentSession {
 
         let vm_cfg = VmConfig {
             max_heap_bytes: ckpt.max_heap_bytes,
+            hardened_va_cage: config.hardened_va_cage,
             fuel_budget: u64::MAX,
             host_env: build_host_env(
                 &driver,

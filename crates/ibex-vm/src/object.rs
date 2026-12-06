@@ -928,6 +928,12 @@ pub fn put_prop_with_ic(
                                     vm, receiver, slot_val, val,
                                 );
                             }
+                            if (desc.attrs & PROP_WRITABLE) == 0
+                                && !chdr.has_immutable_proto()
+                                && !vm.shapes.is_immutable_proto(chdr.extra)
+                            {
+                                return Err(vm.make_type_error("cannot assign to read-only property"));
+                            }
                             break;
                         }
                         if crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
@@ -968,6 +974,14 @@ pub fn put_prop_with_ic(
                                     let slot_val = read_own_slot(vm, props, desc.slot);
                                     return crate::descriptor::invoke_setter(
                                         vm, receiver, slot_val, val,
+                                    );
+                                }
+                                if (desc.attrs & PROP_WRITABLE) == 0
+                                    && !chdr.has_immutable_proto()
+                                    && !vm.shapes.is_immutable_proto(ps)
+                                {
+                                    return Err(
+                                        vm.make_type_error("cannot assign to read-only property")
                                     );
                                 }
                                 break;

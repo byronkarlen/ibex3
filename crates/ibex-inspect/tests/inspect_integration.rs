@@ -358,6 +358,7 @@ globalThis.out = driver();
             sample_interval_us: 0,
             record_cpu: true,
             record_fuel: true,
+            ..ProfilerConfig::default()
         },
     );
     vm.run_module(ibc).unwrap();
@@ -571,6 +572,7 @@ void real_aot_bind_rt(
             sample_interval_us: 0,
             record_cpu: true,
             record_fuel: true,
+            ..ProfilerConfig::default()
         },
     );
     vm.run_aot_module(ibc, hash, IBEX_AOT_ABI_VERSION, &fns_vec)
@@ -801,6 +803,7 @@ globalThis.out = runAll();
                 sample_interval_us: 0,
                 record_cpu: true,
                 record_fuel: true,
+                ..ProfilerConfig::default()
             },
         );
         vm.run_module(bytes).unwrap();
@@ -1046,11 +1049,15 @@ globalThis.viewB = new Uint8Array(globalThis.sharedBuf, 16384, 16384);
     let alias_ab = vm.alloc_gc(core::mem::size_of::<ArrayBufferCell>()).unwrap();
     unsafe {
         let ab = vm.heap.ptr_to_raw(alias_ab) as *mut ArrayBufferCell;
-        (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32768);
-        (*ab).ext_id = ext_id;
-        (*ab).pad = 0;
-        (*ab).ept_handle = ext_ept_handle;
-        (*ab).ept_pad = 0;
+        *ab = ArrayBufferCell {
+            header: CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, 32768),
+            ext_id,
+            proto: ibex_value::HeapPtr32::NULL,
+            ept_handle: ext_ept_handle,
+            ept_pad: 0,
+            props: ibex_value::HeapPtr32::NULL,
+            pad: 0,
+        };
     }
     vm.set_global("sharedBufAlias", Value::from_object(alias_ab))
         .unwrap();
@@ -1287,4 +1294,71 @@ fn heapsnapshot_host_arena_slab_vs_borrowed_and_post_promotion_accounting() {
     );
 
     drop(borrowed_payload);
+}
+
+#[test]
+fn pass4_profiler_caps_bound_nodes_intervals_and_conserve_fuel() {
+    let src = r#"
+        function f0(n) { return n <= 0 ? 1 : f1(n - 1) + 1; }
+        function f1(n) { return n <= 0 ? 1 : f2(n - 1) + 1; }
+        function f2(n) { return n <= 0 ? 1 : f3(n - 1) + 1; }
+        function f3(n) { return n <= 0 ? 1 : f0(n - 1) + 1; }
+        let acc = 0;
+        for (let i = 0; i < 400; i++) {
+            acc += f0(12);
+        }
+        globalThis.__cap_acc = acc;
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default()).unwrap();
+
+    // First run with generous defaults to measure exact total fuel.
+    let mut vm_full = Vm::new(VmConfig::default()).unwrap();
+    Profiler::attach(
+        &mut vm_full,
+        ProfilerConfig {
+            sample_interval_us: 0,
+            ..ProfilerConfig::default()
+        },
+    );
+    vm_full.run_module(ibc.clone()).unwrap();
+    let full_prof = Profiler::detach(&mut vm_full).unwrap();
+    let full_fuel = full_prof.total_fuel_recorded();
+    assert!(full_fuel > 0);
+
+    // Now run with tiny host-RAM defensive caps and verify:
+    // 1. node_count, interval_count, and fuel_stacks stay strictly bounded
+    // 2. total_fuel_recorded() conserves 100% of fuel via `"(overflow)"`
+    // 3. `.cpuprofile` and `.folded` serialize cleanly without panics or malformed lines
+    let mut vm_cap = Vm::new(VmConfig::default()).unwrap();
+    Profiler::attach(
+        &mut vm_cap,
+        ProfilerConfig {
+            sample_interval_us: 0,
+            record_cpu: true,
+            record_fuel: true,
+            max_nodes: 4,
+            max_intervals: 5,
+            max_fuel_stacks: 2,
+            max_resolved_cache: 2,
+        },
+    );
+    vm_cap.run_module(ibc).unwrap();
+    let mut cap_prof = Profiler::detach(&mut vm_cap).unwrap();
+    assert_eq!(cap_prof.total_fuel_recorded(), full_fuel);
+    assert!(cap_prof.node_count() <= 5, "node_count exceeded cap: {}", cap_prof.node_count());
+    assert!(cap_prof.fuel_stacks().len() <= 3, "fuel_stacks exceeded cap: {}", cap_prof.fuel_stacks().len());
+
+    let mut cpu_buf = Vec::new();
+    cap_prof.write_cpuprofile(&mut cpu_buf).unwrap();
+    assert!(cap_prof.interval_count() <= 5, "interval_count exceeded cap: {}", cap_prof.interval_count());
+    let cpu_json = String::from_utf8(cpu_buf).unwrap();
+    assert!(cpu_json.starts_with("{\"nodes\":["));
+
+    let mut folded_buf = Vec::new();
+    cap_prof.write_folded_fuel(&mut folded_buf).unwrap();
+    let folded = String::from_utf8(folded_buf).unwrap();
+    assert!(!folded.is_empty());
+    for line in folded.lines() {
+        assert!(!line.contains('\r'));
+    }
 }

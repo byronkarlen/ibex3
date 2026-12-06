@@ -279,6 +279,7 @@ impl Checkpoint {
 
         let cfg = VmConfig {
             max_heap_bytes,
+            hardened_va_cage: config.hardened_va_cage,
             external_natives: agent_external_natives(&config.web_core),
             ..VmConfig::default()
         };
@@ -425,6 +426,7 @@ impl AgentSession {
             let fresh_bindings = self.build_all_cap_bindings()?;
             let cfg = VmConfig {
                 max_heap_bytes: self.config.max_heap_bytes,
+                hardened_va_cage: self.config.hardened_va_cage,
                 fuel_budget: u64::MAX,
                 host_env: build_host_env(
                     &self.driver,

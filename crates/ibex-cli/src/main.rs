@@ -645,6 +645,14 @@ fn main() {
                 .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
             vm.run_module(ibc).map_err(|e| match e {
                 ibex_vm::VmError::Thrown(_) => vm.roots.pending_exception,
+                ibex_vm::VmError::BudgetExceeded => {
+                    vm.state.status = ibex_vm::abi::DISPATCH_BUDGET;
+                    ibex_value::Value::UNDEFINED
+                }
+                ibex_vm::VmError::OutOfMemory => {
+                    vm.state.status = ibex_vm::abi::DISPATCH_OOM;
+                    ibex_value::Value::UNDEFINED
+                }
                 other => vm.make_type_error(&other.to_string()),
             })
         }));
