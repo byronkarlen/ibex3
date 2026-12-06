@@ -7,7 +7,7 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto"]
-builder = ["dep:ibex-compile", "dep:ibex-aot"]
+builder = ["dep:ibex-compile", "dep:ibex-aot", "dep:oxc_resolver"]
 web-fetch = ["ibex-web-core/web-fetch"]
 zlib = []
 crypto = [
@@ -58,6 +58,7 @@ ibex-vm = { path = "../ibex-vm" }
 ibex-web-core = { path = "../ibex-web-core" }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
+oxc_resolver = { version = "11", optional = true }
 
 # Optional pure-Rust `crypto` feature (crates already in Cargo.lock)
 sha1 = { version = "0.10", optional = true }

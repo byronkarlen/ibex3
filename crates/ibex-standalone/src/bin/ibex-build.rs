@@ -16,6 +16,7 @@ use ibex_standalone::bundler::{
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, set_embedded_vfs,
 };
+use ibex_standalone::stubs_fetch::run_stubs_command;
 use ibex_standalone::trailer::{
     FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
     append_payload_with_vfs,
@@ -52,7 +53,7 @@ struct BuildOpts {
 }
 
 fn usage() -> &'static str {
-    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net|sqlite] [--target <target>] [--bundler auto|native|bun] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--aot] [--aot-rt <lib.a>] [--aot-cc <clang>] [--emit-c <out.c>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net|sqlite] [--bundler auto|native|bun] [--stub <path>] [--no-lockdown] [-- <app-args...>]"
+    "Usage:\n  ibex-build <entry.ts|js|mjs> -o <out-bin> [--profile auto|cli|crypto|net|sqlite] [--target <target>] [--bundler auto|native|bun] [--stub <path>] [--embed <src>[=<mount>]]... [--snapshot] [--entry <exportName>] [--aot] [--aot-rt <lib.a>] [--aot-cc <clang>] [--emit-c <out.c>] [--no-gzip] [--no-minify] [--no-lockdown] [--no-web]\n  ibex-build run <entry.ts|js|mjs> [--profile auto|cli|crypto|net|sqlite] [--bundler auto|native|bun] [--stub <path>] [--no-lockdown] [-- <app-args...>]\n  ibex-build stubs <pull <target|host> [--version <tag|latest>] [--repo <owner/repo>] | list>"
 }
 
 fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
@@ -433,6 +434,15 @@ fn locate_stub(
 }
 
 fn main() {
+    let raw_cli: Vec<String> = env::args().skip(1).collect();
+    if raw_cli.first().map(String::as_str) == Some("stubs") {
+        if let Err(e) = run_stubs_command(&raw_cli[1..]) {
+            eprintln!("ibex-build stubs: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {

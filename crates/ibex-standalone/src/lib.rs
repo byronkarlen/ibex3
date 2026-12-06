@@ -9,6 +9,8 @@ pub mod bundler;
 pub mod host;
 #[cfg(feature = "builder")]
 pub mod native_resolver;
+#[cfg(feature = "builder")]
+pub mod stubs_fetch;
 pub mod trailer;
 pub mod vfs;
 

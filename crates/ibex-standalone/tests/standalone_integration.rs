@@ -536,6 +536,44 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
         r#"{"sum":42,"name":"multi-native","base":"z","tag":"b71815eb"}"#
     );
 
+    // 5. Bare npm package resolution (`node_modules` + package.json `exports`) via oxc_resolver (zero bun!)
+    let pkg_dir = dir.join("node_modules").join("demo-pkg");
+    fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"demo-pkg","type":"module","exports":{".":"./dist/index.mjs","./sub":"./dist/sub.cjs"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("dist/index.mjs"),
+        "export function greet(who) { return 'hi:' + who; }\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_dir.join("dist/sub.cjs"),
+        "module.exports = { factor: 7 };\n",
+    )
+    .unwrap();
+    let npm_entry = dir.join("npm_entry.ts");
+    fs::write(
+        &npm_entry,
+        "import { greet } from 'demo-pkg';\nimport sub from 'demo-pkg/sub';\nglobalThis.__test_out = greet('oxc') + ':' + sub.factor;\n",
+    )
+    .unwrap();
+    let npm_compiled =
+        compile_entry(&npm_entry, true, BundlerMode::Native, false).expect("npm native compile");
+    assert_eq!(npm_compiled.bundler_used, "native");
+    let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+    let h2 = install_cli_host(&mut vm2, vec!["ibex".into(), "npm_entry.ts".into()], true, false)
+        .unwrap();
+    vm2.run_module(npm_compiled.ibc_bytes).unwrap();
+    h2.run_until_idle(&mut vm2).unwrap();
+    let a_out2 = vm2.roots.atoms.intern("__test_out");
+    let g2 = ibex_value::Value::from_object(vm2.roots.intrinsics.global_obj);
+    let v2 = ibex_vm::object::get_prop_by_atom(&mut vm2, g2, a_out2);
+    let out2 = vm2.format_value(v2);
+    assert_eq!(out2, "hi:oxc:7");
+
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -1,9 +1,9 @@
-//! Zero-`bun` multi-file TypeScript/ESM/JSON native compiler backed by `ibex-compile`'s
-//! Oxc-based [`ModuleResolver`] (`LLP 0019`, `LLP 0019.001`).
+//! Zero-`bun` multi-file TypeScript/ESM/CJS/JSON + `node_modules` native compiler backed by
+//! `oxc_resolver` and `ibex-compile`'s Oxc-based [`ModuleResolver`] (`LLP 0019`, `LLP 0019.001`).
 //!
-//! Resolves relative (`./`, `../`), absolute (`/`), and Tier 1 `node:*` imports natively in Rust
-//! with zero subprocesses. Bare npm package specifiers signal a clean fallback to `Bun.build`
-//! when `--bundler auto` is selected.
+//! Resolves relative (`./`, `../`), absolute (`/`), `package.json` `exports`/`imports`,
+//! `node_modules` packages (ESM + CJS), and Tier 1 `node:*` built-ins completely in-process
+//! with zero external `bun` or `node` subprocesses.
 
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::bundler::{ALL_NODE_BARE, NODE_NAMED_EXPORTS, StubProfile};
@@ -11,6 +11,7 @@ use ibex_compile::{
     CompileOptions, ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest,
     ResolvedModule, compile_with_resolver,
 };
+use oxc_resolver::{ModuleType, ResolveOptions, Resolver};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,11 +31,59 @@ pub enum NativeCompileResult {
     NeedsBun(String),
 }
 
+fn build_resolvers() -> (Resolver, Resolver) {
+    let extensions: Vec<String> = vec![
+        ".ts".into(),
+        ".tsx".into(),
+        ".mts".into(),
+        ".js".into(),
+        ".mjs".into(),
+        ".cjs".into(),
+        ".jsx".into(),
+        ".json".into(),
+    ];
+    let extension_alias: Vec<(String, Vec<String>)> = vec![
+        (".js".into(), vec![".ts".into(), ".tsx".into(), ".js".into()]),
+        (".jsx".into(), vec![".tsx".into(), ".jsx".into()]),
+        (".mjs".into(), vec![".mts".into(), ".mjs".into()]),
+        (".cjs".into(), vec![".cts".into(), ".cjs".into()]),
+    ];
+
+    let esm = Resolver::new(ResolveOptions {
+        condition_names: vec![
+            "node".into(),
+            "import".into(),
+            "module".into(),
+            "default".into(),
+        ],
+        main_fields: vec!["module".into(), "main".into()],
+        extensions: extensions.clone(),
+        extension_alias: extension_alias.clone(),
+        symlinks: true,
+        module_type: true,
+        ..ResolveOptions::default()
+    });
+
+    let cjs = Resolver::new(ResolveOptions {
+        condition_names: vec!["node".into(), "require".into(), "default".into()],
+        main_fields: vec!["main".into(), "module".into()],
+        extensions,
+        extension_alias,
+        symlinks: true,
+        module_type: true,
+        ..ResolveOptions::default()
+    });
+
+    (esm, cjs)
+}
+
 struct StandaloneResolver {
     entry_canon: PathBuf,
+    esm_resolver: Resolver,
+    cjs_resolver: Resolver,
     used_node: BTreeSet<String>,
     unsupported_node: Vec<String>,
-    external_pkg: Option<String>,
+    unresolved_reason: Option<String>,
     needs_net: bool,
     needs_crypto: bool,
     needs_sqlite: bool,
@@ -44,11 +93,14 @@ struct StandaloneResolver {
 
 impl StandaloneResolver {
     fn new(entry_canon: PathBuf) -> Self {
+        let (esm_resolver, cjs_resolver) = build_resolvers();
         Self {
             entry_canon,
+            esm_resolver,
+            cjs_resolver,
             used_node: BTreeSet::new(),
             unsupported_node: Vec::new(),
-            external_pkg: None,
+            unresolved_reason: None,
             needs_net: false,
             needs_crypto: false,
             needs_sqlite: false,
@@ -86,66 +138,6 @@ impl StandaloneResolver {
     }
 }
 
-fn resolve_local_path(spec: &str, importer: Option<&str>) -> Option<PathBuf> {
-    let base = if Path::new(spec).is_absolute() {
-        PathBuf::from(spec)
-    } else if spec.starts_with("./") || spec.starts_with("../") {
-        let imp = importer?;
-        let dir = Path::new(imp).parent()?;
-        dir.join(spec)
-    } else {
-        return None;
-    };
-
-    if base.is_file() {
-        return fs::canonicalize(&base).ok().or(Some(base));
-    }
-
-    // Standard TS/JS extension probing
-    const EXTS: &[&str] = &["ts", "tsx", "mts", "js", "mjs", "jsx", "json"];
-    let base_str = base.to_string_lossy();
-    for ext in EXTS {
-        let cand = PathBuf::from(format!("{base_str}.{ext}"));
-        if cand.is_file() {
-            return fs::canonicalize(&cand).ok().or(Some(cand));
-        }
-    }
-
-    // TypeScript NodeNext convention: `import "./foo.js"` resolving to `./foo.ts` / `./foo.tsx`
-    if let Some(stem) = base_str.strip_suffix(".js") {
-        for ext in ["ts", "tsx"] {
-            let cand = PathBuf::from(format!("{stem}.{ext}"));
-            if cand.is_file() {
-                return fs::canonicalize(&cand).ok().or(Some(cand));
-            }
-        }
-    } else if let Some(stem) = base_str.strip_suffix(".mjs") {
-        let cand = PathBuf::from(format!("{stem}.mts"));
-        if cand.is_file() {
-            return fs::canonicalize(&cand).ok().or(Some(cand));
-        }
-    }
-
-    // Directory index probing
-    if base.is_dir() {
-        for idx in [
-            "index.ts",
-            "index.tsx",
-            "index.mts",
-            "index.js",
-            "index.mjs",
-            "index.jsx",
-        ] {
-            let cand = base.join(idx);
-            if cand.is_file() {
-                return fs::canonicalize(&cand).ok().or(Some(cand));
-            }
-        }
-    }
-
-    None
-}
-
 fn build_node_bridge_module(norm: &str) -> String {
     if norm == "node:module" {
         return [
@@ -169,7 +161,7 @@ fn build_node_bridge_module(norm: &str) -> String {
     lines.join("\n")
 }
 
-fn preprocess_local_source(raw: &str, path: &Path, is_entry: bool) -> String {
+fn preprocess_source(raw: &str, path: &Path, is_entry: bool) -> String {
     // Strip leading shebang while preserving line count for stack traces
     let mut src = if raw.starts_with("#!") {
         match raw.find('\n') {
@@ -203,6 +195,64 @@ fn preprocess_local_source(raw: &str, path: &Path, is_entry: bool) -> String {
     src
 }
 
+fn looks_like_esm(src: &str) -> bool {
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("import ")
+            || t.starts_with("import{")
+            || t.starts_with("import\"")
+            || t.starts_with("import'")
+            || t.starts_with("export ")
+            || t.starts_with("export{")
+            || t.starts_with("export*")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_module_format(
+    path: &Path,
+    module_type: Option<ModuleType>,
+    import_kind: ImportKind,
+    raw: &str,
+) -> ModuleFormat {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("json") => return ModuleFormat::Json,
+        Some("mjs" | "mts" | "ts" | "tsx") => return ModuleFormat::Esm,
+        Some("cjs" | "cts") => return ModuleFormat::Cjs,
+        _ => {}
+    }
+
+    match module_type {
+        Some(ModuleType::Module) => return ModuleFormat::Esm,
+        Some(ModuleType::CommonJs) => {
+            if !looks_like_esm(raw) {
+                return ModuleFormat::Cjs;
+            }
+            return ModuleFormat::Esm;
+        }
+        Some(ModuleType::Json) => return ModuleFormat::Json,
+        _ => {}
+    }
+
+    if import_kind == ImportKind::CjsRequire {
+        return ModuleFormat::Cjs;
+    }
+    if looks_like_esm(raw) {
+        return ModuleFormat::Esm;
+    }
+    if raw.contains("module.exports") || raw.contains("exports.") {
+        return ModuleFormat::Cjs;
+    }
+    ModuleFormat::Esm
+}
+
 impl ModuleResolver for StandaloneResolver {
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
         let spec = req.specifier;
@@ -211,14 +261,15 @@ impl ModuleResolver for StandaloneResolver {
         if req.importer_id.is_none() {
             let raw = fs::read_to_string(&self.entry_canon)
                 .map_err(|e| ResolveError::new(format!("cannot read entry: {e}")))?;
-            let src = preprocess_local_source(&raw, &self.entry_canon, true);
+            let fmt = classify_module_format(&self.entry_canon, None, ImportKind::Esm, &raw);
+            let src = preprocess_source(&raw, &self.entry_canon, true);
             self.total_source_bytes += src.len();
             self.local_modules += 1;
             self.scan_source_features(&src);
             return Ok(ResolvedModule {
                 id: self.entry_canon.to_string_lossy().into_owned(),
                 source: src,
-                format: ModuleFormat::Esm,
+                format: fmt,
                 package_id: "app".into(),
                 side_effects: true,
                 inject_globals: Vec::new(),
@@ -236,7 +287,8 @@ impl ModuleResolver for StandaloneResolver {
         if let Some(norm) = node_norm {
             if !SUPPORTED_NODE_BUILTINS.contains(&norm.as_str()) {
                 let imp = req.importer_id.unwrap_or("entry");
-                self.unsupported_node.push(format!("{norm} (imported by {imp})"));
+                self.unsupported_node
+                    .push(format!("{norm} (imported by {imp})"));
                 return Err(ResolveError::new(format!("unsupported Node built-in {norm}")));
             }
             if norm == "node:crypto" {
@@ -256,67 +308,80 @@ impl ModuleResolver for StandaloneResolver {
             });
         }
 
-        // 3. Relative or absolute local module
-        if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
-            let Some(resolved_path) = resolve_local_path(spec, req.importer_id) else {
-                return Err(ResolveError::new(format!(
-                    "cannot resolve local import {spec:?}"
-                )));
-            };
-            let raw = fs::read_to_string(&resolved_path).map_err(|e| {
-                ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
-            })?;
-            let is_json = resolved_path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            let is_cjs = req.import_kind == ImportKind::CjsRequire
-                || resolved_path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("cjs"))
-                || (resolved_path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("js"))
-                    && raw.contains("module.exports")
-                    && !raw.contains("\nexport ")
-                    && !raw.starts_with("export "));
-            let (src, format) = if is_json {
-                (raw, ModuleFormat::Json)
-            } else {
-                let is_entry = resolved_path == self.entry_canon;
-                let s = preprocess_local_source(&raw, &resolved_path, is_entry);
-                self.scan_source_features(&s);
-                (
-                    s,
-                    if is_cjs {
-                        ModuleFormat::Cjs
-                    } else {
-                        ModuleFormat::Esm
-                    },
-                )
-            };
-            self.total_source_bytes += src.len();
-            self.local_modules += 1;
-            return Ok(ResolvedModule {
-                id: resolved_path.to_string_lossy().into_owned(),
-                source: src,
-                format,
-                package_id: "app".into(),
-                side_effects: true,
-                inject_globals: Vec::new(),
-            });
-        }
+        // 3. Local (`./`, `../`, `/`) AND `node_modules` / `package.json` `exports`/`#imports`
+        //    resolved natively via `oxc_resolver`.
+        let importer_dir = req
+            .importer_id
+            .and_then(|imp| Path::new(imp).parent())
+            .unwrap_or_else(|| self.entry_canon.parent().unwrap_or_else(|| Path::new(".")));
 
-        // 4. Bare package specifier (`node_modules`) -> trigger fallback to `Bun.build`
-        self.external_pkg = Some(spec.to_string());
-        Err(ResolveError::new(format!(
-            "bare package specifier {spec:?} requires node_modules resolution"
-        )))
+        let resolver = if req.import_kind == ImportKind::CjsRequire {
+            &self.cjs_resolver
+        } else {
+            &self.esm_resolver
+        };
+
+        let resolution = match resolver.resolve(importer_dir, spec) {
+            Ok(r) => r,
+            Err(e) => {
+                // Retry with opposite resolver (e.g. CJS-only package imported from ESM)
+                let fallback = if req.import_kind == ImportKind::CjsRequire {
+                    &self.esm_resolver
+                } else {
+                    &self.cjs_resolver
+                };
+                match fallback.resolve(importer_dir, spec) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        self.unresolved_reason = Some(format!("cannot resolve {spec:?}: {e}"));
+                        return Err(ResolveError::new(format!("cannot resolve {spec:?}: {e}")));
+                    }
+                }
+            }
+        };
+
+        let resolved_path = fs::canonicalize(resolution.path())
+            .unwrap_or_else(|_| resolution.path().to_path_buf());
+        let raw = fs::read_to_string(&resolved_path).map_err(|e| {
+            ResolveError::new(format!("cannot read {}: {e}", resolved_path.display()))
+        })?;
+        let format =
+            classify_module_format(&resolved_path, resolution.module_type(), req.import_kind, &raw);
+        let package_id = resolution
+            .package_json()
+            .and_then(|pj| pj.name().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "app".to_string());
+        let side_effects = resolution
+            .package_json()
+            .and_then(|pj| pj.side_effects())
+            .is_none_or(|se| !matches!(se, oxc_resolver::SideEffects::Bool(false)));
+
+        let src = if format == ModuleFormat::Json {
+            raw
+        } else {
+            let is_entry = resolved_path == self.entry_canon;
+            let s = preprocess_source(&raw, &resolved_path, is_entry);
+            self.scan_source_features(&s);
+            s
+        };
+        self.total_source_bytes += src.len();
+        self.local_modules += 1;
+
+        Ok(ResolvedModule {
+            id: resolved_path.to_string_lossy().into_owned(),
+            source: src,
+            format,
+            package_id,
+            side_effects,
+            inject_globals: Vec::new(),
+        })
     }
 }
 
-/// Compile an entry TS/JS file and all of its local relative imports natively to `.ibc` bytecode
-/// with zero `bun` subprocesses. Returns `NeedsBun` if the module graph imports a bare npm package
-/// or hits a static ESM cycle that `Bun.build` can hoist.
+/// Compile an entry TS/JS file and its full transitive dependency graph (local modules +
+/// `node_modules` ESM/CJS/JSON via `oxc_resolver`) natively to `.ibc` bytecode with zero `bun`.
+/// Returns `NeedsBun` only if `ibex-compile` hits an edge case (e.g. cyclic static ESM imports or
+/// dynamic CJS patterns) so `--bundler auto` can fall back cleanly.
 pub fn compile_entry_native(
     entry: &Path,
     return_module_namespace: bool,
@@ -349,16 +414,15 @@ pub fn compile_entry_native(
             if !resolver.unsupported_node.is_empty() {
                 return Err(format_unsupported(&resolver.unsupported_node));
             }
-            if let Some(pkg) = resolver.external_pkg {
-                return Ok(NativeCompileResult::NeedsBun(format!(
-                    "imports bare package {pkg:?}"
-                )));
-            }
             let msg = e.to_string();
-            if msg.contains("cyclic static imports") {
-                return Ok(NativeCompileResult::NeedsBun(
-                    "uses cyclic static ESM imports".to_string(),
-                ));
+            if msg.contains("cyclic static imports")
+                || msg.contains("cyclic top-level await")
+                || msg.contains("does not provide an export named")
+            {
+                return Ok(NativeCompileResult::NeedsBun(msg));
+            }
+            if let Some(reason) = resolver.unresolved_reason {
+                return Ok(NativeCompileResult::NeedsBun(reason));
             }
             Err(format!("ibex-build: compile error: {msg}"))
         }

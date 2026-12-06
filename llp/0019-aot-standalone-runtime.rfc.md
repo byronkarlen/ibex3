@@ -288,10 +288,9 @@ Verbatim reviews in `llp/reviews/0019-node-api-and-net-stack.{neon,fable,astra,o
 
 ## 11. Phase 1–2 Upgrades: Zero-`bun` Multi-File Native Compiler, Opt-In `node:sqlite`, `--aot` C11 Tier & CI Stubs (2026-12-06)
 
-1. **Zero-`bun` Multi-File Native Compiler (`crates/ibex-standalone/src/native_resolver.rs`):**
-   - Backed directly by `ibex_compile::compile_with_resolver` (Oxc AST), resolving relative (`./`, `../`), absolute (`/`), directory `index.*`, TypeScript `.js -> .ts` imports, `.json`, CJS `.js` interop, and Tier 1 `node:*` shims completely in-process with zero `bun` subprocess (`--bundler auto|native|bun`).
-   - Falls back to `Bun.build` only when bare `node_modules` packages or cyclic static ESM imports are present.
-   - Measured with `PATH=/usr/bin:/bin`: 5-file TypeScript+ESM `ibex-workbench` compiles + snapshots in **19 ms**; 222 KiB multi-file `cdc` compiles in **21 ms** (total build **42 ms**).
+1. **Zero-`bun` Multi-File & `node_modules` Native Compiler (`crates/ibex-standalone/src/native_resolver.rs`):**
+   - Backed directly by `oxc_resolver` (`11.x`) + `ibex_compile::compile_with_resolver` (Oxc AST), resolving relative (`./`, `../`), absolute (`/`), directory `index.*`, TypeScript `.js -> .ts` imports, `.json`, CJS `.js` interop, `package.json` `exports`/`imports`, bare `node_modules` packages, and Tier 1 `node:*` shims completely in-process with zero `bun` subprocess (`--bundler auto|native|bun`).
+   - Measured with `PATH=/usr/bin:/bin`: unmodified `marked` CLI builds in **44 ms** (down from 155 ms); `ibex-http` (`commander` npm + TS) builds in **29 ms**; 5-file TypeScript+ESM `ibex-workbench` compiles + snapshots in **19 ms**; 222 KiB multi-file `cdc` builds in **42 ms**.
 2. **Opt-In `node:sqlite` (`DatabaseSync` / `StatementSync`, `--features sqlite`):**
    - Implemented in `crates/ibex-standalone/src/host/sqlite_ops.rs` + `js/cli_sqlite.js` (bundled `rusqlite` `0.32`, **0 bytes** in `ibex-stub-cli`/`crypto`/`net`/`ibex-vm`/`ibex-cli`).
    - Supports `:memory:` & file DBs (`readOnly`), `exec`, `prepare` -> `run` / `get` / `all` / `iterate` with positional `?` and named `:name`/`@name`/`$name` parameters, `BLOB` (`Uint8Array`), `NULL`, `isOpen`, `close`.
@@ -300,5 +299,6 @@ Verbatim reviews in `llp/reviews/0019-node-api-and-net-stack.{neon,fable,astra,o
    - Added opt-in staticlib runtime `crates/ibex-standalone-aot-rt` (`libibex_standalone_aot_rt.a`) anchoring `ibex_standalone_aot_main` + `ibex_slow_*` symbols.
    - `ibex-build --aot <entry.ts> -o <bin>` lowers `.ibc` via `ibex_aot::emit_c_module_with_options` -> Clang `-O3` -> dead-stripped native Mach-O/ELF binary.
    - Measured on CPU-bound sieve+fib CLI: `ibex-build --aot` **55.0 ms** wall-clock (**1.42× faster** than `ibex` interp `78.3 ms`, beating `node` `67.8 ms`; **3.28 MiB** binary).
-4. **Cross-Target CI Stub Release Workflow (`.github/workflows/standalone-stubs.yml`):**
+4. **Cross-Target CI Stub Release Workflow (`.github/workflows/standalone-stubs.yml`) & `ibex-build stubs pull|list`:**
    - Builds, tests, clippy-lints, smoke-tests (zero-`bun` + `--aot`), and archives `ibex-stub-{cli,crypto,net,sqlite}`, `libibex_standalone_aot_rt.a`, `ibex-build`, and `SHA256SUMS.txt` across `macos-arm64`, `linux-x64`, and `linux-arm64` (publishing GitHub Releases on `standalone-v*` tags).
+   - `ibex-build stubs pull <target|host>` downloads the release archive, verifies `SHA256SUMS.txt` via SHA-256, and installs into `~/.ibex/stubs/<target>/` for one-command cross-packaging (`ibex-build app.ts --target linux-x64 -o app`).
