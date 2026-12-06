@@ -108,6 +108,8 @@ pub const CAP_FAST_F64_VAL_4: u32 = 8;
 pub const CAP_FAST_STR_VAL_1: u32 = 9;
 pub const CAP_FAST_STR_F64_VAL: u32 = 10;
 pub const CAP_FAST_STR_F64_2_VAL: u32 = 11;
+/// Direct register-ABI `(&str) -> &str | Option<&str> | String | Option<String>` leaf (`LLP 0007.009` §2).
+pub const CAP_FAST_STR_RET_1: u32 = 12;
 /// Flag bit marking a packed generic descriptor in `CapFastEntry::kind_arity` (`LLP 0007.002` §2.2).
 pub const CAP_FAST_FLAG_DESC: u32 = 1 << 16;
 /// Flag bit marking a string-returning descriptor leaf (`LLP 0007.003` §3.1; trampoline receives `VmState *`).

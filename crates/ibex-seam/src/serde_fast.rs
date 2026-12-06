@@ -352,6 +352,9 @@ pub(crate) fn alloc_empty_root_object(vm: &mut Vm, inline_cap: u16) -> Result<He
 pub(crate) fn alloc_str_nursery_fast(vm: &mut Vm, v: &str) -> Result<Value, SerdeSeamError> {
     let bytes = v.as_bytes();
     let len = bytes.len();
+    if len == 0 && !vm.state.empty_str.is_null() {
+        return Ok(Value::from_string(vm.state.empty_str));
+    }
     if !vm.heap.gc_stress && !vm.heap.is_poisoned() && len <= 1024 {
         let sz = ibex_heap::string_inline_size(len) as u32;
         let off = vm.state.nursery_ptr;
@@ -404,6 +407,180 @@ pub(crate) fn alloc_str_nursery_fast(vm: &mut Vm, v: &str) -> Result<Value, Serd
     Ok(Value::from_string(ptr))
 }
 
+/// Pack a `Value` into a `SmallValue` without heap allocation when possible.
+#[inline(always)]
+pub(crate) fn pack_sv_inline(val: Value) -> Option<SmallValue> {
+    if val.is_string() {
+        Some(SmallValue::from_string(val.as_ptr().unwrap()))
+    } else if val.is_object() {
+        Some(SmallValue::from_object(val.as_ptr().unwrap()))
+    } else if val.is_null() {
+        Some(SmallValue::NULL)
+    } else if val.is_undefined() {
+        Some(SmallValue::UNDEFINED)
+    } else if let Some(b) = val.as_bool() {
+        Some(if b { SmallValue::TRUE } else { SmallValue::FALSE })
+    } else if let Some(n) = val.as_f64()
+        && val.raw() != 0x8000_0000_0000_0000
+        && let Some(smi) = SmallValue::from_smi(n as i32)
+        && ((n as i32) as f64) == n
+    {
+        Some(smi)
+    } else {
+        None
+    }
+}
+
+/// Unpack a 32-bit `SmallValue` into a canonical NaN-boxed 64-bit `Value` inline.
+///
+/// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — inline SmallValue unpack
+#[inline(always)]
+pub(crate) fn unpack_sv_fast(cage_base: *const u8, sv: SmallValue) -> Value {
+    match sv.unpack_inline() {
+        Ok(v) => v,
+        Err(ptr) => unsafe {
+            let cell = &*(cage_base.add(ptr.raw() as usize) as *const ibex_heap::BoxedDoubleCell);
+            let bits = cell.value.to_bits();
+            Value(if bits >= ibex_value::FIRST_TAG_BITS {
+                ibex_value::CANONICAL_NAN_BITS
+            } else {
+                bits
+            })
+        },
+    }
+}
+
+/// Fast inline push into a pre-sized `PACKED_SMALL_VALUE` `ArrayCell` (falls back to `push_plain_array`
+/// on grow/transition/double-boxing).
+///
+/// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — inline array push for serde seq
+#[inline(always)]
+pub(crate) fn push_plain_array_fast(vm: &mut Vm, arr: Value, val: Value) -> Result<(), SerdeSeamError> {
+    if !vm.heap.is_poisoned()
+        && let Some(arr_ptr) = arr.as_ptr().filter(|_| arr.is_object())
+        && let Some(sv) = pack_sv_inline(val)
+    {
+        unsafe {
+            let arr_raw = vm.state.cage_base.add(arr_ptr.raw() as usize) as *mut ibex_heap::ArrayCell;
+            let hdr = (*arr_raw).header;
+            if hdr.kind() == Some(CellKind::Array)
+                && hdr.aux() == ibex_heap::ElementsKind::PackedValues as u16
+                && !(*arr_raw).storage.is_null()
+            {
+                let st_ptr = (*arr_raw).storage;
+                let st_raw = vm.state.cage_base.add(st_ptr.raw() as usize);
+                let st = st_raw as *mut ibex_heap::SmallValueArrayCell;
+                let len = hdr.extra;
+                let cap = (*st).header.extra;
+                if len < cap && (*st).len == len {
+                    let slot_ptr = st_raw
+                        .add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                        as *mut SmallValue;
+                    *slot_ptr.add(len as usize) = sv;
+                    (*st).len = len + 1;
+                    (*arr_raw).header.extra = len + 1;
+                    if !vm.heap.is_nursery(st_ptr) {
+                        vm.heap.write_barrier_sv(st_ptr, sv);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+    crate::direct::push_plain_array(vm, arr, val).map_err(|e| SerdeSeamError(e.to_string()))
+}
+
+/// Borrowed backing slice for dense `ArrayCell` deserialization in `JsSeqDe`.
+///
+/// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — direct ArrayCell slice iteration
+pub(crate) enum ArrayStorageSlice<'de> {
+    Sv(&'de [SmallValue]),
+    Doubles(&'de [f64]),
+    Fallback,
+}
+
+impl<'de> ArrayStorageSlice<'de> {
+    #[inline]
+    pub fn borrow(vm: &'de Vm, ptr: HeapPtr32, len: usize) -> Self {
+        unsafe {
+            let arr = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell);
+            if arr.storage.is_null() {
+                return Self::Fallback;
+            }
+            let st_raw = vm.heap.ptr_to_raw(arr.storage);
+            match arr.header.aux() {
+                k if k == ibex_heap::ElementsKind::PackedValues as u16 => {
+                    let st = &*(st_raw as *const ibex_heap::SmallValueArrayCell);
+                    if (st.len as usize) >= len {
+                        let base = st_raw
+                            .add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                            as *const SmallValue;
+                        return Self::Sv(core::slice::from_raw_parts(base, len));
+                    }
+                }
+                k if k == ibex_heap::ElementsKind::PackedDouble as u16 => {
+                    let st = &*(st_raw as *const ibex_heap::DoubleArrayCell);
+                    if (st.len as usize) >= len {
+                        let base = st_raw
+                            .add(core::mem::size_of::<ibex_heap::DoubleArrayCell>())
+                            as *const f64;
+                        return Self::Doubles(core::slice::from_raw_parts(base, len));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self::Fallback
+    }
+
+    #[inline(always)]
+    pub fn get(&self, vm: &'de Vm, ptr: HeapPtr32, idx: usize) -> Value {
+        match self {
+            Self::Sv(slice) => {
+                let sv = slice[idx];
+                if sv == SmallValue::EMPTY {
+                    ibex_vm::array::array_get(vm, ptr, idx)
+                } else {
+                    unpack_sv_fast(vm.state.cage_base, sv)
+                }
+            }
+            Self::Doubles(slice) => Value::from_f64(slice[idx]),
+            Self::Fallback => ibex_vm::array::array_get(vm, ptr, idx),
+        }
+    }
+}
+
+/// Fast zero-copy ASCII borrow for a string `Value` when the caller already verified
+/// `!vm.heap.is_poisoned()` and `val.is_string()`.
+///
+/// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — poison-checked inline ASCII borrow
+#[inline(always)]
+pub(crate) fn as_ascii_str_trusted<'de>(vm: &'de Vm, val: Value) -> Option<&'de str> {
+    let ptr = val.as_ptr()?;
+    if ptr.is_null() {
+        return None;
+    }
+    let raw = unsafe { vm.state.cage_base.add(ptr.raw() as usize) };
+    let hdr = unsafe { *(raw as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::StringInline) {
+        if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0 {
+            return None;
+        }
+        let byte_len = unsafe { (*(raw as *const ibex_heap::StringInlineCell)).byte_len as usize };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
+                byte_len,
+            )
+        };
+        if bytes.is_ascii() {
+            return Some(unsafe { core::str::from_utf8_unchecked(bytes) });
+        }
+        return None;
+    }
+    crate::views::as_ascii_str(vm, val)
+}
+
 /// Pack `val` into a `SmallValue` (inline fast-pack for non-double values; falls back to
 /// `vm.pack_small_value` + root reload for boxed doubles), write it into inline slot `slot_idx`,
 /// and fire the generational barrier only when `obj_ptr` is outside the nursery.
@@ -416,24 +593,9 @@ pub(crate) fn write_inline_slot_rooted(
     slot_idx: usize,
     val: Value,
 ) -> Result<(), &'static str> {
-    let sv = if val.is_string() {
-        SmallValue::from_string(val.as_ptr().unwrap())
-    } else if val.is_object() {
-        SmallValue::from_object(val.as_ptr().unwrap())
-    } else if val.is_null() {
-        SmallValue::NULL
-    } else if val.is_undefined() {
-        SmallValue::UNDEFINED
-    } else if let Some(b) = val.as_bool() {
-        if b { SmallValue::TRUE } else { SmallValue::FALSE }
-    } else if let Some(n) = val.as_f64()
-        && val.raw() != 0x8000_0000_0000_0000
-        && let Some(smi) = SmallValue::from_smi(n as i32)
-        && ((n as i32) as f64) == n
-    {
-        smi
-    } else {
-        vm.pack_small_value(val).map_err(|_| "out of memory")?
+    let sv = match pack_sv_inline(val) {
+        Some(sv) => sv,
+        None => vm.pack_small_value(val).map_err(|_| "out of memory")?,
     };
     let obj_ptr = vm
         .root_at(root_idx)

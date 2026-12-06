@@ -568,10 +568,31 @@ macro_rules! impl_desc_leaf {
                     unsafe { *out_ret = r.into_js_value().0 };
                     1
                 }
-                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
-                    state: state_ptr,
-                    func: self,
-                })) as *mut c_void;
+                unsafe extern "C" fn tramp_desc_zst<S, F, R>(
+                    ctx: *mut c_void,
+                    args: *const CapFastArg,
+                    out_ret: *mut u64,
+                ) -> i32
+                where
+                    F: for<'a> Fn(&mut S, arg_hrtb_ty!($k0, 'a)) -> R + Copy + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let f: F = unsafe { core::ptr::read(core::ptr::NonNull::<F>::dangling().as_ptr()) };
+                    scratch_decl!($k0, s0);
+                    let a0 = decode_fast_arg!($k0, args, 0, s0);
+                    let r = f(unsafe { &mut *(ctx as *mut S) }, a0);
+                    unsafe { *out_ret = r.into_js_value().0 };
+                    1
+                }
+                let (fn_ptr, ctx, guard_owner) = if core::mem::size_of::<F>() == 0 {
+                    (tramp_desc_zst::<S, F, R> as *const c_void, state_ptr as *mut c_void, None)
+                } else {
+                    let ctx = Box::into_raw(Box::new(BoundDescLeaf {
+                        state: state_ptr,
+                        func: self,
+                    })) as *mut c_void;
+                    (tramp_desc::<S, F, R> as *const c_void, ctx, Some((ctx, drop_bound_desc_leaf::<S, F> as unsafe fn(*mut c_void))))
+                };
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -593,11 +614,11 @@ macro_rules! impl_desc_leaf {
                     }
                 });
                 PreparedFastLeaf {
-                    fn_ptr: tramp_desc::<S, F, R> as *const c_void,
+                    fn_ptr,
                     ctx,
                     kind_arity: pack_cap_fast_desc(1, [arg_kind_code!($k0), 0, 0, 0]),
                     fallback,
-                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
+                    guard_owner,
                 }
             }
         }
@@ -949,10 +970,41 @@ macro_rules! impl_pure_f64_leaf {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     (b.func)(unsafe { &mut *b.state }, $($pname),*).into_js_value().0
                 }
-                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
-                    state: state_ptr,
-                    func: self,
-                })) as *mut c_void;
+                unsafe extern "C" fn tramp_f64_zst<S, F, R>(ctx: *mut c_void, $($pname: f64),*) -> f64
+                where
+                    F: Fn(&mut S, $($pty),*) -> R + Copy + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let f: F = unsafe { core::ptr::read(core::ptr::NonNull::<F>::dangling().as_ptr()) };
+                    f(unsafe { &mut *(ctx as *mut S) }, $($pname),*).into_f64_fast()
+                }
+                unsafe extern "C" fn tramp_val_zst<S, F, R>(ctx: *mut c_void, $($pname: f64),*) -> u64
+                where
+                    F: Fn(&mut S, $($pty),*) -> R + Copy + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let f: F = unsafe { core::ptr::read(core::ptr::NonNull::<F>::dangling().as_ptr()) };
+                    f(unsafe { &mut *(ctx as *mut S) }, $($pname),*).into_js_value().0
+                }
+                let (fn_ptr, ctx, kind_arity, guard_owner) = if core::mem::size_of::<F>() == 0 {
+                    let (fp, ka) = if R::IS_PURE_F64 {
+                        (tramp_f64_zst::<S, F, R> as *const c_void, $cap_const)
+                    } else {
+                        (tramp_val_zst::<S, F, R> as *const c_void, $val_const)
+                    };
+                    (fp, state_ptr as *mut c_void, ka, None)
+                } else {
+                    let ctx = Box::into_raw(Box::new(BoundDescLeaf {
+                        state: state_ptr,
+                        func: self,
+                    })) as *mut c_void;
+                    let (fp, ka) = if R::IS_PURE_F64 {
+                        (tramp_f64::<S, F, R> as *const c_void, $cap_const)
+                    } else {
+                        (tramp_val::<S, F, R> as *const c_void, $val_const)
+                    };
+                    (fp, ctx, ka, Some((ctx, drop_bound_desc_leaf::<S, F> as unsafe fn(*mut c_void))))
+                };
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -966,17 +1018,12 @@ macro_rules! impl_pure_f64_leaf {
                     }
                     Ok(self(unsafe { &mut *state_ptr }, $($pname),*).into_js_value())
                 });
-                let (fn_ptr, kind_arity) = if R::IS_PURE_F64 {
-                    (tramp_f64::<S, F, R> as *const c_void, $cap_const)
-                } else {
-                    (tramp_val::<S, F, R> as *const c_void, $val_const)
-                };
                 PreparedFastLeaf {
                     fn_ptr,
                     ctx,
                     kind_arity,
                     fallback,
-                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
+                    guard_owner,
                 }
             }
         }
@@ -1072,10 +1119,33 @@ macro_rules! impl_str_fast_leaf {
                     let b = unsafe { &*(ctx as *const BoundDescLeaf<S, F>) };
                     (b.func)(unsafe { &mut *b.state }, s $(, $pname)*).into_js_value().0
                 }
-                let ctx = Box::into_raw(Box::new(BoundDescLeaf {
-                    state: state_ptr,
-                    func: self,
-                })) as *mut c_void;
+                unsafe extern "C" fn tramp_str_zst<S, F, R>(
+                    ctx: *mut c_void,
+                    ptr: *const u8,
+                    len: usize
+                    $(, $pname: $pty)*
+                ) -> u64
+                where
+                    F: for<'a> Fn(&mut S, &'a str $(, $pty)*) -> R + Copy + 'static,
+                    R: FastLeafScalarRet,
+                {
+                    let s = if len == 0 {
+                        ""
+                    } else {
+                        unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+                    };
+                    let f: F = unsafe { core::ptr::read(core::ptr::NonNull::<F>::dangling().as_ptr()) };
+                    f(unsafe { &mut *(ctx as *mut S) }, s $(, $pname)*).into_js_value().0
+                }
+                let (fn_ptr, ctx, guard_owner) = if core::mem::size_of::<F>() == 0 {
+                    (tramp_str_zst::<S, F, R> as *const c_void, state_ptr as *mut c_void, None)
+                } else {
+                    let ctx = Box::into_raw(Box::new(BoundDescLeaf {
+                        state: state_ptr,
+                        func: self,
+                    })) as *mut c_void;
+                    (tramp_str::<S, F, R> as *const c_void, ctx, Some((ctx, drop_bound_desc_leaf::<S, F> as unsafe fn(*mut c_void))))
+                };
                 let fallback: CapCallback = Box::new(move |vm, handle, args| {
                     let argc = args.len();
                     let mut scope = vm.root_scope();
@@ -1092,11 +1162,11 @@ macro_rules! impl_str_fast_leaf {
                     Ok(self(unsafe { &mut *state_ptr }, &s0 $(, $pname)*).into_js_value())
                 });
                 PreparedFastLeaf {
-                    fn_ptr: tramp_str::<S, F, R> as *const c_void,
+                    fn_ptr,
                     ctx,
                     kind_arity: $kind_const,
                     fallback,
-                    guard_owner: Some((ctx, drop_bound_desc_leaf::<S, F>)),
+                    guard_owner,
                 }
             }
         }

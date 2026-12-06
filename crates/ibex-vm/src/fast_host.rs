@@ -261,6 +261,7 @@ impl Vm {
     ///
     /// @ref LLP 0007.001#22-design-unified-capfastentry-inside-captable-no-new-builtinid — safe turn-scoped stateful host ctx
     /// @ref LLP 0007.002#21-move-safety-fix-for-with_fast_host_ctx — move-safe CapTableHandle revocation
+    /// @ref LLP 0007.009#3-zero-alloc-with_fast_host_ctx--zst-closure-elision-cratesibex-vmsrcfast_hostrs-fast_host_descrs — inline RevokeGuard buffers
     pub fn with_fast_host_ctx<S, R>(
         &mut self,
         state: &mut S,
@@ -269,34 +270,53 @@ impl Vm {
     ) -> Result<R, VmError> {
         struct RevokeGuard {
             cap_table: CapTableHandle,
-            slots: Vec<CapSlot>,
-            // Raw allocations created via `Box::into_raw` so moving into this Vec never
+            slots_inline: [CapSlot; 16],
+            slots_len: u8,
+            slots_overflow: Vec<CapSlot>,
+            // Raw allocations created via `Box::into_raw` so moving into this buffer never
             // re-asserts `Box` `noalias` and invalidates the `ctx` pointers stored in `CapTable`.
-            trampolines: Vec<RawTrampoline>,
+            tramps_inline: [RawTrampoline; 16],
+            tramps_len: u8,
+            tramps_overflow: Vec<RawTrampoline>,
         }
         impl Drop for RevokeGuard {
             fn drop(&mut self) {
-                for slot in self.slots.drain(..) {
+                for slot in &self.slots_inline[..self.slots_len as usize] {
+                    unsafe { self.cap_table.revoke_scoped(*slot) };
+                }
+                for slot in self.slots_overflow.drain(..) {
                     unsafe { self.cap_table.revoke_scoped(slot) };
                 }
-                for (raw, drop_fn) in self.trampolines.drain(..) {
+                for &(raw, drop_fn) in &self.tramps_inline[..self.tramps_len as usize] {
+                    unsafe { drop_fn(raw) };
+                }
+                for (raw, drop_fn) in self.tramps_overflow.drain(..) {
                     unsafe { drop_fn(raw) };
                 }
             }
         }
+        unsafe fn noop_drop(_: *mut c_void) {}
 
         let mut guard = RevokeGuard {
             cap_table: self.roots.cap_table.clone_handle(),
-            slots: Vec::new(),
-            trampolines: Vec::new(),
+            slots_inline: [CapSlot { slot: 0, generation: 0 }; 16],
+            slots_len: 0,
+            slots_overflow: Vec::new(),
+            tramps_inline: [(core::ptr::null_mut(), noop_drop); 16],
+            tramps_len: 0,
+            tramps_overflow: Vec::new(),
         };
         let state_ptr: *mut S = state;
         {
             let mut builder = FastHostScopeBuilder {
                 vm: self,
                 state_ptr,
-                slots: &mut guard.slots,
-                trampolines: &mut guard.trampolines,
+                slots_inline: &mut guard.slots_inline,
+                slots_len: &mut guard.slots_len,
+                slots_overflow: &mut guard.slots_overflow,
+                tramps_inline: &mut guard.tramps_inline,
+                tramps_len: &mut guard.tramps_len,
+                tramps_overflow: &mut guard.tramps_overflow,
             };
             setup(&mut builder)?;
         }
@@ -314,11 +334,37 @@ unsafe fn drop_bound_leaf<S, F>(raw: *mut c_void) {
 pub struct FastHostScopeBuilder<'a, S> {
     vm: &'a mut Vm,
     state_ptr: *mut S,
-    slots: &'a mut Vec<CapSlot>,
-    trampolines: &'a mut Vec<RawTrampoline>,
+    slots_inline: &'a mut [CapSlot; 16],
+    slots_len: &'a mut u8,
+    slots_overflow: &'a mut Vec<CapSlot>,
+    tramps_inline: &'a mut [RawTrampoline; 16],
+    tramps_len: &'a mut u8,
+    tramps_overflow: &'a mut Vec<RawTrampoline>,
 }
 
 impl<S: 'static> FastHostScopeBuilder<'_, S> {
+    #[inline(always)]
+    fn push_slot(&mut self, slot: CapSlot) {
+        let len = *self.slots_len as usize;
+        if len < 16 {
+            self.slots_inline[len] = slot;
+            *self.slots_len = (len + 1) as u8;
+        } else {
+            self.slots_overflow.push(slot);
+        }
+    }
+
+    #[inline(always)]
+    fn push_trampoline(&mut self, owner: RawTrampoline) {
+        let len = *self.tramps_len as usize;
+        if len < 16 {
+            self.tramps_inline[len] = owner;
+            *self.tramps_len = (len + 1) as u8;
+        } else {
+            self.tramps_overflow.push(owner);
+        }
+    }
+
     /// Mint a generic turn-scoped stateful fast leaf `HostCap` borrowing `&mut S`.
     ///
     /// @ref LLP 0007.002#24-generic-sealed-trait-rust-api — generic stateful fast host cap
@@ -345,9 +391,9 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
             }
         };
         if let Some(owner) = prep.guard_owner {
-            self.trampolines.push(owner);
+            self.push_trampoline(owner);
         }
-        self.slots.push(slot);
+        self.push_slot(slot);
         Ok((val, slot))
     }
 
@@ -411,9 +457,8 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
                 return Err(e);
             }
         };
-        self.trampolines
-            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64) -> f64>));
-        self.slots.push(slot);
+        self.push_trampoline((raw, drop_bound_leaf::<S, fn(&mut S, f64) -> f64>));
+        self.push_slot(slot);
         Ok((val, slot))
     }
 
@@ -448,9 +493,8 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
                 return Err(e);
             }
         };
-        self.trampolines
-            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64) -> f64>));
-        self.slots.push(slot);
+        self.push_trampoline((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64) -> f64>));
+        self.push_slot(slot);
         Ok((val, slot))
     }
 
@@ -485,9 +529,8 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
                 return Err(e);
             }
         };
-        self.trampolines
-            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64) -> f64>));
-        self.slots.push(slot);
+        self.push_trampoline((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64) -> f64>));
+        self.push_slot(slot);
         Ok((val, slot))
     }
 
@@ -528,9 +571,8 @@ impl<S: 'static> FastHostScopeBuilder<'_, S> {
                 return Err(e);
             }
         };
-        self.trampolines
-            .push((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64, f64) -> f64>));
-        self.slots.push(slot);
+        self.push_trampoline((raw, drop_bound_leaf::<S, fn(&mut S, f64, f64, f64, f64) -> f64>));
+        self.push_slot(slot);
         Ok((val, slot))
     }
 

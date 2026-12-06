@@ -57,7 +57,7 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     if (__builtin_expect((ka & CAP_FAST_FLAG_DESC) != 0u, 0)) {
         return ibex_try_call_cap_fast_desc(vm, e, args, argc, out_res);
     }
-    if (ka >= CAP_FAST_STR_VAL_1 && ka <= CAP_FAST_STR_F64_2_VAL) {
+    if (ka >= CAP_FAST_STR_VAL_1 && ka <= CAP_FAST_STR_RET_1) {
         return ibex_try_call_cap_fast_str_slow(vm, e, args, argc, out_res);
     }
     if (ka >= CAP_FAST_F64_VAL_1 && ka <= CAP_FAST_F64_VAL_4) {
@@ -138,7 +138,7 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                     *out_res = f64_to_u64(((fn1_t)e->fn_ptr)(e->ctx, u64_to_f64(a0)));
                     return 1;
                 }
-                if (ka == CAP_FAST_STR_VAL_1) {
+                if (ka == CAP_FAST_STR_VAL_1 || ka == CAP_FAST_STR_RET_1) {
                     uint64_t ca[1] = { a0 };
                     return ibex_try_call_cap_fast_str_slow(vm, e, ca, 1u, out_res);
                 }

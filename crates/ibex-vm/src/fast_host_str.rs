@@ -13,7 +13,8 @@
 //! @ref LLP 0007.003#32-zero-gc-nursery-fast-allocation--single-invocation-stash-on-overflow — string-returning CapFast leaves
 
 use crate::abi::{
-    CAP_ARG_BYTES, CAP_ARG_F64, CAP_ARG_STR, CapFastArg, VmState, pack_cap_fast_desc_str,
+    CAP_ARG_BYTES, CAP_ARG_F64, CAP_ARG_STR, CAP_FAST_STR_RET_1, CapFastArg, VmState,
+    pack_cap_fast_desc_str,
 };
 use crate::cap_table::CapCallback;
 use crate::fast_host_desc::{
@@ -210,7 +211,7 @@ unsafe fn try_alloc_str_in_nursery(vm: &mut VmState, s: &str, out_ret: *mut u64)
             }
         }
     }
-    if len > FAST_STR_MAX_INLINE_BYTES || !bytes.is_ascii() {
+    if len > FAST_STR_MAX_INLINE_BYTES {
         return false;
     }
     let sz = ibex_heap::string_inline_size(len) as u32;
@@ -221,18 +222,33 @@ unsafe fn try_alloc_str_in_nursery(vm: &mut VmState, s: &str, out_ret: *mut u64)
         return false;
     }
     let off = vm.nursery_ptr;
-    vm.nursery_ptr = next;
     unsafe {
         let raw = vm.cage_base.add(off as usize);
+        let dst = raw.add(core::mem::size_of::<StringInlineCell>());
+        let mut hi = 0u8;
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let w = core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64);
+            core::ptr::write_unaligned(dst.add(i) as *mut u64, w);
+            if (w & 0x8080_8080_8080_8080) != 0 {
+                return false;
+            }
+            i += 8;
+        }
+        while i < len {
+            let b = *bytes.get_unchecked(i);
+            *dst.add(i) = b;
+            hi |= b;
+            i += 1;
+        }
+        if (hi & 0x80) != 0 {
+            return false;
+        }
         let cell = raw as *mut StringInlineCell;
         (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
         (*cell).hash = 0;
         (*cell).byte_len = len as u32;
-        core::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            raw.add(core::mem::size_of::<StringInlineCell>()),
-            len,
-        );
+        vm.nursery_ptr = next;
         *out_ret = Value::from_string(HeapPtr32::new(off)).raw();
     }
     true
@@ -695,11 +711,259 @@ macro_rules! impl_str_leaf {
     };
 }
 
+// 1-arg `(&str) -> R` direct register-ABI `CAP_FAST_STR_RET_1` specialization (`LLP 0007.009` §2).
+// @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — direct register-ABI string-returning leaf
+impl<R, F> StatelessFastLeaf<(&'static str,), StrRet<R>> for F
+where
+    R: FastLeafStatelessStrRet + 'static,
+    F: Fn(&str) -> R + 'static,
+{
+    fn prepare_stateless(self) -> PreparedFastLeaf {
+        unsafe extern "C" fn tramp<R: FastLeafStatelessStrRet, F: Fn(&str) -> R>(
+            vm: *mut VmState,
+            ctx: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+            out_ret: *mut u64,
+        ) -> i32 {
+            let vm_ref = unsafe { &mut *vm };
+            if vm_ref.gc_stress != 0 {
+                return 0;
+            }
+            let leaf = unsafe { &*(ctx as *const StatelessStrLeaf<F>) };
+            if has_pending(&leaf.pending) {
+                return 0;
+            }
+            let s0 = if len == 0 {
+                ""
+            } else {
+                unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+            };
+            let ret = (leaf.func)(s0);
+            unsafe { finish_fast_str_opt(vm_ref, ret.as_opt_str(), &leaf.pending, out_ret) }
+        }
+        let owner = OwnedRawStr::new(StatelessStrLeaf {
+            func: self,
+            pending: Cell::new(None),
+        });
+        let ctx_ptr = owner.as_c_void();
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let leaf = unsafe { owner.as_ref() };
+            if let Some(stashed) = leaf.pending.take() {
+                return alloc_opt_str_slow(vm, Some(&stashed));
+            }
+            let v0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let s0 = crate::coerce::to_string_val(vm, v0)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let ret = (leaf.func)(&s0);
+            alloc_opt_str_slow(vm, ret.as_opt_str())
+        });
+        PreparedFastLeaf {
+            fn_ptr: tramp::<R, F> as *const c_void,
+            ctx: ctx_ptr,
+            kind_arity: CAP_FAST_STR_RET_1,
+            fallback,
+            guard_owner: None,
+        }
+    }
+}
+
+impl<S, R, F> StatefulFastLeaf<S, (&'static str,), StrRet<R>> for F
+where
+    S: 'static,
+    R: FastLeafStatelessStrRet + 'static,
+    F: Fn(&mut S, &str) -> R + 'static,
+{
+    unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
+        unsafe extern "C" fn tramp<S, R: FastLeafStatelessStrRet, F: Fn(&mut S, &str) -> R>(
+            vm: *mut VmState,
+            ctx: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+            out_ret: *mut u64,
+        ) -> i32 {
+            let vm_ref = unsafe { &mut *vm };
+            if vm_ref.gc_stress != 0 {
+                return 0;
+            }
+            let b = unsafe { &*(ctx as *const BoundStrLeaf<S, F>) };
+            if has_pending(&b.pending) {
+                return 0;
+            }
+            let s0 = if len == 0 {
+                ""
+            } else {
+                unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+            };
+            let ret = (b.func)(unsafe { &mut *b.state }, s0);
+            unsafe { finish_fast_str_opt(vm_ref, ret.as_opt_str(), &b.pending, out_ret) }
+        }
+        let leaf_ptr = Box::into_raw(Box::new(BoundStrLeaf {
+            state: state_ptr,
+            func: self,
+            pending: Cell::new(None),
+        }));
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let leaf = unsafe { &*leaf_ptr };
+            if let Some(stashed) = leaf.pending.take() {
+                return alloc_opt_str_slow(vm, Some(&stashed));
+            }
+            let v0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let s0 = crate::coerce::to_string_val(vm, v0)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let ret = (leaf.func)(unsafe { &mut *leaf.state }, &s0);
+            alloc_opt_str_slow(vm, ret.as_opt_str())
+        });
+        PreparedFastLeaf {
+            fn_ptr: tramp::<S, R, F> as *const c_void,
+            ctx: leaf_ptr as *mut c_void,
+            kind_arity: CAP_FAST_STR_RET_1,
+            fallback,
+            guard_owner: Some((leaf_ptr as *mut c_void, drop_bound_str_leaf::<S, F>)),
+        }
+    }
+}
+
+impl<S, F> StatefulFastLeaf<S, (&'static str,), BorrowedStr> for F
+where
+    S: 'static,
+    F: for<'a> Fn(&'a mut S, &'a str) -> &'a str + 'static,
+{
+    unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
+        unsafe extern "C" fn tramp<S, F>(
+            vm: *mut VmState,
+            ctx: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+            out_ret: *mut u64,
+        ) -> i32
+        where
+            F: for<'a> Fn(&'a mut S, &'a str) -> &'a str + 'static,
+        {
+            let vm_ref = unsafe { &mut *vm };
+            if vm_ref.gc_stress != 0 {
+                return 0;
+            }
+            let b = unsafe { &*(ctx as *const BoundStrLeaf<S, F>) };
+            if has_pending(&b.pending) {
+                return 0;
+            }
+            let s0 = if len == 0 {
+                ""
+            } else {
+                unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+            };
+            let s: &str = (b.func)(unsafe { &mut *b.state }, s0);
+            unsafe { finish_fast_str_opt(vm_ref, Some(s), &b.pending, out_ret) }
+        }
+        let leaf_ptr = Box::into_raw(Box::new(BoundStrLeaf {
+            state: state_ptr,
+            func: self,
+            pending: Cell::new(None),
+        }));
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let leaf = unsafe { &*leaf_ptr };
+            if let Some(stashed) = leaf.pending.take() {
+                return alloc_opt_str_slow(vm, Some(&stashed));
+            }
+            let v0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let s0 = crate::coerce::to_string_val(vm, v0)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let owned = (leaf.func)(unsafe { &mut *leaf.state }, &s0).to_owned();
+            alloc_opt_str_slow(vm, Some(&owned))
+        });
+        PreparedFastLeaf {
+            fn_ptr: tramp::<S, F> as *const c_void,
+            ctx: leaf_ptr as *mut c_void,
+            kind_arity: CAP_FAST_STR_RET_1,
+            fallback,
+            guard_owner: Some((leaf_ptr as *mut c_void, drop_bound_str_leaf::<S, F>)),
+        }
+    }
+}
+
+impl<S, F> StatefulFastLeaf<S, (&'static str,), BorrowedOptStr> for F
+where
+    S: 'static,
+    F: for<'a> Fn(&'a mut S, &'a str) -> Option<&'a str> + 'static,
+{
+    unsafe fn prepare_stateful(self, state_ptr: *mut S) -> PreparedFastLeaf {
+        unsafe extern "C" fn tramp<S, F>(
+            vm: *mut VmState,
+            ctx: *mut c_void,
+            ptr: *const u8,
+            len: usize,
+            out_ret: *mut u64,
+        ) -> i32
+        where
+            F: for<'a> Fn(&'a mut S, &'a str) -> Option<&'a str> + 'static,
+        {
+            let vm_ref = unsafe { &mut *vm };
+            if vm_ref.gc_stress != 0 {
+                return 0;
+            }
+            let b = unsafe { &*(ctx as *const BoundStrLeaf<S, F>) };
+            if has_pending(&b.pending) {
+                return 0;
+            }
+            let s0 = if len == 0 {
+                ""
+            } else {
+                unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+            };
+            let opt: Option<&str> = (b.func)(unsafe { &mut *b.state }, s0);
+            unsafe { finish_fast_str_opt(vm_ref, opt, &b.pending, out_ret) }
+        }
+        let leaf_ptr = Box::into_raw(Box::new(BoundStrLeaf {
+            state: state_ptr,
+            func: self,
+            pending: Cell::new(None),
+        }));
+        let fallback: CapCallback = Box::new(move |vm, handle, args| {
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let leaf = unsafe { &*leaf_ptr };
+            if let Some(stashed) = leaf.pending.take() {
+                return alloc_opt_str_slow(vm, Some(&stashed));
+            }
+            let v0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let s0 = crate::coerce::to_string_val(vm, v0)?;
+            if !vm.is_cap_valid(handle) {
+                return Err(vm.make_type_error("Capability has been revoked"));
+            }
+            let owned = (leaf.func)(unsafe { &mut *leaf.state }, &s0).map(str::to_owned);
+            alloc_opt_str_slow(vm, owned.as_deref())
+        });
+        PreparedFastLeaf {
+            fn_ptr: tramp::<S, F> as *const c_void,
+            ctx: leaf_ptr as *mut c_void,
+            kind_arity: CAP_FAST_STR_RET_1,
+            fallback,
+            guard_owner: Some((leaf_ptr as *mut c_void, drop_bound_str_leaf::<S, F>)),
+        }
+    }
+}
+
 // 0-arg
 impl_str_leaf!();
 // 1-arg
 impl_str_leaf!(f64);
-impl_str_leaf!(str);
 impl_str_leaf!(bytes);
 // 2-arg
 impl_str_leaf!(f64, f64);

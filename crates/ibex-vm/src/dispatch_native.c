@@ -6,6 +6,34 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 
+/* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
+static inline int ibex_try_str_indexof_1_inline(
+    const uint8_t *cage, uint32_t bid, uint64_t tv, uint64_t a0, uint64_t *out_res
+) {
+    if ((tv & PTAG_MASK) != PTAG_STRING || (a0 & PTAG_MASK) != PTAG_STRING) return 0;
+    const uint8_t *sa = cage + (uint32_t)tv, *sb = cage + (uint32_t)a0;
+    uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
+    if (__builtin_expect((ma & 0x04ffu) != CELL_STRING_INLINE || (mb & 0x04ffu) != CELL_STRING_INLINE, 0)) return 0;
+    uint32_t la, lb; memcpy(&la, sa + 12, 4); memcpy(&lb, sb + 12, 4);
+    if (__builtin_expect(la > 512u, 0)) return 0;
+    int32_t found = -1;
+    if (lb == 0u) {
+        found = 0;
+    } else if (lb <= la) {
+        const uint8_t *da = sa + 16, *db = sb + 16;
+        uint8_t first = db[0];
+        const uint8_t *p = da, *end = da + (la - lb + 1u);
+        while (p < end) {
+            const uint8_t *hit = (const uint8_t *)memchr(p, first, (size_t)(end - p));
+            if (!hit) break;
+            if (lb == 1u || memcmp(hit + 1, db + 1, lb - 1u) == 0) { found = (int32_t)(hit - da); break; }
+            p = hit + 1;
+        }
+    }
+    *out_res = (bid == 65u) ? (ETAG_BOOL | (uint64_t)(found >= 0)) : f64_to_u64((double)found);
+    return 1;
+}
+
 int ibex_try_call_native_fast(
     VmState *vm,
     uint8_t *cage,
@@ -15,6 +43,9 @@ int ibex_try_call_native_fast(
     uint32_t slow_argc,
     uint64_t *out_res
 ) {
+    if ((bid == 64u || bid == 65u) && slow_argc == 1u) {
+        if (ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1;
+    }
     if (bid == 131u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Function.prototype.call fast forward for zero-safepoint native builtins */
         const uint8_t *fn_c = cage + (uint32_t)slow_this;
@@ -1265,6 +1296,10 @@ static __attribute__((noinline)) int ibex_try_call_cap_fast_str_transcode(
         ptr = utf8_buf;
         len = out;
     }
+    if (ka == CAP_FAST_STR_RET_1) {
+        typedef int (*fn_sr1_t)(VmState *, void *, const uint8_t *, size_t, uint64_t *);
+        return ((fn_sr1_t)e->fn_ptr)(vm, e->ctx, ptr, len, out_res);
+    }
     if (ka == CAP_FAST_STR_VAL_1) {
         typedef uint64_t (*fn_s1_t)(void *, const uint8_t *, size_t);
         *out_res = ((fn_s1_t)e->fn_ptr)(e->ctx, ptr, len);
@@ -1287,7 +1322,7 @@ int ibex_try_call_cap_fast_str_slow(
     uint64_t *out_res
 ) {
     uint32_t ka = e->kind_arity;
-    uint32_t need = (ka == CAP_FAST_STR_VAL_1) ? 1u : ((ka == CAP_FAST_STR_F64_VAL) ? 2u : 3u);
+    uint32_t need = (ka == CAP_FAST_STR_VAL_1 || ka == CAP_FAST_STR_RET_1) ? 1u : ((ka == CAP_FAST_STR_F64_VAL) ? 2u : 3u);
     if (__builtin_expect(argc < need || (args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
     if (need >= 2u && __builtin_expect(args[1] >= FIRST_TAG_BITS, 0)) return 0;
     if (need >= 3u && __builtin_expect(args[2] >= FIRST_TAG_BITS, 0)) return 0;
@@ -1308,6 +1343,10 @@ int ibex_try_call_cap_fast_str_slow(
                 uint8_t hi = (uint8_t)((hi64 & 0x8080808080808080ULL) != 0ULL ? 0x80u : 0u);
                 for (; i < sbytes; i++) hi |= sdata[i];
                 if (__builtin_expect((hi & 0x80u) == 0u, 1)) {
+                    if (ka == CAP_FAST_STR_RET_1) {
+                        typedef int (*fn_sr1_t)(VmState *, void *, const uint8_t *, size_t, uint64_t *);
+                        return ((fn_sr1_t)e->fn_ptr)(vm, e->ctx, sdata, (size_t)sbytes, out_res);
+                    }
                     if (ka == CAP_FAST_STR_VAL_1) {
                         typedef uint64_t (*fn_s1_t)(void *, const uint8_t *, size_t);
                         *out_res = ((fn_s1_t)e->fn_ptr)(e->ctx, sdata, (size_t)sbytes);
@@ -1434,35 +1473,9 @@ int ibex_try_call_native_or_cap_fast(
         *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
         return 1;
     }
-    if ((nbid == 64u || nbid == 65u) && argc == 1u
-        && (tv & PTAG_MASK) == PTAG_STRING && (args[0] & PTAG_MASK) == PTAG_STRING) {
+    if ((nbid == 64u || nbid == 65u) && argc == 1u) {
         /* @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — top-level 1-arg indexOf/includes */
-        const uint8_t *sa = cage + (uint32_t)tv, *sb = cage + (uint32_t)args[0];
-        uint32_t ma, mb; memcpy(&ma, sa, 4); memcpy(&mb, sb, 4);
-        if (__builtin_expect((ma & 0x04ffu) == CELL_STRING_INLINE && (mb & 0x04ffu) == CELL_STRING_INLINE, 1)) {
-            uint32_t la, lb; memcpy(&la, sa + 12, 4); memcpy(&lb, sb + 12, 4);
-            if (__builtin_expect(la <= 512u, 1)) {
-                int32_t found = -1;
-                if (lb == 0u) {
-                    found = 0;
-                } else if (lb <= la) {
-                    const uint8_t *da = sa + 16, *db = sb + 16;
-                    uint8_t first = db[0];
-                    const uint8_t *p = da, *end = da + (la - lb + 1u);
-                    while (p < end) {
-                        const uint8_t *hit = (const uint8_t *)memchr(p, first, (size_t)(end - p));
-                        if (!hit) break;
-                        if (lb == 1u || memcmp(hit + 1, db + 1, lb - 1u) == 0) {
-                            found = (int32_t)(hit - da);
-                            break;
-                        }
-                        p = hit + 1;
-                    }
-                }
-                *out_res = (nbid == 65u) ? (ETAG_BOOL | (uint64_t)(found >= 0)) : f64_to_u64((double)found);
-                return 1;
-            }
-        }
+        if (ibex_try_str_indexof_1_inline(cage, nbid, tv, args[0], out_res)) return 1;
     }
     if ((nbid >= 424u && nbid <= 431u) || (nbid >= 434u && nbid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_res);

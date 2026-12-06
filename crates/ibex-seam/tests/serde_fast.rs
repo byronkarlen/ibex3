@@ -473,3 +473,68 @@ fn nursery_swar_str_alloc_rollback_and_inline_slot_gc_stress() {
     vm.pop_roots(root);
     assert_eq!(back_rows, rows);
 }
+
+/// Wave 7 (`LLP 0007.009`): direct `ArrayStorageSlice` (`PackedSmallValue`, `PackedDoubles`,
+/// holes, boxed doubles) and `push_plain_array_fast` (pre-sized, growth fallback, old-space barrier).
+#[test]
+fn serde_direct_array_slice_packed_doubles_holes_and_fast_push() {
+    use ibex_compile::{CompileOptions, compile_source};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile_source(
+        r#"
+        globalThis.dblArr = [1.5, -0.0, 3.25, 1e200, -42.125];
+        globalThis.holeyArr = [10, , 3.5, , 1e100];
+        globalThis.mixedArr = [{ a: 1, b: "hello" }, { a: 2.5, b: "caf\u00e9" }, { a: 3, b: "" }];
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+
+    let dbl_v = vm.get_global("dblArr");
+    let dbls: Vec<f64> = from_js(&vm, dbl_v).unwrap();
+    assert_eq!(dbls, vec![1.5, -0.0, 3.25, 1e200, -42.125]);
+
+    let holey_v = vm.get_global("holeyArr");
+    let holey: Vec<Option<f64>> = from_js(&vm, holey_v).unwrap();
+    assert_eq!(holey, vec![Some(10.0), None, Some(3.5), None, Some(1e100)]);
+
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct Pair {
+        a: f64,
+        b: String,
+    }
+    let mixed_v = vm.get_global("mixedArr");
+    let mixed: Vec<Pair> = from_js(&vm, mixed_v).unwrap();
+    assert_eq!(
+        mixed,
+        vec![
+            Pair { a: 1.0, b: "hello".to_owned() },
+            Pair { a: 2.5, b: "caf\u{00e9}".to_owned() },
+            Pair { a: 3.0, b: String::new() },
+        ]
+    );
+
+    // Roundtrip a 128-element Vec<Pair> with empty strings, ASCII, and non-ASCII under gc_stress
+    // so array backing storage gets promoted to old space mid-push (remembered-set barrier check).
+    vm.heap.gc_stress = true;
+    let big: Vec<Pair> = (0..128)
+        .map(|i| Pair {
+            a: (i as f64) * 0.5,
+            b: if i % 3 == 0 {
+                String::new()
+            } else if i % 5 == 0 {
+                format!("caf\u{00e9}_{i}")
+            } else {
+                format!("item_{i:04}")
+            },
+        })
+        .collect();
+    let js_big = to_js(&mut vm, &big).unwrap();
+    let r = vm.push_root(js_big);
+    vm.heap.collect_major(&mut vm.roots).unwrap();
+    let back_big: Vec<Pair> = from_js(&vm, vm.root_at(r)).unwrap();
+    vm.pop_roots(r);
+    assert_eq!(back_big, big);
+}

@@ -506,3 +506,155 @@ fn register_abi_str_cap_fast_leaves_utf8_gc_and_revocation() {
     );
     assert_eq!(revoked, 4.0);
 }
+
+/// Wave 7 (`LLP 0007.009`): register-ABI `CAP_FAST_STR_RET_1` leaves (`(&str) -> &str | Option<&str> | String`),
+/// single-pass SWAR nursery return rollback on non-ASCII, ZST vs capturing stateful closures,
+/// and `RevokeGuard` overflow (> 16 scoped caps) revocation.
+#[test]
+fn cap_fast_str_ret_1_zst_capturing_and_revoke_guard_overflow() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+
+    struct Ctx {
+        region: String,
+        invocations: usize,
+        bias_sum: f64,
+    }
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let (stateless_echo, _) = vm
+        .mint_fast_host_cap("echoOwned", |s: &str| -> String { format!("ok:{s}") })
+        .unwrap();
+    vm.set_global("echoOwned", stateless_echo).unwrap();
+
+    let pre = compile_source(
+        r#"globalThis.OLD_CODE = "us-east-1-promoted-old-space";"#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(pre).unwrap();
+    vm.heap.collect_major(&mut vm.roots).unwrap();
+
+    let mut ctx = Ctx {
+        region: "us-east-1-virginia".to_owned(),
+        invocations: 0,
+        bias_sum: 0.0,
+    };
+    let capture_bias = 100.0f64;
+
+    let res = vm
+        .with_fast_host_ctx(
+            &mut ctx,
+            |b| {
+                b.bind_global_str("lookupReg", |st, code| {
+                    st.invocations += 1;
+                    match code {
+                        "nonascii" => "caf\u{00e9}-region",
+                        "empty" => "",
+                        "one" => "X",
+                        _ => st.region.as_str(),
+                    }
+                })?;
+                b.bind_global_opt_str("kvLookup", |st, key| {
+                    st.invocations += 1;
+                    if key == "hit" || key.starts_with("us-east-1") {
+                        Some(st.region.as_str())
+                    } else if key == "caf\u{00e9}" {
+                        Some("lat1-ok")
+                    } else if key == "hi\u{1f680}!" {
+                        Some("emoji-ok")
+                    } else {
+                        None
+                    }
+                })?;
+                // Capturing (non-ZST) stateful closure vs ZST stateful closure
+                b.bind_global("addCap", move |st: &mut Ctx, x: f64| -> f64 {
+                    st.bias_sum += x + capture_bias;
+                    x + capture_bias
+                })?;
+                b.bind_global("addZst", |st: &mut Ctx, x: f64| -> f64 {
+                    st.bias_sum += x;
+                    x * 2.0
+                })?;
+                b.bind_global("strCap", move |st: &mut Ctx, s: &str| -> f64 {
+                    st.bias_sum += (s.len() as f64) + capture_bias;
+                    (s.len() as f64) + capture_bias
+                })?;
+                // Bind 15 more caps to exceed RevokeGuard's 16-entry inline buffer (total = 20)
+                for i in 0..15u32 {
+                    let name = format!("extraCap{i}");
+                    b.bind_global(&name, move |_st: &mut Ctx, x: f64| -> f64 {
+                        x + (i as f64)
+                    })?;
+                }
+                Ok(())
+            },
+            |vm| {
+                let ibc = compile_source(
+                    r#"
+                    globalThis.__runW7 = function() {
+                        let ok = 0;
+                        const sl = OLD_CODE.slice(0, 9);
+                        for (let i = 0; i < 16; i++) {
+                            if (lookupReg("a") === "us-east-1-virginia") ok += 1;
+                            if (lookupReg("empty") === "" && lookupReg("one") === "X") ok += 1;
+                            if (kvLookup("hit") === "us-east-1-virginia" && kvLookup("miss") === undefined) ok += 1;
+                            if (kvLookup(OLD_CODE) === "us-east-1-virginia") ok += 1;
+                            if (kvLookup(sl) === "us-east-1-virginia") ok += 1;
+                            if (kvLookup("caf\u00e9") === "lat1-ok") ok += 1;
+                            if (kvLookup("hi\uD83D\uDE80!") === "emoji-ok") ok += 1;
+                            if (echoOwned("hi") === "ok:hi") ok += 1;
+                            if (addCap(5) === 105 && addZst(5) === 10 && strCap("abcd") === 104) ok += 1;
+                            if (extraCap0(1) === 1 && extraCap14(1) === 15) ok += 1;
+                        }
+                        return ok;
+                    };
+                    "#,
+                    &CompileOptions::default(),
+                )
+                .unwrap();
+                vm.run_module(ibc).unwrap();
+                let f = vm.get_global("__runW7");
+                let before = vm.slow_call_cnt;
+                let out = vm
+                    .call_value(f, ibex_value::Value::UNDEFINED, &[])
+                    .unwrap()
+                    .as_f64()
+                    .unwrap();
+                let after = vm.slow_call_cnt;
+                assert_eq!(
+                    after, before,
+                    "expected ZERO slow calls for CAP_FAST_STR_RET_1 + ZST/capturing caps, got {}",
+                    after - before
+                );
+                // Non-ASCII return rollback/stash must invoke closure EXACTLY ONCE + return valid UTF-16.
+                let non_ascii = eval_num(
+                    vm,
+                    r#"
+                    const r = lookupReg("nonascii");
+                    return (r === "caf\u00e9-region" && kvLookup(123) === undefined) ? 1 : 0;
+                    "#,
+                );
+                assert_eq!(non_ascii, 1.0);
+                out
+            },
+        )
+        .unwrap();
+
+    assert_eq!(res, 16.0 * 10.0);
+    // 16 * (3 lookupReg + 6 kvLookup) + 1 nonascii + 1 coerced kvLookup = 146 exact invocations!
+    assert_eq!(ctx.invocations, 16 * 9 + 2);
+    assert_eq!(ctx.bias_sum, 16.0 * (105.0 + 5.0 + 104.0));
+
+    // ALL 20 scoped caps (including overflow slots 16..20!) must be revoked after scope exit.
+    let revoked = eval_num(
+        &mut vm,
+        r#"
+        let errs = 0;
+        for (const fn of [lookupReg, kvLookup, addCap, addZst, strCap, extraCap0, extraCap14]) {
+            try { fn("hit"); } catch (e) { if (e instanceof TypeError) errs += 1; }
+        }
+        return errs;
+        "#,
+    );
+    assert_eq!(revoked, 7.0);
+}

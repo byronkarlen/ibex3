@@ -8,13 +8,13 @@
 //! @ref LLP 0007.002#1-fast-shape-cached-serde_bridgers-zero-boilerplate-zero-external-shapeid — shape-cached serde fast path
 
 use crate::direct::{
-    alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
-    set_plain_prop,
+    alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, set_plain_prop,
 };
 use crate::serde_fast::{
-    DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache, alloc_empty_root_object,
-    alloc_str_nursery_fast, stamp_object_shape, static_key_eq, transition_prefix_in_place,
-    try_match_inline_struct_plan, write_inline_slot_rooted,
+    ArrayStorageSlice, DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache,
+    alloc_empty_root_object, alloc_str_nursery_fast, as_ascii_str_trusted, push_plain_array_fast,
+    stamp_object_shape, static_key_eq, transition_prefix_in_place, try_match_inline_struct_plan,
+    unpack_sv_fast, write_inline_slot_rooted,
 };
 pub use crate::serde_fast::{
     MAX_SERDE_BYTES, MAX_SERDE_DEPTH, MAX_SERDE_NODES, SerdeLimits, SerdeSeamError,
@@ -22,7 +22,7 @@ pub use crate::serde_fast::{
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::Vm;
-use ibex_vm::array::{array_get, array_len};
+use ibex_vm::array::array_len;
 use ibex_vm::object::read_own_slot;
 use ibex_vm::string::heap_string_to_rust;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
@@ -367,7 +367,7 @@ impl SerializeSeq for JsSeqSer<'_> {
             cache: self.cache,
         })?;
         let arr = self.vm.root_at(self.root_idx);
-        push_plain_array(self.vm, arr, v).map_err(|e| SerdeSeamError(e.to_string()))
+        push_plain_array_fast(self.vm, arr, v)
     }
     fn end(self) -> Result<Value, Self::Error> {
         Ok(self.vm.root_at(self.root_idx))
@@ -421,7 +421,7 @@ impl SerializeTupleVariant for JsTupleVariantSer<'_> {
             cache: self.cache,
         })?;
         let arr = self.vm.root_at(self.root_idx);
-        push_plain_array(self.vm, arr, v).map_err(|e| SerdeSeamError(e.to_string()))
+        push_plain_array_fast(self.vm, arr, v)
     }
 
     fn end(self) -> Result<Value, Self::Error> {
@@ -834,9 +834,11 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                     )));
                 }
                 self.seen.push(ptr.raw());
+                let storage = ArrayStorageSlice::borrow(self.vm, ptr, len);
                 let out = visitor.visit_seq(JsSeqDe {
                     vm: self.vm,
                     ptr,
+                    storage,
                     idx: 0,
                     len,
                     depth: self.depth + 1,
@@ -1104,7 +1106,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     fn deserialize_str<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if self.val.is_string() {
             self.charge_leaf()?;
-            if let Some(s) = crate::views::as_ascii_str(self.vm, self.val) {
+            if let Some(s) = as_ascii_str_trusted(self.vm, self.val) {
                 self.budget.charge_bytes(s.len())?;
                 return visitor.visit_borrowed_str(s);
             }
@@ -1130,6 +1132,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
 struct JsSeqDe<'de, 'a> {
     vm: &'de Vm,
     ptr: HeapPtr32,
+    storage: ArrayStorageSlice<'de>,
     idx: usize,
     len: usize,
     depth: usize,
@@ -1141,6 +1144,7 @@ struct JsSeqDe<'de, 'a> {
 impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
     type Error = SerdeSeamError;
 
+    #[inline(always)]
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
@@ -1148,7 +1152,7 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
         if self.idx >= self.len {
             return Ok(None);
         }
-        let val = array_get(self.vm, self.ptr, self.idx);
+        let val = self.storage.get(self.vm, self.ptr, self.idx);
         self.idx += 1;
         seed.deserialize(JsDeserializer {
             vm: self.vm,
@@ -1207,7 +1211,7 @@ impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
             if sv == ibex_value::SmallValue::EMPTY {
                 Value::UNDEFINED
             } else {
-                self.vm.unpack_small_value(sv)
+                unpack_sv_fast(self.vm.state.cage_base, sv)
             }
         } else {
             read_own_slot(self.vm, self.ptr, slot)
