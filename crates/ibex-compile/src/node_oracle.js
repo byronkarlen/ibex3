@@ -15,7 +15,7 @@ function executeIbc(blob, widths) {
     }
   }
   const functions = Array.from({length:u32(8)}, (_,i) => {
-    const p=u32(48)+i*28;
+    const p=u32(48)+i*32;
     return {start:u32(52)+u32(p),end:u32(p+4),regs:u16(p+18),handlers:Array.from({length:u16(p+16)},(_,j)=>{
       const e=u32(60)+(u32(p+12)+j)*16;
       return {start:u32(e),end:u32(e+4),target:u32(e+8),reg:u16(e+12)};
@@ -102,6 +102,7 @@ function executeIbc(blob, widths) {
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
               case 262:if(ba[1]==='prototype'&&typeof ba[0]==='function'&&ba[2]&&'value'in ba[2]){ba[0].prototype=ba[2].value;r[a]=ba[0];}else{r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);}break;
+              case 16:r[a]=Object.freeze(ba[0]);break;
               case 400:r[a]=new WeakMap();break;
               case 401:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('Cannot initialize private fields on a non-object');if(bm.has(t))throw new TypeError('Cannot initialize private fields twice on the same object');const rec=Object.create(null);bm.set(t,rec);r[a]=rec;break;}
               case 402:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function')||!bm.has(t))throw new TypeError('Cannot read private member from an object whose class did not declare it');r[a]=bm.get(t);break;}
@@ -122,6 +123,7 @@ function executeIbc(blob, widths) {
               case 550:r[a]=typeof ba[0]==='bigint'?ba[0]+BigInt(ba[1]):Number(ba[0])+ba[1];break;
               case 565:if(!globalThis.__tplCache)globalThis.__tplCache=Object.create(null);if(ba.length>=2){globalThis.__tplCache[ba[0]]=ba[1];r[a]=ba[1];}else{r[a]=globalThis.__tplCache[ba[0]];}break;
               case 568:{const out=[];if(ba[0]!=null){for(const k in ba[0])out.push(k);}r[a]=out;break;}
+              case 570:{const seen=new Set();const walk=(v)=>{if((typeof v!=='object'&&typeof v!=='function')||v===null||seen.has(v)||Object.isFrozen(v))return;seen.add(v);const p=Object.getPrototypeOf(v);if(p)walk(p);for(const k of Reflect.ownKeys(v)){const d=Object.getOwnPropertyDescriptor(v,k);if(!d)continue;if('value'in d)walk(d.value);else{if(d.get)walk(d.get);if(d.set)walk(d.set);}}if(!ArrayBuffer.isView(v)||v.byteLength===0)Object.freeze(v);};walk(ba[0]);r[a]=ba[0];break;}
               default:throw Error('unsupported builtin '+bid);
             }
             break;

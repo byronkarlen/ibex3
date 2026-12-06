@@ -37,6 +37,7 @@ pub mod intrinsics;
 pub mod iter_ops;
 pub mod json;
 pub mod json_stringify;
+pub mod lockdown;
 pub mod modules_rt;
 pub mod object;
 pub mod object_es2024;
@@ -83,8 +84,8 @@ pub use diagnostics::{
     ThrownReport,
 };
 pub use host::{
-    AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostEnv, HostPromise,
-    HostRng, HostRngSource, HostRoot, HostRootSlot,
+    AbortHookCallback, AbortHookTable, ConsoleLevel, HostClock, HostConsole, HostCryptoRng,
+    HostEnv, HostPromise, HostRng, HostRngSource, HostRoot, HostRootSlot,
 };
 pub use ibex_heap::HeapStats;
 pub use inspect_fmt::{InspectFormatOptions, format_console_args, format_inspect, summarize_value_shape};

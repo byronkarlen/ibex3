@@ -267,10 +267,10 @@ fn quick_value_type_sketch(vm: &Vm, v: Value, depth: usize) -> String {
                 if (desc.attrs & PROP_ENUMERABLE) == 0 || (atom as usize) >= vm.roots.atoms.cells.len() {
                     continue;
                 }
-                let name = vm.roots.atoms.get_str(atom);
-                if crate::collections::is_hidden_prop_key(name) {
+                if vm.roots.atoms.is_hidden_atom(atom) {
                     continue;
                 }
+                let name = vm.roots.atoms.get_str(atom);
                 if fields.len() >= 8 {
                     fields.push("...".to_owned());
                     break;
@@ -716,7 +716,7 @@ impl Inspector<'_> {
 
         // Date objects (inertly read internal timestamp slot `\0@date_ms`).
         if proto == self.vm.roots.intrinsics.date_proto
-            && let Some(ms_atom) = self.vm.roots.atoms.lookup("\0@date_ms")
+            && let Some(ms_atom) = self.vm.roots.atoms.lookup_internal("\0@date_ms")
             && let Some(ms_val) = read_data_prop_inert(self.vm, v, ms_atom)
             && let Some(ms) = ms_val.as_f64()
         {
@@ -756,10 +756,10 @@ impl Inspector<'_> {
             if (atom as usize) >= self.vm.roots.atoms.cells.len() {
                 continue;
             }
-            let key_name = self.vm.roots.atoms.get_str(atom).to_owned();
-            if crate::collections::is_hidden_prop_key(&key_name) {
+            if self.vm.roots.atoms.is_hidden_atom(atom) {
                 continue;
             }
+            let key_name = self.vm.roots.atoms.get_str(atom).to_owned();
             total_enum += 1;
             if props.len() >= self.opts.max_object_keys
                 || self.remaining_nodes == 0

@@ -28,6 +28,8 @@ const OP_COMP_WRITE: u16 = 2;
 const OP_COMP_FINISH: u16 = 3;
 const OP_COMP_ABORT: u16 = 4;
 const HOST_EXT_SLOT_COMPRESSION: usize = 2;
+const MAX_OPEN_CODECS: usize = 64;
+const CODEC_AUX_BYTES: usize = 64 * 1024;
 
 static WEB_COMPRESSION_IBC: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web_compression.ibc"));
@@ -53,82 +55,150 @@ fn comp_mod_id(vm: &mut Vm) -> u16 {
     register_named_external_native(vm, "ibex-web-core/compression", dispatch)
 }
 
+/// Heap-bounded output sink for `flate2` encoders/decoders so decompression bombs abort inside
+/// `write()` before exceeding the VM's remaining `max_heap_bytes` budget.
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVecWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
+    fn take_buf(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    fn into_buf(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "compression output exceeds heap limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 enum StreamCodec {
-    GzEnc(GzEncoder<Vec<u8>>),
-    ZlibEnc(ZlibEncoder<Vec<u8>>),
-    RawEnc(DeflateEncoder<Vec<u8>>),
-    GzDec(GzDecoder<Vec<u8>>),
-    ZlibDec(ZlibDecoder<Vec<u8>>),
-    RawDec(DeflateDecoder<Vec<u8>>),
+    GzEnc(GzEncoder<BoundedVecWriter>),
+    ZlibEnc(ZlibEncoder<BoundedVecWriter>),
+    RawEnc(DeflateEncoder<BoundedVecWriter>),
+    GzDec(GzDecoder<BoundedVecWriter>),
+    ZlibDec(ZlibDecoder<BoundedVecWriter>),
+    RawDec(DeflateDecoder<BoundedVecWriter>),
 }
 
 impl StreamCodec {
-    fn new(is_compress: bool, format: &str) -> Option<Self> {
+    fn new(is_compress: bool, format: &str, limit: usize) -> Option<Self> {
         let lvl = Compression::default();
+        let sink = BoundedVecWriter::new(limit);
         match (is_compress, format) {
-            (true, "gzip") => Some(Self::GzEnc(GzEncoder::new(Vec::new(), lvl))),
-            (true, "deflate") => Some(Self::ZlibEnc(ZlibEncoder::new(Vec::new(), lvl))),
-            (true, "deflate-raw") => Some(Self::RawEnc(DeflateEncoder::new(Vec::new(), lvl))),
-            (false, "gzip") => Some(Self::GzDec(GzDecoder::new(Vec::new()))),
-            (false, "deflate") => Some(Self::ZlibDec(ZlibDecoder::new(Vec::new()))),
-            (false, "deflate-raw") => Some(Self::RawDec(DeflateDecoder::new(Vec::new()))),
+            (true, "gzip") => Some(Self::GzEnc(GzEncoder::new(sink, lvl))),
+            (true, "deflate") => Some(Self::ZlibEnc(ZlibEncoder::new(sink, lvl))),
+            (true, "deflate-raw") => Some(Self::RawEnc(DeflateEncoder::new(sink, lvl))),
+            (false, "gzip") => Some(Self::GzDec(GzDecoder::new(sink))),
+            (false, "deflate") => Some(Self::ZlibDec(ZlibDecoder::new(sink))),
+            (false, "deflate-raw") => Some(Self::RawDec(DeflateDecoder::new(sink))),
             _ => None,
         }
     }
 
-    fn write_chunk(&mut self, chunk: &[u8]) -> io::Result<Vec<u8>> {
+    fn write_chunk(&mut self, chunk: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         if chunk.is_empty() {
             return Ok(Vec::new());
         }
         match self {
             Self::GzEnc(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
             Self::ZlibEnc(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
             Self::RawEnc(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
             Self::GzDec(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 if w.header().is_some() {
                     w.flush()?;
                 }
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
             Self::ZlibDec(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 w.flush()?;
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
             Self::RawDec(w) => {
+                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 w.flush()?;
-                Ok(std::mem::take(w.get_mut()))
+                Ok(w.get_mut().take_buf())
             }
         }
     }
 
-    fn finish(self) -> io::Result<Vec<u8>> {
-        match self {
-            Self::GzEnc(w) => w.finish(),
-            Self::ZlibEnc(w) => w.finish(),
-            Self::RawEnc(w) => w.finish(),
-            Self::GzDec(w) => w.finish(),
-            Self::ZlibDec(w) => w.finish(),
-            Self::RawDec(w) => w.finish(),
+    fn finish(mut self, limit: usize) -> io::Result<Vec<u8>> {
+        match &mut self {
+            Self::GzEnc(w) => w.get_mut().set_limit(limit),
+            Self::ZlibEnc(w) => w.get_mut().set_limit(limit),
+            Self::RawEnc(w) => w.get_mut().set_limit(limit),
+            Self::GzDec(w) => w.get_mut().set_limit(limit),
+            Self::ZlibDec(w) => w.get_mut().set_limit(limit),
+            Self::RawDec(w) => w.get_mut().set_limit(limit),
         }
+        let writer = match self {
+            Self::GzEnc(w) => w.finish()?,
+            Self::ZlibEnc(w) => w.finish()?,
+            Self::RawEnc(w) => w.finish()?,
+            Self::GzDec(w) => w.finish()?,
+            Self::ZlibDec(w) => w.finish()?,
+            Self::RawDec(w) => w.finish()?,
+        };
+        Ok(writer.into_buf())
     }
 }
 
-fn remove_codec(vm: &Vm, id: u64) -> Option<StreamCodec> {
+fn remaining_heap_budget(vm: &Vm) -> usize {
+    vm.heap
+        .max_heap_bytes
+        .saturating_sub(vm.heap.charged_bytes())
+}
+
+fn remove_codec(vm: &mut Vm, id: u64) -> Option<StreamCodec> {
     let removed = vm_codecs(vm).0.lock().unwrap().remove(&id);
     if removed.is_some() {
         vm.abort_hooks.dec_live_resources();
+        vm.heap.release_aux(CODEC_AUX_BYTES);
     }
     removed
 }
@@ -196,24 +266,36 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_COMP_NEW => {
             let is_compress = arg(0).as_bool().unwrap_or(false);
             let format = to_string_val(vm, arg(1))?;
-            let Some(codec) = StreamCodec::new(is_compress, &format) else {
+            let limit = remaining_heap_budget(vm);
+            let Some(codec) = StreamCodec::new(is_compress, &format, limit) else {
                 return Err(
                     vm.make_type_error(&format!("Unsupported compression format: '{format}'"))
                 );
             };
+            let tbl = vm_codecs(vm);
+            if tbl.0.lock().unwrap().len() >= MAX_OPEN_CODECS {
+                return Err(vm.make_range_error("Too many open compression streams"));
+            }
+            vm.heap
+                .charge_aux(CODEC_AUX_BYTES)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
             let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-            vm_codecs(vm).0.lock().unwrap().insert(id, codec);
+            tbl.0.lock().unwrap().insert(id, codec);
             vm.abort_hooks.inc_live_resources();
             Ok(Value::from_f64(id as f64))
         }
         OP_COMP_WRITE => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let bytes = read_buffer_bytes(vm, arg(1)).map_err(|m| vm.make_type_error(m))?;
+            if vm.charge_runtime_fuel((bytes.len() as u64 / 64).max(1)).is_err() {
+                return Err(Value::UNDEFINED);
+            }
+            let limit = remaining_heap_budget(vm);
             let res = {
                 let tbl = vm_codecs(vm);
                 let mut map = tbl.0.lock().unwrap();
                 match map.get_mut(&id) {
-                    Some(codec) => codec.write_chunk(&bytes),
+                    Some(codec) => codec.write_chunk(&bytes, limit),
                     None => Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "stream is closed",
@@ -221,21 +303,41 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 }
             };
             match res {
-                Ok(out) => alloc_u8_array(vm, out),
+                Ok(out) => {
+                    if vm.charge_runtime_fuel((out.len() as u64 / 64).max(1)).is_err() {
+                        let _ = remove_codec(vm, id);
+                        return Err(Value::UNDEFINED);
+                    }
+                    alloc_u8_array(vm, out)
+                }
                 Err(e) => {
                     let _ = remove_codec(vm, id);
-                    Err(vm.make_type_error(&format!("Compression stream error: {e}")))
+                    if e.kind() == io::ErrorKind::OutOfMemory {
+                        Err(vm.make_range_error(&format!("Compression stream error: {e}")))
+                    } else {
+                        Err(vm.make_type_error(&format!("Compression stream error: {e}")))
+                    }
                 }
             }
         }
         OP_COMP_FINISH => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
+            if vm.charge_runtime_fuel(1).is_err() {
+                return Err(Value::UNDEFINED);
+            }
+            let limit = remaining_heap_budget(vm);
             let Some(codec) = remove_codec(vm, id) else {
                 return Err(vm.make_type_error("Compression stream is already closed"));
             };
-            match codec.finish() {
+            match codec.finish(limit) {
                 Ok(out) => alloc_u8_array(vm, out),
-                Err(e) => Err(vm.make_type_error(&format!("Compression stream error: {e}"))),
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::OutOfMemory {
+                        Err(vm.make_range_error(&format!("Compression stream error: {e}")))
+                    } else {
+                        Err(vm.make_type_error(&format!("Compression stream error: {e}")))
+                    }
+                }
             }
         }
         OP_COMP_ABORT => {

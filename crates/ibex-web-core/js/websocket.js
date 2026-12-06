@@ -11,6 +11,14 @@
 
 export function init(bridge, coreInternal) {
   const INTERNAL = Symbol("WebSocket.internal");
+  const BlobCtor = typeof globalThis.Blob === "function" ? globalThis.Blob : null;
+  const URLCtor = globalThis.URL;
+  const Uint8ArrayCtor = globalThis.Uint8Array;
+  const ArrayBufferCtor = globalThis.ArrayBuffer;
+  const arrayBufferIsView = ArrayBufferCtor.isView;
+  const arrayFrom = Array.from;
+  const DOMExceptionCtor = globalThis.DOMException;
+  const TypeErrorCtor = globalThis.TypeError;
   let nextWsId = 1;
   const openSockets = new Map();
 
@@ -33,7 +41,7 @@ export function init(bridge, coreInternal) {
       this.#origin = (eventInitDict && eventInitDict.origin !== undefined) ? String(eventInitDict.origin) : "";
       this.#lastEventId = (eventInitDict && eventInitDict.lastEventId !== undefined) ? String(eventInitDict.lastEventId) : "";
       this.#source = (eventInitDict && "source" in eventInitDict) ? eventInitDict.source : null;
-      this.#ports = (eventInitDict && eventInitDict.ports !== undefined) ? Array.from(eventInitDict.ports) : [];
+      this.#ports = (eventInitDict && eventInitDict.ports !== undefined) ? arrayFrom(eventInitDict.ports) : [];
     }
 
     get data() { return this.#data; }
@@ -81,7 +89,6 @@ export function init(bridge, coreInternal) {
     static CLOSED = 3;
 
     #id;
-    #capId = 0;
     #url;
     #readyState = 0;
     #bufferedAmount = 0;
@@ -104,16 +111,16 @@ export function init(bridge, coreInternal) {
       wsDeliverText = (id, text) => {
         const ws = openSockets.get(id);
         if (ws === undefined || ws.#readyState !== 1) return;
-        const origin = new URL(ws.#url).origin;
+        const origin = new URLCtor(ws.#url).origin;
         const ev = new MessageEvent("message", { data: String(text), origin });
         coreInternal.targetDispatchTrusted(ws, ev);
       };
       wsDeliverBinary = (id, u8) => {
         const ws = openSockets.get(id);
         if (ws === undefined || ws.#readyState !== 1) return;
-        const origin = new URL(ws.#url).origin;
-        const payload = (ws.#binaryType === "blob" && typeof Blob === "function")
-          ? new Blob([u8])
+        const origin = new URLCtor(ws.#url).origin;
+        const payload = (ws.#binaryType === "blob" && BlobCtor !== null)
+          ? new BlobCtor([u8])
           : u8.slice().buffer;
         const ev = new MessageEvent("message", { data: payload, origin });
         coreInternal.targetDispatchTrusted(ws, ev);
@@ -138,12 +145,12 @@ export function init(bridge, coreInternal) {
       };
     }
 
-    constructor(url, protocols = [], token = undefined, capId = 0) {
+    constructor(url, protocols = [], token = undefined) {
       if (bridge.exposeGlobal === false && token !== INTERNAL) {
-        throw new TypeError("Illegal constructor");
+        throw new TypeErrorCtor("Illegal constructor");
       }
       if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to construct 'WebSocket': 1 argument required.");
+        throw new TypeErrorCtor("Failed to construct 'WebSocket': 1 argument required.");
       }
       const normalizedUrl = bridge.parseWsUrl(String(url));
       let protoList;
@@ -152,17 +159,16 @@ export function init(bridge, coreInternal) {
       } else if (protocols === undefined || protocols === null) {
         protoList = [];
       } else {
-        protoList = Array.from(protocols, (p) => String(p));
+        protoList = arrayFrom(protocols, (p) => String(p));
       }
       bridge.validateWsProtocols(protoList);
       super();
       this.#id = nextWsId++;
-      this.#capId = bridge.exposeGlobal === false ? Number(capId) : 0;
       this.#url = normalizedUrl;
       // Default to "blob" per WHATWG WebSockets §9.3.1 when Blob is installed, else "arraybuffer".
-      this.#binaryType = typeof Blob === "function" ? "blob" : "arraybuffer";
+      this.#binaryType = BlobCtor !== null ? "blob" : "arraybuffer";
       // Authorize/open at the host boundary BEFORE registering in openSockets so denied opens leak nothing.
-      bridge.hostOpen(this.#id, normalizedUrl, protoList, this.#capId);
+      bridge.hostOpen(this.#id, normalizedUrl, protoList);
       openSockets.set(this.#id, this);
     }
 
@@ -206,24 +212,24 @@ export function init(bridge, coreInternal) {
 
     send(data) {
       if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required.");
+        throw new TypeErrorCtor("Failed to execute 'send' on 'WebSocket': 1 argument required.");
       }
       if (this.#readyState === 0) {
-        throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
+        throw new DOMExceptionCtor("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
       }
       if (this.#readyState !== 1) return;
       if (typeof data === "string") {
-        bridge.hostSendText(this.#id, data, this.#capId);
-      } else if (data instanceof ArrayBuffer) {
-        bridge.hostSendBinary(this.#id, new Uint8Array(data), this.#capId);
-      } else if (ArrayBuffer.isView(data)) {
-        bridge.hostSendBinary(this.#id, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), this.#capId);
-      } else if (typeof Blob === "function" && data instanceof Blob) {
+        bridge.hostSendText(this.#id, data);
+      } else if (data instanceof ArrayBufferCtor) {
+        bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data));
+      } else if (arrayBufferIsView(data)) {
+        bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data.buffer, data.byteOffset, data.byteLength));
+      } else if (BlobCtor !== null && data instanceof BlobCtor) {
         data.bytes().then((u8) => {
-          if (this.#readyState === 1) bridge.hostSendBinary(this.#id, u8, this.#capId);
+          if (this.#readyState === 1) bridge.hostSendBinary(this.#id, u8);
         });
       } else {
-        bridge.hostSendText(this.#id, String(data), this.#capId);
+        bridge.hostSendText(this.#id, String(data));
       }
     }
 
@@ -242,7 +248,7 @@ export function init(bridge, coreInternal) {
       }
       if (this.#readyState === 2 || this.#readyState === 3) return;
       this.#readyState = 2;
-      bridge.hostClose(this.#id, hasCode ? c : 1005, r, this.#capId);
+      bridge.hostClose(this.#id, hasCode ? c : 1005, r);
     }
 
     get [Symbol.toStringTag]() { return "WebSocket"; }
@@ -258,8 +264,8 @@ export function init(bridge, coreInternal) {
     globalThis.WebSocket = WebSocket;
   }
 
-  function wsCreate(url, protocols = undefined, capId = 0) {
-    return new WebSocket(url, protocols, INTERNAL, capId);
+  function wsCreate(url, protocols = undefined) {
+    return new WebSocket(url, protocols, INTERNAL);
   }
 
   return {

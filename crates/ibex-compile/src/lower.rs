@@ -132,13 +132,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else if matches!(unit, Unit::ResumableDriver(_)) {
             2
         } else if matches!(unit, Unit::Script(_)) && analysis.is_module {
-            if analysis.shared_args_state { 2 } else { 1 }
+            1
         } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
-            if analysis.uses_arguments {
-                0
-            } else {
-                analysis.max_ctor_arity
-            }
+            0
         } else {
             unit.params().map_or(0, |p| p.items.len())
         };
@@ -223,7 +219,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         if let Some((_, fixed_upvals)) = unit.fixed_signature() {
             self.ir.set_span(None);
             match unit {
-                Unit::ArgsPrepare => self.compile_args_prepare()?,
                 Unit::IterSelf | Unit::GenReturn | Unit::GenThrow => {
                     self.compile_gen_helper(unit)?
                 }
@@ -308,9 +303,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             if matches!(
                 synth,
-                SynthId::ArgsState
-                    | SynthId::ModulesArray
-                    | SynthId::SelfClosure(_)
+                SynthId::ModulesArray
                     | SynthId::ResumableSpill(_)
                     | SynthId::ResumableThis(_)
                     | SynthId::AsyncRawParam(_, _)
@@ -327,7 +320,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::LoadUndef, &[reg]);
             }
         }
-        self.init_args_state()?;
         let locals = self.analysis.owned_by_fn[self.id as usize]
             .iter()
             .filter_map(|&s| self.locals.get(&s).map(|&r| (s, r)))
@@ -408,6 +400,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     self.statements(&program.body)?;
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
+                    } else if self.analysis.is_module && self.analysis.freeze_cjs_exports {
+                        self.emit_harden_module_exports()?;
                     }
                 }
                 Unit::Function(f) => self.statements(&f.body.as_ref().unwrap().statements)?,
@@ -1142,19 +1136,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         } else {
             None
         };
-        let self_synth = SynthId::SelfClosure(id);
-        let has_self_synth = self.synth_locals.contains_key(&self_synth);
-        let fresh_self_synth_cell = if has_self_synth {
-            let cell = self.alloc()?;
-            let mark = self.mark();
-            let undefined = self.alloc()?;
-            self.emit(Opcode::LoadUndef, &[undefined]);
-            self.emit(Opcode::NewCell, &[cell, undefined]);
-            self.release(mark);
-            Some(cell)
-        } else {
-            None
-        };
         let slots = capture_slots(self.analysis, id);
         let count = slots.len();
         let [a, b] = (self.fn_base + id).to_le_bytes();
@@ -1201,11 +1182,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     this_reg
                 }
                 CaptureSlot::Synth(synth) => {
-                    if synth == self_synth
-                        && let Some(cell) = fresh_self_synth_cell
-                    {
-                        cell
-                    } else if let Some(slot) = this.frame_spill.synth_slot(synth) {
+                    if let Some(slot) = this.frame_spill.synth_slot(synth) {
                         let tmp = this.alloc()?;
                         this.read_frame_spill(tmp, slot)?;
                         tmp
@@ -1234,9 +1211,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 None => self.load_cell_or_spilled(symbol)?,
             };
             self.emit_cell_store(target, dst, self.is_array_boxed(symbol))?;
-        }
-        if let Some(cell) = fresh_self_synth_cell {
-            self.emit(Opcode::StoreCell, &[cell, dst]);
         }
         self.release(outer_mark);
         Ok(())
@@ -1375,7 +1349,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub(crate) fn emit_module_export_defs(&mut self) -> Result<()> {
-        if self.analysis.module_exports.is_empty() {
+        if self.analysis.is_cjs {
             return Ok(());
         }
         let mark = self.mark();
@@ -1384,10 +1358,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.number(idx, self.analysis.module_id as f64)?;
         let ns = self.alloc()?;
         self.emit(Opcode::GetByVal, &[ns, mods, idx]);
-        let obj = self.alloc()?;
-        self.get_global(obj, "Object")?;
-        let def = self.alloc()?;
-        self.get_id(def, obj, "defineProperty")?;
 
         let exports = self.analysis.module_exports.clone();
         let item_mark = self.mark();
@@ -1411,9 +1381,33 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.put_id(desc, "enumerable", t)?;
             self.put_id(desc, "get", getter)?;
             let ign = self.alloc()?;
-            self.call_registers(ign, def, Some(obj), &[ns, key, desc])?;
+            self.call_builtin(ign, crate::class::BUILTIN_OBJECT_DEFINE_PROP, &[ns, key, desc])?;
             self.release(item_mark);
         }
+        // Freeze the ES module namespace exotic object so no importer can mutate or extend it
+        // (e.g. planting a `.then` property for cross-package thenable hijacking). Live getter
+        // accessors continue reading current bindings after freeze.
+        let ign = self.alloc()?;
+        self.call_builtin(ign, crate::class::BUILTIN_OBJECT_FREEZE, &[ns])?;
+        self.release(mark);
+        Ok(())
+    }
+
+    /// Transitively freeze all exported values (including class constructors, `.prototype`
+    /// objects, methods, and nested exported records) after an ES module body finishes under
+    /// `PackagePolicy::strict()`.
+    pub(crate) fn emit_harden_module_exports(&mut self) -> Result<()> {
+        if !self.analysis.is_module || !self.analysis.freeze_cjs_exports {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let mod_idx = self.alloc()?;
+        self.number(mod_idx, self.analysis.module_id as f64)?;
+        let ns = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[ns, mods, mod_idx]);
+        let ign = self.alloc()?;
+        self.call_builtin(ign, crate::class::BUILTIN_HARDEN_EXPORT_GRAPH, &[ns])?;
         self.release(mark);
         Ok(())
     }

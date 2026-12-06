@@ -485,6 +485,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit_module_dep_prologue()?;
                 }
                 self.statements(&program.body)?;
+                if self.analysis.is_module && !self.analysis.is_cjs && self.analysis.freeze_cjs_exports {
+                    self.emit_harden_module_exports()?;
+                }
             }
             Unit::Function(f) => {
                 self.statements(&f.body.as_ref().unwrap().statements)?;
@@ -1077,19 +1080,15 @@ impl<'a> Lower<'_, '_, 'a> {
             self.load_spill(recv_reg, recv_slot)?;
             let arr_reg = self.alloc()?;
             self.load_spill(arr_reg, arr_slot)?;
-            if self.analysis.uses_arguments {
-                self.emit_tracked_spread_call(dst, fn_reg, recv_reg, arr_reg, construct)?;
+            let method = self.alloc()?;
+            if construct {
+                let reflect = self.alloc()?;
+                self.get_global(reflect, "Reflect")?;
+                self.get_id(method, reflect, "construct")?;
+                self.call_registers(dst, method, Some(reflect), &[fn_reg, arr_reg])?;
             } else {
-                let method = self.alloc()?;
-                if construct {
-                    let reflect = self.alloc()?;
-                    self.get_global(reflect, "Reflect")?;
-                    self.get_id(method, reflect, "construct")?;
-                    self.call_registers(dst, method, Some(reflect), &[fn_reg, arr_reg])?;
-                } else {
-                    self.get_id(method, fn_reg, "apply")?;
-                    self.call_registers(dst, method, Some(fn_reg), &[recv_reg, arr_reg])?;
-                }
+                self.get_id(method, fn_reg, "apply")?;
+                self.call_registers(dst, method, Some(fn_reg), &[recv_reg, arr_reg])?;
             }
         } else {
             let mut arg_slots = Vec::with_capacity(arguments.len());
@@ -1104,18 +1103,14 @@ impl<'a> Lower<'_, '_, 'a> {
             for (i, slot) in arg_slots.into_iter().enumerate() {
                 self.load_spill(base + 2 + i as u8, slot)?;
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_call_window(dst, base, arguments.len(), construct)?;
-            } else {
-                self.emit(
-                    if construct {
-                        Opcode::Construct
-                    } else {
-                        Opcode::Call
-                    },
-                    &[dst, base, arguments.len() as u8],
-                );
-            }
+            self.emit(
+                if construct {
+                    Opcode::Construct
+                } else {
+                    Opcode::Call
+                },
+                &[dst, base, arguments.len() as u8],
+            );
         }
         self.release(mark);
         self.release_spill(spill_mark);

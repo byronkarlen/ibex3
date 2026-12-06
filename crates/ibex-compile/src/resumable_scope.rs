@@ -276,12 +276,8 @@ impl<'a> Analysis<'a> {
                 self.facts.arrow_this[driver_id as usize] = true;
             }
 
-            // Forward outer's synthetic upvalues (except SelfClosure(outer_id)).
-            let mut driver_synths: Vec<SynthId> = self.synth_upvalues[outer_id as usize]
-                .iter()
-                .copied()
-                .filter(|&s| s != SynthId::SelfClosure(outer_id))
-                .collect();
+            // Forward outer's synthetic upvalues.
+            let mut driver_synths: Vec<SynthId> = self.synth_upvalues[outer_id as usize].clone();
 
             // Capture outer's own synthetic slots needed by driver.
             let mut push_synth = |s: SynthId| {

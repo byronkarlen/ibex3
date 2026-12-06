@@ -652,7 +652,10 @@ impl<'a> Lower<'_, '_, 'a> {
         };
         let n = t.quasi.quasis.len();
         let site_reg = self.alloc()?;
-        self.string(site_reg, &format!("t{}", t.quasi.span.start));
+        self.string(
+            site_reg,
+            &format!("m{}:t{}:{}", self.analysis.module_id, t.quasi.span.start, t.quasi.span.end),
+        );
         let cooked = self.alloc()?;
         self.call_builtin(cooked, 565, &[site_reg])?;
         let cached = self.ir.label();
@@ -900,7 +903,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
             return Ok(());
         }
-        if !construct && !optional && !self.analysis.uses_arguments {
+        if !construct && !optional {
             match callee {
                 Expression::StaticMemberExpression(e)
                     if arguments.is_empty() && e.property.name != "length" =>
@@ -986,18 +989,14 @@ impl<'a> Lower<'_, '_, 'a> {
         for (index, argument) in arguments.iter().enumerate() {
             self.expr_into(argument.to_expression(), base + 2 + index as u8)?;
         }
-        if self.analysis.uses_arguments {
-            self.emit_tracked_call_window(dst, base, arguments.len(), construct)?;
-        } else {
-            self.emit(
-                if construct {
-                    Opcode::Construct
-                } else {
-                    Opcode::Call
-                },
-                &[dst, base, arguments.len() as u8],
-            );
-        }
+        self.emit(
+            if construct {
+                Opcode::Construct
+            } else {
+                Opcode::Call
+            },
+            &[dst, base, arguments.len() as u8],
+        );
         if optional {
             self.ir.jump(end);
             self.ir.bind(skip);

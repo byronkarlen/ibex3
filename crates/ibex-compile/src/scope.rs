@@ -128,9 +128,10 @@ pub(crate) struct ModulePlan {
     pub dynamic_imports: HashMap<u32, usize>,
     /// True if this module has top-level `await` or transitively imports an async module.
     pub is_async: bool,
-    pub shared_args_state: bool,
     /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
+    /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
+    pub freeze_cjs_exports: bool,
     /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span.start -> `(dep_mod, kind)`).
     pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
     /// Optional `<import_source>/jsx-runtime` dependency module ID for automatic JSX (`LLP 0006.003`).
@@ -149,7 +150,6 @@ pub(crate) enum Unit<'a> {
     ClassFieldInit(u16),
     ClassStaticField(u16, u16),
     ClassStaticBlock(u16, u16),
-    ArgsPrepare,
     ResumableDriver(u16),
     IterSelf,
     GenReturn,
@@ -170,10 +170,6 @@ pub(crate) enum Unit<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub(crate) enum SynthId {
-    /// Module-wide `[callee, args_arr, prepare_fn]` side-channel for `arguments`.
-    ArgsState,
-    /// Self-closure identity cell for a function that inspects `arguments`.
-    SelfClosure(u16),
     /// Implicit `arguments` binding owned by non-arrow function `u16`.
     FnArguments(u16),
     /// State-machine state cell for resumable function `u16` (`-2` = running, `-1` = done, `0` = initial, `1..` = resume point).
@@ -234,7 +230,6 @@ impl<'a> Unit<'a> {
             Self::ClassFieldInit(_) => "<fields>",
             Self::ClassStaticField(_, _) => "<static_field>",
             Self::ClassStaticBlock(_, _) => "<static_block>",
-            Self::ArgsPrepare => "<args_prepare>",
             Self::ResumableDriver(_) => "<driver>",
             Self::IterSelf => "[Symbol.iterator]",
             Self::GenReturn => "return",
@@ -260,7 +255,6 @@ impl<'a> Unit<'a> {
 
     pub fn fixed_signature(self) -> Option<(u16, u16)> {
         match self {
-            Self::ArgsPrepare => Some((4, 0)),
             Self::IterSelf => Some((0, 0)),
             Self::GenReturn | Self::GenThrow => Some((1, 1)),
             Self::AsyncRun => Some((1, 0)),
@@ -304,8 +298,8 @@ pub(crate) struct Analysis<'a> {
     pub is_async_module: bool,
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
-    pub shared_args_state: bool,
     pub is_cjs: bool,
+    pub freeze_cjs_exports: bool,
     pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
@@ -320,8 +314,6 @@ pub(crate) struct Analysis<'a> {
     pub synth_upvalues: Vec<Vec<SynthId>>,
     pub fns_using_arguments: HashSet<u16>,
     pub fn_arguments_target: HashMap<u16, u16>,
-    pub uses_arguments: bool,
-    pub args_prepare_fn: Option<u16>,
     pub resumable: HashMap<u16, ResumableInfo>,
     pub resumable_boxed_lets: HashSet<SymbolId>,
     pub array_boxed_cells: HashSet<SymbolId>,
@@ -339,10 +331,6 @@ pub(crate) struct Analysis<'a> {
 }
 
 impl<'a> Analysis<'a> {
-    pub fn new(program: &'a Program<'a>, semantic: Semantic<'a>) -> Result<Self> {
-        Self::new_with_module(program, semantic, None, String::new())
-    }
-
     pub fn new_single(
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
@@ -367,8 +355,8 @@ impl<'a> Analysis<'a> {
             module_static_deps,
             module_dynamic_imports,
             plan_is_async,
-            shared_args_state,
             is_cjs,
+            freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
@@ -382,8 +370,8 @@ impl<'a> Analysis<'a> {
                 p.static_deps,
                 p.dynamic_imports,
                 p.is_async,
-                p.shared_args_state,
                 p.is_cjs,
+                p.freeze_cjs_exports,
                 p.cjs_requires,
                 p.jsx_runtime_mod,
                 p.injected_globals,
@@ -478,8 +466,6 @@ impl<'a> Analysis<'a> {
             synth_upvalues: vec![Vec::new(); functions.len()],
             fns_using_arguments: HashSet::new(),
             fn_arguments_target: HashMap::new(),
-            uses_arguments: false,
-            args_prepare_fn: None,
             resumable: HashMap::new(),
             resumable_boxed_lets: HashSet::new(),
             array_boxed_cells: HashSet::new(),
@@ -522,8 +508,8 @@ impl<'a> Analysis<'a> {
             is_async_module: plan_is_async,
             uses_import_meta: false,
             has_module_default_synth: false,
-            shared_args_state,
             is_cjs,
+            freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
@@ -976,8 +962,7 @@ impl<'a> Analysis<'a> {
         if arg_refs.is_empty() {
             return Ok(());
         }
-        // Capture `arguments` directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`)
-        // without activating module-wide `ArgsState` caller-side tracking.
+        // Capture `arguments` directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`).
         for (ref_fn, target_fn) in arg_refs {
             self.fns_using_arguments.insert(target_fn);
             self.fn_arguments_target.insert(ref_fn, target_fn);

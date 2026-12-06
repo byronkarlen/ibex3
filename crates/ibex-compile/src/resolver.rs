@@ -28,7 +28,6 @@ use crate::{
     },
     debug_info::LineIndex,
     lower::Lower,
-    modules::build_shared_args_prepare_pub,
     modules_bundle::{
         BundleHelperIds, build_bundle_entry, build_import_lazy_fn, build_resolve_ns_fn,
         build_run_dep_fn,
@@ -714,7 +713,6 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let num_mods = live_nodes.len();
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
-        let any_uses_arguments = false;
 
         let mut is_async: Vec<bool> = live_nodes.iter().map(|n| n.has_own_tla).collect();
         let mut changed = true;
@@ -734,7 +732,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         for id in 0..num_mods {
             if matches!(formats[id], ModuleFormat::Esm | ModuleFormat::Cjs) {
                 let star_bindings = resolved_star_exports(&live_meta, id, &formats);
-                let plan = build_node_plan(
+                let mut plan = build_node_plan(
                     &live_nodes[id],
                     id,
                     num_mods,
@@ -742,9 +740,13 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &formats,
                     &star_bindings,
                     &is_async,
-                    any_uses_arguments,
                     &live_exports,
                 )?;
+                plan.freeze_cjs_exports = self
+                    .opts
+                    .package_policy
+                    .as_ref()
+                    .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
                 analyses.push(Some(Analysis::new_with_module(
@@ -790,10 +792,6 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             ]
             .map(str::to_string),
         );
-        if any_uses_arguments {
-            all_atoms
-                .extend(["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string));
-        }
         for a in analyses.iter().flatten() {
             all_atoms.extend(a.atom_names());
         }
@@ -811,14 +809,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         let entry_file_str = module.set_source_file(&entry_label);
 
         // 6. Compute function ID bases.
-        let args_prep_fn_id: Option<u16> = any_uses_arguments.then_some(1);
-        let helper_base: u16 = if any_uses_arguments { 2 } else { 1 };
         let helpers = BundleHelperIds {
-            run_dep: helper_base,
-            import_lazy: helper_base + 1,
-            resolve_ns: helper_base + 2,
+            run_dep: 1,
+            import_lazy: 2,
+            resolve_ns: 3,
         };
-        let mut cursor: usize = (helper_base + 3) as usize;
+        let mut cursor: usize = 4;
         let mut fn_bases = Vec::with_capacity(num_mods);
         for a in &analyses {
             let count = a.as_ref().map_or(1, |x| x.functions.len());
@@ -839,7 +835,6 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             &fn_bases,
             &is_async,
             new_entry,
-            args_prep_fn_id,
             helpers,
             has_cjs,
             self.opts.return_module_namespace,
@@ -848,15 +843,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         debug_assert_eq!(boot_id, 0);
         module.set_func_source_file_id(boot_id, entry_file_str);
 
-        if any_uses_arguments {
-            let empty_li = LineIndex::new("");
-            let prep_fn = build_shared_args_prepare_pub(&mut module, &mut pools, &empty_li)?;
-            let prep_id = module.add_function(prep_fn);
-            debug_assert_eq!(prep_id, 1);
-            module.set_func_source_file_id(prep_id, entry_file_str);
-        }
-
-        let run_dep_fn = build_run_dep_fn(&mut module, any_uses_arguments)?;
+        let run_dep_fn = build_run_dep_fn(&mut module)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
         module.set_func_source_file_id(run_dep_id, entry_file_str);
@@ -876,6 +863,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         for mod_idx in 0..num_mods {
             let node = &live_nodes[mod_idx];
             let file_str_id = module.intern_string(&node.id);
+            let pkg_str_id = module.intern_string(&node.package_id);
             let fn_base = fn_bases[mod_idx];
             match node.format {
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
@@ -903,6 +891,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             .map(|f| module.intern_string(f))
                             .unwrap_or(file_str_id);
                         module.set_func_source_file_id(actual_id, mapped_file_id);
+                        module.set_func_package_str(actual_id, pkg_str_id);
                         if !lines.is_empty() {
                             module.set_func_line_table(actual_id, lines);
                         }
@@ -915,11 +904,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         mod_idx,
                         node.source,
                         &node.id,
-                        any_uses_arguments,
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
                     module.set_func_source_file_id(actual_id, file_str_id);
+                    module.set_func_package_str(actual_id, pkg_str_id);
                 }
                 ModuleFormat::Text => {
                     let f = build_text_asset_init(
@@ -928,11 +917,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         mod_idx,
                         node.source,
                         &node.id,
-                        any_uses_arguments,
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
                     module.set_func_source_file_id(actual_id, file_str_id);
+                    module.set_func_package_str(actual_id, pkg_str_id);
                 }
                 ModuleFormat::Bytes => {
                     let f = build_bytes_asset_init(
@@ -941,14 +930,15 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         mod_idx,
                         node.source.as_bytes(),
                         &node.id,
-                        any_uses_arguments,
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
                     module.set_func_source_file_id(actual_id, file_str_id);
+                    module.set_func_package_str(actual_id, pkg_str_id);
                 }
                 ModuleFormat::VirtualCap => {
                     let (pkg_id, cap_spec) = node.cap_binding.as_ref().unwrap();
+                    let cap_pkg_str_id = module.intern_string(pkg_id);
                     cap_entries.push((pkg_id.clone(), cap_spec.clone()));
                     let f = build_virtual_cap_init(
                         &mut module,
@@ -956,11 +946,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                         mod_idx,
                         pkg_id,
                         cap_spec,
-                        any_uses_arguments,
                     )?;
                     let actual_id = module.add_function(f);
                     debug_assert_eq!(actual_id, fn_base);
                     module.set_func_source_file_id(actual_id, file_str_id);
+                    module.set_func_package_str(actual_id, cap_pkg_str_id);
                 }
             }
         }

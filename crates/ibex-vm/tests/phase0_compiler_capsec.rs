@@ -1085,6 +1085,14 @@ fn capsec_per_package_virtual_caps_lexical_inject_globals_policy_and_manifest() 
         },
     )));
 
+    // Multi-package capability bundle MUST be rejected before lockdown_intrinsics_with_options(true).
+    let unfrozen_err = vm.load_module_id(bytes.clone()).unwrap_err();
+    assert!(
+        matches!(unfrozen_err, VmError::Verify(ref m) if m.contains("frozen globalThis")),
+        "multi-package cap bundle must require frozen globalThis, got {unfrozen_err:?}"
+    );
+    vm.lockdown_intrinsics_with_options(true);
+
     let ns = vm.run_module(bytes).unwrap();
     let r_ns = vm.push_root(ns);
     let rep = rprop(&mut vm, r_ns, "report");
@@ -1224,7 +1232,8 @@ fn llp0013_host_cap_resolve_rejects_undeclared_crafted_ibc_and_enforces_relative
     )));
     let err = vm.run_module(crafted_no_manifest).unwrap_err();
     assert!(
-        matches!(err, VmError::Thrown(ref m) if m.contains("undeclared capability")),
+        matches!(err, VmError::Verify(ref m) if m.contains("inst.cap_undeclared"))
+            || matches!(err, VmError::Thrown(ref m) if m.contains("undeclared capability")),
         "crafted .ibc calling HostCapResolve(405) without CapManifest MUST fail closed, got {err:?}"
     );
     assert_eq!(
@@ -1264,7 +1273,8 @@ fn llp0013_host_cap_resolve_rejects_undeclared_crafted_ibc_and_enforces_relative
     let crafted_wrong_cap = mb2.finish();
     let err2 = vm.run_module(crafted_wrong_cap).unwrap_err();
     assert!(
-        matches!(err2, VmError::Thrown(ref m) if m.contains("undeclared capability")),
+        matches!(err2, VmError::Verify(ref m) if m.contains("inst.cap_undeclared"))
+            || matches!(err2, VmError::Thrown(ref m) if m.contains("undeclared capability")),
         "crafted .ibc resolving capability outside its own CapManifest MUST fail closed, got {err2:?}"
     );
     assert_eq!(*resolver_called.lock().unwrap(), 0);

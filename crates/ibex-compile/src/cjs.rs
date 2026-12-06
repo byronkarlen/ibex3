@@ -11,7 +11,7 @@ use oxc_span::GetSpan;
 
 use crate::{
     CompileError, Result,
-    class::{BUILTIN_INTERNAL_BYTES_FROM_HEX, BUILTIN_OBJECT_ASSIGN},
+    class::{BUILTIN_INTERNAL_BYTES_FROM_HEX, BUILTIN_OBJECT_ASSIGN, BUILTIN_OBJECT_FREEZE},
     debug_info::LineIndex,
     ir::Ir,
     lower::Lower,
@@ -117,8 +117,14 @@ impl<'a> Lower<'_, '_, 'a> {
         self.call_builtin(ign, BUILTIN_OBJECT_ASSIGN, &[ns, exp])?;
         self.ir.bind(after_copy);
 
-        // Always expose `ns.default = module.exports`.
+        // Always expose `ns.default = module.exports` and freeze the ESM namespace facade.
         self.put_id(ns, "default", exp)?;
+        let ign = self.alloc()?;
+        self.call_builtin(ign, BUILTIN_OBJECT_FREEZE, &[ns])?;
+        if self.analysis.freeze_cjs_exports {
+            self.call_builtin(ign, crate::class::BUILTIN_HARDEN_EXPORT_GRAPH, &[exp])?;
+            self.call_builtin(ign, BUILTIN_OBJECT_FREEZE, &[mod_obj])?;
+        }
         self.release(mark);
         Ok(())
     }
@@ -188,11 +194,10 @@ pub(crate) fn build_json_asset_init(
     mod_id: usize,
     source: &str,
     file_label: &str,
-    has_args_state: bool,
 ) -> Result<FuncBuild> {
     let val = parse_json(source).map_err(|msg| CompileError::new(format!("{file_label}: {msg}")))?;
     let mut ir = Ir::default();
-    let num_params = if has_args_state { 2u16 } else { 1u16 };
+    let num_params = 1u16;
     let mut next_reg = num_params;
     let mut max_regs = num_params.max(1);
     let mut num_ics = 0u16;
@@ -241,10 +246,9 @@ pub(crate) fn build_text_asset_init(
     mod_id: usize,
     source: &str,
     file_label: &str,
-    has_args_state: bool,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
-    let num_params = if has_args_state { 2u16 } else { 1u16 };
+    let num_params = 1u16;
     let mut next_reg = num_params;
     let mut max_regs = num_params.max(1);
     let mut num_ics = 0u16;
@@ -287,7 +291,6 @@ pub(crate) fn build_bytes_asset_init(
     mod_id: usize,
     bytes: &[u8],
     file_label: &str,
-    has_args_state: bool,
 ) -> Result<FuncBuild> {
     let mut hex = String::with_capacity(bytes.len() * 2);
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -297,7 +300,7 @@ pub(crate) fn build_bytes_asset_init(
     }
 
     let mut ir = Ir::default();
-    let num_params = if has_args_state { 2u16 } else { 1u16 };
+    let num_params = 1u16;
     let mut next_reg = num_params;
     let mut max_regs = num_params.max(1);
     let mut num_ics = 0u16;
@@ -367,6 +370,9 @@ fn emit_store_default_export(
     *num_ics += 1;
     let [alo, ahi] = atom.to_le_bytes();
     ir.emit(Opcode::PutById, &[ns_reg, val_reg, alo, ahi, ic]);
+    let ign = alloc_r(next_reg, max_regs)?;
+    let [flo, fhi] = BUILTIN_OBJECT_FREEZE.to_le_bytes();
+    ir.emit(Opcode::CallBuiltin, &[ign, flo, fhi, ns_reg, 1]);
     Ok(())
 }
 

@@ -30,13 +30,13 @@ fn lookup_fn_proto_slot(vm: &Vm, key: &str) -> HeapPtr32 {
     if fp.is_null() {
         return HeapPtr32::NULL;
     }
-    let sh = unsafe {
-        (*(vm.heap.ptr_to_raw(fp) as *const ibex_heap::ObjectCell))
-            .header
-            .extra
-    };
-    for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
-        if vm.roots.atoms.get_str(atom) == key {
+    if let Some(atom) = vm.roots.atoms.lookup_internal(key) {
+        let sh = unsafe {
+            (*(vm.heap.ptr_to_raw(fp) as *const ibex_heap::ObjectCell))
+                .header
+                .extra
+        };
+        if let Some(desc) = vm.shapes.lookup(sh, atom) {
             let v = read_own_slot(vm, fp, desc.slot);
             if v.is_object() {
                 return v.as_ptr().unwrap();
@@ -215,7 +215,7 @@ pub fn box_primitive(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         vm.make_range_error("Out of memory")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    let a_prim = vm.roots.atoms.intern(PRIM_VALUE_KEY);
+    let a_prim = vm.roots.atoms.intern_internal(PRIM_VALUE_KEY);
     let prim_live = vm.root_at(saved);
     let obj_ptr = vm.root_at(r_obj).as_ptr().unwrap();
     if put_own_prop_unchecked(vm, obj_ptr, a_prim, prim_live).is_err() {
@@ -252,7 +252,7 @@ pub fn unbox_primitive(vm: &Vm, val: Value) -> Option<Value> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_prim = vm.roots.atoms.lookup(PRIM_VALUE_KEY)?;
+    let a_prim = vm.roots.atoms.lookup_internal(PRIM_VALUE_KEY)?;
     let desc = vm.shapes.lookup(hdr.extra, a_prim)?;
     Some(read_own_slot(vm, ptr, desc.slot))
 }
@@ -392,9 +392,7 @@ pub fn builtin_property_is_enumerable(
     // ES2024 §20.1.3.4 step 1: ToPropertyKey(V) BEFORE ToObject(this)!
     let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(r_key))
         .inspect_err(|_| vm.pop_roots(saved))?;
-    let key_norm = if let Some(sid) =
-        crate::collections::parse_symbol_prop_key(vm.roots.atoms.get_str(atom))
-    {
+    let key_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
         Value::from_symbol(sid)
     } else {
         let s = vm.roots.atoms.get_str(atom).to_owned();
@@ -610,7 +608,7 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
                             .header
                             .extra
                     };
-                    let a_args = vm.roots.atoms.intern(ARGUMENTS_TAG_KEY);
+                    let a_args = vm.roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
                     if vm.shapes.lookup(ps, a_args).is_some() {
                         return Some("[object Arguments]");
                     }
@@ -619,15 +617,15 @@ pub fn object_to_string_special_tag(vm: &mut Vm, val: Value) -> Option<&'static 
             }
             Some(CellKind::RegExp) => return Some("[object RegExp]"),
             Some(CellKind::Object) => {
-                let a_args = vm.roots.atoms.intern(ARGUMENTS_TAG_KEY);
+                let a_args = vm.roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
                 if vm.shapes.lookup(hdr.extra, a_args).is_some() {
                     return Some("[object Arguments]");
                 }
-                let a_date = vm.roots.atoms.intern("\0@date_ms");
+                let a_date = vm.roots.atoms.intern_internal("\0@date_ms");
                 if vm.shapes.lookup(hdr.extra, a_date).is_some() {
                     return Some("[object Date]");
                 }
-                let a_err = vm.roots.atoms.intern("\0@error");
+                let a_err = vm.roots.atoms.intern_internal("\0@error");
                 if vm.shapes.lookup(hdr.extra, a_err).is_some() {
                     return Some("[object Error]");
                 }
@@ -788,7 +786,7 @@ pub fn dispatch_es2024(
                     crate::shape::PROP_ACCESSOR,
                 );
             }
-            let a_args = scope.vm().roots.atoms.intern(ARGUMENTS_TAG_KEY);
+            let a_args = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
             let op_p = scope.get_ptr(h_obj);
             let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
             Ok(scope.get(h_obj))

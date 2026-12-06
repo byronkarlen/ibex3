@@ -6,7 +6,7 @@ use crate::dom_exception::make_dom_exception;
 use crate::{def_accessor, def_method, def_val};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
 use ibex_value::Value;
-use ibex_vm::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
+use ibex_vm::collections::SYM_TO_STRING_TAG;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, get_prop_result, put_own_prop_unchecked};
 use ibex_vm::string::{string_parts, value_to_bool};
 use ibex_vm::typed_array::{
@@ -41,7 +41,7 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     def_method(vm, vm.root_at(r_tep).as_ptr().unwrap(), "encode", mod_id, OP_TEXT_ENCODER_ENCODE)?;
     def_method(vm, vm.root_at(r_tep).as_ptr().unwrap(), "encodeInto", mod_id, OP_TEXT_ENCODER_ENCODE_INTO)?;
     let tag = vm.alloc_ascii(b"TextEncoder").map_err(|_| VmError::OutOfMemory)?;
-    let a_tag = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
+    let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
     put_own_prop_unchecked(vm, vm.root_at(r_tep).as_ptr().unwrap(), a_tag, Value::from_string(tag))
         .map_err(|_| VmError::OutOfMemory)?;
 
@@ -279,10 +279,10 @@ fn require_text_decoder(vm: &mut Vm, this_val: Value) -> Result<(bool, bool), Va
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
         return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
     };
-    let Some(a_fatal) = vm.roots.atoms.lookup(TD_FATAL_KEY) else {
+    let Some(a_fatal) = vm.roots.atoms.lookup_internal(TD_FATAL_KEY) else {
         return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
     };
-    let Some(a_bom) = vm.roots.atoms.lookup(TD_IGNORE_BOM_KEY) else {
+    let Some(a_bom) = vm.roots.atoms.lookup_internal(TD_IGNORE_BOM_KEY) else {
         return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
     };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -311,7 +311,7 @@ fn require_text_encoder(vm: &mut Vm, this_val: Value) -> Result<(), Value> {
     if hdr.kind() != Some(CellKind::Object) {
         return Err(vm.make_type_error("TextEncoder method called on incompatible receiver"));
     }
-    let Some(a_brand) = vm.roots.atoms.lookup(TE_BRAND_KEY) else {
+    let Some(a_brand) = vm.roots.atoms.lookup_internal(TE_BRAND_KEY) else {
         return Err(vm.make_type_error("TextEncoder method called on incompatible receiver"));
     };
     if vm.shapes.lookup(hdr.extra, a_brand).is_none() {
@@ -470,7 +470,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             let obj = alloc_object_with_proto(vm, proto, 2)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_obj = vm.push_root(Value::from_object(obj));
-            let a_brand = vm.roots.atoms.intern(TE_BRAND_KEY);
+            let a_brand = vm.roots.atoms.intern_internal(TE_BRAND_KEY);
             put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_brand, Value::TRUE)
                 .map_err(|_| {
                     vm.pop_roots(r_obj);
@@ -642,8 +642,8 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 vm.make_range_error("Out of memory")
             })?;
             let r_obj = vm.push_root(Value::from_object(obj));
-            let a_f = vm.roots.atoms.intern(TD_FATAL_KEY);
-            let a_b = vm.roots.atoms.intern(TD_IGNORE_BOM_KEY);
+            let a_f = vm.roots.atoms.intern_internal(TD_FATAL_KEY);
+            let a_b = vm.roots.atoms.intern_internal(TD_IGNORE_BOM_KEY);
             let _ = put_own_prop_unchecked(
                 vm,
                 vm.root_at(r_obj).as_ptr().unwrap(),
@@ -691,8 +691,8 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("TextDecoder.decode options must be an object"));
             };
-            let a_pend = vm.roots.atoms.intern(TD_PENDING_KEY);
-            let a_bom_seen = vm.roots.atoms.intern(TD_BOM_SEEN_KEY);
+            let a_pend = vm.roots.atoms.intern_internal(TD_PENDING_KEY);
+            let a_bom_seen = vm.roots.atoms.intern_internal(TD_BOM_SEEN_KEY);
             let td_v = vm.root_at(saved);
             let prev_pending = unpack_pending_bytes(get_prop_by_atom(vm, td_v, a_pend));
             let mut bom_seen = get_prop_by_atom(vm, td_v, a_bom_seen).as_bool().unwrap_or(false);

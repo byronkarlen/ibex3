@@ -259,7 +259,13 @@ impl ShapeTable {
     #[inline]
     pub fn bump_proto_epoch(&mut self) -> u32 {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.proto_epoch = self.proto_epoch.wrapping_add(1).max(1);
+        let next = self.proto_epoch.wrapping_add(1);
+        // Never allow low 24 bits to be 0 (or full u32 to be 0) so cleared PIC entries never match.
+        self.proto_epoch = if (next & 0x00ff_ffff) == 0 {
+            next.wrapping_add(1)
+        } else {
+            next
+        };
         self.proto_epoch
     }
 

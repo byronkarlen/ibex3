@@ -257,7 +257,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 }
             }
             let mut rnd = [0u8; 16];
-            let _ = scope.vm().host_random_bytes(&mut rnd);
+            scope
+                .vm()
+                .host_crypto_random_bytes(&mut rnd)
+                .map_err(|msg| scope.vm().make_type_error(&msg))?;
             let mut boundary = String::with_capacity(48);
             boundary.push_str("----IbexFormBoundary");
             for b in rnd {

@@ -124,10 +124,10 @@ impl FastStringifyCtx {
             if (desc.attrs & PROP_ENUMERABLE) == 0 {
                 continue;
             }
-            let key_str = vm.roots.atoms.get_str(atom);
-            if crate::collections::is_hidden_prop_key(key_str) {
+            if vm.roots.atoms.is_hidden_atom(atom) {
                 continue;
             }
+            let key_str = vm.roots.atoms.get_str(atom);
             let raw = key_str.as_bytes();
             if all_ascii_keys && !crate::simd::is_ascii_simd(raw) {
                 all_ascii_keys = false;
@@ -863,10 +863,7 @@ fn stringify_object_fast(
                         )
                         .into_iter()
                         .filter(|&(a, d)| {
-                            (d.attrs & PROP_ENUMERABLE) != 0
-                                && !crate::collections::is_hidden_prop_key(
-                                    vm.roots.atoms.get_str(a),
-                                )
+                            (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
                         })
                         .collect();
                     let mut first = true;
@@ -1168,8 +1165,7 @@ fn stringify_prop_general(
                     )
                     .into_iter()
                     .filter(|&(a, d)| {
-                        (d.attrs & PROP_ENUMERABLE) != 0
-                            && !crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(a))
+                        (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
                     })
                     .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
                     .collect()

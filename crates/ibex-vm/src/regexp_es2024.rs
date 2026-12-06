@@ -21,8 +21,6 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, RegExpCell};
 use ibex_value::{HeapPtr32, Value};
 
-const REGEXP_STR_ITER_PROTO_KEY: &str = "\0#regexp_str_iter_proto";
-
 /// ES2024 §7.3.23 `SpeciesConstructor(O, defaultConstructor)`.
 pub fn species_constructor(
     vm: &mut Vm,
@@ -47,7 +45,7 @@ pub fn species_constructor(
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_SPECIES));
+        .intern_symbol(SYM_SPECIES);
     let s = get_prop_result(scope.vm(), c, a_spec, None)?;
     if s.is_undefined() || s.is_null() {
         return Ok(scope.get(h_def));
@@ -650,13 +648,11 @@ pub fn builtin_regexp_symbol_split(
     Ok(scope.get(h_out))
 }
 
-/// Lazily obtain `%RegExpStringIteratorPrototype%` inheriting from `%IteratorPrototype%`.
+/// Obtain `%RegExpStringIteratorPrototype%` inheriting from `%IteratorPrototype%`
+/// (eagerly initialized in `init_intrinsics`, stored on `vm.roots.intrinsics`).
 pub fn ensure_regexp_string_iter_proto(vm: &mut Vm) -> Result<HeapPtr32, Value> {
-    let a_key = vm.roots.atoms.intern(REGEXP_STR_ITER_PROTO_KEY);
-    let rp = Value::from_object(vm.roots.intrinsics.regexp_proto);
-    let existing = get_prop_by_atom(vm, rp, a_key);
-    if existing.is_object() {
-        return Ok(existing.as_ptr().unwrap());
+    if !vm.roots.intrinsics.regexp_str_iter_proto.is_null() {
+        return Ok(vm.roots.intrinsics.regexp_str_iter_proto);
     }
     let iter_proto = crate::iter_ops::ensure_base_iterator_proto(vm)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -692,11 +688,13 @@ pub fn ensure_regexp_string_iter_proto(vm: &mut Vm) -> Result<HeapPtr32, Value> 
         true,
     )
     .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let rp_ptr = scope.vm_ref().roots.intrinsics.regexp_proto;
-    let p_val = scope.get(h_proto);
-    put_own_prop_unchecked(scope.vm(), rp_ptr, a_key, p_val)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    Ok(scope.get_ptr(h_proto))
+    let out = scope.get_ptr(h_proto);
+    crate::object::mark_as_prototype_chain(scope.vm(), out);
+    if scope.vm_ref().locked_down {
+        crate::object::freeze_intrinsic(scope.vm(), out);
+    }
+    scope.vm().roots.intrinsics.regexp_str_iter_proto = out;
+    Ok(out)
 }
 
 /// ES2024 §22.2.6.9 `RegExp.prototype[Symbol.matchAll](string)`.
@@ -750,11 +748,11 @@ pub fn builtin_regexp_symbol_match_all(vm: &mut Vm, rx: Value, arg_s: Value) -> 
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_iter = scope.root(Value::from_object(iter_obj));
 
-    let a_re = scope.vm().roots.atoms.intern("\0@ma_re");
-    let a_str = scope.vm().roots.atoms.intern("\0@ma_str");
-    let a_g = scope.vm().roots.atoms.intern("\0@ma_global");
-    let a_u = scope.vm().roots.atoms.intern("\0@ma_unicode");
-    let a_done = scope.vm().roots.atoms.intern("\0@ma_done");
+    let a_re = scope.vm().roots.atoms.intern_internal("\0@ma_re");
+    let a_str = scope.vm().roots.atoms.intern_internal("\0@ma_str");
+    let a_g = scope.vm().roots.atoms.intern_internal("\0@ma_global");
+    let a_u = scope.vm().roots.atoms.intern_internal("\0@ma_unicode");
+    let a_done = scope.vm().roots.atoms.intern_internal("\0@ma_done");
     let ip = scope.get_ptr(h_iter);
     let mv = scope.get(h_matcher);
     put_own_prop_unchecked(scope.vm(), ip, a_re, mv)
@@ -800,7 +798,7 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
     if !this_val.is_object() {
         return Err(vm.make_type_error("RegExpStringIterator.prototype.next requires an object"));
     }
-    let a_done = vm.roots.atoms.intern("\0@ma_done");
+    let a_done = vm.roots.atoms.intern_internal("\0@ma_done");
     let ptr = this_val.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) || vm.shapes.lookup(hdr.extra, a_done).is_none() {
@@ -815,10 +813,10 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
 
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
-    let a_re = scope.vm().roots.atoms.intern("\0@ma_re");
-    let a_str = scope.vm().roots.atoms.intern("\0@ma_str");
-    let a_g = scope.vm().roots.atoms.intern("\0@ma_global");
-    let a_u = scope.vm().roots.atoms.intern("\0@ma_unicode");
+    let a_re = scope.vm().roots.atoms.intern_internal("\0@ma_re");
+    let a_str = scope.vm().roots.atoms.intern_internal("\0@ma_str");
+    let a_g = scope.vm().roots.atoms.intern_internal("\0@ma_global");
+    let a_u = scope.vm().roots.atoms.intern_internal("\0@ma_unicode");
     let rx = get_prop_by_atom(scope.vm(), this_val, a_re);
     let s_val = get_prop_by_atom(scope.vm(), this_val, a_str);
     let global = get_prop_by_atom(scope.vm(), this_val, a_g) == Value::TRUE;
@@ -868,7 +866,7 @@ pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<
     let h_this = scope.root(this_val);
     let h_arg = scope.root(arg);
     if arg.is_object() {
-        let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_MATCH));
+        let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_MATCH);
         let matcher = get_prop_result(scope.vm(), arg, a_sym, None)?;
         if !matcher.is_undefined() && !matcher.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), matcher) {
@@ -886,7 +884,7 @@ pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<
     let a = scope.get(h_arg);
     let rx = crate::regexp_js::builtin_regexp_ctor(scope.vm(), &[a])?;
     let h_rx = scope.root(rx);
-    let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_MATCH));
+    let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_MATCH);
     let m_fn = get_prop_result(scope.vm(), rx, a_sym, None)?;
     let rx_live = scope.get(h_rx);
     let s_live = scope.get(h_s);
@@ -921,7 +919,7 @@ pub fn builtin_string_match_all(vm: &mut Vm, this_val: Value, arg: Value) -> Res
             .vm()
             .roots
             .atoms
-            .intern(&symbol_to_prop_key(SYM_MATCH_ALL));
+            .intern_symbol(SYM_MATCH_ALL);
         let matcher = get_prop_result(scope.vm(), a, a_sym, None)?;
         if !matcher.is_undefined() && !matcher.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), matcher) {
@@ -947,7 +945,7 @@ pub fn builtin_string_match_all(vm: &mut Vm, this_val: Value, arg: Value) -> Res
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_MATCH_ALL));
+        .intern_symbol(SYM_MATCH_ALL);
     let m_fn = get_prop_result(scope.vm(), rx, a_sym, None)?;
     let rx_live = scope.get(h_rx);
     let s_live = scope.get(h_s);
@@ -961,7 +959,7 @@ pub fn builtin_string_search(vm: &mut Vm, this_val: Value, arg: Value) -> Result
     let h_this = scope.root(this_val);
     let h_arg = scope.root(arg);
     if arg.is_object() {
-        let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_SEARCH));
+        let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_SEARCH);
         let searcher = get_prop_result(scope.vm(), arg, a_sym, None)?;
         if !searcher.is_undefined() && !searcher.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), searcher) {
@@ -979,7 +977,7 @@ pub fn builtin_string_search(vm: &mut Vm, this_val: Value, arg: Value) -> Result
     let a = scope.get(h_arg);
     let rx = crate::regexp_js::builtin_regexp_ctor(scope.vm(), &[a])?;
     let h_rx = scope.root(rx);
-    let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_SEARCH));
+    let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_SEARCH);
     let s_fn = get_prop_result(scope.vm(), rx, a_sym, None)?;
     let rx_live = scope.get(h_rx);
     let s_live = scope.get(h_s);
@@ -999,7 +997,7 @@ pub fn builtin_string_split(
     let h_sep = scope.root(sep_arg);
     let h_lim = scope.root(lim_arg);
     if sep_arg.is_object() {
-        let a_sym = scope.vm().roots.atoms.intern(&symbol_to_prop_key(SYM_SPLIT));
+        let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_SPLIT);
         let splitter = get_prop_result(scope.vm(), sep_arg, a_sym, None)?;
         if !splitter.is_undefined() && !splitter.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), splitter) {

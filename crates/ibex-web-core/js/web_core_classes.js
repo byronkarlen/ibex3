@@ -6,6 +6,8 @@
 
 export function init(bridge) {
   const INTERNAL_TOKEN = Object.create(null);
+  const objectIsFrozen = Object.isFrozen;
+  const TypeErrorCtor = TypeError;
   let nextSignalId = 1;
 
   // Private friend helpers bridged cleanly across Event / EventTarget / AbortSignal
@@ -202,10 +204,13 @@ export function init(bridge) {
 
     addEventListener(type, callback, options = undefined) {
       if (__ibex_argc() < 2) {
-        throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': 2 arguments required.");
+        throw new TypeErrorCtor("Failed to execute 'addEventListener' on 'EventTarget': 2 arguments required.");
       }
       // Brand check via private field read.
       const map = this.#listeners;
+      if (objectIsFrozen(this)) {
+        throw new TypeErrorCtor("Cannot addEventListener on a frozen EventTarget");
+      }
       if (callback === null || callback === undefined) return;
       if (typeof callback !== "function" && typeof callback !== "object") {
         throw new TypeError("Failed to execute 'addEventListener' on 'EventTarget': callback must be a function or object.");
@@ -252,9 +257,12 @@ export function init(bridge) {
 
     removeEventListener(type, callback, options = undefined) {
       if (__ibex_argc() < 2) {
-        throw new TypeError("Failed to execute 'removeEventListener' on 'EventTarget': 2 arguments required.");
+        throw new TypeErrorCtor("Failed to execute 'removeEventListener' on 'EventTarget': 2 arguments required.");
       }
       const map = this.#listeners;
+      if (objectIsFrozen(this)) {
+        throw new TypeErrorCtor("Cannot removeEventListener on a frozen EventTarget");
+      }
       if (callback === null || callback === undefined) return;
       const typeStr = String(type);
       const capture = parseCaptureOption(options);
@@ -325,7 +333,10 @@ export function init(bridge) {
 
     dispatchEvent(event) {
       if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': 1 argument required.");
+        throw new TypeErrorCtor("Failed to execute 'dispatchEvent' on 'EventTarget': 1 argument required.");
+      }
+      if (objectIsFrozen(this)) {
+        throw new TypeErrorCtor("Cannot dispatchEvent on a frozen EventTarget");
       }
       return this.#dispatchInner(event, false);
     }

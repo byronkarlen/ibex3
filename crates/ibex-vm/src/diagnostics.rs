@@ -418,11 +418,10 @@ impl Vm {
                     .extra
             };
             for (atom, _) in self.shapes.own_keys_in_order(g_shape) {
-                if (atom as usize) < self.roots.atoms.cells.len() {
-                    let name = self.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) {
-                        globals.push(name.to_owned());
-                    }
+                if (atom as usize) < self.roots.atoms.cells.len()
+                    && !self.roots.atoms.is_hidden_atom(atom)
+                {
+                    globals.push(self.roots.atoms.get_str(atom).to_owned());
                 }
             }
             globals.sort();

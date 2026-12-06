@@ -480,6 +480,7 @@ pub enum BuiltinId {
     ArrayBufferProtoOp = 567,
     ForInKeys = 568,
     StringSubstr = 569,
+    HardenExportGraph = 570,
 }
 
 impl BuiltinId {
@@ -939,6 +940,7 @@ impl BuiltinId {
             567 => Self::ArrayBufferProtoOp,
             568 => Self::ForInKeys,
             569 => Self::StringSubstr,
+            570 => Self::HardenExportGraph,
             _ => Self::Noop,
         }
     }

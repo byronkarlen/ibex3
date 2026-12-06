@@ -893,22 +893,14 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                 }
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_spread_call(dst, base, base + 1, arr, false)?;
-            } else {
-                let apply = self.alloc()?;
-                self.get_id(apply, base, "apply")?;
-                self.call_registers(dst, apply, Some(base), &[base + 1, arr])?;
-            }
+            let apply = self.alloc()?;
+            self.get_id(apply, base, "apply")?;
+            self.call_registers(dst, apply, Some(base), &[base + 1, arr])?;
         } else {
             for (index, argument) in c.arguments.iter().enumerate() {
                 self.expr_into(argument.to_expression(), base + 2 + index as u8)?;
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_call_window(dst, base, c.arguments.len(), false)?;
-            } else {
-                self.emit(Opcode::Call, &[dst, base, c.arguments.len() as u8]);
-            }
+            self.emit(Opcode::Call, &[dst, base, c.arguments.len() as u8]);
         }
         self.release(mark);
         Ok(())
@@ -1141,13 +1133,9 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 self.release(cm);
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_spread_call(dst, create, react, arr, false)?;
-            } else {
-                let apply = self.alloc()?;
-                self.get_id(apply, create, "apply")?;
-                self.call_registers(dst, apply, Some(create), &[react, arr])?;
-            }
+            let apply = self.alloc()?;
+            self.get_id(apply, create, "apply")?;
+            self.call_registers(dst, apply, Some(create), &[react, arr])?;
         } else {
             let mut args = vec![tag, props];
             for child in children {
@@ -1177,17 +1165,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     JSXChild::Spread(_) => unreachable!(),
                 }
             }
-            if self.analysis.uses_arguments {
-                let base = self.alloc_n(args.len() + 2)?;
-                self.mov(base, create);
-                self.mov(base + 1, react);
-                for (i, &arg) in args.iter().enumerate() {
-                    self.mov(base + 2 + i as u8, arg);
-                }
-                self.emit_tracked_call_window(dst, base, args.len(), false)?;
-            } else {
-                self.call_registers(dst, create, Some(react), &args)?;
-            }
+            self.call_registers(dst, create, Some(react), &args)?;
         }
         Ok(())
     }
@@ -1261,13 +1239,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.load_spill(create, create_slot)?;
         let args_arr = self.alloc()?;
         self.load_spill(args_arr, arr_slot)?;
-        if self.analysis.uses_arguments {
-            self.emit_tracked_spread_call(dst, create, react, args_arr, false)?;
-        } else {
-            let apply = self.alloc()?;
-            self.get_id(apply, create, "apply")?;
-            self.call_registers(dst, apply, Some(create), &[react, args_arr])?;
-        }
+        let apply = self.alloc()?;
+        self.get_id(apply, create, "apply")?;
+        self.call_registers(dst, apply, Some(create), &[react, args_arr])?;
         self.release(mark);
         self.release_spill(sm);
         Ok(())

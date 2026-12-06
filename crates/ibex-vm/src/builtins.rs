@@ -148,10 +148,10 @@ pub fn call_builtin(
                     crate::proxy::proxy_get_own_prop_desc(scope.vm(), ov.as_ptr().unwrap(), atom)?;
                 return Ok(Value::from_bool(!d.is_undefined()));
             }
-            let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
-            let k_val = if let Some(sym) = crate::collections::parse_symbol_prop_key(&key_s) {
+            let k_val = if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
                 Value::from_symbol(sym)
             } else {
+                let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
                 Value::from_string(
                     scope
                         .vm()
@@ -178,10 +178,10 @@ pub fn call_builtin(
                     crate::proxy::proxy_get_own_prop_desc(scope.vm(), obj.as_ptr().unwrap(), atom)?;
                 return Ok(Value::from_bool(!d.is_undefined()));
             }
-            let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
-            let k_val = if let Some(sym) = crate::collections::parse_symbol_prop_key(&key_s) {
+            let k_val = if let Some(sym) = scope.vm_ref().roots.atoms.symbol_for_atom(atom) {
                 Value::from_symbol(sym)
             } else {
+                let key_s = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
                 Value::from_string(
                     scope
                         .vm()
@@ -245,7 +245,7 @@ pub fn call_builtin(
                 if n >= 0.0 && (n as u32 as f64) == n {
                     let arr = alloc_array(vm, (n as usize).min(64), ElementsKind::HoleyValues)
                         .map_err(|_| vm.make_range_error("oom"))?;
-                    array_set_length(vm, arr, n as u32);
+                    array_set_length(vm, arr, n as u32).map_err(|_| vm.make_range_error("oom"))?;
                     return Ok(Value::from_object(arr));
                 }
                 return Err(vm.make_range_error("Invalid array length"));
@@ -835,6 +835,9 @@ pub fn call_builtin(
         }
         BuiltinId::ArrayBufferSlice => {
             crate::typed_array::builtin_array_buffer_slice(vm, this_val, args)
+        }
+        BuiltinId::HardenExportGraph => {
+            crate::lockdown::builtin_harden_export_graph(vm, args)
         }
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)

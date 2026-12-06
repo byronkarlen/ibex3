@@ -39,6 +39,10 @@ const HOST_EXT_SLOT_CRYPTO: usize = 3;
 
 const MAX_GET_RANDOM_BYTES: usize = 65_536;
 const MAX_DERIVE_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on total PBKDF2 HMAC evaluations (`iterations * output_blocks`) per call so
+/// untrusted JS cannot trigger unbounded CPU hangs with huge iteration counts or output sizes.
+pub const MAX_PBKDF2_ITERATIONS: u32 = 1_000_000;
+const MAX_PBKDF2_TOTAL_ITERATIONS: u64 = 1_000_000;
 
 static WEB_CRYPTO_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc"));
 static DEFAULT_BACKEND: OnceLock<Arc<dyn SubtleCryptoBackend>> = OnceLock::new();
@@ -461,6 +465,11 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
                 "PBKDF2 iterations must be > 0".into(),
             ));
         }
+        if iterations > MAX_PBKDF2_ITERATIONS {
+            return Err(CryptoError::Operation(format!(
+                "PBKDF2 iterations exceeds maximum ({MAX_PBKDF2_ITERATIONS})"
+            )));
+        }
         if !bit_len.is_multiple_of(8) {
             return Err(CryptoError::Operation(
                 "PBKDF2 length must be a multiple of 8".into(),
@@ -474,6 +483,18 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
             return Err(CryptoError::Operation(
                 "PBKDF2 output length too large".into(),
             ));
+        }
+        let hash_len = match hash {
+            HashAlg::Sha1 => 20,
+            HashAlg::Sha256 => 32,
+            HashAlg::Sha384 => 48,
+            HashAlg::Sha512 => 64,
+        };
+        let total_iters = (iterations as u64).saturating_mul(byte_len.div_ceil(hash_len) as u64);
+        if total_iters > MAX_PBKDF2_TOTAL_ITERATIONS {
+            return Err(CryptoError::Operation(format!(
+                "PBKDF2 total work ({total_iters} HMAC rounds) exceeds maximum ({MAX_PBKDF2_TOTAL_ITERATIONS})"
+            )));
         }
         let mut out = vec![0u8; byte_len];
         let res = match hash {
@@ -647,7 +668,8 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     }
     if byte_len > 0 && !data_ptr.is_null() {
         let mut tmp = vec![0u8; byte_len];
-        let _ = vm.host_random_bytes(&mut tmp);
+        vm.host_crypto_random_bytes(&mut tmp)
+            .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
         unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), data_ptr, byte_len) };
     }
     Ok(val)
@@ -656,7 +678,8 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
 fn op_random_uuid(vm: &mut Vm) -> Result<Value, Value> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut b = [0u8; 16];
-    let _ = vm.host_random_bytes(&mut b);
+    vm.host_crypto_random_bytes(&mut b)
+        .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let mut out = [0u8; 36];
@@ -711,19 +734,17 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             }
             let mut buf = vec![0u8; n];
             if n > 0 {
-                vm.host_random_bytes(&mut buf).map_err(|e| {
-                    vm.make_error_with_proto(
-                        vm.roots.intrinsics.error_proto,
-                        "Error",
-                        &format!("session entropy unavailable: {e}"),
-                    )
-                })?;
+                vm.host_crypto_random_bytes(&mut buf)
+                    .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
             }
             alloc_u8_array(vm, buf)
         }
         OP_SUBTLE_DIGEST => {
             let hash = read_hash_arg(vm, arg(0))?;
             let data = read_bytes_arg(vm, arg(1))?;
+            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             let out = backend(vm)
                 .digest(hash, &data)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -732,6 +753,9 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_SUBTLE_HMAC_SIGN => {
             let hash = read_hash_arg(vm, arg(0))?;
             let (key, data) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
+            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             let out = backend(vm)
                 .hmac_sign(hash, &key, &data)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -744,6 +768,9 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 read_bytes_arg(vm, arg(2))?,
                 read_bytes_arg(vm, arg(3))?,
             );
+            if vm.charge_runtime_fuel((data.len() as u64 / 64).max(1)).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             let ok = backend(vm)
                 .hmac_verify(hash, &key, &data, &sig)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
@@ -758,6 +785,12 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             };
             let data = read_bytes_arg(vm, arg(3))?;
             let tag_bits = parse_u32_arg(vm, arg(4), "tagLength")?;
+            if vm
+                .charge_runtime_fuel(((aad.len().saturating_add(data.len())) as u64 / 16).max(1))
+                .is_err()
+            {
+                return Err(Value::UNDEFINED);
+            }
             let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
                 backend(vm).aes_gcm_encrypt(&key, &iv, &aad, &data, tag_bits)
             } else {
@@ -771,9 +804,40 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let (pwd, salt) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
             let iters = parse_u32_arg(vm, arg(3), "iterations")?;
             let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
+            if iters > MAX_PBKDF2_ITERATIONS {
+                return Err(dom_err(
+                    vm,
+                    "OperationError",
+                    &format!("PBKDF2 iterations exceeds maximum ({MAX_PBKDF2_ITERATIONS})"),
+                ));
+            }
+            let hash_len = match hash {
+                HashAlg::Sha1 => 20,
+                HashAlg::Sha256 => 32,
+                HashAlg::Sha384 => 48,
+                HashAlg::Sha512 => 64,
+            };
+            let blocks = (bits / 8).div_ceil(hash_len).max(1) as u64;
+            let total_iters = (iters as u64).saturating_mul(blocks);
+            if total_iters > MAX_PBKDF2_TOTAL_ITERATIONS {
+                return Err(dom_err(
+                    vm,
+                    "OperationError",
+                    &format!(
+                        "PBKDF2 total work ({total_iters} HMAC rounds) exceeds maximum ({MAX_PBKDF2_TOTAL_ITERATIONS})"
+                    ),
+                ));
+            }
+            let fuel_cost = total_iters.saturating_mul(64).max(1);
+            if vm.charge_runtime_fuel(fuel_cost).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             let out = backend(vm)
                 .pbkdf2_derive_bits(hash, &pwd, &salt, iters, bits)
                 .map_err(|e| crypto_err_to_js(vm, e))?;
+            if vm.charge_runtime_fuel(1).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_HKDF => {
@@ -784,6 +848,9 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 read_bytes_arg(vm, arg(3))?,
             );
             let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
+            if vm.charge_runtime_fuel(((bits / 8) as u64 / 32).max(1)).is_err() {
+                return Err(Value::UNDEFINED);
+            }
             let out = backend(vm)
                 .hkdf_derive_bits(hash, &ikm, &salt, &info, bits)
                 .map_err(|e| crypto_err_to_js(vm, e))?;

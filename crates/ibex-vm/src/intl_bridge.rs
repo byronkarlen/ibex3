@@ -3,15 +3,14 @@
 //!
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — opt-in pure-Rust icu4x Intl bridge
 
-use crate::array::{alloc_array, array_push};
+use crate::array::{alloc_array, array_get, array_push};
 use crate::builtins::BuiltinId;
-use crate::date::read_index;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked,
     value_to_number,
 };
 use crate::vm::{BoundCallback, Vm};
-use ibex_heap::OutOfMemory;
+use ibex_heap::{CellHeader, CellKind, OutOfMemory};
 use ibex_intl::{
     DateTimeFormatOptions, DateTimeFormatter, IntlError, NumberFormatOptions, NumberFormatter,
     NumberStyle, StyleLength, get_canonical_locales,
@@ -234,6 +233,18 @@ fn extract_locale_list(vm: &mut Vm, arg: Option<Value>) -> Result<Vec<String>, V
         out.push(vm.format_value(elem));
     }
     Ok(out)
+}
+
+fn read_index(vm: &mut Vm, receiver: Value, idx: usize) -> Value {
+    if let Some(ptr) = receiver.as_ptr().filter(|_| receiver.is_object()) {
+        let kind = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CellHeader)).kind() };
+        if kind == Some(CellKind::Array) {
+            return array_get(vm, ptr, idx);
+        }
+    }
+    let key = idx.to_string();
+    let atom = vm.roots.atoms.intern(&key);
+    get_prop_by_atom(vm, receiver, atom)
 }
 
 fn opt_str_prop(vm: &mut Vm, opts: Value, name: &str) -> Option<String> {
@@ -482,7 +493,11 @@ fn put_str_prop(vm: &mut Vm, obj_root: usize, key: &str, val: &str) -> Result<()
     let s = vm
         .alloc_str(val)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let atom = vm.roots.atoms.intern(key);
+    let atom = if key.starts_with('\0') {
+        vm.roots.atoms.intern_internal(key)
+    } else {
+        vm.roots.atoms.intern(key)
+    };
     let ptr = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, atom, Value::from_string(s))
         .map_err(|_| vm.make_range_error("Out of memory"))
@@ -542,7 +557,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlNumberFormatFormat => {
-            let a_spec = vm.roots.atoms.intern("\0@intl_nf_spec");
+            let a_spec = vm.roots.atoms.intern_internal("\0@intl_nf_spec");
             let spec_v = get_prop_by_atom(vm, this, a_spec);
             if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.NumberFormat object"));
@@ -559,7 +574,7 @@ pub(crate) fn dispatch_intl(
             Ok(Value::from_string(p))
         }
         BuiltinId::IntlNumberFormatResolvedOptions => {
-            let a_spec = vm.roots.atoms.intern("\0@intl_nf_spec");
+            let a_spec = vm.roots.atoms.intern_internal("\0@intl_nf_spec");
             let spec_v = get_prop_by_atom(vm, this, a_spec);
             if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.NumberFormat object"));
@@ -640,7 +655,7 @@ pub(crate) fn dispatch_intl(
             Ok(out)
         }
         BuiltinId::IntlDateTimeFormatFormat => {
-            let a_spec = vm.roots.atoms.intern("\0@intl_dtf_spec");
+            let a_spec = vm.roots.atoms.intern_internal("\0@intl_dtf_spec");
             let spec_v = get_prop_by_atom(vm, this, a_spec);
             if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
@@ -650,7 +665,7 @@ pub(crate) fn dispatch_intl(
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_object() => {
-                    let a_ms = vm.roots.atoms.intern("\0@date_ms");
+                    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
                     let d = get_prop_by_atom(vm, v, a_ms);
                     if d.is_number() {
                         d.as_f64().unwrap_or(f64::NAN)
@@ -671,7 +686,7 @@ pub(crate) fn dispatch_intl(
             Ok(Value::from_string(p))
         }
         BuiltinId::IntlDateTimeFormatResolvedOptions => {
-            let a_spec = vm.roots.atoms.intern("\0@intl_dtf_spec");
+            let a_spec = vm.roots.atoms.intern_internal("\0@intl_dtf_spec");
             let spec_v = get_prop_by_atom(vm, this, a_spec);
             if !spec_v.is_string() {
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));

@@ -7,7 +7,7 @@ use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, prop_key_to_atom, symb
 use crate::descriptor::{builtin_get_own_property_descriptor, order_own_prop_keys};
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
-    freeze_object, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
+    get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
     object_inline_slots_mut, put_own_prop_unchecked, read_own_slot, root_shape_for_proto,
 };
 use crate::regexp::{MAX_BACKTRACK_STEPS, RegExpError, RegExpInput, parse_flags};
@@ -39,16 +39,13 @@ fn iter_kind_from_u8(v: u8) -> Option<IterKind> {
     }
 }
 
-const BASE_ITER_PROTO_KEY: &str = "\0#base_iterator_proto";
-
-/// Lazily initialize `%IteratorPrototype%` (owning `[Symbol.iterator]() { return this; }`).
+/// Obtain `%IteratorPrototype%` (owning `[Symbol.iterator]() { return this; }`),
+/// eagerly allocated in `init_intrinsics` on `vm.roots.intrinsics.base_iter_proto`.
 pub fn ensure_base_iterator_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
-    let a_key = vm.roots.atoms.intern(BASE_ITER_PROTO_KEY);
-    let op = vm.roots.intrinsics.object_proto;
-    let existing = get_prop_by_atom(vm, Value::from_object(op), a_key);
-    if existing.is_object() {
-        return Ok(existing.as_ptr().unwrap());
+    if !vm.roots.intrinsics.base_iter_proto.is_null() {
+        return Ok(vm.roots.intrinsics.base_iter_proto);
     }
+    let op = vm.roots.intrinsics.object_proto;
     let base = alloc_object_with_proto(vm, op, 2)?;
     let r_base = vm.push_root(Value::from_object(base));
     let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)?;
@@ -64,11 +61,12 @@ pub fn ensure_base_iterator_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory>
     )?;
     let base_live = vm.root_at(r_base).as_ptr().unwrap();
     mark_as_prototype_chain(vm, base_live);
-    let op_live = vm.roots.intrinsics.object_proto;
-    put_own_prop_unchecked(vm, op_live, a_key, Value::from_object(base_live))?;
-    let out = vm.root_at(r_base).as_ptr().unwrap();
+    if vm.locked_down {
+        crate::object::freeze_intrinsic(vm, base_live);
+    }
+    vm.roots.intrinsics.base_iter_proto = base_live;
     vm.pop_roots(r_base);
-    Ok(out)
+    Ok(base_live)
 }
 
 /// Lazily initialize the shared built-in iterator prototype and its reserved-slot root shape.
@@ -93,7 +91,7 @@ fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMem
         let proto_live = vm.roots.iter_proto;
         mark_as_prototype_chain(vm, proto_live);
         if vm.locked_down {
-            freeze_object(vm, proto_live);
+            crate::object::freeze_intrinsic(vm, proto_live);
         }
     }
     if vm.iter_obj_shape == 0 {
@@ -165,25 +163,37 @@ pub fn make_iter_result_obj(vm: &mut Vm, val: Value, done: bool) -> Result<Value
     Ok(Value::from_object(ptr_live))
 }
 
-/// Lazily obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`
+/// Eagerly initialize all hidden ES2024 iterator prototypes (`%IteratorPrototype%`,
+/// built-in iterator base, Array/String/Map/Set iterator prototypes, and
+/// `%RegExpStringIteratorPrototype%`) during `init_intrinsics` so `lockdown_intrinsics`
+/// freezes every one of them before guest JS runs.
+pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
+    let _ = ensure_kind_iter_proto(vm, IterKind::ArrayValues)?;
+    let _ = ensure_kind_iter_proto(vm, IterKind::StringChars)?;
+    let _ = ensure_kind_iter_proto(vm, IterKind::MapKeys)?;
+    let _ = ensure_kind_iter_proto(vm, IterKind::SetValues)?;
+    let _ = crate::regexp_es2024::ensure_regexp_string_iter_proto(vm).map_err(|_| OutOfMemory)?;
+    Ok(())
+}
+
+/// Obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`
 /// with the ES2024 `@@toStringTag` property (`"Array Iterator"`, `"String Iterator"`, etc.).
 fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32), OutOfMemory> {
     let (base, shape_id) = ensure_iter_proto_and_shape(vm)?;
-    let (cache_key, tag): (&str, &[u8]) = match kind {
+    let (existing, tag): (HeapPtr32, &[u8]) = match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            ("\0#array_iter_proto", b"Array Iterator")
+            (vm.roots.intrinsics.array_iter_proto, b"Array Iterator")
         }
-        IterKind::StringChars => ("\0#string_iter_proto", b"String Iterator"),
+        IterKind::StringChars => (vm.roots.intrinsics.string_iter_proto, b"String Iterator"),
         IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
-            ("\0#map_iter_proto", b"Map Iterator")
+            (vm.roots.intrinsics.map_iter_proto, b"Map Iterator")
         }
-        IterKind::SetValues | IterKind::SetEntries => ("\0#set_iter_proto", b"Set Iterator"),
+        IterKind::SetValues | IterKind::SetEntries => {
+            (vm.roots.intrinsics.set_iter_proto, b"Set Iterator")
+        }
     };
-    let a_key = vm.roots.atoms.intern(cache_key);
-    let op = vm.roots.intrinsics.object_proto;
-    let existing = get_prop_by_atom(vm, Value::from_object(op), a_key);
-    if existing.is_object() {
-        return Ok((existing.as_ptr().unwrap(), shape_id));
+    if !existing.is_null() {
+        return Ok((existing, shape_id));
     }
     let sub = alloc_object_with_proto(vm, base, 2)?;
     let r_sub = vm.push_root(Value::from_object(sub));
@@ -202,13 +212,22 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
     let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
     mark_as_prototype_chain(vm, sub_live);
     if vm.locked_down {
-        freeze_object(vm, sub_live);
+        crate::object::freeze_intrinsic(vm, sub_live);
     }
-    let op_live = vm.roots.intrinsics.object_proto;
-    put_own_prop_unchecked(vm, op_live, a_key, Value::from_object(sub_live))?;
-    let out = vm.root_at(r_sub).as_ptr().unwrap();
+    match kind {
+        IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
+            vm.roots.intrinsics.array_iter_proto = sub_live;
+        }
+        IterKind::StringChars => vm.roots.intrinsics.string_iter_proto = sub_live,
+        IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
+            vm.roots.intrinsics.map_iter_proto = sub_live;
+        }
+        IterKind::SetValues | IterKind::SetEntries => {
+            vm.roots.intrinsics.set_iter_proto = sub_live;
+        }
+    }
     vm.pop_roots(r_sub);
-    Ok((out, shape_id))
+    Ok((sub_live, shape_id))
 }
 
 /// Create a zero-leak heap-resident JS iterator object with its kind-specific prototype.
@@ -582,7 +601,7 @@ pub fn builtin_is_fast_array(vm: &mut Vm, args: &[Value]) -> Value {
 }
 
 fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
-    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let ap = Value::from_object(vm.roots.intrinsics.array_proto);
     let iter_fn = get_prop_by_atom(vm, ap, a_iter);
     if !is_builtin_fn(vm, iter_fn, BuiltinId::ArrayValues) {
@@ -724,9 +743,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                             let (atom, desc) = stack_keys[i];
                             if (desc.attrs & PROP_ENUMERABLE) == 0
                                 || excl_atoms.contains(&atom)
-                                || crate::es2024_wave2::is_internal_prop_key(
-                                    vm.roots.atoms.get_str(atom),
-                                )
+                                || vm.roots.atoms.is_internal_atom(atom)
                             {
                                 continue;
                             }
@@ -791,7 +808,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                 for (atom, desc) in keys {
                     if (desc.attrs & PROP_ENUMERABLE) == 0
                         || excl_atoms.contains(&atom)
-                        || crate::es2024_wave2::is_internal_prop_key(vm.roots.atoms.get_str(atom))
+                        || vm.roots.atoms.is_internal_atom(atom)
                     {
                         continue;
                     }

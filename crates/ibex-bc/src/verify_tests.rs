@@ -306,3 +306,221 @@ fn infallible_closure_init_inside_try_verifies() {
     let v = verify_module_header(&bytes).unwrap();
     verify_function(&v, main as u32).expect("infallible closure init inside try must verify");
 }
+
+#[test]
+fn rejects_forbidden_internal_builtins_and_non_object_put_own_by_slot() {
+    // 1. CallBuiltin must reject host-bound internal dispatch IDs (InvokeHostCap=7,
+    //    BoundCallback=160, InvokeExternalNative=459).
+    for bid in [7u16, 160u16, 459u16] {
+        let mut e = Emitter::new();
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 0, bid, 0, 0);
+        e.emit_u8(Opcode::Ret, 0);
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(
+            verify_function(&view, 0).unwrap_err().kind,
+            "inst.forbidden_builtin",
+            "CallBuiltin({bid}) must be rejected by verifier"
+        );
+    }
+
+    // 2. PutOwnBySlot must reject LoadGlobal (which may be frozen globalThis).
+    {
+        let mut e = Emitter::new();
+        e.emit_u8(Opcode::LoadGlobal, 0);
+        e.emit_u8_i8(Opcode::LoadI8, 1, 1);
+        e.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 1);
+        e.emit_u8(Opcode::Ret, 0);
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.object_type");
+    }
+
+    // 3. PutOwnBySlot must reject NewArray (ArrayCell != ObjectCell).
+    {
+        let mut e = Emitter::new();
+        e.emit_u8_u16(Opcode::NewArray, 0, 2);
+        e.emit_u8_i8(Opcode::LoadI8, 1, 1);
+        e.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 1);
+        e.emit_u8(Opcode::Ret, 0);
+        let bytes = build_single_fn(2, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.object_type");
+    }
+
+    // 4. PutOwnBySlot must reject NewClosure (ClosureCell != ObjectCell).
+    {
+        let mut mb = ModuleBuilder::new();
+        let s_c = mb.intern_string("c");
+        let s_m = mb.intern_string("m");
+        let mut ec = Emitter::new();
+        ec.emit_raw(&[Opcode::RetUndef as u8]);
+        let cid = mb.add_function(FuncBuild {
+            name_str: s_c,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: ec.finish(),
+            handlers: vec![],
+        });
+        let mut em = Emitter::new();
+        em.emit_u8_u16_u8(Opcode::NewClosure, 0, cid, 0);
+        em.emit_u8_i8(Opcode::LoadI8, 1, 1);
+        em.emit_u8_u8_u8(Opcode::PutOwnBySlot, 0, 0, 1);
+        em.emit_u8(Opcode::Ret, 0);
+        let mid = mb.add_function(FuncBuild {
+            name_str: s_m,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: em.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(mid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, mid as u32).unwrap_err().kind, "inst.object_type");
+    }
+}
+
+#[test]
+fn pass2_verifier_rejects_rest_cell_leak_unlisted_builtins_and_host_cap_spoofing() {
+    use crate::CapManifest;
+
+    // 1. NewRestArray must reject leaking an UpvalCell from frame registers >= start.
+    {
+        let mut e = Emitter::new();
+        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e.emit_u8_u8(Opcode::NewCell, 2, 0);
+        e.emit_u8_u8(Opcode::NewRestArray, 1, 0); // start=0 covers reg 2 (Cell)!
+        e.emit_u8(Opcode::Ret, 1);
+        let bytes = build_single_fn(3, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+    }
+
+    // 2. CallBuiltin(415) (CallSuperForward) must reject leaking an UpvalCell from any frame reg.
+    {
+        let mut e = Emitter::new();
+        e.emit_u8_i8(Opcode::LoadI8, 0, 1);
+        e.emit_u8_i8(Opcode::LoadI8, 1, 2);
+        e.emit_u8_u8(Opcode::NewCell, 2, 0);
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 3, 415, 0, 2);
+        e.emit_u8(Opcode::Ret, 3);
+        let bytes = build_single_fn(4, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+    }
+
+    // 3. Explicit CallBuiltin allowlist rejects internal Promise helpers (555/557), arbitrary IDs
+    //    (333), and wrong arities for allowed IDs (ObjectFreeze=16 with argc=0, HostCapResolve=405 with argc=1).
+    for (bid, argc) in [(555u16, 0u8), (557, 0), (333, 0), (16, 0), (405, 1)] {
+        let mut e = Emitter::new();
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 0, bid, 0, argc);
+        e.emit_u8(Opcode::Ret, 0);
+        let bytes = build_single_fn(3, 0, e.finish());
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(
+            verify_function(&view, 0).unwrap_err().kind,
+            "inst.forbidden_builtin",
+            "CallBuiltin(bid={bid}, argc={argc}) must be rejected"
+        );
+    }
+
+    // 4. CallBuiltin(405) (HostCapResolve) requires constant string operands, package_str match,
+    //    and declaration in CapManifest.
+    // (4a) Non-constant operand (from parameter register) -> inst.cap_operand.
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("dyn_cap");
+        let cap = mb.intern_string("exact:http");
+        let mut e = Emitter::new();
+        e.emit_u8_u32(Opcode::LoadStr, 1, cap);
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 2, 405, 0, 2);
+        e.emit_u8(Opcode::Ret, 2);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 1,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        let mut man = CapManifest::default();
+        man.add_capability("pkg-a", "exact:http");
+        mb.set_cap_manifest(man);
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cap_operand");
+    }
+
+    // (4b) Constant operands whose package mismatches FunctionMeta::package_str -> inst.cap_package.
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("spoof_pkg");
+        let pkg_a = mb.intern_string("pkg-a");
+        let pkg_b = mb.intern_string("pkg-b");
+        let cap = mb.intern_string("exact:http");
+        let mut e = Emitter::new();
+        e.emit_u8_u32(Opcode::LoadStr, 0, pkg_a);
+        e.emit_u8_u32(Opcode::LoadStr, 1, cap);
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 2, 405, 0, 2);
+        e.emit_u8(Opcode::Ret, 2);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_func_package_str(fid, pkg_b);
+        let mut man = CapManifest::default();
+        man.add_capability("pkg-a", "exact:http");
+        mb.set_cap_manifest(man);
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cap_package");
+    }
+
+    // (4c) Matching FunctionMeta::package_str + declared in CapManifest -> verifies cleanly!
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("ok_cap");
+        let pkg_a = mb.intern_string("pkg-a");
+        let cap = mb.intern_string("exact:http");
+        let mut e = Emitter::new();
+        e.emit_u8_u32(Opcode::LoadStr, 0, pkg_a);
+        e.emit_u8_u32(Opcode::LoadStr, 1, cap);
+        e.emit_u8_u16_u8_u8(Opcode::CallBuiltin, 2, 405, 0, 2);
+        e.emit_u8(Opcode::Ret, 2);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_func_package_str(fid, pkg_a);
+        let mut man = CapManifest::default();
+        man.add_capability("pkg-a", "exact:http");
+        mb.set_cap_manifest(man);
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        verify_function(&view, 0).expect("properly attributed & declared HostCapResolve verifies");
+    }
+}

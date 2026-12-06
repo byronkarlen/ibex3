@@ -634,7 +634,6 @@ pub(crate) fn build_node_plan(
     formats: &[ModuleFormat],
     star_bindings: &[(String, usize)],
     is_async_table: &[bool],
-    shared_args_state: bool,
     _live_exports: &HashMap<usize, HashSet<String>>,
 ) -> Result<ModulePlan> {
     if node.format == ModuleFormat::Cjs {
@@ -663,8 +662,8 @@ pub(crate) fn build_node_plan(
             static_deps,
             dynamic_imports: HashMap::new(),
             is_async: false,
-            shared_args_state,
             is_cjs: true,
+            freeze_cjs_exports: false,
             cjs_requires: cjs_reqs,
             jsx_runtime_mod: node.jsx_runtime_mod,
             injected_globals: node.injected_globals.clone(),
@@ -957,8 +956,8 @@ pub(crate) fn build_node_plan(
         static_deps,
         dynamic_imports: node.dynamic_imports.clone(),
         is_async: is_async_table[id],
-        shared_args_state,
         is_cjs: false,
+        freeze_cjs_exports: false,
         cjs_requires: HashMap::new(),
         jsx_runtime_mod: node.jsx_runtime_mod,
         injected_globals: node.injected_globals.clone(),

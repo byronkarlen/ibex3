@@ -452,9 +452,9 @@ fn issue_07_array_hole_transitions_and_presence() {
     let p = vm.root_at(ra).as_ptr().unwrap();
     array_push(&mut vm, p, Value::from_f64(2.0)).unwrap();
     let p = vm.root_at(ra).as_ptr().unwrap();
-    array_set_length(&mut vm, p, 1);
+    array_set_length(&mut vm, p, 1).unwrap();
     let p = vm.root_at(ra).as_ptr().unwrap();
-    array_set_length(&mut vm, p, 3);
+    array_set_length(&mut vm, p, 3).unwrap();
     let p = vm.root_at(ra).as_ptr().unwrap();
     array_set(&mut vm, p, 2, Value::from_f64(6.0)).unwrap();
 
@@ -596,7 +596,7 @@ fn large_dense_holey_array_stays_dense_past_65536() {
     let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
     let ra = vm.push_root(Value::from_object(a));
     let p = vm.root_at(ra).as_ptr().unwrap();
-    array_set_length(&mut vm, p, (n + 1) as u32);
+    array_set_length(&mut vm, p, (n + 1) as u32).unwrap();
     for i in 0..=n {
         let p = vm.root_at(ra).as_ptr().unwrap();
         array_set(&mut vm, p, i, Value::from_f64(0.0)).unwrap();
@@ -635,7 +635,7 @@ fn sparse_array_large_jump_stays_sparse() {
     let a = alloc_array(&mut vm, 64, ElementsKind::HoleyValues).unwrap();
     let ra = vm.push_root(Value::from_object(a));
     let p = vm.root_at(ra).as_ptr().unwrap();
-    array_set_length(&mut vm, p, 10_000_000);
+    array_set_length(&mut vm, p, 10_000_000).unwrap();
     let p = vm.root_at(ra).as_ptr().unwrap();
     array_set(&mut vm, p, 9_999_999, Value::from_f64(42.0)).unwrap();
 

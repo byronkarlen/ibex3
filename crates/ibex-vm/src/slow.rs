@@ -22,6 +22,10 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
+pub use crate::aot_rt::{
+    ibex_aot_dispatch_interpreted, ibex_slow_find_handler_in_frame, ibex_slow_stack_overflow,
+};
+
 #[inline(always)]
 unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
@@ -460,6 +464,12 @@ pub unsafe extern "C" fn ibex_slow_new_array_buf(state: *mut VmState, tmpl_id: u
     scope.get(h_arr).raw()
 }
 
+#[inline]
+fn is_non_extensible_array(vm: &Vm, ptr: HeapPtr32) -> bool {
+    let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+    !props.is_null() && vm.shapes.is_non_extensible(unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_array_push(
     state: *mut VmState,
@@ -474,8 +484,10 @@ pub unsafe extern "C" fn ibex_slow_array_push(
     }
     let ptr = arr.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.is_frozen_cell() {
-        let err = vm.make_type_error("Cannot mutate frozen array");
+    if hdr.is_frozen_cell()
+        || (hdr.kind() == Some(CellKind::Array) && is_non_extensible_array(vm, ptr))
+    {
+        let err = vm.make_type_error("Cannot mutate frozen or non-extensible array");
         set_throw(vm, err);
         return 1;
     }
@@ -502,7 +514,10 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
-    let atom = vm.resolve_mod_atom(mod_str_id);
+    let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
     let pic_ref = if pic.is_null() {
         None
     } else {
@@ -531,7 +546,10 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
-    let atom = vm.resolve_mod_atom(mod_str_id);
+    let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
         let name = vm
@@ -567,7 +585,10 @@ pub unsafe extern "C" fn ibex_slow_get_prop_for_call(
     let obj = Value(unsafe { *obj_io });
     let mut scope = vm.root_scope();
     let h_obj = scope.root(obj);
-    let atom = scope.vm().resolve_mod_atom(mod_str_id);
+    let Some(atom) = scope.vm().resolve_mod_atom(mod_str_id) else {
+        scope.vm().state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    };
     let pic_ref = if pic.is_null() {
         None
     } else {
@@ -590,7 +611,10 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
 ) -> i32 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_put_by_id_cnt += 1;
-    let atom = vm.resolve_mod_atom(mod_str_id);
+    let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
+        vm.state.status = DISPATCH_OOM;
+        return 1;
+    };
     vm.slow_stats.record_put_by_id(atom);
     let pic_ref = if pic.is_null() {
         None
@@ -617,10 +641,21 @@ pub unsafe extern "C" fn ibex_slow_put_own_slot(
 ) -> i32 {
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
-    if !obj.is_object() {
+    let Some(ptr) = obj.as_ptr().filter(|_| obj.is_object()) else {
         return 0;
+    };
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Object)
+        || hdr.is_frozen_cell()
+        || hdr.has_immutable_proto()
+        || vm.shapes.is_frozen(hdr.extra)
+        || vm.shapes.is_immutable_proto(hdr.extra)
+    {
+        let err = vm.make_type_error("PutOwnBySlot target is not a mutable ordinary object");
+        set_throw(vm, err);
+        return 1;
     }
-    if write_own_slot(vm, obj.as_ptr().unwrap(), slot, Value(val_raw)).is_err() {
+    if write_own_slot(vm, ptr, slot, Value(val_raw)).is_err() {
         vm.state.status = DISPATCH_OOM;
         return 1;
     }
@@ -833,7 +868,10 @@ pub unsafe extern "C" fn ibex_slow_delete_by_id(
 ) -> u32 {
     let vm = unsafe { vm_from_state(state) };
     let obj = Value(obj_raw);
-    let atom = vm.resolve_mod_atom(mod_str_id);
+    let Some(atom) = vm.resolve_mod_atom(mod_str_id) else {
+        vm.state.status = DISPATCH_OOM;
+        return 0;
+    };
     if crate::collections::is_proxy(vm, obj) {
         return match crate::collections::proxy_delete(vm, obj.as_ptr().unwrap(), atom) {
             Ok(b) => b as u32,
@@ -1317,6 +1355,15 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         &heap_args
     };
     let bid = BuiltinId::from_u32(builtin_id);
+    if !u16::try_from(builtin_id)
+        .ok()
+        .zip(u8::try_from(argc).ok())
+        .is_some_and(|(b, a)| ibex_bc::is_allowed_call_builtin(b, a))
+    {
+        let err = scope.vm().make_type_error("forbidden internal builtin");
+        set_throw(scope.vm(), err);
+        return Value::UNDEFINED.raw();
+    }
     let res = scope
         .vm()
         .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0);
@@ -1375,78 +1422,6 @@ pub unsafe extern "C" fn ibex_slow_throw(state: *mut VmState, exc_raw: u64) -> *
     }
 }
 
-/// Single-frame exception handler lookup for AOT-compiled frames.
-/// Returns the matching `handler_pc` and writes `exc_reg` into `out_exc_reg`, or `u32::MAX`
-/// if no handler in `fn_id` covers `bc_pc`. Never allocates or triggers GC.
-///
-/// @ref LLP 0004#settled-decisions-post-blind-panel — single-frame AOT exception lookup
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_find_handler_in_frame(
-    state: *mut VmState,
-    fn_id: u32,
-    bc_pc: u32,
-    out_exc_reg: *mut u32,
-) -> u32 {
-    let vm = unsafe { vm_from_state(state) };
-    if let Some(h) = vm.lookup_exception_handler(fn_id, bc_pc) {
-        if !out_exc_reg.is_null() {
-            unsafe { *out_exc_reg = h.exc_reg as u32 };
-        }
-        vm.state.status = DISPATCH_OK;
-        return h.handler_pc;
-    }
-    u32::MAX
-}
-
-/// Allocate and install a `RangeError` for native AOT / call-stack overflow.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_stack_overflow(state: *mut VmState) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
-    let err = vm.make_range_error("Maximum call stack size exceeded");
-    set_throw(vm, err);
-    DISPATCH_THROW
-}
-
-/// Invoke an interpreted `.ibc` callee from an AOT-compiled caller, establishing an
-/// `entry_fp = nxt` boundary so `L_ret` and `ibex_slow_throw` stop cleanly at the AOT caller.
-///
-/// @ref LLP 0004#settled-decisions-post-blind-panel — AOT-to-interpreter entry_fp boundary
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
-    state: *mut VmState,
-    nxt: *mut crate::abi::CallFrame,
-    fn_id: u32,
-    out_ret: *mut u64,
-) -> i32 {
-    let vm = unsafe { vm_from_state(state) };
-    let code_ptr = match vm.ensure_verified(fn_id) {
-        Ok(p) => p,
-        Err(_) => {
-            vm.state.status = DISPATCH_VERIFY_ERR;
-            return DISPATCH_VERIFY_ERR;
-        }
-    };
-    let ics_ptr = unsafe { (*vm.state.funcs.add(fn_id as usize)).ics };
-    let regs_ptr = unsafe { (*nxt).regs };
-    let budget = vm.state.fuel_budget_left;
-    let prev_entry_fp = vm.state.entry_fp;
-    vm.state.entry_fp = nxt;
-    vm.state.fp = nxt;
-    vm.state.status = DISPATCH_OK;
-    let cage_ptr = vm.state.cage_base;
-    let status = unsafe {
-        crate::vm::ibex_dispatch_enter(state, code_ptr, regs_ptr, cage_ptr, ics_ptr, budget)
-    };
-    // Always restore `entry_fp`: on DISPATCH_OK/THROW/OOM the AOT caller resumes; on
-    // DISPATCH_BUDGET, `resume_with_fuel` needs the original outer `entry_fp` so OSR
-    // returns seamlessly through the spilled AOT caller frames!
-    vm.state.entry_fp = prev_entry_fp;
-    if status == DISPATCH_OK && !out_ret.is_null() {
-        unsafe { *out_ret = vm.state.return_val.raw() };
-    }
-    status
-}
-
 /// Materialize a JS Array from incoming frame arguments `[start..argc]`.
 /// Reads each argument directly from the GC-rooted `reg_stack` after allocating so GC stress is safe.
 #[unsafe(no_mangle)]
@@ -1472,6 +1447,12 @@ pub unsafe extern "C" fn ibex_slow_new_rest_array(state: *mut VmState, start: u3
     let root = vm.push_root(Value::from_object(arr));
     for i in 0..count {
         let val = vm.roots.reg_stack[reg_base_idx + start + i];
+        if val.is_cell() {
+            vm.pop_roots(root);
+            vm.state.status = DISPATCH_VERIFY_ERR;
+            vm.sync_state_from_heap();
+            return Value::UNDEFINED.raw();
+        }
         let arr_ptr = vm.root_at(root).as_ptr().unwrap();
         if crate::object::array_push(vm, arr_ptr, val).is_err() {
             vm.pop_roots(root);

@@ -106,7 +106,7 @@ impl Vm {
     }
 
     #[inline]
-    pub(crate) fn check_deadline(&mut self) -> bool {
+    pub fn check_deadline(&mut self) -> bool {
         if self.timed_out {
             return true;
         }

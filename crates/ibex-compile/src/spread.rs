@@ -68,19 +68,15 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.release(mark);
         }
-        if self.analysis.uses_arguments {
-            self.emit_tracked_spread_call(dst, function, receiver, args, construct)?;
+        let method = self.alloc()?;
+        if construct {
+            let reflect = self.alloc()?;
+            self.get_global(reflect, "Reflect")?;
+            self.get_id(method, reflect, "construct")?;
+            self.call_registers(dst, method, Some(reflect), &[function, args])?;
         } else {
-            let method = self.alloc()?;
-            if construct {
-                let reflect = self.alloc()?;
-                self.get_global(reflect, "Reflect")?;
-                self.get_id(method, reflect, "construct")?;
-                self.call_registers(dst, method, Some(reflect), &[function, args])?;
-            } else {
-                self.get_id(method, function, "apply")?;
-                self.call_registers(dst, method, Some(function), &[receiver, args])?;
-            }
+            self.get_id(method, function, "apply")?;
+            self.call_registers(dst, method, Some(function), &[receiver, args])?;
         }
         Ok(())
     }

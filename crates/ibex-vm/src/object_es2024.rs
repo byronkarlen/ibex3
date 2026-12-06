@@ -3,16 +3,14 @@
 
 use crate::array::{array_get, array_has, array_len, array_set_length};
 use crate::coerce::to_number;
-use crate::collections::{
-    SYM_ITERATOR, SYM_TO_STRING_TAG, parse_symbol_prop_key, symbol_to_prop_key,
-};
+use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use crate::descriptor::{
     ParsedDesc, builtin_define_property, builtin_get_own_property_descriptor,
     collect_own_property_names, freeze_object, is_object_frozen, is_object_sealed,
     parse_array_index_str, parse_descriptor, prevent_extensions, seal_object,
 };
 use crate::es2024_ops::{ARGUMENTS_TAG_KEY, to_object, unbox_primitive};
-use crate::es2024_wave2::{is_array_es2024, is_internal_prop_key, to_property_key_atom};
+use crate::es2024_wave2::{is_array_es2024, to_property_key_atom};
 use crate::object::{
     alloc_object_with_proto, ensure_aux_props, get_prop_result, has_prop_by_atom,
     put_own_prop_unchecked, write_own_slot,
@@ -259,7 +257,7 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(crate::collections::SYM_HAS_INSTANCE));
+        .intern_symbol(crate::collections::SYM_HAS_INSTANCE);
     let rv = scope.get(h_rhs);
     let inst_handler = get_prop_result(scope.vm(), rv, a_has_inst, None)?;
     if !inst_handler.is_undefined() && !inst_handler.is_null() {
@@ -461,7 +459,8 @@ pub(crate) fn array_define_length(
     }
 
     if new_len_u32 >= old_len_now {
-        array_set_length(vm, arr_ptr, new_len_u32);
+        array_set_length(vm, arr_ptr, new_len_u32)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
         if !new_writable {
             let ap = vm.root_at(arr_root).as_ptr().unwrap();
             mark_array_length_readonly(vm, ap)?;
@@ -534,7 +533,8 @@ pub(crate) fn array_define_length(
         }
     }
     let arr_ptr = vm.root_at(arr_root).as_ptr().unwrap();
-    array_set_length(vm, arr_ptr, final_len);
+    array_set_length(vm, arr_ptr, final_len)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
     if !new_writable {
         let ap = vm.root_at(arr_root).as_ptr().unwrap();
         mark_array_length_readonly(vm, ap)?;
@@ -555,21 +555,10 @@ fn own_keys_array(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
     }
     let mut scope = vm.root_scope();
     let h_obj = scope.root(obj);
-    let mut keys: Vec<String> = Vec::new();
-    let mut syms: Vec<ibex_value::SymbolId> = Vec::new();
     let obj_v = scope.get(h_obj);
-    let raw_names = collect_own_property_names(scope.vm(), obj_v);
-    for name in raw_names {
-        if is_internal_prop_key(&name) {
-            continue;
-        }
-        if let Some(sid) = parse_symbol_prop_key(&name) {
-            syms.push(sid);
-        } else {
-            keys.push(name);
-        }
-    }
-    // Also collect symbol keys from ObjectCell / aux props.
+    let keys = collect_own_property_names(scope.vm(), obj_v);
+    let mut syms: Vec<ibex_value::SymbolId> = Vec::new();
+    // Collect unforgeable symbol keys from ObjectCell / aux props (never internal/private slots).
     let props = aux_props_of(scope.vm_ref(), scope.get_ptr(h_obj));
     if !props.is_null() {
         let ps = unsafe {
@@ -578,8 +567,7 @@ fn own_keys_array(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
                 .extra
         };
         for (atom, _) in scope.vm_ref().shapes.own_keys_in_order(ps) {
-            let name = scope.vm_ref().roots.atoms.get_str(atom);
-            if let Some(sid) = parse_symbol_prop_key(name)
+            if let Some(sid) = scope.vm_ref().roots.atoms.symbol_for_atom(atom)
                 && !syms.contains(&sid)
             {
                 syms.push(sid);
@@ -974,7 +962,7 @@ pub fn builtin_object_from_entries(vm: &mut Vm, iterable: Value) -> Result<Value
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_ITERATOR));
+        .intern_symbol(SYM_ITERATOR);
     let iter_method = get_prop_result(scope.vm(), iterable, a_sym_iter, None)?;
     if !is_callable(scope.vm_ref(), iter_method) {
         return Err(scope.vm().make_type_error("Object is not iterable"));
@@ -1100,7 +1088,7 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
     let h_obj = scope.root(obj);
     let is_arr = is_array_es2024(scope.vm(), obj)?;
     let obj = scope.get(h_obj);
-    let a_arg_tag = scope.vm().roots.atoms.intern(ARGUMENTS_TAG_KEY);
+    let a_arg_tag = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
     let builtin_tag = if is_arr {
         "Array"
     } else if has_prop_by_atom(scope.vm_ref(), obj, a_arg_tag) {
@@ -1119,7 +1107,7 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
+        .intern_symbol(SYM_TO_STRING_TAG);
     let obj = scope.get(h_obj);
     let tag_v = get_prop_result(scope.vm(), obj, tag_atom, None)?;
     let final_tag = if tag_v.is_string() {
@@ -1233,7 +1221,11 @@ pub fn builtin_set_function_name(
     Ok(scope.get(h_fn))
 }
 
-/// ES2024 §13.2.8.4 `GetTemplateObject` realm site cache (keyed by module + parse-site span).
+/// ES2024 §13.2.8.4 `GetTemplateObject` realm site cache (GC-traced Rust table keyed by
+/// `(loaded_mod_id, site_key)` where `site_key` embeds source module index + byte span,
+/// completely unreachable from guest JS so packages cannot collide or poison template arrays).
+///
+/// @ref LLP 0013.000#21-cratesibex-vm-gate-1-approval-hook-frozen-cap_denied--pooled-prelude-ctor-caps — isolated tagged-template cache
 pub fn builtin_cache_template_object(
     vm: &mut Vm,
     site_val: Value,
@@ -1253,34 +1245,12 @@ pub fn builtin_cache_template_object(
     } else {
         String::new()
     };
-    let full_key = format!("{mod_id}:{site_s}");
-    let mut scope = vm.root_scope();
-    let h_store = store_val.map(|v| scope.root(v));
-    let a_cache = scope.vm().roots.atoms.intern("\0#tpl_cache");
-    let g = scope.vm_ref().roots.intrinsics.global_obj;
-    let mut cache_v = crate::object::get_prop_by_atom(scope.vm(), Value::from_object(g), a_cache);
-    if !cache_v.is_object() {
-        if h_store.is_none() {
-            return Ok(Value::UNDEFINED);
-        }
-        let obj = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 8)
-            .map_err(|_| scope.vm().make_range_error("oom"))?;
-        let h_c = scope.root(Value::from_object(obj));
-        let g_live = scope.vm_ref().roots.intrinsics.global_obj;
-        let cv = scope.get(h_c);
-        let _ = put_own_prop_unchecked(scope.vm(), g_live, a_cache, cv);
-        cache_v = scope.get(h_c);
+    let key = (mod_id, site_s);
+    if let Some(sv) = store_val {
+        let entry = vm.roots.template_cache.entry(key).or_insert(sv);
+        return Ok(*entry);
     }
-    let h_cache = scope.root(cache_v);
-    let a_site = scope.vm().roots.atoms.intern(&full_key);
-    if let Some(hs) = h_store {
-        let cp = scope.get_ptr(h_cache);
-        let sv = scope.get(hs);
-        let _ = put_own_prop_unchecked(scope.vm(), cp, a_site, sv);
-        return Ok(scope.get(hs));
-    }
-    let cv = scope.get(h_cache);
-    Ok(crate::object::get_prop_by_atom(scope.vm(), cv, a_site))
+    Ok(vm.roots.template_cache.get(&key).copied().unwrap_or(Value::UNDEFINED))
 }
 
 /// Construct a built-in native constructor via `super(...)` (preserving Date/RegExp/boxed primitive semantics).
@@ -1336,9 +1306,8 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                 vm.shapes.own_keys_in_order(hdr.extra),
             );
             for (atom, _) in keys {
-                let name = vm.roots.atoms.get_str(atom);
-                if !crate::collections::is_hidden_prop_key(name) {
-                    out.push(name.to_owned());
+                if !vm.roots.atoms.is_hidden_atom(atom) {
+                    out.push(vm.roots.atoms.get_str(atom).to_owned());
                 }
             }
         }
@@ -1362,11 +1331,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name)
-                        && !out.iter().any(|k| k == name)
-                    {
-                        out.push(name.to_owned());
+                    if !vm.roots.atoms.is_hidden_atom(atom) {
+                        let name = vm.roots.atoms.get_str(atom);
+                        if !out.iter().any(|k| k == name) {
+                            out.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1388,11 +1357,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name)
-                        && !out.iter().any(|k| k == name)
-                    {
-                        out.push(name.to_owned());
+                    if !vm.roots.atoms.is_hidden_atom(atom) {
+                        let name = vm.roots.atoms.get_str(atom);
+                        if !out.iter().any(|k| k == name) {
+                            out.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1411,11 +1380,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name)
-                        && !out.iter().any(|k| k == name)
-                    {
-                        out.push(name.to_owned());
+                    if !vm.roots.atoms.is_hidden_atom(atom) {
+                        let name = vm.roots.atoms.get_str(atom);
+                        if !out.iter().any(|k| k == name) {
+                            out.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1439,11 +1408,11 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name)
-                        && !out.iter().any(|k| k == name)
-                    {
-                        out.push(name.to_owned());
+                    if !vm.roots.atoms.is_hidden_atom(atom) {
+                        let name = vm.roots.atoms.get_str(atom);
+                        if !out.iter().any(|k| k == name) {
+                            out.push(name.to_owned());
+                        }
                     }
                 }
             }
@@ -1461,9 +1430,8 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
                     vm.shapes.own_keys_in_order(ps),
                 );
                 for (atom, _) in keys {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if !crate::collections::is_hidden_prop_key(name) {
-                        out.push(name.to_owned());
+                    if !vm.roots.atoms.is_hidden_atom(atom) {
+                        out.push(vm.roots.atoms.get_str(atom).to_owned());
                     }
                 }
             }

@@ -1139,3 +1139,236 @@ fn multi_package_principal_attribution_shared_prototypes_illegal_ctor_and_scoped
 
     host.teardown(&mut vm);
 }
+
+#[test]
+fn security_hardening_event_isolation_subscribe_hook_zero_cap_slots_and_revoke_principal() {
+    use ibex_native_abi::wire::{DYN_OBJECT, DYN_UTF8};
+    use ibex_native_abi::{NativeCallDecision, NativeHostHooks};
+    use ibex_seam::OpaqueHandleId;
+
+    let mut schema = sample_schema();
+    schema.classes[0].max_live_handles = 16;
+    schema.events.push(EventDecl {
+        event_id: 2,
+        name: "dynamicEvt".into(),
+        payload: NativeType::Dynamic,
+        capacity: 4,
+        overflow: OverflowPolicy::DropOldest,
+    });
+    schema.events.push(EventDecl {
+        event_id: 3,
+        name: "handleEvt".into(),
+        payload: NativeType::Handle("Player".into()),
+        capacity: 4,
+        overflow: OverflowPolicy::DropOldest,
+    });
+    schema.events.push(EventDecl {
+        event_id: 4,
+        name: "blocked".into(),
+        payload: NativeType::I32,
+        capacity: 4,
+        overflow: OverflowPolicy::DropOldest,
+    });
+
+    struct IsoHooks {
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        subscribes: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl NativeHostHooks for IsoHooks {
+        fn before_call_for_principal(
+            &mut self,
+            principal: &str,
+            _module_id: u32,
+            _module_name: &str,
+            op: &OpDecl,
+            _args: &WirePayload,
+            default_ctx: IbexCallContextC,
+        ) -> NativeCallDecision {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((principal.to_string(), op.name.clone()));
+            NativeCallDecision::Allow(default_ctx)
+        }
+
+        fn before_subscribe_for_principal(
+            &mut self,
+            principal: &str,
+            _module_id: u32,
+            _module_name: &str,
+            event: &EventDecl,
+        ) -> Result<(), (String, String)> {
+            self.subscribes
+                .lock()
+                .unwrap()
+                .push((principal.to_string(), event.name.clone()));
+            if principal == "pkg-b@2.0.0" && event.name == "blocked" {
+                return Err((
+                    "CAP_DENIED:outside_grant:exact:mod/audio".into(),
+                    "pkg-b cannot subscribe".into(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let state = MockNativeState::new();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let subscribes = Arc::new(Mutex::new(Vec::new()));
+    let vtable = make_mock_vtable(&schema, &state);
+    let host = NativeModuleHost::with_hooks(
+        88,
+        1,
+        1,
+        Box::new(IsoHooks {
+            calls: Arc::clone(&calls),
+            subscribes: Arc::clone(&subscribes),
+        }),
+    );
+    host.set_max_listeners_per_principal(4);
+    let binding = NativeModuleBinding::new(schema, vtable).unwrap();
+    let mid = host.register_module(binding).unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ns_a = host
+        .build_module_namespace_for_principal(&mut vm, "audio", "pkg-a@1.0.0")
+        .unwrap();
+    let r_a = vm.push_root(ns_a);
+    let ns_b = host
+        .build_module_namespace_for_principal(&mut vm, "audio", "pkg-b@2.0.0")
+        .unwrap();
+    let r_b = vm.push_root(ns_b);
+    let g = vm.roots.intrinsics.global_obj;
+    let a_a = vm.roots.atoms.intern("AudioA");
+    let a_b = vm.roots.atoms.intern("AudioB");
+    let va = vm.root_at(r_a);
+    let vb = vm.root_at(r_b);
+    put_own_prop_unchecked(&mut vm, g, a_a, va).unwrap();
+    put_own_prop_unchecked(&mut vm, g, a_b, vb).unwrap();
+    vm.pop_roots(r_a);
+
+    // 1. Subscribing checks before_subscribe_for_principal, consumes 0 CapTable slots per
+    //    addListener (after the 1 shared subscription prototype), and enforces per-principal quota!
+    let sub_check = eval_js(
+        &mut vm,
+        r#"
+        let blockedDenied = null;
+        try {
+            AudioB.addListener("blocked", () => {});
+        } catch (e) {
+            blockedDenied = { frozen: Object.isFrozen(e), code: e.code, reason: e.reason, cap: e.cap };
+        }
+        globalThis.__seenA = [];
+        globalThis.__seenB = [];
+        globalThis.__handleA = null;
+        globalThis.__handleB = null;
+        const s1 = AudioA.addListener("dynamicEvt", (o) => { o.tag = "mutated-by-a"; globalThis.__seenA.push(o.tag); });
+        const s2 = AudioB.addListener("dynamicEvt", (o) => { globalThis.__seenB.push(o.tag); });
+        const s3 = AudioA.addListener("handleEvt", (h) => { globalThis.__handleA = h; });
+        const s4 = AudioB.addListener("handleEvt", (h) => { globalThis.__handleB = h; });
+        const s5 = AudioB.addListener("frame", () => {});
+        const s6 = AudioB.addListener("frame", () => {});
+        let quotaThrew = false;
+        try {
+            AudioB.addListener("frame", () => {}); // 5th listener for pkg-b (> limit 4)
+        } catch (e) {
+            quotaThrew = (e instanceof TypeError) && Object.isFrozen(e)
+                && e.code === "CAP_DENIED" && e.reason === "budget_exhausted" && e.cap === "exact:mod/audio";
+        }
+        s5.remove();
+        s6.remove();
+        globalThis.__out = JSON.stringify({ blockedDenied, quotaThrew, protoShared: Object.getPrototypeOf(s1) === Object.getPrototypeOf(s2) });
+        "#,
+    );
+    assert_eq!(
+        sub_check,
+        r#"{"blockedDenied":{"frozen":true,"code":"CAP_DENIED","reason":"outside_grant","cap":"exact:mod/audio"},"quotaThrew":true,"protoShared":true}"#
+    );
+    let caps_before = vm.cap_live_count();
+    eval_js(
+        &mut vm,
+        r#"
+        const tmp1 = AudioA.addListener("frame", () => {});
+        const tmp2 = AudioA.addListener("frame", () => {});
+        tmp1.remove();
+        tmp2.remove();
+        globalThis.__out = "ok";
+        "#,
+    );
+    assert_eq!(
+        vm.cap_live_count(),
+        caps_before,
+        "addListener MUST allocate 0 CapTable slots per subscription"
+    );
+
+    // 2. Event isolation: Dynamic object decoded freshly per listener (no cross-package mutation),
+    //    and Handle(Player) event attributed to each listener's principal (NOT "app")!
+    let mut wd = WireWriter::new();
+    wd.write_u8(DYN_OBJECT).unwrap();
+    wd.write_u32(1).unwrap();
+    wd.write_str("tag").unwrap();
+    wd.write_u8(DYN_UTF8).unwrap();
+    wd.write_str("orig").unwrap();
+    assert!(host.inbox().emit_event(mid, 2, wd.finish()));
+
+    let mut wh = WireWriter::new();
+    let h_raw = state.next_handle_id.fetch_add(1, Ordering::Relaxed);
+    state.player_uris.lock().unwrap().insert(h_raw, "evt-track".into());
+    let h_idx = wh
+        .push_handle(OpaqueHandleId {
+            id: h_raw,
+            generation: 1,
+            tag: 1,
+            account_partition_epoch: 1,
+        })
+        .unwrap();
+    wh.write_u16(h_idx).unwrap();
+    assert!(host.inbox().emit_event(mid, 3, wh.finish()));
+    host.drain_turn(&mut vm).unwrap();
+
+    let iso_out = eval_js(
+        &mut vm,
+        r#"
+        const playA = globalThis.__handleA.play(1.0);
+        const playB = globalThis.__handleB.play(2.0);
+        globalThis.__out = JSON.stringify({
+            seenA: globalThis.__seenA,
+            seenB: globalThis.__seenB,
+            playA,
+            playB,
+        });
+        "#,
+    );
+    assert_eq!(
+        iso_out,
+        r#"{"seenA":["mutated-by-a"],"seenB":["orig"],"playA":"playing:evt-track@1","playB":"playing:evt-track@2"}"#
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![
+            ("pkg-a@1.0.0".to_string(), "play".to_string()),
+            ("pkg-b@2.0.0".to_string(), "play".to_string()),
+        ]
+    );
+
+    // 3. Per-principal revocation revokes pkg-b's functions, handles, and listeners while leaving pkg-a intact!
+    host.revoke_principal(&mut vm, "pkg-b@2.0.0");
+    let rev_out = eval_js(
+        &mut vm,
+        r#"
+        let bFnRevoked = false;
+        try { AudioB.echoDynamic("x"); } catch (e) { bFnRevoked = e instanceof TypeError; }
+        let bHandleRevoked = false;
+        try { globalThis.__handleB.play(3.0); } catch (e) { bHandleRevoked = e instanceof TypeError; }
+        const aStillWorks = AudioA.echoDynamic("ok") === "ok"
+            && globalThis.__handleA.play(4.0) === "playing:evt-track@4";
+        globalThis.__out = JSON.stringify({ bFnRevoked, bHandleRevoked, aStillWorks });
+        "#,
+    );
+    assert_eq!(
+        rev_out,
+        r#"{"bFnRevoked":true,"bHandleRevoked":true,"aStillWorks":true}"#
+    );
+
+    host.teardown(&mut vm);
+}

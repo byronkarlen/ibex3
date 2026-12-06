@@ -634,7 +634,7 @@ impl<'a> Analysis<'a> {
         best.map_or(base_owner, |(_, fn_id)| fn_id)
     }
 
-    /// Ensure `ClassFieldInit` and `ClassStaticField` capture all user symbols, `ArgsState`,
+    /// Ensure `ClassFieldInit` and `ClassStaticField` capture all user symbols
     /// and nested closure upvalues referenced inside `PropertyDefinition.value` initializers.
     pub(crate) fn finalize_class_field_captures(
         &mut self,
@@ -673,7 +673,6 @@ impl<'a> Analysis<'a> {
         }
 
         let mut sym_captures = Vec::<(u16, u16, oxc_semantic::SymbolId)>::new();
-        let mut args_state_fns = HashSet::<u16>::new();
         let mut modules_arr_fns = HashSet::<u16>::new();
         let mut nested_fns_in_fields = Vec::<(u16, u16)>::new(); // (field_fn, nested_fn)
 
@@ -720,11 +719,6 @@ impl<'a> Analysis<'a> {
                         modules_arr_fns.insert(field_fn);
                     }
                 }
-                AstKind::CallExpression(_) | AstKind::NewExpression(_) if self.uses_arguments => {
-                    if self.owner(node.scope_id()) == class_owner {
-                        args_state_fns.insert(field_fn);
-                    }
-                }
                 AstKind::Function(f) if f.body.is_some() => {
                     if let Some(scope) = f.scope_id.get()
                         && let Some(&nested_id) = self.function_ids.get(&scope)
@@ -755,9 +749,6 @@ impl<'a> Analysis<'a> {
                 self.capture_pub(class_owner, sym);
             }
         }
-        for field_fn in args_state_fns {
-            self.capture_synth(field_fn, SynthId::ArgsState);
-        }
         for field_fn in modules_arr_fns {
             self.capture_synth(field_fn, SynthId::ModulesArray);
         }
@@ -775,11 +766,7 @@ impl<'a> Analysis<'a> {
             }
             let nested_synths = self.synth_upvalues[nested_id as usize].clone();
             for synth in nested_synths {
-                if synth == SynthId::SelfClosure(nested_id) {
-                    self.synth_owners.insert(synth, field_fn);
-                } else {
-                    self.capture_synth(field_fn, synth);
-                }
+                self.capture_synth(field_fn, synth);
             }
         }
         Ok(())

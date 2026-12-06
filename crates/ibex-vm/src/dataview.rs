@@ -48,7 +48,7 @@ pub fn try_dataview_parts(vm: &Vm, v: Value) -> Option<(HeapPtr32, usize, usize)
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_buf = vm.roots.atoms.lookup(DV_BUF_KEY)?;
+    let a_buf = vm.roots.atoms.lookup_internal(DV_BUF_KEY)?;
     let shape_id = hdr.extra;
     let desc_buf = vm.shapes.lookup(shape_id, a_buf)?;
     let buf_val = crate::object::read_own_slot(vm, ptr, desc_buf.slot);
@@ -57,18 +57,22 @@ pub fn try_dataview_parts(vm: &Vm, v: Value) -> Option<(HeapPtr32, usize, usize)
     if ab_hdr.kind() != Some(CellKind::ArrayBuffer) {
         return None;
     }
-    let a_off = vm.roots.atoms.lookup(DV_OFF_KEY)?;
-    let a_len = vm.roots.atoms.lookup(DV_LEN_KEY)?;
+    let a_off = vm.roots.atoms.lookup_internal(DV_OFF_KEY)?;
+    let a_len = vm.roots.atoms.lookup_internal(DV_LEN_KEY)?;
     let off = vm
         .shapes
         .lookup(shape_id, a_off)
         .and_then(|d| crate::object::read_own_slot(vm, ptr, d.slot).as_f64())
-        .unwrap_or(0.0) as usize;
+        .filter(|&n| n.is_finite() && n >= 0.0)? as usize;
     let len = vm
         .shapes
         .lookup(shape_id, a_len)
         .and_then(|d| crate::object::read_own_slot(vm, ptr, d.slot).as_f64())
-        .unwrap_or(0.0) as usize;
+        .filter(|&n| n.is_finite() && n >= 0.0)? as usize;
+    let ab_byte_len = ab_hdr.extra as usize;
+    if off.checked_add(len).is_none_or(|end| end > ab_byte_len) {
+        return None;
+    }
     Some((ab_ptr, off, len))
 }
 
@@ -151,10 +155,14 @@ pub(crate) fn define_getter(
     put_own_prop_unchecked(vm, d_live, a_enum, Value::FALSE)?;
     let d_live = vm.root_at(r_desc).as_ptr().unwrap();
     put_own_prop_unchecked(vm, d_live, a_conf, Value::TRUE)?;
-    let key_s = vm.alloc_ascii(name.as_bytes())?;
+    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        Value::from_symbol(sym)
+    } else {
+        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+    };
     let p_live = vm.root_at(saved);
     let d_live = vm.root_at(r_desc);
-    let _ = builtin_define_property(vm, p_live, Value::from_string(key_s), d_live);
+    let _ = builtin_define_property(vm, p_live, key_v, d_live);
     vm.pop_roots(saved);
     Ok(())
 }
@@ -253,9 +261,9 @@ pub fn alloc_dataview(
     };
     let obj = alloc_object_with_proto(vm, proto, 4)?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    let a_buf = vm.roots.atoms.intern(DV_BUF_KEY);
-    let a_off = vm.roots.atoms.intern(DV_OFF_KEY);
-    let a_len = vm.roots.atoms.intern(DV_LEN_KEY);
+    let a_buf = vm.roots.atoms.intern_internal(DV_BUF_KEY);
+    let a_off = vm.roots.atoms.intern_internal(DV_OFF_KEY);
+    let a_len = vm.roots.atoms.intern_internal(DV_LEN_KEY);
     let ab_val = vm.root_at(saved);
     put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_buf, ab_val)?;
     put_own_prop_unchecked(

@@ -14,7 +14,7 @@ use crate::shape::{
 use crate::string::{heap_string_to_rust, heap_strings_equal, js_str_to_f64};
 use crate::vm::Vm;
 use ibex_heap::{
-    ArrayCell, CellHeader, CellKind, ClosureCell, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell,
+    ArrayCell, CellHeader, CellKind, ClosureCell, NativeFnCell,
     ObjectCell, OutOfMemory, SmallValueArrayCell, object_size, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -190,60 +190,12 @@ pub fn alloc_native_fn(
 }
 
 /// Freeze an intrinsic object/function recursively with `FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`
-/// on cell headers AND `SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN` on shapes.
+/// on cell headers AND `SHAPE_FLAG_IMMUTABLE_PROTO | SHAPE_FLAG_FROZEN` on shapes, including
+/// all reachable `[[Prototype]]` ancestors and accessors.
 ///
 /// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — header freeze on intrinsics
 pub fn freeze_intrinsic(vm: &mut Vm, ptr: HeapPtr32) {
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let hdr = unsafe { *(raw as *const CellHeader) };
-    let already_hdr = hdr.is_frozen_cell() && hdr.has_immutable_proto();
-    unsafe {
-        (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
-    }
-    match hdr.kind() {
-        Some(CellKind::Object) => {
-            if already_hdr && vm.shapes.is_frozen(hdr.extra) && vm.shapes.is_immutable_proto(hdr.extra) {
-                return;
-            }
-            let new_shape = vm.shapes.freeze_intrinsic_shape(hdr.extra);
-            unsafe {
-                (*(vm.heap.ptr_to_raw(ptr) as *mut ObjectCell)).header.extra = new_shape;
-            }
-            let keys = vm.shapes.own_keys_in_order(new_shape);
-            for (_, desc) in keys {
-                let v = read_own_slot(vm, ptr, desc.slot);
-                if (desc.attrs & PROP_ACCESSOR) != 0 {
-                    let (g, s) = crate::descriptor::read_accessor_pair(vm, v);
-                    for a in [g, s] { if a.is_object() && let Some(c) = a.as_ptr() && c != vm.roots.intrinsics.global_obj { freeze_intrinsic(vm, c); } }
-                    continue;
-                }
-                if v.is_object() && let Some(child) = v.as_ptr() && child != vm.roots.intrinsics.global_obj {
-                    let ch = unsafe { *(vm.heap.ptr_to_raw(child) as *const CellHeader) };
-                    if matches!(ch.kind(), Some(CellKind::NativeFn | CellKind::Closure | CellKind::Object | CellKind::Array)) {
-                        freeze_intrinsic(vm, child);
-                    }
-                }
-            }
-            // An intrinsic's prototype is an intrinsic too (e.g. %TypedArray%.prototype).
-            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
-            if !proto.is_null() && proto != vm.roots.intrinsics.global_obj {
-                freeze_intrinsic(vm, proto);
-            }
-        }
-        Some(CellKind::NativeFn) => {
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
-            if !props.is_null() { freeze_intrinsic(vm, props); }
-        }
-        Some(CellKind::Closure) => {
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-            if !props.is_null() { freeze_intrinsic(vm, props); }
-        }
-        Some(CellKind::Array) => {
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
-            if !props.is_null() { freeze_intrinsic(vm, props); }
-        }
-        _ => {}
-    }
+    crate::lockdown::freeze_intrinsic(vm, ptr);
 }
 
 /// Read an own slot by slot index (handles inline and overflow storage).
@@ -629,6 +581,7 @@ pub fn get_prop_result(
                 }
                 let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key
+                    && !vm.shapes.is_dict(shape_id)
                     && let Some(p) = pic
                 {
                     let kind = if desc.slot < inline_cap {
@@ -659,7 +612,8 @@ pub fn get_prop_result(
                 None => pic,
             };
             let proto = unsafe { (*(raw as *const ObjectCell)).proto };
-            lookup_proto_chain(vm, receiver, proto, atom, pic, shape_id)
+            let proto_pic = if vm.shapes.is_dict(shape_id) { None } else { pic };
+            lookup_proto_chain(vm, receiver, proto, atom, proto_pic, shape_id)
         }
         Some(CellKind::Array) => {
             if atom == vm.wk.length { return Ok(Value::from_f64(hdr.extra as f64)); }
@@ -953,6 +907,7 @@ pub fn put_prop_with_ic(
                 }
                 let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key
+                    && !vm.shapes.is_dict(shape_id)
                     && let Some(p) = pic
                 {
                     let kind = if desc.slot < inline_cap {
@@ -1100,7 +1055,10 @@ pub fn put_prop_with_ic(
                 }
                 let n = crate::coerce::to_number(vm, val)?;
                 if n.is_finite() && n >= 0.0 && (n as u32 as f64) == n {
-                    array_set_length(vm, ptr, n as u32);
+                    if array_set_length(vm, ptr, n as u32).is_err() {
+                        vm.state.status = crate::abi::DISPATCH_OOM;
+                        return Err(vm.make_range_error("out of memory"));
+                    }
                     return Ok(());
                 }
                 return Err(vm.make_range_error("Invalid array length"));

@@ -117,6 +117,9 @@ pub struct VmRoots {
     ///
     /// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — bounded unhandled rejections
     pub unhandled_rejections: Vec<HeapPtr32>,
+    /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
+    /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
+    pub template_cache: std::collections::HashMap<(u32, String), Value>,
 }
 
 include!("vm_config.rs");
@@ -154,6 +157,9 @@ pub struct Vm {
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
+    /// True while `builtin_host_cap_resolve` has temporarily taken `capability_resolver`.
+    /// Prevents re-entrant `load_module_id` from bypassing `verify_module_load`.
+    pub(crate) resolver_active: bool,
     pub allow_eval: bool,
     pub host_env: HostEnv,
     #[cfg(feature = "intl")]
@@ -330,6 +336,7 @@ impl Vm {
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
                 unhandled_rejections: Vec::new(),
+                template_cache: std::collections::HashMap::new(),
             },
             shapes: ShapeTable {
                 shapes: Vec::new(),
@@ -356,6 +363,7 @@ impl Vm {
             eval_compiler: None,
             profiler: None,
             locked_down: false,
+            resolver_active: false,
             allow_eval: cfg.allow_eval,
             host_env: cfg.host_env,
             #[cfg(feature = "intl")]
@@ -537,6 +545,9 @@ impl Vm {
             self.by_val_put.fill(ByValEntry::default());
             self.mega_get.fill(crate::abi::MegaGetEntry::default());
             self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
+                self.invalidate_all_pics();
+            }
             self.state.proto_epoch = self.shapes.proto_epoch;
         }
     }
@@ -814,126 +825,6 @@ impl Vm {
         }
         self.sync_state_from_heap();
         Ok(ptr)
-    }
-
-    /// Complete shared intrinsic-graph hardening (`immutable_prototype` + frozen intrinsics,
-    /// leaving `globalThis` extensible while making all intrinsic global bindings non-writable /
-    /// non-configurable).
-    ///
-    /// @ref LLP 0001#5-capability-security-invariants-phase-1 — complete shared intrinsic-graph hardening
-    /// @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — native lockdown
-    pub fn lockdown_intrinsics(&mut self) {
-        self.lockdown_intrinsics_with_options(false);
-    }
-
-    /// Harden all intrinsics, methods, and `console` (`FLAG_FROZEN | FLAG_IMMUTABLE_PROTO`),
-    /// mark all intrinsic bindings on `globalThis` as `writable: false, configurable: false`,
-    /// and optionally freeze `globalThis` itself when `freeze_global_this == true` (for
-    /// multi-package `JsSession`s).
-    pub fn lockdown_intrinsics_with_options(&mut self, freeze_global_this: bool) {
-        let protos = [
-            self.roots.intrinsics.object_proto,
-            self.roots.intrinsics.array_proto,
-            self.roots.intrinsics.function_proto,
-            self.roots.intrinsics.string_proto,
-            self.roots.intrinsics.number_proto,
-            self.roots.intrinsics.boolean_proto,
-            self.roots.intrinsics.error_proto,
-            self.roots.intrinsics.type_error_proto,
-            self.roots.intrinsics.range_error_proto,
-            self.roots.intrinsics.reference_error_proto,
-            self.roots.intrinsics.syntax_error_proto,
-            self.roots.intrinsics.array_buffer_proto,
-            self.roots.intrinsics.uint8_array_proto,
-            self.roots.intrinsics.int32_array_proto,
-            self.roots.intrinsics.float64_array_proto,
-            self.roots.intrinsics.math_obj,
-            self.roots.intrinsics.json_obj,
-            self.roots.intrinsics.date_obj,
-            self.roots.intrinsics.console_obj,
-            self.roots.intrinsics.object_ctor,
-            self.roots.intrinsics.array_ctor,
-            self.roots.intrinsics.function_ctor,
-            self.roots.intrinsics.string_ctor,
-            self.roots.intrinsics.number_ctor,
-            self.roots.intrinsics.boolean_ctor,
-            self.roots.intrinsics.error_ctor,
-            self.roots.intrinsics.type_error_ctor,
-            self.roots.intrinsics.range_error_ctor,
-            self.roots.intrinsics.reference_error_ctor,
-            self.roots.intrinsics.syntax_error_ctor,
-            self.roots.intrinsics.array_buffer_ctor,
-            self.roots.intrinsics.uint8_array_ctor,
-            self.roots.intrinsics.int32_array_ctor,
-            self.roots.intrinsics.float64_array_ctor,
-            self.roots.intrinsics.regexp_proto,
-            self.roots.intrinsics.promise_proto,
-            self.roots.intrinsics.map_proto,
-            self.roots.intrinsics.set_proto,
-            self.roots.intrinsics.weakmap_proto,
-            self.roots.intrinsics.weakset_proto,
-            self.roots.intrinsics.weakref_proto,
-            self.roots.intrinsics.symbol_proto,
-            self.roots.intrinsics.bigint_proto,
-            self.roots.intrinsics.date_proto,
-            self.roots.intrinsics.regexp_ctor,
-            self.roots.intrinsics.promise_ctor,
-            self.roots.intrinsics.map_ctor,
-            self.roots.intrinsics.set_ctor,
-            self.roots.intrinsics.weakmap_ctor,
-            self.roots.intrinsics.weakset_ctor,
-            self.roots.intrinsics.weakref_ctor,
-            self.roots.intrinsics.symbol_ctor,
-            self.roots.intrinsics.bigint_ctor,
-            self.roots.intrinsics.proxy_ctor,
-            self.roots.intrinsics.reflect_obj,
-        ];
-        for ptr in protos {
-            if !ptr.is_null() {
-                object::freeze_intrinsic(self, ptr);
-            }
-        }
-        #[cfg(feature = "intl")]
-        crate::intl_bridge::lockdown_intl_intrinsics(self);
-
-        // Freeze all intrinsic callables/objects installed on globalThis, then harden globalThis bindings.
-        let g = self.roots.intrinsics.global_obj;
-        if !g.is_null() {
-            let g_shape = unsafe {
-                (*(self.heap.ptr_to_raw(g) as *const ibex_heap::ObjectCell))
-                    .header
-                    .extra
-            };
-            for (_, desc) in self.shapes.own_keys_in_order(g_shape) {
-                if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
-                    continue;
-                }
-                let v = object::read_own_slot(self, g, desc.slot);
-                if v.is_object()
-                    && let Some(child) = v.as_ptr()
-                    && child != g
-                {
-                    object::freeze_intrinsic(self, child);
-                }
-            }
-            if freeze_global_this {
-                object::freeze_intrinsic(self, g);
-            } else {
-                let new_g_shape = self.shapes.derive_with_attrs_cleared(
-                    g_shape,
-                    0,
-                    crate::shape::PROP_WRITABLE | crate::shape::PROP_CONFIGURABLE,
-                );
-                unsafe {
-                    let obj = self.heap.ptr_to_raw(g) as *mut ibex_heap::ObjectCell;
-                    (*obj).header.extra = new_g_shape;
-                    (*obj).header.meta |= ibex_heap::FLAG_IMMUTABLE_PROTO;
-                }
-            }
-        }
-        self.shapes.bump_proto_epoch();
-        self.locked_down = true;
-        self.sync_state_from_heap();
     }
 
     /// Read deterministic realm host environment (clock, default locale, time zone offset).

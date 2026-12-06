@@ -4,7 +4,7 @@
 
 use crate::{def_accessor, def_val};
 use ibex_value::Value;
-use ibex_vm::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
+use ibex_vm::collections::SYM_TO_STRING_TAG;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
 
@@ -54,7 +54,7 @@ pub fn install_dom_exception(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let r_proto = vm.push_root(Value::from_object(proto));
 
     let tag = vm.alloc_ascii(b"DOMException").map_err(|_| VmError::OutOfMemory)?;
-    let a_tag = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
+    let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
     put_own_prop_unchecked(vm, vm.root_at(r_proto).as_ptr().unwrap(), a_tag, Value::from_string(tag))
         .map_err(|_| VmError::OutOfMemory)?;
 

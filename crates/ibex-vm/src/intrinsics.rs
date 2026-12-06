@@ -62,10 +62,14 @@ fn def_prop_attrs(
     put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::from_bool(writable))?;
     put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::from_bool(enumerable))?;
     put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::from_bool(configurable))?;
-    let key_s = vm.alloc_ascii(name.as_bytes())?;
+    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        Value::from_symbol(sym)
+    } else {
+        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+    };
     let t_live = vm.root_at(saved);
     let d_live = vm.root_at(r_desc);
-    let _ = crate::descriptor::builtin_define_property(vm, t_live, Value::from_string(key_s), d_live);
+    let _ = crate::descriptor::builtin_define_property(vm, t_live, key_v, d_live);
     vm.pop_roots(saved);
     Ok(())
 }
@@ -225,7 +229,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), "prototype", vm.root_at(r_gp), false, false, true)?;
         let gfp_tag = vm.alloc_ascii(b"GeneratorFunction")?;
         def_prop_attrs(vm, vm.root_at(r_gfp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(gfp_tag), false, false, true)?;
-        let a_gfp = vm.roots.atoms.intern(crate::es2024_ops::GEN_FN_PROTO_KEY);
+        let a_gfp = vm.roots.atoms.intern_internal(crate::es2024_ops::GEN_FN_PROTO_KEY);
         let fp = vm.roots.intrinsics.function_proto;
         put_own_prop_unchecked(vm, fp, a_gfp, vm.root_at(r_gfp))?;
         vm.pop_roots(r_gp);
@@ -658,6 +662,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("search", crate::collections::SYM_SEARCH),
         ("split", crate::collections::SYM_SPLIT),
         ("unscopables", crate::collections::SYM_UNSCOPABLES),
+        ("dispose", crate::collections::SYM_DISPOSE),
     ] {
         def_prop_attrs(vm, vm.roots.intrinsics.symbol_ctor, n, Value::from_symbol(sym), false, false, false)?;
     }
@@ -999,7 +1004,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let v = Value::from_object(vm.roots.intrinsics.reflect_obj);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
     def_method(vm, vm.roots.intrinsics.array_buffer_ctor, "isView", BuiltinId::ArrayBufferIsView)?;
-    for (n, id, kind_cap, bpe) in [
+    for (ta_slot, (n, id, _kind_cap, bpe)) in [
         ("Int8Array", BuiltinId::Int8ArrayCtor, 1u32, 1.0f64),
         ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor, 2, 1.0),
         ("Int16Array", BuiltinId::Int16ArrayCtor, 3, 2.0),
@@ -1008,7 +1013,10 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("Float32Array", BuiltinId::Float32ArrayCtor, 7, 4.0),
         ("BigInt64Array", BuiltinId::BigInt64ArrayCtor, 9, 8.0),
         ("BigUint64Array", BuiltinId::BigUint64ArrayCtor, 10, 8.0),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
         let saved = vm.push_root(Value::from_object(ctor));
         let _ = crate::object::set_prototype_of(vm, ctor, vm.root_at(r_ta_ctor).as_ptr().unwrap());
@@ -1025,7 +1033,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, p_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
         let c_live = vm.root_at(saved).as_ptr().unwrap();
         def_prop_attrs(vm, c_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        let _ = kind_cap;
+        vm.roots.intrinsics.extra_ta_protos[ta_slot] = vm.root_at(r_proto).as_ptr().unwrap();
+        vm.roots.intrinsics.extra_ta_ctors[ta_slot] = vm.root_at(saved).as_ptr().unwrap();
         let c_live = vm.root_at(saved);
         vm.pop_roots(saved);
         def_non_enum_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
@@ -1065,6 +1074,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 
     crate::dataview::init_dataview_intrinsics(vm)?;
     crate::es2024_wave::init_wave_intrinsics(vm)?;
+    crate::iter_ops::init_iterator_intrinsics(vm)?;
 
     // Wire non-enumerable `*.prototype.constructor` links per ES2024.
     for i in 0..25usize {

@@ -816,7 +816,7 @@ pub fn collect_iterable(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Valu
         return Err(vm.make_type_error("Value is not iterable"));
     }
     let saved = vm.push_root(iterable);
-    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let iter_fn = match get_prop_result(vm, vm.root_at(saved), a_iter, None) {
         Ok(f) => f,
         Err(e) => {
@@ -1069,11 +1069,7 @@ fn populate_collection_es2024(
     }
     let h_adder = scope.root(adder);
 
-    let a_sym_iter = scope
-        .vm()
-        .roots
-        .atoms
-        .intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_sym_iter = scope.vm().roots.atoms.intern_symbol(SYM_ITERATOR);
     let iv = scope.get(h_init);
     let iter_method = get_prop_result(scope.vm(), iv, a_sym_iter, None)?;
     if !crate::proxy::is_callable(scope.vm_ref(), iter_method) {

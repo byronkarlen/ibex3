@@ -173,7 +173,7 @@ pub fn make_error_with_proto(vm: &mut Vm, proto: HeapPtr32, name: &str, msg: &st
     };
     let stack_str = format_stack_trace(vm, name, msg, None);
     let saved = vm.push_root(Value::from_object(obj));
-    let a_err = vm.roots.atoms.intern("\0@error");
+    let a_err = vm.roots.atoms.intern_internal("\0@error");
     let _ = object::put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Ok(ns) = vm.alloc_str(name) {
         let cur_obj = vm.root_at(saved).as_ptr().unwrap();

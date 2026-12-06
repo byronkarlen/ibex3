@@ -287,8 +287,11 @@ fn format_console_table(vm: &Vm, val: Value) -> String {
                     if (desc.attrs & PROP_ENUMERABLE) == 0 || (atom as usize) >= vm.roots.atoms.cells.len() {
                         continue;
                     }
+                    if vm.roots.atoms.is_hidden_atom(atom) {
+                        continue;
+                    }
                     let k_ref = vm.roots.atoms.get_str(atom);
-                    if crate::collections::is_hidden_prop_key(k_ref) || k_ref.len() > 64 {
+                    if k_ref.len() > 64 {
                         continue;
                     }
                     let existing = cols.iter().any(|c| c == k_ref);

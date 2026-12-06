@@ -2,7 +2,7 @@
 //! BigInt/Number arithmetic dispatch, relational comparisons, and abstract equality (`==`).
 
 use crate::bigint::{BigIntVal, alloc_bigint, read_bigint};
-use crate::collections::{SYM_TO_PRIMITIVE, symbol_to_prop_key};
+use crate::collections::SYM_TO_PRIMITIVE;
 use crate::object::{get_prop_result, js_strict_eq, to_int32};
 use crate::proxy::is_callable;
 use crate::string::{heap_string_to_rust, heap_strings_cmp, js_str_to_f64};
@@ -51,7 +51,7 @@ pub fn to_primitive(vm: &mut Vm, val: Value, hint: PrimHint) -> Result<Value, Va
         return Ok(val);
     }
     let saved = vm.push_root(val);
-    let sym_atom = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_TO_PRIMITIVE));
+    let sym_atom = vm.roots.atoms.intern_symbol(SYM_TO_PRIMITIVE);
     let exotic = match get_prop_result(vm, vm.root_at(saved), sym_atom, None) {
         Ok(v) => v,
         Err(e) => {

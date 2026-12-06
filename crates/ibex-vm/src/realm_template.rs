@@ -199,7 +199,31 @@ fn verify_host_caps(
                 .into(),
         ));
     }
-    if root_value.is_host_cap() {
+    if root_value.is_host_cap()
+        || vm.roots.web_slots.iter().any(|v| v.is_host_cap())
+        || vm.roots.template_cache.values().any(|v| v.is_host_cap())
+        || vm.roots.bound_callbacks.iter().any(|cb| match cb {
+            BoundCallback::PromiseFinally { on_finally, .. } => on_finally.is_host_cap(),
+            BoundCallback::BoundFn {
+                target,
+                this_arg,
+                preset_args,
+            } => {
+                target.is_host_cap()
+                    || this_arg.is_host_cap()
+                    || preset_args.iter().any(|a| a.is_host_cap())
+            }
+            BoundCallback::IteratorNext { target, .. } => target.is_host_cap(),
+            _ => false,
+        })
+        || vm.roots.obj_tmpl_slots.iter().any(|mod_slots| {
+            mod_slots.iter().any(|boxed| {
+                boxed
+                    .iter()
+                    .any(|sv| sv.unpack_inline().is_ok_and(|v| v.is_host_cap()))
+            })
+        })
+    {
         return Err(VmError::Verify(
             "cannot capture RealmTemplate containing live HostCap values".into(),
         ));
@@ -412,7 +436,7 @@ impl Vm {
         root_value: Value,
         prelude_caps: &[CapSlot],
     ) -> Result<RealmTemplate, VmError> {
-        if self.heap.is_poisoned() {
+        if self.heap.is_poisoned() || self.roots.atoms.oom {
             return Err(VmError::OutOfMemory);
         }
         if self.is_module_paused_or_active() || self.state.pad0 != TURN_IDLE {
@@ -741,6 +765,7 @@ impl Vm {
         self.roots.host_slots = tmpl.host_slots;
         *self.roots.ascii_chars = tmpl.ascii_chars;
         self.roots.web_slots = tmpl.web_slots;
+        self.roots.template_cache.clear();
         self.roots.abort_signal_atom = tmpl.abort_signal_atom;
         self.external_natives.clone_from(&tmpl.external_natives);
 

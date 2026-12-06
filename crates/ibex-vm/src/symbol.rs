@@ -24,6 +24,7 @@ pub const SYM_SEARCH: SymbolId = SymbolId(10);
 pub const SYM_SPLIT: SymbolId = SymbolId(11);
 pub const SYM_MATCH_ALL: SymbolId = SymbolId(12);
 pub const SYM_UNSCOPABLES: SymbolId = SymbolId(13);
+pub const SYM_DISPOSE: SymbolId = SymbolId(14);
 
 /// Internal atom key prefix for Symbol-keyed properties (filtered out of string property listings).
 pub const SYMBOL_KEY_PREFIX: &str = "\0@sym:";
@@ -82,6 +83,7 @@ impl Default for SymbolTable {
             "Symbol.split",
             "Symbol.matchAll",
             "Symbol.unscopables",
+            "Symbol.dispose",
         ] {
             st.descriptions.push(Some(desc.to_string()));
         }

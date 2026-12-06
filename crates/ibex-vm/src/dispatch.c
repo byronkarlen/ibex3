@@ -45,18 +45,18 @@ static __attribute__((noinline)) int ibex_try_mega_get(
         uint32_t sv; memcpy(&sv, cage + ov_off + 16 + sl * 4u, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
-    } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == vm->proto_epoch) {
+    } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         const uint8_t *holder = cage + me->aux_u32;
         uint32_t sv; memcpy(&sv, holder + 16 + sl * 4u, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
-    } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == vm->proto_epoch) {
+    } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         uint32_t ov_off, sv;
         memcpy(&ov_off, cage + me->aux_u32 + 8, 4);
         memcpy(&sv, cage + ov_off + 16 + sl * 4u, 4);
         *out_val = unpack_sv(cage, sv);
         return 1;
-    } else if (kind == PIC_ABSENT && (ke >> 8) == vm->proto_epoch) {
+    } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
         *out_val = ETAG_UNDEFINED;
         return 1;
     }

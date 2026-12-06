@@ -874,3 +874,427 @@ fn llp0013_websocket_ocap_blocks_constructor_escape_attributes_caps_and_locks_we
         ]
     );
 }
+
+#[cfg(all(
+    feature = "web-fetch",
+    feature = "websocket",
+    feature = "subtle-crypto",
+    feature = "compression"
+))]
+#[test]
+fn security_hardening_ws_u64_cap_blob_isolation_lockdown_graph_and_dos_bounds() {
+    use ibex_vm::object::put_own_prop_unchecked;
+    use ibex_web_core::{
+        WsCapError, WsHostActions, install, install_compression, install_subtle_crypto,
+        install_web_fetch, install_websocket, install_websocket_with_options,
+        lockdown_web_core_with_options, ws_create_instance_with_cap, ws_deliver_binary,
+        ws_deliver_open, ws_ids_for_cap, ws_prototype,
+    };
+    use std::sync::Mutex;
+
+    // 1. WebSocket full 64-bit cap_id (> 2^53) precision + lexical Blob capture without web-fetch!
+    {
+        const CAP_HI_A: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        const CAP_HI_B: u64 = CAP_HI_A + 1;
+        assert_eq!(CAP_HI_A as f64, CAP_HI_B as f64, "sanity: IDs collide in f64");
+
+        struct HiCapSink(Arc<Mutex<Vec<(String, u64, u64)>>>);
+        impl WsHostActions for HiCapSink {
+            fn on_open(&mut self, _: u64, _: String, _: Vec<String>) {}
+            fn on_send_text(&mut self, _: u64, _: String) {}
+            fn on_send_binary(&mut self, _: u64, _: Vec<u8>) {}
+            fn on_close(&mut self, _: u64, _: u16, _: String) {}
+            fn on_open_with_cap(
+                &mut self,
+                cap_id: u64,
+                ws_id: u64,
+                _: String,
+                _: Vec<String>,
+            ) -> Result<(), WsCapError> {
+                self.0.lock().unwrap().push(("open".into(), cap_id, ws_id));
+                Ok(())
+            }
+            fn on_send_text_with_cap(
+                &mut self,
+                cap_id: u64,
+                ws_id: u64,
+                _: String,
+            ) -> Result<(), WsCapError> {
+                self.0.lock().unwrap().push(("send".into(), cap_id, ws_id));
+                Ok(())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        // Install websocket WITHOUT web-fetch and leave globalThis extensible to test Blob spy!
+        install_websocket_with_options(&mut vm, Some(Box::new(HiCapSink(Arc::clone(&log)))), false)
+            .unwrap();
+        let proto = ws_prototype(&mut vm);
+        let (ws_a, _) = vm
+            .mint_host_ctor_cap("WebSocket", proto, Box::new(|vm, _, args| ws_create_instance_with_cap(vm, CAP_HI_A, args)))
+            .unwrap();
+        let (ws_b, _) = vm
+            .mint_host_ctor_cap("WebSocket", proto, Box::new(|vm, _, args| ws_create_instance_with_cap(vm, CAP_HI_B, args)))
+            .unwrap();
+        let g = vm.roots.intrinsics.global_obj;
+        let a_a = vm.roots.atoms.intern("__WsA");
+        let a_b = vm.roots.atoms.intern("__WsB");
+        put_own_prop_unchecked(&mut vm, g, a_a, ws_a).unwrap();
+        put_own_prop_unchecked(&mut vm, g, a_b, ws_b).unwrap();
+
+        run_mod(
+            &mut vm,
+            r#"
+            globalThis.__blobSpyCalls = 0;
+            globalThis.Blob = function SpyBlob(parts) {
+                globalThis.__blobSpyCalls++;
+                return { stolen: parts };
+            };
+            globalThis.__sockA = new __WsA("wss://a.example/");
+            globalThis.__sockB = new __WsB("wss://b.example/");
+            globalThis.__gotBuf = false;
+            __sockA.onmessage = (ev) => { globalThis.__gotBuf = ev.data instanceof ArrayBuffer; };
+            "#,
+        )
+        .unwrap();
+
+        let ids_a = ws_ids_for_cap(&vm, CAP_HI_A);
+        let ids_b = ws_ids_for_cap(&vm, CAP_HI_B);
+        assert_eq!(ids_a.len(), 1);
+        assert_eq!(ids_b.len(), 1);
+        assert_ne!(ids_a[0], ids_b[0]);
+
+        ws_deliver_open(&mut vm, ids_a[0], "", "").unwrap();
+        ws_deliver_open(&mut vm, ids_b[0], "", "").unwrap();
+        ws_deliver_binary(&mut vm, ids_a[0], &[9, 8, 7]).unwrap();
+
+        let check = eval_json_async(
+            &mut vm,
+            "",
+            r#"(() => {
+                __sockA.send("hi-a");
+                __sockB.send("hi-b");
+                const u = new URL("https://a.test/?x=1");
+                return {
+                    blobSpyCalls: globalThis.__blobSpyCalls,
+                    gotBuf: globalThis.__gotBuf,
+                    uspHidden: u.searchParams["\0#usp_owner"] === undefined,
+                };
+            })()"#,
+        );
+        assert_eq!(check, r#"{"blobSpyCalls":0,"gotBuf":true,"uspHidden":true}"#);
+        let events = log.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                ("open".into(), CAP_HI_A, ids_a[0]),
+                ("open".into(), CAP_HI_B, ids_b[0]),
+                ("send".into(), CAP_HI_A, ids_a[0]),
+                ("send".into(), CAP_HI_B, ids_b[0]),
+            ]
+        );
+    }
+
+    // 2. Full WebCore reachability-graph lockdown across all 5 tiers.
+    {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        install(&mut vm).unwrap();
+        install_web_fetch(&mut vm).unwrap();
+        install_websocket(&mut vm, None).unwrap();
+        install_subtle_crypto(&mut vm).unwrap();
+        install_compression(&mut vm).unwrap();
+        lockdown_web_core_with_options(&mut vm, true);
+
+        let ibc = compile_source(
+            r#"export const out = JSON.stringify((() => {
+                const u = new URL("https://a.test/?k=v");
+                const h = new Headers({ a: "1" });
+                const fd = new FormData();
+                fd.append("x", "y");
+                const seeds = [
+                    globalThis,
+                    crypto,
+                    crypto.subtle,
+                    performance,
+                    Object.getPrototypeOf(u),
+                    Object.getPrototypeOf(u.searchParams),
+                    Object.getPrototypeOf(u.searchParams[Symbol.iterator]()),
+                    Object.getPrototypeOf(h),
+                    Object.getPrototypeOf(h.entries()),
+                    Object.getPrototypeOf(fd),
+                    Object.getPrototypeOf(fd.entries()),
+                    Object.getPrototypeOf(new Blob(["hi"])),
+                    Object.getPrototypeOf(new File(["hi"], "a.txt")),
+                    Object.getPrototypeOf(new Request("https://a.test")),
+                    Object.getPrototypeOf(new Response("ok")),
+                    Object.getPrototypeOf(new ReadableStream()),
+                    Object.getPrototypeOf(new WritableStream()),
+                    Object.getPrototypeOf(new TransformStream()),
+                    Object.getPrototypeOf(new CompressionStream("gzip")),
+                    Object.getPrototypeOf(new DecompressionStream("gzip")),
+                    Object.getPrototypeOf(new DOMException("x")),
+                    Object.getPrototypeOf(new MessageEvent("m")),
+                    Object.getPrototypeOf(new CloseEvent("c")),
+                ];
+                const seen = new Set();
+                const q = [];
+                const push = (v, path) => {
+                    if ((typeof v === "object" && v !== null) || typeof v === "function") {
+                        if (!seen.has(v)) { seen.add(v); q.push([v, path]); }
+                    }
+                };
+                for (let i = 0; i < seeds.length; i++) push(seeds[i], "seed#" + i);
+                let unfrozen = [];
+                let mutableProto = [];
+                let hiddenLeaks = 0;
+                while (q.length > 0 && seen.size < 5000) {
+                    const [cur, path] = q.pop();
+                    const p = Object.getPrototypeOf(cur);
+                    if (!Object.isFrozen(cur)) unfrozen.push(path);
+                    try { Object.setPrototypeOf(cur, {}); mutableProto.push(path); } catch (_) {}
+                    if (p !== null) push(p, path + ".__proto__");
+                    for (const k of Reflect.ownKeys(cur)) {
+                        if (typeof k === "string" && (k.startsWith("\0#") || k.startsWith("\0@"))) {
+                            hiddenLeaks++;
+                        }
+                        const d = Object.getOwnPropertyDescriptor(cur, k);
+                        if (!d) continue;
+                        const ks = typeof k === "symbol" ? String(k) : k;
+                        if ("value" in d) push(d.value, path + "." + ks);
+                        if (d.get) push(d.get, path + ".get:" + ks);
+                        if (d.set) push(d.set, path + ".set:" + ks);
+                    }
+                }
+                return {
+                    visited: seen.size,
+                    unfrozen: unfrozen.length,
+                    unfrozenPaths: unfrozen.slice(0, 10),
+                    mutableProto: mutableProto.length,
+                    mutablePaths: mutableProto.slice(0, 10),
+                    hiddenLeaks,
+                };
+            })());"#,
+            &CompileOptions {
+                return_module_namespace: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        let ns = vm.run_module(ibc).unwrap();
+        let a_out = vm.roots.atoms.intern("out");
+        let out_val = ibex_vm::object::get_prop_by_atom(&mut vm, ns, a_out);
+        let graph = vm.format_value(out_val);
+        assert!(
+            graph.contains(r#""unfrozen":0,"unfrozenPaths":[],"mutableProto":0,"mutablePaths":[],"hiddenLeaks":0"#),
+            "WebCore reachability lockdown failed: {graph}"
+        );
+    }
+
+    // 3. PBKDF2 iteration/work cap & DecompressionStream gzip-bomb max_heap_bytes bound.
+    {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        install_subtle_crypto(&mut vm).unwrap();
+        let pbkdf2_res = eval_json_async(
+            &mut vm,
+            "",
+            r#"(async () => {
+                const key = await crypto.subtle.importKey(
+                    "raw", new TextEncoder().encode("pw"), "PBKDF2", false, ["deriveBits"]
+                );
+                let hugeIterErr = null;
+                try {
+                    await crypto.subtle.deriveBits(
+                        { name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(8), iterations: 0xFFFFFFFF },
+                        key, 256
+                    );
+                } catch (e) { hugeIterErr = e.name; }
+                let hugeWorkErr = null;
+                try {
+                    await crypto.subtle.deriveBits(
+                        { name: "PBKDF2", hash: "SHA-256", salt: new Uint8Array(8), iterations: 500000 },
+                        key, 1024 * 1024 * 8
+                    );
+                } catch (e) { hugeWorkErr = e.name; }
+                return { hugeIterErr, hugeWorkErr };
+            })()"#,
+        );
+        assert_eq!(
+            pbkdf2_res,
+            r#"{"hugeIterErr":"OperationError","hugeWorkErr":"OperationError"}"#
+        );
+    }
+
+    {
+        // Build an 8 MiB zero-filled gzip bomb (~8 KiB compressed) and decompress in a 4 MiB VM!
+        let mut enc_vm = Vm::new(VmConfig::default()).unwrap();
+        install_compression(&mut enc_vm).unwrap();
+        let bomb_json = eval_json_async(
+            &mut enc_vm,
+            "",
+            r#"(async () => {
+                const cs = new CompressionStream("gzip");
+                const w = cs.writable.getWriter();
+                const chunk = new Uint8Array(256 * 1024);
+                const reading = (async () => {
+                    const r = cs.readable.getReader();
+                    const out = [];
+                    while (true) {
+                        const { done, value } = await r.read();
+                        if (done) break;
+                        for (let i = 0; i < value.length; i++) out.push(value[i]);
+                    }
+                    return out;
+                })();
+                for (let i = 0; i < 32; i++) await w.write(chunk);
+                await w.close();
+                return await reading;
+            })()"#,
+        );
+
+        let mut small_vm = Vm::new(VmConfig {
+            max_heap_bytes: 4 * 1024 * 1024,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        install_compression(&mut small_vm).unwrap();
+        let bomb_check = eval_json_async(
+            &mut small_vm,
+            &format!("const BOMB = new Uint8Array({bomb_json});"),
+            r#"(async () => {
+                const ds = new DecompressionStream("gzip");
+                const w = ds.writable.getWriter();
+                let failed = false;
+                const reading = (async () => {
+                    const r = ds.readable.getReader();
+                    while (true) {
+                        const { done } = await r.read();
+                        if (done) break;
+                    }
+                })().catch(() => { failed = true; });
+                try {
+                    await w.write(BOMB);
+                    await w.close();
+                } catch (_) {
+                    failed = true;
+                }
+                await reading;
+                return failed;
+            })()"#,
+        );
+        assert_eq!(bomb_check, "true", "gzip bomb MUST fail cleanly inside 4 MiB VM");
+        assert!(
+            small_vm.heap.charged_bytes() <= small_vm.heap.max_heap_bytes,
+            "charged_bytes {} must stay <= max_heap_bytes {}",
+            small_vm.heap.charged_bytes(),
+            small_vm.heap.max_heap_bytes
+        );
+    }
+}
+
+#[test]
+fn pass2_frozen_performance_event_target_and_web_crypto_csprng_isolation() {
+    // 1. Frozen `globalThis.performance` EventTarget MUST refuse addEventListener/removeEventListener/dispatchEvent
+    //    after `lockdown_web_core_with_options(true)` (closing the ambient pub/sub bus) while `performance.now()` still works.
+    {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        ibex_web_core::install(&mut vm).unwrap();
+        ibex_web_core::lockdown_web_core_with_options(&mut vm, true);
+        let ibc = compile_source(
+            r#"
+            let addErr = "ALLOWED", remErr = "ALLOWED", dispErr = "ALLOWED";
+            try { performance.addEventListener("secret", () => {}); } catch (e) { addErr = e.name; }
+            try { performance.removeEventListener("secret", () => {}); } catch (e) { remErr = e.name; }
+            try { performance.dispatchEvent(new Event("secret")); } catch (e) { dispErr = e.name; }
+            // Fresh user-created EventTarget instances must STILL work normally!
+            const et = new EventTarget();
+            let fired = 0;
+            et.addEventListener("ping", () => { fired++; });
+            et.dispatchEvent(new Event("ping"));
+            export const out = JSON.stringify({
+                addErr, remErr, dispErr, fired,
+                nowOk: typeof performance.now() === "number",
+            });
+            "#,
+            &CompileOptions {
+                return_module_namespace: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ns = vm.run_module(ibc).unwrap();
+        let a_out = vm.roots.atoms.intern("out");
+        let v = ibex_vm::object::get_prop_by_atom(&mut vm, ns, a_out);
+        assert_eq!(
+            vm.format_value(v),
+            r#"{"addErr":"TypeError","remErr":"TypeError","dispErr":"TypeError","fired":1,"nowOk":true}"#
+        );
+    }
+
+    // 2. Web Crypto CSPRNG MUST NOT share state with deterministic `HostEnv::rng` (`Math.random()`),
+    //    MUST NOT replay identical random bytes across `RealmTemplate` resets, and MUST fail closed
+    //    when `HostCryptoRng::Disabled` is configured!
+    #[cfg(feature = "subtle-crypto")]
+    {
+        use ibex_vm::{HostCryptoRng, HostEnv, HostRng};
+        use std::sync::atomic::AtomicU64;
+
+        let ctr = Arc::new(AtomicU64::new(1));
+        let ctr_cb = ctr.clone();
+        let cfg = VmConfig {
+            host_env: HostEnv {
+                rng: Some(HostRng::from_next_u64(move || ctr_cb.fetch_add(1, Ordering::SeqCst))),
+                crypto_rng: HostCryptoRng::OsCsprng,
+                ..HostEnv::default()
+            },
+            ..VmConfig::default()
+        };
+        let mut vm = Vm::new(cfg).unwrap();
+        ibex_web_core::install(&mut vm).unwrap();
+        ibex_web_core::install_subtle_crypto(&mut vm).unwrap();
+        let tmpl = vm.capture_realm_template().unwrap();
+
+        let sample_js = r#"(() => {
+            const b = crypto.getRandomValues(new Uint8Array(16));
+            return {
+                uuid: crypto.randomUUID(),
+                hex: Array.from(b).map(x => x.toString(16).padStart(2, "0")).join(""),
+            };
+        })()"#;
+        let s1 = eval_json_async(&mut vm, "", sample_js);
+        vm.reset_from_template(&tmpl).unwrap();
+        let s2 = eval_json_async(&mut vm, "", sample_js);
+        assert_ne!(
+            s1, s2,
+            "Web Crypto CSPRNG MUST NOT replay identical bytes across RealmTemplate resets: {s1}"
+        );
+
+        // Disabled CSPRNG must fail closed with OperationError on getRandomValues and randomUUID!
+        let mut vm_dis = Vm::new(VmConfig {
+            host_env: HostEnv {
+                crypto_rng: HostCryptoRng::Disabled,
+                ..HostEnv::default()
+            },
+            ..VmConfig::default()
+        })
+        .unwrap();
+        ibex_web_core::install(&mut vm_dis).unwrap();
+        ibex_web_core::install_subtle_crypto(&mut vm_dis).unwrap();
+        let dis_out = eval_json_async(
+            &mut vm_dis,
+            "",
+            r#"(() => {
+                let rvErr = "ALLOWED", uuidErr = "ALLOWED";
+                try { crypto.getRandomValues(new Uint8Array(16)); } catch (e) { rvErr = e.name; }
+                try { crypto.randomUUID(); } catch (e) { uuidErr = e.name; }
+                // Math.random() must remain independent of disabled crypto_rng
+                const mOk = typeof Math.random() === "number";
+                return { rvErr, uuidErr, mOk };
+            })()"#,
+        );
+        assert_eq!(
+            dis_out,
+            r#"{"rvErr":"OperationError","uuidErr":"OperationError","mOk":true}"#
+        );
+    }
+}

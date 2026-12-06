@@ -1313,7 +1313,7 @@ mod tests {
 
     #[test]
     fn string_match_all_lazy_iterator_and_unicode_empty() {
-        use crate::collections::{SYM_ITERATOR, symbol_to_prop_key};
+        use crate::collections::SYM_ITERATOR;
         use crate::object::get_prop_by_atom;
         use crate::regexp_js;
         use crate::vm::{Vm, VmConfig};
@@ -1337,7 +1337,7 @@ mod tests {
         let a_next = vm.roots.atoms.intern("next");
         let a_val = vm.roots.atoms.intern("value");
         let a_done = vm.roots.atoms.intern("done");
-        let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+        let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
         let it_v = vm.root_at(r_it);
         let next_fn = get_prop_by_atom(&mut vm, it_v, a_next);
         let r_next = vm.push_root(next_fn);

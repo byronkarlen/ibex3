@@ -1,7 +1,7 @@
 //! ECMAScript property descriptors, accessor pair cells (`get`/`set`), object integrity
 //! (`seal`/`freeze`/`preventExtensions`), and `OrdinaryOwnPropertyKeys` enumeration.
 
-use crate::collections::{is_hidden_prop_key, parse_symbol_prop_key, prop_key_to_atom, same_value};
+use crate::collections::{prop_key_to_atom, same_value};
 use crate::object::{
     alloc_array, alloc_object_with_proto, array_get, array_has, array_len, array_push, array_set,
     array_set_length, ensure_aux_props, get_prop_result, put_own_prop_unchecked,
@@ -174,36 +174,30 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
     }
 }
 
-pub fn seal_object(vm: &mut Vm, ptr: HeapPtr32) {
+fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attrs: u8) {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Object) {
-        let new_shape = vm.shapes.derive_with_attrs_cleared(
-            hdr.extra,
-            SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
-            PROP_CONFIGURABLE,
-        );
-        unsafe {
-            let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-            (*obj).header.extra = new_shape;
-        }
-        vm.shapes.bump_proto_epoch();
-        vm.sync_epoch_and_caches();
-    }
+    let target = if hdr.kind() == Some(CellKind::Object) {
+        ptr
+    } else if let Ok(p) = crate::object::ensure_aux_props(vm, ptr)
+        && !p.is_null()
+    {
+        p
+    } else {
+        return;
+    };
+    let thdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
+    let new_shape = vm.shapes.derive_with_attrs_cleared(thdr.extra, set_flags, clear_attrs);
+    unsafe { (*(vm.heap.ptr_to_raw(target) as *mut ObjectCell)).header.extra = new_shape; }
+    vm.shapes.bump_proto_epoch();
+    vm.sync_epoch_and_caches();
+}
+
+pub fn seal_object(vm: &mut Vm, ptr: HeapPtr32) {
+    apply_integrity_flags(vm, ptr, SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE, PROP_CONFIGURABLE);
 }
 
 pub fn prevent_extensions(vm: &mut Vm, ptr: HeapPtr32) {
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.kind() == Some(CellKind::Object) {
-        let new_shape = vm
-            .shapes
-            .derive_with_attrs_cleared(hdr.extra, SHAPE_FLAG_NON_EXTENSIBLE, 0);
-        unsafe {
-            let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell;
-            (*obj).header.extra = new_shape;
-        }
-        vm.shapes.bump_proto_epoch();
-        vm.sync_epoch_and_caches();
-    }
+    apply_integrity_flags(vm, ptr, SHAPE_FLAG_NON_EXTENSIBLE, 0);
 }
 
 pub fn is_object_extensible(vm: &Vm, ptr: HeapPtr32) -> bool {
@@ -222,73 +216,39 @@ pub fn is_object_extensible(vm: &Vm, ptr: HeapPtr32) -> bool {
 
 pub fn is_object_sealed(vm: &Vm, ptr: HeapPtr32) -> bool {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.is_frozen_cell() {
-        return true;
-    }
+    if hdr.is_frozen_cell() { return true; }
     if hdr.kind() != Some(CellKind::Object) {
         let props = crate::object_es2024::aux_props_of(vm, ptr);
-        if props.is_null() {
-            return false;
-        }
+        if props.is_null() { return false; }
         let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-        if !vm.shapes.is_non_extensible(ps) {
-            return false;
-        }
-        if vm.shapes.is_sealed(ps) {
-            return true;
-        }
+        if !vm.shapes.is_non_extensible(ps) { return false; }
+        if vm.shapes.is_sealed(ps) { return true; }
         if hdr.kind() == Some(CellKind::Array) && crate::array::array_len(vm, ptr) > 0 {
             return false;
         }
         return is_object_sealed(vm, props);
     }
     let sh = hdr.extra;
-    if !vm.shapes.is_non_extensible(sh) {
-        return false;
-    }
-    if vm.shapes.is_sealed(sh) {
-        return true;
-    }
-    for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
-        let name = vm.roots.atoms.get_str(atom);
-        if is_hidden_prop_key(name) && parse_symbol_prop_key(name).is_none() {
-            continue;
-        }
-        if (desc.attrs & PROP_CONFIGURABLE) != 0 {
-            return false;
-        }
-    }
-    true
+    if !vm.shapes.is_non_extensible(sh) { return false; }
+    if vm.shapes.is_sealed(sh) { return true; }
+    vm.shapes
+        .own_keys_in_order(sh)
+        .into_iter()
+        .all(|(atom, d)| vm.roots.atoms.is_internal_atom(atom) || (d.attrs & PROP_CONFIGURABLE) == 0)
 }
 
 pub fn is_object_frozen(vm: &Vm, ptr: HeapPtr32) -> bool {
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-    if hdr.is_frozen_cell() {
-        return true;
-    }
-    if hdr.kind() != Some(CellKind::Object) {
-        return false;
-    }
+    if hdr.is_frozen_cell() { return true; }
+    if hdr.kind() != Some(CellKind::Object) { return false; }
     let sh = hdr.extra;
-    if !vm.shapes.is_non_extensible(sh) {
-        return false;
-    }
-    if vm.shapes.is_frozen(sh) {
-        return true;
-    }
-    for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
-        let name = vm.roots.atoms.get_str(atom);
-        if is_hidden_prop_key(name) && parse_symbol_prop_key(name).is_none() {
-            continue;
-        }
-        if (desc.attrs & PROP_CONFIGURABLE) != 0 {
-            return false;
-        }
-        if (desc.attrs & PROP_ACCESSOR) == 0 && (desc.attrs & PROP_WRITABLE) != 0 {
-            return false;
-        }
-    }
-    true
+    if !vm.shapes.is_non_extensible(sh) { return false; }
+    if vm.shapes.is_frozen(sh) { return true; }
+    vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, d)| {
+        vm.roots.atoms.is_internal_atom(atom)
+            || ((d.attrs & PROP_CONFIGURABLE) == 0
+                && ((d.attrs & PROP_ACCESSOR) != 0 || (d.attrs & PROP_WRITABLE) == 0))
+    })
 }
 
 // ============================================================================
@@ -436,7 +396,10 @@ fn add_own_prop_with_attrs(
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot
             .checked_add(1)
-            .ok_or_else(|| vm.make_range_error("Out of memory"))?;
+            .ok_or_else(|| {
+                vm.pop_roots(val_r);
+                vm.make_range_error("Out of memory")
+            })?;
         {
             let sh = vm.shapes.get_mut(shape_id);
             sh.prop_count = next_count;
@@ -519,7 +482,7 @@ pub fn builtin_define_property(
         return Err(vm.make_type_error("Property description must be an object"));
     }
     if crate::proxy::is_proxy(vm, vm.root_at(saved)) {
-        let k_norm = if let Some(sid) = crate::collections::parse_symbol_prop_key(vm.roots.atoms.get_str(atom)) {
+        let k_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
             Value::from_symbol(sid)
         } else {
             let s = vm.roots.atoms.get_str(atom).to_owned();
@@ -610,10 +573,26 @@ pub fn builtin_define_property(
                 let _ = crate::array::array_delete(vm, vm.root_at(saved).as_ptr().unwrap(), idx);
             }
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
-            if array_len(vm, arr_live) <= idx { array_set_length(vm, arr_live, (idx + 1) as u32); }
+            if array_len(vm, arr_live) <= idx {
+                array_set_length(vm, arr_live, (idx + 1) as u32).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+            }
         }
     }
 
+    let mut is_frozen_target_cell = hdr.is_frozen_cell();
+    let check_frozen_implicit = |vm: &mut Vm, iv: Value, pd: &ParsedDesc, val_r: usize| -> Result<Value, Value> {
+        let ok = !pd.is_accessor()
+            && !(pd.has_configurable && pd.configurable)
+            && !(pd.has_enumerable && pd.enumerable)
+            && !(pd.has_writable && pd.writable)
+            && (!pd.has_value || same_value(vm, vm.root_at(val_r), iv));
+        let out = vm.root_at(saved);
+        vm.pop_roots(saved);
+        if ok { Ok(out) } else { Err(vm.make_type_error("Cannot redefine non-configurable property")) }
+    };
     let target_ptr = match hdr.kind() {
         Some(CellKind::Object) => {
             let live_obj = vm.root_at(saved);
@@ -633,22 +612,55 @@ pub fn builtin_define_property(
         Some(CellKind::Closure | CellKind::NativeFn | CellKind::Array) => {
             let live_ptr = vm.root_at(saved).as_ptr().unwrap();
             let live_hdr = unsafe { *(vm.heap.ptr_to_raw(live_ptr) as *const CellHeader) };
-            let p = ensure_aux_props(vm, live_ptr)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            if p.is_null() || (live_hdr.is_frozen_cell() && p.is_null()) {
+            is_frozen_target_cell = live_hdr.is_frozen_cell();
+            let existing_p = match live_hdr.kind() {
+                Some(CellKind::Closure) => unsafe { (*(vm.heap.ptr_to_raw(live_ptr) as *const ClosureCell)).props },
+                Some(CellKind::NativeFn) => unsafe { (*(vm.heap.ptr_to_raw(live_ptr) as *const NativeFnCell)).props },
+                Some(CellKind::Array) => unsafe { (*(vm.heap.ptr_to_raw(live_ptr) as *const ArrayCell)).props },
+                _ => HeapPtr32::NULL,
+            };
+            let existing_has_atom = !existing_p.is_null()
+                && vm.shapes.lookup(unsafe { (*(vm.heap.ptr_to_raw(existing_p) as *const ObjectCell)).header.extra }, atom).is_some();
+            if is_frozen_target_cell
+                && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
+                && (atom == vm.wk.name || atom == vm.wk.length)
+                && !existing_has_atom
+            {
+                if let Some(iv) = fn_implicit_prop(vm, live_ptr, live_hdr.kind().unwrap(), atom) {
+                    return check_frozen_implicit(vm, iv, &pd, val_r);
+                }
+                vm.pop_roots(saved);
+                return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+            }
+            let p = ensure_aux_props(vm, live_ptr).map_err(|_| {
+                vm.pop_roots(saved);
+                vm.make_range_error("Out of memory")
+            })?;
+            if p.is_null() {
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Cannot define property, object is not extensible"));
             }
             let r_p = vm.push_root(Value::from_object(p));
-            if matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
+            if !is_frozen_target_cell
+                && matches!(live_hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn))
                 && (atom == vm.wk.name || atom == vm.wk.length)
             {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(p) as *const ObjectCell)).header.extra };
                 let fn_live = vm.root_at(saved).as_ptr().unwrap();
+                if vm.shapes.is_non_extensible(sh) && vm.shapes.lookup(sh, atom).is_none() {
+                    if let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom) {
+                        return check_frozen_implicit(vm, iv, &pd, val_r);
+                    }
+                    vm.pop_roots(saved);
+                    return Err(vm.make_type_error("Cannot define property, object is not extensible"));
+                }
                 if vm.shapes.lookup(sh, atom).is_none()
                     && let Some(iv) = fn_implicit_prop(vm, fn_live, live_hdr.kind().unwrap(), atom)
                 {
-                    add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv)?;
+                    if let Err(e) = add_own_prop_with_attrs(vm, r_p, atom, PROP_CONFIGURABLE, iv) {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
                 } else {
                     let del = if atom == vm.wk.name { FLAG_FN_NAME_DELETED } else { FLAG_FN_LENGTH_DELETED };
                     let fn_live2 = vm.root_at(saved).as_ptr().unwrap();
@@ -675,7 +687,7 @@ pub fn builtin_define_property(
 
     match cur_opt {
         None => {
-            if vm.shapes.is_non_extensible(shape_id) {
+            if is_frozen_target_cell || vm.shapes.is_non_extensible(shape_id) {
                 vm.pop_roots(saved);
                 return Err(vm.make_type_error("Cannot define property, object is not extensible"));
             }
@@ -699,10 +711,11 @@ pub fn builtin_define_property(
             add_own_prop_with_attrs(vm, target_r, atom, attrs, slot_val)?;
         }
         Some(cur) => {
-            let cur_cfg = (cur.attrs & PROP_CONFIGURABLE) != 0;
+            let locked_frozen = is_frozen_target_cell || vm.shapes.is_frozen(shape_id);
+            let cur_cfg = !locked_frozen && (cur.attrs & PROP_CONFIGURABLE) != 0;
             let cur_enum = (cur.attrs & PROP_ENUMERABLE) != 0;
             let cur_acc = (cur.attrs & PROP_ACCESSOR) != 0;
-            let cur_writ = (cur.attrs & PROP_WRITABLE) != 0;
+            let cur_writ = !locked_frozen && (cur.attrs & PROP_WRITABLE) != 0;
             let cur_slot_val = read_own_slot(vm, target_ptr, cur.slot);
             let (cur_g, cur_s) = if cur_acc {
                 read_accessor_pair(vm, cur_slot_val)
@@ -947,7 +960,7 @@ pub fn builtin_get_own_property_descriptor(
                 }
             }
             if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::Closure, atom) {
-                return make_data_desc_obj(scope.vm(), val, false, false, true);
+                return make_data_desc_obj(scope.vm(), val, false, false, !hdr.is_frozen_cell());
             }
             return Ok(Value::UNDEFINED);
         }
@@ -960,7 +973,7 @@ pub fn builtin_get_own_property_descriptor(
                 }
             }
             if let Some(val) = fn_implicit_prop(scope.vm(), ptr, CellKind::NativeFn, atom) {
-                return make_data_desc_obj(scope.vm(), val, false, false, true);
+                return make_data_desc_obj(scope.vm(), val, false, false, !hdr.is_frozen_cell());
             }
             return Ok(Value::UNDEFINED);
         }
@@ -1286,9 +1299,7 @@ pub fn builtin_object_keys_values_entries(
             let cur_sh = unsafe { (*(vm.heap.ptr_to_raw(obj_live) as *const ObjectCell)).header.extra };
             let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(cur_sh));
             for (atom, desc) in keys {
-                if (desc.attrs & PROP_ENUMERABLE) == 0
-                    || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
-                {
+                if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
                     continue;
                 }
                 let val = if mode != 0 {
@@ -1331,9 +1342,7 @@ pub fn builtin_object_keys_values_entries(
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
                 for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0
-                        || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
-                    {
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
                         continue;
                     }
                     let val = if mode != 0 {
@@ -1372,9 +1381,7 @@ pub fn builtin_object_keys_values_entries(
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 let keys = order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps));
                 for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0
-                        || is_hidden_prop_key(vm.roots.atoms.get_str(atom))
-                    {
+                    if (desc.attrs & PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom) {
                         continue;
                     }
                     let val = if mode != 0 {
@@ -1412,78 +1419,39 @@ pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<String> {
 
 /// Shared `Object.hasOwn` / `Object.prototype.hasOwnProperty` check.
 pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
-    if !target.is_object() {
+    let Some(ptr) = target.as_ptr().filter(|_| target.is_object()) else {
         return false;
-    }
-    let ptr = target.as_ptr().unwrap();
+    };
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() == Some(CellKind::Array)
+        && let Some(idx) = value_to_array_index(vm, key)
+        && array_has(vm, ptr, idx)
+    {
+        return true;
+    }
+    let atom = prop_key_to_atom(vm, key);
+    let aux_has = |vm: &Vm, ptr: HeapPtr32| {
+        let props = crate::object_es2024::aux_props_of(vm, ptr);
+        !props.is_null()
+            && vm
+                .shapes
+                .lookup(unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra }, atom)
+                .is_some()
+    };
     match hdr.kind() {
         Some(CellKind::Object) => {
-            let atom = prop_key_to_atom(vm, key);
             vm.shapes.lookup(hdr.extra, atom).is_some()
                 || crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some()
         }
-        Some(CellKind::Array) => {
-            if let Some(idx) = value_to_array_index(vm, key) && array_has(vm, ptr, idx) { return true; }
-            let atom = prop_key_to_atom(vm, key);
-            if atom == vm.wk.length { return true; }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell)).props };
-            if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                return vm.shapes.lookup(ps, atom).is_some();
-            }
-            false
-        }
+        Some(CellKind::Array) => atom == vm.wk.length || aux_has(vm, ptr),
         Some(CellKind::TypedArray) => {
-            let atom = prop_key_to_atom(vm, key);
-            if let Some(has) = crate::typed_array_es2024::ta_has_prop_numeric(vm, ptr, atom) {
-                return has;
-            }
-            false
+            crate::typed_array_es2024::ta_has_prop_numeric(vm, ptr, atom).unwrap_or(false)
         }
         Some(CellKind::Closure | CellKind::NativeFn) => {
-            let atom = prop_key_to_atom(vm, key);
-            if fn_implicit_is_present(vm, ptr, atom) {
-                return true;
-            }
-            let props = if hdr.kind() == Some(CellKind::Closure) {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
-            } else {
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
-            };
-            if !props.is_null() {
-                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
-                return vm.shapes.lookup(ps, atom).is_some();
-            }
-            false
+            fn_implicit_is_present(vm, ptr, atom) || aux_has(vm, ptr)
         }
-        Some(CellKind::RegExp) => {
-            let atom = prop_key_to_atom(vm, key);
-            if vm.roots.atoms.get_str(atom) == "lastIndex" {
-                return true;
-            }
-            let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
-            !props.is_null()
-                && vm
-                    .shapes
-                    .lookup(
-                        unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra },
-                        atom,
-                    )
-                    .is_some()
-        }
-        Some(CellKind::Promise | CellKind::ArrayBuffer) => {
-            let atom = prop_key_to_atom(vm, key);
-            let props = crate::object_es2024::aux_props_of(vm, ptr);
-            !props.is_null()
-                && vm
-                    .shapes
-                    .lookup(
-                        unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra },
-                        atom,
-                    )
-                    .is_some()
-        }
+        Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex" || aux_has(vm, ptr),
+        Some(CellKind::Promise | CellKind::ArrayBuffer) => aux_has(vm, ptr),
         _ => false,
     }
 }

@@ -581,10 +581,10 @@ fn builtin_reflect_define_property(
     }
     // Validate descriptor BEFORE catching target-rejection errors (abrupt desc errors MUST throw!).
     let _ = crate::descriptor::parse_descriptor(vm, r_d).inspect_err(|_| vm.pop_roots(r_t))?;
-    let key_s = vm.roots.atoms.get_str(key_atom).to_string();
-    let k_val = if let Some(sid) = crate::collections::parse_symbol_prop_key(&key_s) {
+    let k_val = if let Some(sid) = vm.roots.atoms.symbol_for_atom(key_atom) {
         Value::from_symbol(sid)
     } else {
+        let key_s = vm.roots.atoms.get_str(key_atom).to_string();
         let p = vm.alloc_str(&key_s).map_err(|_| {
             vm.pop_roots(r_t);
             vm.make_range_error("oom")
@@ -913,7 +913,7 @@ fn builtin_aggregate_error(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
         vm.make_range_error("oom")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    let a_err = vm.roots.atoms.intern("\0@error");
+    let a_err = vm.roots.atoms.intern_internal("\0@error");
     let _ = put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_err, Value::TRUE);
 
     let mv = vm.root_at(r_msg);
@@ -1108,7 +1108,7 @@ pub(crate) fn builtin_error_ctor(
         vm.make_range_error("oom")
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
-    let a_err = vm.roots.atoms.intern("\0@error");
+    let a_err = vm.roots.atoms.intern_internal("\0@error");
     let _ = put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_err, Value::TRUE);
     if let Some(ref m) = msg_opt {
         let ms = vm.alloc_str(m).map_err(|_| {
@@ -1257,11 +1257,15 @@ pub(crate) fn def_attrs_oom(
     put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_w, Value::from_bool(w))?;
     put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_e, Value::from_bool(e))?;
     put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_c, Value::from_bool(c))?;
-    let k = vm.alloc_ascii(name.as_bytes())?;
+    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        Value::from_symbol(sym)
+    } else {
+        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+    };
     let _ = crate::descriptor::builtin_define_property(
         vm,
         vm.root_at(saved),
-        Value::from_string(k),
+        key_v,
         vm.root_at(r_d),
     );
     vm.pop_roots(saved);
@@ -1378,7 +1382,7 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
         false,
         true,
     )?;
-    let a_agfp = vm.roots.atoms.intern(crate::es2024_ops::ASYNC_GEN_FN_PROTO_KEY);
+    let a_agfp = vm.roots.atoms.intern_internal(crate::es2024_ops::ASYNC_GEN_FN_PROTO_KEY);
     let fp = vm.roots.intrinsics.function_proto;
     put_own_prop_unchecked(vm, fp, a_agfp, vm.root_at(r_agfp))?;
 
@@ -1395,7 +1399,7 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
         false,
         true,
     )?;
-    let a_afp = vm.roots.atoms.intern(crate::es2024_ops::ASYNC_FN_PROTO_KEY);
+    let a_afp = vm.roots.atoms.intern_internal(crate::es2024_ops::ASYNC_FN_PROTO_KEY);
     let fp = vm.roots.intrinsics.function_proto;
     put_own_prop_unchecked(vm, fp, a_afp, vm.root_at(r_afp))?;
     vm.pop_roots(r_aip);
@@ -1442,7 +1446,7 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
         }
     }
     // ES2024 primitive wrapper prototypes carry default [[NumberData]]/[[BooleanData]]/[[StringData]]
-    let a_pv = vm.roots.atoms.intern(crate::es2024_ops::PRIM_VALUE_KEY);
+    let a_pv = vm.roots.atoms.intern_internal(crate::es2024_ops::PRIM_VALUE_KEY);
     let np = vm.roots.intrinsics.number_proto;
     put_own_prop_unchecked(vm, np, a_pv, Value::from_f64(0.0))?;
     let bp = vm.roots.intrinsics.boolean_proto;

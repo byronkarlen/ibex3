@@ -211,6 +211,9 @@ pub fn array_delete(vm: &mut Vm, arr_ptr: HeapPtr32, idx: usize) -> Result<bool,
 pub fn array_get(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Value {
     let raw = vm.heap.ptr_to_raw(arr_ptr);
     let arr = unsafe { &*(raw as *const ArrayCell) };
+    if arr.header.kind() != Some(CellKind::Array) {
+        return Value::UNDEFINED;
+    }
     let len = arr.header.extra as usize;
     if idx >= len {
         return Value::UNDEFINED;
@@ -319,6 +322,10 @@ pub fn array_set(
 
     let (kind, cur_len) = unsafe {
         let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
+        if arr.header.kind() != Some(CellKind::Array) {
+            vm.pop_roots(saved);
+            return Ok(());
+        }
         (arr.header.aux(), arr.header.extra as usize)
     };
 
@@ -498,11 +505,11 @@ pub fn array_pop(vm: &mut Vm, arr_ptr: HeapPtr32) -> Value {
         return Value::UNDEFINED;
     }
     let val = array_get(vm, arr_ptr, len - 1);
-    array_set_length(vm, arr_ptr, (len - 1) as u32);
+    let _ = array_set_length(vm, arr_ptr, (len - 1) as u32);
     val
 }
 
-pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
+pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) -> Result<(), OutOfMemory> {
     let (kind, old_len) = unsafe {
         let arr = &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell);
         (arr.header.aux(), arr.header.extra)
@@ -510,7 +517,7 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
     if new_len > old_len {
         if kind == (ElementsKind::PackedDouble as u16) {
             let saved = vm.push_root(Value::from_object(arr_ptr));
-            let _ = array_transition_double_to_values(
+            let res = array_transition_double_to_values(
                 vm,
                 arr_ptr,
                 ElementsKind::HoleyValues,
@@ -518,23 +525,24 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
             );
             let arr_live = vm.root_at(saved).as_ptr().unwrap();
             vm.pop_roots(saved);
+            res?;
             unsafe {
                 (*(vm.heap.ptr_to_raw(arr_live) as *mut ArrayCell))
                     .header
                     .extra = new_len;
             }
-            return;
+            return Ok(());
         }
         unsafe {
             let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
             arr.header = CellHeader::new(
                 CellKind::Array,
-                0,
+                arr.header.flags(),
                 ElementsKind::HoleyValues as u16,
                 new_len,
             );
         }
-        return;
+        return Ok(());
     }
     let props_ptr = unsafe {
         let arr = &mut *(vm.heap.ptr_to_raw(arr_ptr) as *mut ArrayCell);
@@ -586,6 +594,7 @@ pub fn array_set_length(vm: &mut Vm, arr_ptr: HeapPtr32, new_len: u32) {
             vm.pop_roots(saved);
         }
     }
+    Ok(())
 }
 
 fn rel_idx_fallible(vm: &mut Vm, arg: Value, default: i64, len: i64) -> Result<i64, Value> {

@@ -22,14 +22,13 @@ use crate::helpers::{
     make_rejected_promise, make_resolved_promise, read_signal_reason,
 };
 use crate::inbox::{IbexAsyncTokenC, NativeInbound, NativeInbox};
-use crate::schema::{CallOrigin, ClassDecl, NativeModuleSchema, NativeType, OpDecl};
+use crate::schema::{CallOrigin, ClassDecl, EventDecl, NativeModuleSchema, NativeType, OpDecl};
 use crate::wire::{
     HandleCodec, WirePayload, WireReader, WireWriter, decode_wire_to_js, encode_js_value,
 };
 use ibex_heap::{CellHeader, CellKind};
 use ibex_seam::OpaqueHandleId;
 use ibex_value::{HeapPtr32, SymbolId, Value};
-use ibex_vm::collections::symbol_to_prop_key;
 use ibex_vm::descriptor::freeze_object;
 use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
 use ibex_vm::promise::{PROMISE_REJECTED, settle_promise};
@@ -84,6 +83,18 @@ pub trait NativeHostHooks {
         self.before_call(module_id, module_name, op, args, default_ctx)
     }
 
+    /// Principal-attributed admission hook invoked BEFORE registering an event listener (`addListener`).
+    /// Returning `Err((code, message))` rejects the subscription without touching `observe_event`.
+    fn before_subscribe_for_principal(
+        &mut self,
+        _principal: &str,
+        _module_id: u32,
+        _module_name: &str,
+        _event: &EventDecl,
+    ) -> Result<(), (String, String)> {
+        Ok(())
+    }
+
     fn on_sync_result(
         &mut self,
         _module_id: u32,
@@ -128,17 +139,24 @@ pub(crate) struct LiveHandle {
     pub(crate) disposed: bool,
 }
 
-struct PendingAsync {
-    module_id: u32,
-    op_decl_id: u16,
-    principal: String,
-    ret_type: NativeType,
-    cancel_token: u64,
-    promise: HostPromise,
-    aborted_flag: Option<Arc<AtomicBool>>,
-    abort_hook: Option<AbortHookId>,
-    signal_root: Option<HostRoot>,
-    pinned_handles: Vec<u64>,
+pub(crate) struct PendingAsync {
+    pub(crate) module_id: u32,
+    pub(crate) op_decl_id: u16,
+    pub(crate) principal: String,
+    pub(crate) ret_type: NativeType,
+    pub(crate) cancel_token: u64,
+    pub(crate) promise: HostPromise,
+    pub(crate) aborted_flag: Option<Arc<AtomicBool>>,
+    pub(crate) abort_hook: Option<AbortHookId>,
+    pub(crate) signal_root: Option<HostRoot>,
+    pub(crate) pinned_handles: Vec<u64>,
+    pub(crate) pinned_native: Vec<(u32, u16, OpaqueHandleId)>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct NativeHandleRef {
+    pub(crate) live_wrappers: usize,
+    pub(crate) active_ops: usize,
 }
 
 pub(crate) struct EventListenerEntry {
@@ -161,12 +179,17 @@ pub(crate) struct HostState {
     pub(crate) modules: Vec<RegisteredModule>,
     module_by_name: HashMap<String, u32>,
     pub(crate) handles: HashMap<u64, LiveHandle>,
+    pub(crate) native_handles: HashMap<(u32, u16, OpaqueHandleId), NativeHandleRef>,
     pub(crate) class_live_counts: HashMap<(u32, u16), u32>,
-    pending_async: HashMap<u64, PendingAsync>,
+    pub(crate) pending_async: HashMap<u64, PendingAsync>,
     pub(crate) listeners: HashMap<(u32, u16), Vec<EventListenerEntry>>,
     pub(crate) minted_caps: Vec<CapSlot>,
+    pub(crate) principal_caps: HashMap<String, Vec<CapSlot>>,
+    pub(crate) sub_proto: Option<HostRoot>,
+    pub(crate) sub_atoms: Option<(u32, u32, u32)>,
+    pub(crate) max_listeners_per_principal: usize,
     live_resources_held: usize,
-    hooks: Box<dyn NativeHostHooks>,
+    pub(crate) hooks: Box<dyn NativeHostHooks>,
     wake_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -190,11 +213,49 @@ impl HostState {
         vm.abort_hooks.inc_live_resources();
     }
 
-    fn dec_resource(&mut self, vm: &Vm) {
+    pub(crate) fn dec_resource(&mut self, vm: &Vm) {
         if self.live_resources_held > 0 {
             self.live_resources_held -= 1;
             vm.abort_hooks.dec_live_resources();
         }
+    }
+
+    pub(crate) fn record_principal_cap(&mut self, principal: &str, slot: CapSlot) {
+        self.minted_caps.push(slot);
+        self.principal_caps
+            .entry(principal.to_owned())
+            .or_default()
+            .push(slot);
+    }
+
+    /// Decrement `live_wrappers` for a native handle; returns `true` iff both `live_wrappers`
+    /// and `active_ops` have reached `0` and the caller must invoke `vtable.destroy_handle`.
+    pub(crate) fn release_wrapper_ref(&mut self, nk: (u32, u16, OpaqueHandleId)) -> bool {
+        if let Some(rc) = self.native_handles.get_mut(&nk) {
+            rc.live_wrappers = rc.live_wrappers.saturating_sub(1);
+            if rc.live_wrappers == 0 && rc.active_ops == 0 {
+                self.native_handles.remove(&nk);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Decrement `active_ops` for a native handle; returns `Some((vtable, class_id, handle))`
+    /// iff both `live_wrappers` and `active_ops` have reached `0` (deferred teardown).
+    pub(crate) fn release_op_ref(
+        &mut self,
+        nk: (u32, u16, OpaqueHandleId),
+    ) -> Option<(crate::c_abi::IbexNativeVTable, u16, OpaqueHandleId)> {
+        if let Some(rc) = self.native_handles.get_mut(&nk) {
+            rc.active_ops = rc.active_ops.saturating_sub(1);
+            if rc.live_wrappers == 0 && rc.active_ops == 0 {
+                self.native_handles.remove(&nk);
+                let vt = self.modules.get(nk.0 as usize)?.binding.vtable;
+                return Some((vt, nk.1, nk.2));
+            }
+        }
+        None
     }
 }
 
@@ -232,10 +293,15 @@ impl NativeModuleHost {
                 modules: Vec::new(),
                 module_by_name: HashMap::new(),
                 handles: HashMap::new(),
+                native_handles: HashMap::new(),
                 class_live_counts: HashMap::new(),
                 pending_async: HashMap::new(),
                 listeners: HashMap::new(),
                 minted_caps: Vec::new(),
+                principal_caps: HashMap::new(),
+                sub_proto: None,
+                sub_atoms: None,
+                max_listeners_per_principal: crate::helpers::DEFAULT_MAX_LISTENERS_PER_PRINCIPAL,
                 live_resources_held: 0,
                 hooks,
                 wake_cb: None,
@@ -366,7 +432,7 @@ impl NativeModuleHost {
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
-            self.state.borrow_mut().minted_caps.push(slot);
+            self.state.borrow_mut().record_principal_cap(principal, slot);
             let r_fn = vm.push_root(fn_val);
             let atom = vm.roots.atoms.intern(&op.name);
             let ns_live = vm.root_at(r_ns).as_ptr().unwrap();
@@ -390,7 +456,7 @@ impl NativeModuleHost {
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
-            self.state.borrow_mut().minted_caps.push(add_slot);
+            self.state.borrow_mut().record_principal_cap(principal, add_slot);
             let r_add = vm.push_root(add_val);
             let a_add = vm.roots.atoms.intern("addListener");
             let ns_live = vm.root_at(r_ns).as_ptr().unwrap();
@@ -411,7 +477,7 @@ impl NativeModuleHost {
                     }),
                 )
                 .inspect_err(|_| vm.pop_roots(r_ns))?;
-            self.state.borrow_mut().minted_caps.push(rem_slot);
+            self.state.borrow_mut().record_principal_cap(principal, rem_slot);
             let r_rem = vm.push_root(rem_val);
             let a_rem = vm.roots.atoms.intern("removeAllListeners");
             let ns_live = vm.root_at(r_ns).as_ptr().unwrap();
@@ -480,7 +546,7 @@ impl NativeModuleHost {
             self.state.borrow_mut().minted_caps.push(disp_slot);
             let r_disp = vm.push_root(disp_val);
             let a_disp = vm.roots.atoms.intern("dispose");
-            let a_sym = vm.roots.atoms.intern(&symbol_to_prop_key(sym_dispose));
+            let a_sym = vm.roots.atoms.intern_symbol(sym_dispose);
             for a in [a_disp, a_sym] {
                 let p = vm.root_at(r_proto).as_ptr().unwrap();
                 let dv = vm.root_at(r_disp);
@@ -567,7 +633,7 @@ impl NativeModuleHost {
             )
             .inspect_err(|_| vm.pop_roots(r_proto))?
         };
-        self.state.borrow_mut().minted_caps.push(ctor_slot);
+        self.state.borrow_mut().record_principal_cap(principal, ctor_slot);
         let r_ctor = vm.push_root(ctor_val);
         let a_cls = vm.roots.atoms.intern(&cls.name);
         let ns_live = vm.root_at(r_ns).as_ptr().unwrap();
@@ -605,6 +671,8 @@ impl NativeModuleHost {
             module_id,
             principal: principal.to_owned(),
             used_keys: Vec::new(),
+            defer_error_destroy: false,
+            rejected_handles: Vec::new(),
         };
 
         let mut effective_principal = principal.to_owned();
@@ -755,6 +823,8 @@ impl NativeModuleHost {
             module_id,
             principal: principal.to_owned(),
             used_keys: Vec::new(),
+            defer_error_destroy: false,
+            rejected_handles: Vec::new(),
         };
         decode_wire_to_js(vm, schema, &op.ret, &mut reader, &mut codec, 0)
     }
@@ -806,6 +876,8 @@ impl NativeModuleHost {
                     module_id,
                     principal: principal.to_owned(),
                     used_keys: Vec::new(),
+                    defer_error_destroy: false,
+                    rejected_handles: Vec::new(),
                 };
                 match decode_wire_to_js(vm, schema, &op.ret, &mut reader, &mut codec, 0) {
                     Ok(v) => make_resolved_promise(vm, v),
@@ -881,9 +953,13 @@ impl NativeModuleHost {
                         revocation_epoch: st.revocation_epoch,
                         op_id,
                     };
+                    let mut pinned_native = Vec::with_capacity(used_keys.len());
                     for &k in &used_keys {
                         if let Some(h) = st.handles.get_mut(&k) {
                             h.active_ops += 1;
+                            let nk = (h.module_id, h.class_id, h.handle);
+                            st.native_handles.entry(nk).or_default().active_ops += 1;
+                            pinned_native.push(nk);
                         }
                     }
                     st.inc_resource(vm);
@@ -900,6 +976,7 @@ impl NativeModuleHost {
                             abort_hook,
                             signal_root,
                             pinned_handles: used_keys,
+                            pinned_native,
                         },
                     );
                     (token, cancel_token, st.inbox.clone())
@@ -962,13 +1039,27 @@ impl NativeModuleHost {
                 turn_id: sr.turn_id,
             });
         }
-        let mut st = self.state.borrow_mut();
-        for &k in &p.pinned_handles {
-            if let Some(h) = st.handles.get_mut(&k) {
-                h.active_ops = h.active_ops.saturating_sub(1);
+        let deferred_destroys = {
+            let mut st = self.state.borrow_mut();
+            for &k in &p.pinned_handles {
+                if let Some(h) = st.handles.get_mut(&k) {
+                    h.active_ops = h.active_ops.saturating_sub(1);
+                }
+            }
+            let mut destroys = Vec::new();
+            for &nk in &p.pinned_native {
+                if let Some(d) = st.release_op_ref(nk) {
+                    destroys.push(d);
+                }
+            }
+            st.dec_resource(vm);
+            destroys
+        };
+        for (vt, cid, handle) in deferred_destroys {
+            if let Some(destroy) = vt.destroy_handle {
+                unsafe { destroy(vt.userdata, cid, IbexHandleC::from(handle)) };
             }
         }
-        st.dec_resource(vm);
     }
 
     fn js_dispose_handle(
@@ -981,31 +1072,37 @@ impl NativeModuleHost {
         let Some(key) = self.read_handle_key(vm, module_id, class_id, this_val) else {
             return Err(vm.make_type_error("dispose() called on invalid native handle receiver"));
         };
-        let to_destroy = {
+        let to_release = {
             let mut st = self.state.borrow_mut();
-            let Some(entry) = st.handles.get_mut(&key) else {
-                return Ok(Value::UNDEFINED);
-            };
-            if entry.disposed {
-                return Ok(Value::UNDEFINED);
-            }
-            entry.disposed = true;
-            let handle = entry.handle;
-            let wroot = HostRoot {
-                index: entry.weak_ref.index,
-                generation: entry.weak_ref.generation,
-                turn_id: entry.weak_ref.turn_id,
+            let (handle, wroot, no_active_ops) = {
+                let Some(entry) = st.handles.get_mut(&key) else {
+                    return Ok(Value::UNDEFINED);
+                };
+                if entry.disposed {
+                    return Ok(Value::UNDEFINED);
+                }
+                entry.disposed = true;
+                let wroot = HostRoot {
+                    index: entry.weak_ref.index,
+                    generation: entry.weak_ref.generation,
+                    turn_id: entry.weak_ref.turn_id,
+                };
+                (entry.handle, wroot, entry.active_ops == 0)
             };
             let vtable = st.modules[module_id as usize].binding.vtable;
             if let Some(c) = st.class_live_counts.get_mut(&(module_id, class_id)) {
                 *c = c.saturating_sub(1);
             }
             st.dec_resource(vm);
-            Some((vtable, handle, wroot))
+            let should_destroy = st.release_wrapper_ref((module_id, class_id, handle));
+            if no_active_ops {
+                st.handles.remove(&key);
+            }
+            Some((vtable, handle, wroot, should_destroy))
         };
-        if let Some((vtable, handle, wroot)) = to_destroy {
+        if let Some((vtable, handle, wroot, should_destroy)) = to_release {
             vm.unpin_host_root(wroot);
-            if let Some(destroy) = vtable.destroy_handle {
+            if should_destroy && let Some(destroy) = vtable.destroy_handle {
                 unsafe { destroy(vtable.userdata, class_id, IbexHandleC::from(handle)) };
             }
         }
@@ -1118,6 +1215,8 @@ impl NativeModuleHost {
                         module_id: p.module_id,
                         principal: p.principal.clone(),
                         used_keys: Vec::new(),
+                        defer_error_destroy: false,
+                        rejected_handles: Vec::new(),
                     };
                     let decoded =
                         decode_wire_to_js(vm, &schema, &p.ret_type, &mut reader, &mut codec, 0);
@@ -1156,7 +1255,7 @@ impl NativeModuleHost {
                     event_id,
                     payload,
                 } => {
-                    let (schema, ev_ty, cb_vals) = {
+                    let (schema, ev_ty, listeners) = {
                         let mut st = self.state.borrow_mut();
                         let Some(m) = st.modules.get(module_id as usize) else {
                             continue;
@@ -1167,43 +1266,67 @@ impl NativeModuleHost {
                         let schema = m.binding.schema.clone();
                         let ev_ty = ev.payload.clone();
                         st.hooks.on_event_delivered(module_id, event_id, &payload);
-                        let cbs: Vec<Value> = st
+                        let list: Vec<(String, Value)> = st
                             .listeners
                             .get(&(module_id, event_id))
                             .map(|list| {
                                 list.iter()
-                                    .filter_map(|e| vm.read_host_root(&e.callback))
+                                    .filter_map(|e| {
+                                        vm.read_host_root(&e.callback)
+                                            .map(|cb| (e.principal.clone(), cb))
+                                    })
                                     .collect()
                             })
                             .unwrap_or_default();
-                        (schema, ev_ty, cbs)
+                        (schema, ev_ty, list)
                     };
-                    if cb_vals.is_empty() {
+                    if listeners.is_empty() {
                         continue;
                     }
-                    let mut reader = WireReader::new(&payload);
-                    let mut codec = HostHandleCodec {
-                        host: self,
-                        module_id,
-                        principal: "app".to_owned(),
-                        used_keys: Vec::new(),
-                    };
-                    let Ok(js_payload) =
-                        decode_wire_to_js(vm, &schema, &ev_ty, &mut reader, &mut codec, 0)
-                    else {
-                        continue;
-                    };
-                    let r_payload = vm.push_root(js_payload);
-                    let mut r_cbs = Vec::with_capacity(cb_vals.len());
-                    for cb in cb_vals {
-                        r_cbs.push(vm.push_root(cb));
+                    let base_root = vm.roots.handles.len();
+                    let mut rooted_listeners = Vec::with_capacity(listeners.len());
+                    for (principal, cb) in listeners {
+                        rooted_listeners.push((principal, vm.push_root(cb)));
                     }
-                    for r_cb in r_cbs {
+                    // Decode all listeners' payloads BEFORE invoking any callback so shared
+                    // `NativeType::Handle` refcounts reach N before listener #1 can call `.dispose()`.
+                    let mut deliveries = Vec::with_capacity(rooted_listeners.len());
+                    let mut rejected_handles: Vec<(u16, OpaqueHandleId)> = Vec::new();
+                    for (principal, r_cb) in rooted_listeners {
+                        let mut reader = WireReader::new(&payload);
+                        let mut codec = HostHandleCodec {
+                            host: self,
+                            module_id,
+                            principal,
+                            used_keys: Vec::new(),
+                            defer_error_destroy: true,
+                            rejected_handles: Vec::new(),
+                        };
+                        let decoded =
+                            decode_wire_to_js(vm, &schema, &ev_ty, &mut reader, &mut codec, 0);
+                        rejected_handles.extend(codec.rejected_handles);
+                        if let Ok(js_payload) = decoded {
+                            deliveries.push((r_cb, vm.push_root(js_payload)));
+                        }
+                    }
+                    if !rejected_handles.is_empty() {
+                        let vt = self.state.borrow().modules[module_id as usize].binding.vtable;
+                        let mut seen = std::collections::HashSet::new();
+                        for (cid, h) in rejected_handles {
+                            if seen.insert((cid, h))
+                                && !self.state.borrow().native_handles.contains_key(&(module_id, cid, h))
+                                && let Some(destroy) = vt.destroy_handle
+                            {
+                                unsafe { destroy(vt.userdata, cid, IbexHandleC::from(h)) };
+                            }
+                        }
+                    }
+                    for (r_cb, r_payload) in deliveries {
                         let cb_live = vm.root_at(r_cb);
                         let p_live = vm.root_at(r_payload);
                         let _ = vm.call_value(cb_live, Value::UNDEFINED, &[p_live]);
                     }
-                    vm.pop_roots(r_payload);
+                    vm.pop_roots(base_root);
                     count += 1;
                 }
             }
@@ -1243,15 +1366,16 @@ impl NativeModuleHost {
                         *c = c.saturating_sub(1);
                     }
                     st.dec_resource(vm);
-                    Some((vt, h))
+                    let should_destroy = st.release_wrapper_ref((h.module_id, h.class_id, h.handle));
+                    Some((vt, h, should_destroy))
                 } else {
                     None
                 }
             };
-            if let Some((vt, h)) = removed {
+            if let Some((vt, h, should_destroy)) = removed {
                 vm.unpin_host_root(h.weak_ref);
                 let _ = h.external_bytes;
-                if let Some(destroy) = vt.destroy_handle {
+                if should_destroy && let Some(destroy) = vt.destroy_handle {
                     unsafe { destroy(vt.userdata, h.class_id, IbexHandleC::from(h.handle)) };
                 }
                 reclaimed += 1;
@@ -1270,19 +1394,22 @@ impl NativeModuleHost {
     /// Advance `revocation_epoch`, revoke all minted native module `HostCap`s, cancel all
     /// in-flight async calls, destroy all live native handles, and detach event listeners.
     pub fn revoke_all(&self, vm: &mut Vm) {
-        let (caps, pending, handles, listeners, modules_vtable) = {
+        let (caps, pending, handles, unique_native, listeners, modules_vtable) = {
             let mut st = self.state.borrow_mut();
             st.revocation_epoch = st.revocation_epoch.wrapping_add(1).max(1);
             st.inbox.set_revocation_epoch(st.revocation_epoch);
             let caps = core::mem::take(&mut st.minted_caps);
+            st.principal_caps.clear();
             let pending: Vec<PendingAsync> = st.pending_async.drain().map(|(_, p)| p).collect();
             let handles: Vec<LiveHandle> = st.handles.drain().map(|(_, h)| h).collect();
+            let unique_native: Vec<(u32, u16, OpaqueHandleId)> =
+                st.native_handles.drain().map(|(nk, _)| nk).collect();
             st.class_live_counts.clear();
             let listeners: Vec<((u32, u16), Vec<EventListenerEntry>)> =
                 st.listeners.drain().collect();
             let vtables: Vec<crate::c_abi::IbexNativeVTable> =
                 st.modules.iter().map(|m| m.binding.vtable).collect();
-            (caps, pending, handles, listeners, vtables)
+            (caps, pending, handles, unique_native, listeners, vtables)
         };
 
         for slot in caps {
@@ -1309,10 +1436,13 @@ impl NativeModuleHost {
             if !h.disposed {
                 vm.unpin_host_root(h.weak_ref);
                 self.state.borrow_mut().dec_resource(vm);
-                let vt = modules_vtable[h.module_id as usize];
-                if let Some(destroy) = vt.destroy_handle {
-                    unsafe { destroy(vt.userdata, h.class_id, IbexHandleC::from(h.handle)) };
-                }
+            }
+        }
+        // Destroy each unique native handle strictly once AFTER all async ops are cancelled.
+        for (mid, cid, handle) in unique_native {
+            let vt = modules_vtable[mid as usize];
+            if let Some(destroy) = vt.destroy_handle {
+                unsafe { destroy(vt.userdata, cid, IbexHandleC::from(handle)) };
             }
         }
 
@@ -1340,6 +1470,9 @@ impl NativeModuleHost {
             let mut out = Vec::new();
             for m in &mut st.modules {
                 out.extend(m.class_protos.drain().map(|(_, r)| r));
+            }
+            if let Some(sr) = st.sub_proto.take() {
+                out.push(sr);
             }
             out
         };

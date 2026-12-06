@@ -139,6 +139,8 @@ struct WsHostState {
     actions: Box<dyn WsHostActions>,
     /// Map of live `ws_id -> owning cap_id`.
     open_caps: HashMap<u64, u64>,
+    /// Host-side unforgeable `cap_id` active during `ws_create_instance_with_cap` (never passed through JS `f64`).
+    pending_open_cap: Option<u64>,
 }
 
 fn ws_state(vm: &Vm) -> Option<Arc<Mutex<WsHostState>>> {
@@ -153,6 +155,7 @@ pub fn set_websocket_host(vm: &Vm, actions: Option<Box<dyn WsHostActions>>) {
     let state: Arc<Mutex<WsHostState>> = Arc::new(Mutex::new(WsHostState {
         actions: sink,
         open_caps: HashMap::new(),
+        pending_open_cap: None,
     }));
     vm.abort_hooks.set_host_ext(Some(state));
 }
@@ -245,10 +248,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     protos.push(to_string_val(scope.vm(), item)?);
                 }
             }
-            let cap_id = arg(3).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
+                    let cap_id = guard.pending_open_cap.take().unwrap_or(0);
                     match guard.actions.on_open_with_cap(cap_id, id, url, protos) {
                         Ok(()) => {
                             if guard.open_caps.insert(id, cap_id).is_none() {
@@ -268,12 +271,16 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_WS_HOST_SEND_TEXT => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let text = to_string_val(vm, arg(1))?;
-            let fallback_cap = arg(2).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
-                    let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
-                    guard.actions.on_send_text_with_cap(cap_id, id, text).err()
+                    match guard.open_caps.get(&id).copied() {
+                        Some(cap_id) => guard.actions.on_send_text_with_cap(cap_id, id, text).err(),
+                        None => Some(WsCapError::new(
+                            "revoked",
+                            "WebSocket is closed or capability revoked",
+                        )),
+                    }
                 };
                 if let Some(err) = denied {
                     return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
@@ -284,15 +291,16 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_WS_HOST_SEND_BINARY => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let bytes = read_bytes(vm, arg(1));
-            let fallback_cap = arg(2).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
-                    let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
-                    guard
-                        .actions
-                        .on_send_binary_with_cap(cap_id, id, bytes)
-                        .err()
+                    match guard.open_caps.get(&id).copied() {
+                        Some(cap_id) => guard.actions.on_send_binary_with_cap(cap_id, id, bytes).err(),
+                        None => Some(WsCapError::new(
+                            "revoked",
+                            "WebSocket is closed or capability revoked",
+                        )),
+                    }
                 };
                 if let Some(err) = denied {
                     return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
@@ -304,11 +312,11 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let code = arg(1).as_f64().unwrap_or(1005.0) as u16;
             let reason = to_string_val(vm, arg(2))?;
-            let fallback_cap = arg(3).as_f64().unwrap_or(0.0) as u64;
             if let Some(st) = ws_state(vm) {
                 let mut guard = st.lock().unwrap();
-                let cap_id = guard.open_caps.get(&id).copied().unwrap_or(fallback_cap);
-                guard.actions.on_close_with_cap(cap_id, id, code, reason);
+                if let Some(cap_id) = guard.open_caps.get(&id).copied() {
+                    guard.actions.on_close_with_cap(cap_id, id, code, reason);
+                }
             }
             Ok(Value::UNDEFINED)
         }
@@ -411,11 +419,16 @@ pub fn ws_create_instance_with_cap(
     let func = get_prop_by_atom(vm, slot, a);
     let a0 = args[0];
     let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    vm.call_value(
-        func,
-        Value::UNDEFINED,
-        &[a0, a1, Value::from_f64(cap_id as f64)],
-    )
+    let st = ws_state(vm);
+    let prev_pending = st.as_ref().map(|s| {
+        let mut guard = s.lock().unwrap();
+        guard.pending_open_cap.replace(cap_id)
+    });
+    let res = vm.call_value(func, Value::UNDEFINED, &[a0, a1]);
+    if let (Some(s), Some(prev)) = (st, prev_pending) {
+        s.lock().unwrap().pending_open_cap = prev;
+    }
+    res
 }
 
 /// Return the installed `WebSocket.prototype` object (or `Value::UNDEFINED` if Tier 3 is not

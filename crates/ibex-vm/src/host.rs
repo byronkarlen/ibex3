@@ -207,6 +207,68 @@ impl HostConsole {
     }
 }
 
+/// Cryptographic RNG source backing Web Crypto (`crypto.getRandomValues`, `crypto.randomUUID`,
+/// `subtle.generateKey`, and multipart boundaries). Strictly isolated from `Math.random()` /
+/// `Vm::rng_state` so non-crypto PRNGs and `RealmTemplate` resets can NEVER replay or correlate
+/// cryptographic secrets.
+#[derive(Clone, Debug, Default)]
+pub enum HostCryptoRng {
+    /// OS CSPRNG (`arc4random_buf` on Apple/BSD, `/dev/urandom` on other Unix; fails closed elsewhere).
+    #[default]
+    OsCsprng,
+    /// Host-supplied CSPRNG (e.g., Exact3 `SessionCrypto` or an explicit replay harness).
+    Custom(HostRng),
+    /// Explicitly disabled: every cryptographic entropy draw fails closed with an error.
+    Disabled,
+}
+
+fn os_csprng_fill(dest: &mut [u8]) -> Result<(), String> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        unsafe extern "C" {
+            fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: usize);
+        }
+        unsafe { arc4random_buf(dest.as_mut_ptr() as *mut core::ffi::c_void, dest.len()) };
+        Ok(())
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))
+    ))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open OS CSPRNG (/dev/urandom): {e}"))?;
+        f.read_exact(dest)
+            .map_err(|e| format!("failed to read OS CSPRNG (/dev/urandom): {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
+        Err("OS CSPRNG unavailable on this platform; configure HostEnv::crypto_rng".to_owned())
+    }
+}
+
 /// Deterministic realm host environment inputs (clock, RNG, structured console sink, default
 /// BCP 47 locale, and time zone offset) living strictly outside the GC heap (snapshot-safe).
 ///
@@ -222,8 +284,11 @@ pub struct HostEnv {
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
     /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
     pub tz_offset_minutes: i32,
-    /// Optional pluggable RNG backing both `Math.random()` and `Vm::host_random_bytes`.
+    /// Optional pluggable RNG backing `Math.random()` and `Vm::host_random_bytes`.
     pub rng: Option<HostRng>,
+    /// Dedicated cryptographic RNG backing Web Crypto (`Vm::host_crypto_random_bytes`).
+    /// Never shares state with `Math.random()` or `Vm::rng_state`, and never falls back to xorshift64.
+    pub crypto_rng: HostCryptoRng,
     /// Optional structured console callback capturing `console.{log,info,warn,error,debug}`.
     pub console: Option<HostConsole>,
 }
@@ -244,6 +309,7 @@ impl Default for HostEnv {
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
             rng: None,
+            crypto_rng: HostCryptoRng::OsCsprng,
             console: None,
         }
     }
@@ -1038,6 +1104,21 @@ impl Vm {
             i += take;
         }
         Ok(())
+    }
+
+    /// Fill `dest` with cryptographically strong random bytes from `HostEnv::crypto_rng`.
+    /// Strictly separated from `Math.random()` / `Vm::rng_state` and never replayed across
+    /// `RealmTemplate` resets. Fails closed when OS entropy is unavailable or disabled.
+    pub fn host_crypto_random_bytes(&mut self, dest: &mut [u8]) -> Result<(), String> {
+        self.entropy_draws = self.entropy_draws.saturating_add(1);
+        if dest.is_empty() {
+            return Ok(());
+        }
+        match &self.host_env.crypto_rng {
+            HostCryptoRng::OsCsprng => os_csprng_fill(dest),
+            HostCryptoRng::Custom(rng) => rng.rng_fill_bytes(dest),
+            HostCryptoRng::Disabled => Err("cryptographic RNG is disabled in HostEnv".to_owned()),
+        }
     }
 
     /// Unified native builtin dispatch routing `Math.random`, `console.*` / `print`, and

@@ -120,11 +120,86 @@ pub struct Intrinsics {
     pub bigint_ctor: HeapPtr32,
     pub proxy_ctor: HeapPtr32,
     pub reflect_obj: HeapPtr32,
+    pub base_iter_proto: HeapPtr32,
+    pub array_iter_proto: HeapPtr32,
+    pub string_iter_proto: HeapPtr32,
+    pub map_iter_proto: HeapPtr32,
+    pub set_iter_proto: HeapPtr32,
+    pub regexp_str_iter_proto: HeapPtr32,
+    pub extra_ta_protos: [HeapPtr32; 8],
+    pub extra_ta_ctors: [HeapPtr32; 8],
     pub typeof_strs: [HeapPtr32; 8],
 }
 
 impl Intrinsics {
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 56] {
+    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; 62] {
+        [
+            self.global_obj,
+            self.object_proto,
+            self.array_proto,
+            self.function_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.range_error_proto,
+            self.reference_error_proto,
+            self.syntax_error_proto,
+            self.array_buffer_proto,
+            self.uint8_array_proto,
+            self.int32_array_proto,
+            self.float64_array_proto,
+            self.regexp_proto,
+            self.promise_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weakmap_proto,
+            self.weakset_proto,
+            self.weakref_proto,
+            self.symbol_proto,
+            self.bigint_proto,
+            self.date_proto,
+            self.object_ctor,
+            self.array_ctor,
+            self.function_ctor,
+            self.string_ctor,
+            self.number_ctor,
+            self.boolean_ctor,
+            self.error_ctor,
+            self.type_error_ctor,
+            self.range_error_ctor,
+            self.reference_error_ctor,
+            self.syntax_error_ctor,
+            self.math_obj,
+            self.json_obj,
+            self.date_obj,
+            self.console_obj,
+            self.array_buffer_ctor,
+            self.uint8_array_ctor,
+            self.int32_array_ctor,
+            self.float64_array_ctor,
+            self.regexp_ctor,
+            self.promise_ctor,
+            self.map_ctor,
+            self.set_ctor,
+            self.weakmap_ctor,
+            self.weakset_ctor,
+            self.weakref_ctor,
+            self.symbol_ctor,
+            self.bigint_ctor,
+            self.proxy_ctor,
+            self.reflect_obj,
+            self.base_iter_proto,
+            self.array_iter_proto,
+            self.string_iter_proto,
+            self.map_iter_proto,
+            self.set_iter_proto,
+            self.regexp_str_iter_proto,
+        ]
+    }
+
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 62] {
         [
             &mut self.global_obj,
             &mut self.object_proto,
@@ -182,13 +257,24 @@ impl Intrinsics {
             &mut self.bigint_ctor,
             &mut self.proxy_ctor,
             &mut self.reflect_obj,
+            &mut self.base_iter_proto,
+            &mut self.array_iter_proto,
+            &mut self.string_iter_proto,
+            &mut self.map_iter_proto,
+            &mut self.set_iter_proto,
+            &mut self.regexp_str_iter_proto,
         ]
     }
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut copy = *self;
-        let mut out = Vec::with_capacity(64);
-        for p in copy.all_ptrs_mut() {
+        let mut out = Vec::with_capacity(86);
+        for p in self.all_ptrs() {
+            out.push(p.offset());
+        }
+        for p in self.extra_ta_protos {
+            out.push(p.offset());
+        }
+        for p in self.extra_ta_ctors {
             out.push(p.offset());
         }
         for s in self.typeof_strs {
@@ -198,14 +284,20 @@ impl Intrinsics {
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 64 {
+        if slice.len() != 86 {
             return None;
         }
         let mut intr = Self::default();
         for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
             *dst = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[56..64].iter().enumerate() {
+        for (i, &v) in slice[62..70].iter().enumerate() {
+            intr.extra_ta_protos[i] = HeapPtr32::try_new(v)?;
+        }
+        for (i, &v) in slice[70..78].iter().enumerate() {
+            intr.extra_ta_ctors[i] = HeapPtr32::try_new(v)?;
+        }
+        for (i, &v) in slice[78..86].iter().enumerate() {
             intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
         Some(intr)
@@ -214,6 +306,12 @@ impl Intrinsics {
     pub(crate) fn visit(&mut self, v: &mut dyn SlotVisitor) {
         for ptr in self.all_ptrs_mut() {
             v.visit_ptr(ptr);
+        }
+        for p in &mut self.extra_ta_protos {
+            v.visit_ptr(p);
+        }
+        for p in &mut self.extra_ta_ctors {
+            v.visit_ptr(p);
         }
         for s in &mut self.typeof_strs {
             v.visit_ptr(s);
@@ -302,6 +400,10 @@ impl RootVisitor for VmRoots {
         // 12. Bounded candidate unhandled rejected Promise pointers.
         for p in &mut self.unhandled_rejections {
             v.visit_ptr(p);
+        }
+        // 13. Realm-side ES2024 tagged-template object cache.
+        for val in self.template_cache.values_mut() {
+            v.visit_value(val);
         }
     }
 

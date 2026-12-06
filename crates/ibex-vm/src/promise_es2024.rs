@@ -3,7 +3,7 @@
 
 use crate::array::{alloc_array, array_get, array_push, array_set};
 use crate::builtins::BuiltinId;
-use crate::collections::{SYM_ITERATOR, symbol_to_prop_key};
+use crate::collections::SYM_ITERATOR;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_result, put_own_prop_unchecked,
 };
@@ -65,13 +65,23 @@ fn alloc_bound_helper(
     Ok(scope.get(h_wrap))
 }
 
+fn require_array_ptr(vm: &mut Vm, val: Value) -> Result<HeapPtr32, Value> {
+    if let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
+        if hdr.kind() == Some(ibex_heap::CellKind::Array) {
+            return Ok(ptr);
+        }
+    }
+    Err(vm.make_type_error("Invalid internal promise state"))
+}
+
 /// Internal `GetCapabilitiesExecutor` (`this` = 2-element capture array `[resolve, reject]`).
 pub fn builtin_promise_cap_executor(
     vm: &mut Vm,
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let arr_ptr = this_val.as_ptr().unwrap();
+    let arr_ptr = require_array_ptr(vm, this_val)?;
     let cur0 = array_get(vm, arr_ptr, 0);
     let cur1 = array_get(vm, arr_ptr, 1);
     if !cur0.is_undefined() || !cur1.is_undefined() {
@@ -401,7 +411,8 @@ pub fn builtin_promise_comb_callback(
     let val = args.get(3).copied().unwrap_or(Value::UNDEFINED);
 
     // Per-element alreadyCalled guard
-    let cb_ptr = called_box.as_ptr().unwrap();
+    let _ = require_array_ptr(vm, this_val)?;
+    let cb_ptr = require_array_ptr(vm, called_box)?;
     if array_get(vm, cb_ptr, 0) == Value::TRUE {
         return Ok(Value::UNDEFINED);
     }
@@ -418,6 +429,7 @@ pub fn builtin_promise_comb_callback(
         .as_f64()
         .unwrap_or(0.0) as u8;
     let values_arr = array_get(scope.vm_ref(), sp, 1);
+    let _ = require_array_ptr(scope.vm(), values_arr)?;
     let h_vals = scope.root(values_arr);
     let val_live = scope.get(h_val);
 
@@ -558,7 +570,7 @@ pub fn builtin_promise_combinator_es2024(
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_ITERATOR));
+        .intern_symbol(SYM_ITERATOR);
     let iter_method = reject_on_err!(get_prop_result(scope.vm(), it_arg, a_sym_iter, None));
     if !is_callable(scope.vm_ref(), iter_method) {
         let err = scope.vm().make_type_error("Symbol.iterator is not a function");

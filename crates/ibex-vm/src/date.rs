@@ -136,7 +136,7 @@ fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("this is not a Date object"));
     }
-    let a_ms = vm.roots.atoms.intern("\0@date_ms");
+    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
     let v = get_prop_by_atom(vm, this, a_ms);
     if !v.is_number() {
         return Err(vm.make_type_error("this is not a Date object"));
@@ -147,7 +147,7 @@ fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
 fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
     let clipped = time_clip(ms);
     let r = vm.push_root(this);
-    let a_ms = vm.roots.atoms.intern("\0@date_ms");
+    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
     let ptr = vm.root_at(r).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, a_ms, Value::from_f64(clipped))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -559,7 +559,7 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         let mut scope = vm.root_scope();
         let h_a0 = scope.root(a0);
         if a0.is_object() {
-            let a_ms = scope.vm().roots.atoms.intern("\0@date_ms");
+            let a_ms = scope.vm().roots.atoms.intern_internal("\0@date_ms");
             let existing = get_prop_by_atom(scope.vm(), a0, a_ms);
             if existing.is_number() {
                 time_clip(existing.as_f64().unwrap_or(f64::NAN))
@@ -587,7 +587,7 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let obj =
         alloc_object_with_proto(vm, dp, 2).map_err(|_| vm.make_range_error("Out of memory"))?;
     let r = vm.push_root(Value::from_object(obj));
-    let a_ms = vm.roots.atoms.intern("\0@date_ms");
+    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
     put_own_prop_unchecked(
         vm,
         vm.root_at(r).as_ptr().unwrap(),

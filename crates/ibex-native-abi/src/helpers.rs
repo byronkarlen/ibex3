@@ -2,22 +2,29 @@
 //! for [`NativeModuleHost`] (`LLP 0011`).
 
 use crate::c_abi::IbexHandleC;
-use crate::runtime::{EventListenerEntry, LiveHandle, NativeModuleHost};
+use crate::runtime::{EventListenerEntry, LiveHandle, NativeModuleHost, PendingAsync};
 use crate::wire::HandleCodec;
+use ibex_heap::{CellHeader, CellKind};
 use ibex_seam::OpaqueHandleId;
 use ibex_value::{SymbolId, Value};
+use ibex_vm::descriptor::freeze_object;
 use ibex_vm::object::{
-    alloc_object_with_proto, get_prop_by_atom, get_prop_result, put_own_prop_unchecked,
+    alloc_object_with_proto, get_prop_result, put_own_prop_unchecked, read_own_slot,
 };
 use ibex_vm::promise::{PROMISE_REJECTED, alloc_promise, resolve_promise, settle_promise};
 use ibex_vm::{Vm, VmError};
-use ibex_web_core::make_dom_exception;
+use ibex_web_core::{make_dom_exception, unregister_abort_hook};
+
+/// Default per-principal active event listener cap across all native modules on one host.
+pub const DEFAULT_MAX_LISTENERS_PER_PRINCIPAL: usize = 256;
 
 pub(crate) struct HostHandleCodec<'a> {
     pub(crate) host: &'a NativeModuleHost,
     pub(crate) module_id: u32,
     pub(crate) principal: String,
     pub(crate) used_keys: Vec<u64>,
+    pub(crate) defer_error_destroy: bool,
+    pub(crate) rejected_handles: Vec<(u16, OpaqueHandleId)>,
 }
 
 impl HandleCodec for HostHandleCodec<'_> {
@@ -78,8 +85,11 @@ impl HandleCodec for HostHandleCodec<'_> {
             if current >= cls.max_live_handles {
                 let vt = m.binding.vtable;
                 let cid = cls.class_id;
+                let already_owned = st.native_handles.contains_key(&(self.module_id, cid, handle));
                 drop(st);
-                if let Some(destroy) = vt.destroy_handle {
+                if self.defer_error_destroy {
+                    self.rejected_handles.push((cid, handle));
+                } else if !already_owned && let Some(destroy) = vt.destroy_handle {
                     unsafe { destroy(vt.userdata, cid, IbexHandleC::from(handle)) };
                 }
                 return Err(make_native_error(
@@ -131,6 +141,10 @@ impl HandleCodec for HostHandleCodec<'_> {
         {
             let mut st = self.host.state.borrow_mut();
             *st.class_live_counts.entry((self.module_id, class_id)).or_insert(0) += 1;
+            st.native_handles
+                .entry((self.module_id, class_id, handle))
+                .or_default()
+                .live_wrappers += 1;
             st.inc_resource(vm);
             st.handles.insert(
                 key,
@@ -264,31 +278,94 @@ pub(crate) fn make_rejected_promise(vm: &mut Vm, reason: Value) -> Result<Value,
     Ok(out)
 }
 
-pub(crate) fn ensure_symbol_dispose(vm: &mut Vm) -> Result<SymbolId, VmError> {
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_sym_ctor = vm.roots.atoms.intern("Symbol");
-    let sym_ctor = get_prop_by_atom(vm, g, a_sym_ctor);
-    let a_dispose = vm.roots.atoms.intern("dispose");
-    if sym_ctor.is_object() {
-        let existing = get_prop_by_atom(vm, sym_ctor, a_dispose);
-        if let Some(sid) = existing.as_symbol() {
-            return Ok(sid);
-        }
-        let sid = vm.symbols.create(Some("Symbol.dispose".to_owned()));
-        put_own_prop_unchecked(
-            vm,
-            sym_ctor.as_ptr().unwrap(),
-            a_dispose,
-            Value::from_symbol(sid),
-        )
-        .map_err(|_| VmError::OutOfMemory)?;
-        Ok(sid)
-    } else {
-        Ok(vm.symbols.create(Some("Symbol.dispose".to_owned())))
-    }
+pub(crate) fn ensure_symbol_dispose(_vm: &mut Vm) -> Result<SymbolId, VmError> {
+    // Pre-registered on `Symbol.dispose` during intrinsic bootstrap before lockdown.
+    Ok(ibex_vm::symbol::SYM_DISPOSE)
 }
 
 impl NativeModuleHost {
+    /// Override the maximum number of active event listeners one principal may hold simultaneously.
+    pub fn set_max_listeners_per_principal(&self, limit: usize) {
+        self.state.borrow_mut().max_listeners_per_principal = limit;
+    }
+
+    fn ensure_subscription_proto(
+        &self,
+        vm: &mut Vm,
+    ) -> Result<(ibex_value::HeapPtr32, (u32, u32, u32)), Value> {
+        {
+            let st = self.state.borrow();
+            if let (Some(root), Some(atoms)) = (&st.sub_proto, st.sub_atoms)
+                && let Some(v) = vm.read_host_root(root)
+                && let Some(p) = v.as_ptr().filter(|_| v.is_object())
+            {
+                return Ok((p, atoms));
+            }
+        }
+        let a_lid = vm.roots.atoms.alloc_private_atom();
+        let a_mid = vm.roots.atoms.alloc_private_atom();
+        let a_eid = vm.roots.atoms.alloc_private_atom();
+        let atoms = (a_lid, a_mid, a_eid);
+
+        let op = vm.roots.intrinsics.object_proto;
+        let proto = alloc_object_with_proto(vm, op, 2)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let r_proto = vm.push_root(Value::from_object(proto));
+        let host_rem = self.clone();
+        let (rem_fn, rem_slot) = vm
+            .mint_host_method_cap(
+                "remove",
+                Box::new(move |vm, _slot, this_val, _args| {
+                    let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
+                        return Ok(Value::UNDEFINED);
+                    };
+                    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+                    if hdr.kind() != Some(CellKind::Object) {
+                        return Ok(Value::UNDEFINED);
+                    }
+                    let (Some(dl), Some(dm), Some(de)) = (
+                        vm.shapes.lookup(hdr.extra, a_lid),
+                        vm.shapes.lookup(hdr.extra, a_mid),
+                        vm.shapes.lookup(hdr.extra, a_eid),
+                    ) else {
+                        return Ok(Value::UNDEFINED);
+                    };
+                    let lid = read_own_slot(vm, ptr, dl.slot).as_f64().unwrap_or(0.0) as u64;
+                    let mid = read_own_slot(vm, ptr, dm.slot).as_f64().unwrap_or(0.0) as u32;
+                    let eid = read_own_slot(vm, ptr, de.slot).as_f64().unwrap_or(0.0) as u16;
+                    if lid != 0 {
+                        host_rem.remove_listener_by_id(vm, mid, eid, lid);
+                    }
+                    Ok(Value::UNDEFINED)
+                }),
+            )
+            .map_err(|_| {
+                vm.pop_roots(r_proto);
+                vm.make_range_error("Out of memory")
+            })?;
+        let r_fn = vm.push_root(rem_fn);
+        let a_remove = vm.roots.atoms.intern("remove");
+        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+        let fn_live = vm.root_at(r_fn);
+        vm.pop_roots(r_fn);
+        put_own_prop_unchecked(vm, p_live, a_remove, fn_live).map_err(|_| {
+            vm.pop_roots(r_proto);
+            vm.make_range_error("Out of memory")
+        })?;
+        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
+        freeze_object(vm, p_live);
+        let proto_val = vm.root_at(r_proto);
+        let root = vm.pin_host_root(proto_val, 0);
+        let out_ptr = proto_val.as_ptr().unwrap();
+        vm.pop_roots(r_proto);
+
+        let mut st = self.state.borrow_mut();
+        st.minted_caps.push(rem_slot);
+        st.sub_proto = Some(root);
+        st.sub_atoms = Some(atoms);
+        Ok((out_ptr, atoms))
+    }
+
     pub(crate) fn js_add_listener(
         &self,
         vm: &mut Vm,
@@ -305,13 +382,42 @@ impl NativeModuleHost {
         let r_cb = vm.push_root(cb_val);
         let (event_id, listener_id, notify_vtable) = {
             let mut st = self.state.borrow_mut();
-            let m = &st.modules[module_id as usize];
-            let Some(ev) = m.binding.schema.events.iter().find(|e| e.name == ev_name) else {
-                vm.pop_roots(r_cb);
-                return Err(vm.make_type_error(&format!("unknown event '{ev_name}'")));
+            let (mod_name, ev_decl, vtable) = {
+                let m = &st.modules[module_id as usize];
+                let Some(ev) = m.binding.schema.events.iter().find(|e| e.name == ev_name) else {
+                    vm.pop_roots(r_cb);
+                    return Err(vm.make_type_error(&format!("unknown event '{ev_name}'")));
+                };
+                (
+                    m.binding.schema.module_name.clone(),
+                    ev.clone(),
+                    m.binding.vtable,
+                )
             };
-            let event_id = ev.event_id;
-            let vtable = m.binding.vtable;
+            if let Err((code, msg)) =
+                st.hooks
+                    .before_subscribe_for_principal(principal, module_id, &mod_name, &ev_decl)
+            {
+                drop(st);
+                vm.pop_roots(r_cb);
+                return Err(make_native_error(vm, &code, &msg));
+            }
+            let active_for_principal: usize = st
+                .listeners
+                .values()
+                .flat_map(|list| list.iter())
+                .filter(|e| e.principal == principal)
+                .count();
+            if active_for_principal >= st.max_listeners_per_principal {
+                drop(st);
+                vm.pop_roots(r_cb);
+                return Err(vm.make_cap_denied_error(
+                    "budget_exhausted",
+                    &format!("exact:mod/{mod_name}"),
+                    "maximum active event listeners for principal exceeded",
+                ));
+            }
+            let event_id = ev_decl.event_id;
             let lid = st.next_listener_id;
             st.next_listener_id = st.next_listener_id.wrapping_add(1).max(1);
             let root = vm.pin_host_root(vm.root_at(r_cb), 0);
@@ -332,37 +438,168 @@ impl NativeModuleHost {
             unsafe { obs(vt.userdata, event_id, 1) };
         }
 
-        // Return `{ remove() }` subscription object.
-        let op = vm.roots.intrinsics.object_proto;
-        let sub = alloc_object_with_proto(vm, op, 2)
+        // Return lightweight subscription inheriting from shared `sub_proto` (0 CapTable slots!).
+        let (sub_proto, (a_lid, a_mid, a_eid)) = self.ensure_subscription_proto(vm)?;
+        let sub = alloc_object_with_proto(vm, sub_proto, 4)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let r_sub = vm.push_root(Value::from_object(sub));
-        let host_rem = self.clone();
-        let (rem_fn, rem_slot) = vm
-            .mint_host_cap(
-                "remove",
-                Box::new(move |vm, _slot, _args| {
-                    host_rem.remove_listener_by_id(vm, module_id, event_id, listener_id);
-                    Ok(Value::UNDEFINED)
-                }),
-            )
-            .map_err(|_| {
+        let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, sub_live, a_lid, Value::from_f64(listener_id as f64)).map_err(
+            |_| {
                 vm.pop_roots(r_sub);
                 vm.make_range_error("Out of memory")
-            })?;
-        self.state.borrow_mut().minted_caps.push(rem_slot);
-        let r_fn = vm.push_root(rem_fn);
-        let a_remove = vm.roots.atoms.intern("remove");
+            },
+        )?;
         let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
-        let fn_live = vm.root_at(r_fn);
-        vm.pop_roots(r_fn);
-        put_own_prop_unchecked(vm, sub_live, a_remove, fn_live).map_err(|_| {
-            vm.pop_roots(r_sub);
-            vm.make_range_error("Out of memory")
-        })?;
+        put_own_prop_unchecked(vm, sub_live, a_mid, Value::from_f64(module_id as f64)).map_err(
+            |_| {
+                vm.pop_roots(r_sub);
+                vm.make_range_error("Out of memory")
+            },
+        )?;
+        let sub_live = vm.root_at(r_sub).as_ptr().unwrap();
+        put_own_prop_unchecked(vm, sub_live, a_eid, Value::from_f64(event_id as f64)).map_err(
+            |_| {
+                vm.pop_roots(r_sub);
+                vm.make_range_error("Out of memory")
+            },
+        )?;
         let out = vm.root_at(r_sub);
         vm.pop_roots(r_sub);
         Ok(out)
+    }
+
+    /// Revoke all native module capabilities, cancel in-flight async calls, destroy live handles,
+    /// and detach event listeners owned strictly by `principal` without disturbing sibling packages.
+    ///
+    /// @ref LLP 0013.000#25-security-audit-hardening-pass-post-7754afb-panel-findings-closed — per-principal revocation
+    pub fn revoke_principal(&self, vm: &mut Vm, principal: &str) {
+        let (caps, pending, handles, mut to_destroy, unpin_cbs, notify_events, vtables) = {
+            let mut st = self.state.borrow_mut();
+            let caps = st.principal_caps.remove(principal).unwrap_or_default();
+
+            let handle_keys: Vec<u64> = st
+                .handles
+                .iter()
+                .filter_map(|(&k, h)| (h.principal == principal).then_some(k))
+                .collect();
+            let revoked_key_set: std::collections::HashSet<u64> =
+                handle_keys.iter().copied().collect();
+
+            // Cancel ALL async ops owned by `principal` OR pinned to any revoked handle wrapper
+            // (closing cross-principal handle-borrowing races).
+            let pending_ids: Vec<u64> = st
+                .pending_async
+                .iter()
+                .filter_map(|(&id, p)| {
+                    (p.principal == principal
+                        || p.pinned_handles.iter().any(|k| revoked_key_set.contains(k)))
+                    .then_some(id)
+                })
+                .collect();
+            let mut pending: Vec<PendingAsync> = Vec::with_capacity(pending_ids.len());
+            for id in pending_ids {
+                if let Some(p) = st.pending_async.remove(&id) {
+                    pending.push(p);
+                }
+            }
+
+            let mut handles: Vec<LiveHandle> = Vec::with_capacity(handle_keys.len());
+            let mut to_destroy = Vec::new();
+            for k in handle_keys {
+                if let Some(h) = st.handles.remove(&k) {
+                    if !h.disposed {
+                        if let Some(cnt) = st.class_live_counts.get_mut(&(h.module_id, h.class_id)) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        if st.release_wrapper_ref((h.module_id, h.class_id, h.handle)) {
+                            let vt = st.modules[h.module_id as usize].binding.vtable;
+                            to_destroy.push((vt, h.class_id, h.handle));
+                        }
+                    }
+                    handles.push(h);
+                }
+            }
+
+            let mut unpin_cbs = Vec::new();
+            let mut notify_events = Vec::new();
+            for (&(mid, eid), list) in &mut st.listeners {
+                if list.is_empty() {
+                    continue;
+                }
+                let mut kept = Vec::with_capacity(list.len());
+                for e in list.drain(..) {
+                    if e.principal == principal {
+                        unpin_cbs.push(e.callback);
+                    } else {
+                        kept.push(e);
+                    }
+                }
+                *list = kept;
+                if list.is_empty() {
+                    notify_events.push((mid, eid));
+                }
+            }
+
+            let vtables: Vec<crate::c_abi::IbexNativeVTable> =
+                st.modules.iter().map(|m| m.binding.vtable).collect();
+            (caps, pending, handles, to_destroy, unpin_cbs, notify_events, vtables)
+        };
+
+        for slot in caps {
+            vm.revoke_cap(slot);
+        }
+
+        for p in pending {
+            let vt = vtables[p.module_id as usize];
+            if let Some(cancel) = vt.cancel_async {
+                unsafe { cancel(vt.userdata, p.cancel_token) };
+            }
+            if let Some(hid) = &p.abort_hook {
+                unregister_abort_hook(hid.clone());
+            }
+            if let Some(sr) = p.signal_root {
+                vm.unpin_host_root(sr);
+            }
+            {
+                let mut st = self.state.borrow_mut();
+                for &k in &p.pinned_handles {
+                    if let Some(h) = st.handles.get_mut(&k) {
+                        h.active_ops = h.active_ops.saturating_sub(1);
+                    }
+                }
+                for &nk in &p.pinned_native {
+                    if let Some(d) = st.release_op_ref(nk) {
+                        to_destroy.push(d);
+                    }
+                }
+                st.dec_resource(vm);
+            }
+            let err = vm.make_cap_denied_error("revoked", "exact:mod", "principal capability revoked");
+            let _ = vm.reject_host_promise(&p.promise, err);
+        }
+
+        for h in handles {
+            if !h.disposed {
+                vm.unpin_host_root(h.weak_ref);
+                self.state.borrow_mut().dec_resource(vm);
+            }
+        }
+        for (vt, cid, handle) in to_destroy {
+            if let Some(destroy) = vt.destroy_handle {
+                unsafe { destroy(vt.userdata, cid, IbexHandleC::from(handle)) };
+            }
+        }
+
+        for cb in unpin_cbs {
+            vm.unpin_host_root(cb);
+        }
+        for (mid, eid) in notify_events {
+            let vt = vtables[mid as usize];
+            if let Some(obs) = vt.observe_event {
+                unsafe { obs(vt.userdata, eid, 0) };
+            }
+        }
     }
 
     pub(crate) fn remove_listener_by_id(

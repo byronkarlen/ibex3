@@ -4,7 +4,6 @@
 
 use crate::array::{array_get, array_has, array_len};
 use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
-use crate::collections::{is_hidden_prop_key, parse_symbol_prop_key, symbol_to_prop_key};
 use crate::es2024_ops::{to_object, unbox_primitive};
 use crate::object::{get_prop_result, put_prop_with_ic};
 use crate::string::{js_f64_to_radix_string, js_f64_to_string, string_parts};
@@ -12,17 +11,11 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
 
-/// Returns `true` only for internal VM hidden slots (`\0#...`, `\0@priv:...`), NOT JS Symbols (`\0@sym:...`).
-#[inline]
-pub fn is_internal_prop_key(name: &str) -> bool {
-    is_hidden_prop_key(name) && parse_symbol_prop_key(name).is_none()
-}
-
 /// Fallible ES2024 `ToPropertyKey(argument)` returning an interned atom (supporting Symbols and
 /// propagating abrupt `toPrimitive` / `toString` completions).
 pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
     if let Some(sym) = key.as_symbol() {
-        return Ok(vm.roots.atoms.intern(&symbol_to_prop_key(sym)));
+        return Ok(vm.roots.atoms.intern_symbol(sym));
     }
     if key.is_string() {
         let (raw, is_two_byte, _, _) =
@@ -40,7 +33,7 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
     }
     let prim = to_primitive(vm, key, PrimHint::String)?;
     if let Some(sym) = prim.as_symbol() {
-        return Ok(vm.roots.atoms.intern(&symbol_to_prop_key(sym)));
+        return Ok(vm.roots.atoms.intern_symbol(sym));
     }
     let s = to_string_val(vm, prim)?;
     Ok(vm.roots.atoms.intern(&s))
@@ -325,11 +318,10 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
                 let mut str_keys = Vec::with_capacity(raw_keys.len());
                 let mut sym_keys = Vec::new();
                 for (atom, _) in raw_keys {
-                    let name = scope.vm_ref().roots.atoms.get_str(atom);
-                    if is_internal_prop_key(name) {
+                    if scope.vm_ref().roots.atoms.is_internal_atom(atom) {
                         continue;
                     }
-                    if parse_symbol_prop_key(name).is_some() {
+                    if scope.vm_ref().roots.atoms.symbol_for_atom(atom).is_some() {
                         sym_keys.push(atom);
                     } else {
                         str_keys.push(atom);
@@ -485,7 +477,8 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
             ibex_heap::ElementsKind::HoleyValues,
         )
         .map_err(|_| vm.make_range_error("Out of memory"))?;
-        crate::array::array_set_length(vm, arr, length as u32);
+        crate::array::array_set_length(vm, arr, length as u32)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
         return Ok(Value::from_object(arr));
     }
     let mut scope = vm.root_scope();
@@ -499,7 +492,7 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
             .vm()
             .roots
             .atoms
-            .intern(&symbol_to_prop_key(crate::collections::SYM_SPECIES));
+            .intern_symbol(crate::collections::SYM_SPECIES);
         let mut use_default = c.is_undefined();
         let mut species_val = Value::UNDEFINED;
         if !use_default {
@@ -518,7 +511,8 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
                 ibex_heap::ElementsKind::HoleyValues,
             )
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            crate::array::array_set_length(scope.vm(), arr, length as u32);
+            crate::array::array_set_length(scope.vm(), arr, length as u32)
+                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             return Ok(Value::from_object(arr));
         }
         if !crate::es2024_ops::is_constructor(scope.vm_ref(), species_val) {
@@ -532,7 +526,7 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
             .vm()
             .roots
             .atoms
-            .intern(&symbol_to_prop_key(crate::collections::SYM_SPECIES));
+            .intern_symbol(crate::collections::SYM_SPECIES);
         let s = get_prop_result(scope.vm(), ctor, a_spec, None)?;
         ctor = if s.is_null() { Value::UNDEFINED } else { s };
     }
@@ -547,7 +541,8 @@ pub fn array_species_create(vm: &mut Vm, orig: Value, length: u64) -> Result<Val
             ibex_heap::ElementsKind::HoleyValues,
         )
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-        crate::array::array_set_length(scope.vm(), arr, length as u32);
+        crate::array::array_set_length(scope.vm(), arr, length as u32)
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         return Ok(Value::from_object(arr));
     }
     if !crate::es2024_ops::is_constructor(scope.vm_ref(), ctor) {
@@ -567,7 +562,7 @@ fn is_concat_spreadable(vm: &mut Vm, val: Value) -> Result<bool, Value> {
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(crate::collections::SYM_IS_CONCAT_SPREADABLE));
+        .intern_symbol(crate::collections::SYM_IS_CONCAT_SPREADABLE);
     let spreadable = get_prop_result(scope.vm(), val, a_sym, None)?;
     if !spreadable.is_undefined() {
         return Ok(unsafe {
@@ -809,7 +804,7 @@ pub(crate) fn builtin_array_from_es2024(
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(crate::collections::SYM_ITERATOR));
+        .intern_symbol(crate::collections::SYM_ITERATOR);
     let items_cur = scope.get(h_items);
     let iter_fn = if items_cur.is_null() || items_cur.is_undefined() {
         return Err(scope
@@ -976,8 +971,7 @@ fn is_object_proto_for_in_clean(vm: &mut Vm) -> bool {
     let op = vm.roots.intrinsics.object_proto;
     let sh = unsafe { (*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell)).header.extra };
     let clean = vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
-        (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0
-            || crate::symbol::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+        (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom)
     });
     vm.for_in_obj_proto_epoch = cur_epoch;
     vm.for_in_obj_proto_clean = clean;
@@ -1024,7 +1018,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 let mut enum_atoms: Vec<u32> = Vec::with_capacity(ordered.len());
                 for (atom, desc) in ordered {
                     if (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0
-                        && !crate::symbol::is_hidden_prop_key(vm.roots.atoms.get_str(atom))
+                        && !vm.roots.atoms.is_hidden_atom(atom)
                     {
                         enum_atoms.push(atom);
                     }
@@ -1152,8 +1146,8 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                     scope.vm_ref().shapes.own_keys_in_order(hdr.extra),
                 );
                 for (atom, desc) in keys {
-                    let name = scope.vm_ref().roots.atoms.get_str(atom);
-                    if !crate::symbol::is_hidden_prop_key(name) {
+                    if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
+                        let name = scope.vm_ref().roots.atoms.get_str(atom);
                         out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
                     }
                 }
@@ -1176,8 +1170,8 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                         scope.vm_ref().shapes.own_keys_in_order(phdr.extra),
                     );
                     for (atom, desc) in keys {
-                        let name = scope.vm_ref().roots.atoms.get_str(atom);
-                        if !crate::symbol::is_hidden_prop_key(name) {
+                        if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
+                            let name = scope.vm_ref().roots.atoms.get_str(atom);
                             out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
                         }
                     }
@@ -1263,9 +1257,7 @@ pub(crate) fn ensure_obj_to_str_fast_cache(vm: &mut Vm) {
     let tag_atom = vm
         .roots
         .atoms
-        .intern(&crate::collections::symbol_to_prop_key(
-            crate::collections::SYM_TO_STRING_TAG,
-        ));
+        .intern_symbol(crate::collections::SYM_TO_STRING_TAG);
     let protos = [
         vm.roots.intrinsics.object_proto,
         vm.roots.intrinsics.array_proto,

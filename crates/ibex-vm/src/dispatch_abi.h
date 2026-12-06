@@ -789,7 +789,7 @@ IBEX_ALWAYS_INLINE int inline_pic_get_proto_synth(
     }
     uint32_t ke = e->kind_epoch;
     uint32_t kd = ke & 0xffu;
-    if (__builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+    if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
         if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
             uint32_t sv;
             memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
@@ -835,7 +835,7 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
         *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
         return 1;
     }
-    if (__builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+    if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
         if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
             uint32_t sv;
             memcpy(&sv, cage + e->aux_u32 + 16 + e->slot * 4u, 4);
@@ -941,13 +941,13 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     for (int _k = 0; _k < 4; _k++) {
         if (pic->entries[_k].shape_id == sh) {
             uint32_t ke = pic->entries[_k].kind_epoch, kind = ke & 0xffu, sv;
-            if (kind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+            if (kind == PIC_PROTO_INLINE && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
                 memcpy(&sv, cage + pic->entries[_k].aux_u32 + 16 + pic->entries[_k].slot * 4u, 4);
                 if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
                     *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);
                     return 1;
                 }
-            } else if (kind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == vm->proto_epoch, 1)) {
+            } else if (kind == PIC_PROTO_OVERFLOW && __builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
                 uint32_t ov_off;
                 memcpy(&ov_off, cage + pic->entries[_k].aux_u32 + 8, 4);
                 memcpy(&sv, cage + ov_off + 16 + pic->entries[_k].slot * 4u, 4);

@@ -293,7 +293,8 @@ pub fn set_length_prop(vm: &mut Vm, obj: Value, new_len: u64) -> Result<(), Valu
         if new_len > u32::MAX as u64 {
             return Err(vm.make_range_error("Invalid array length"));
         }
-        array_set_length(vm, ptr, new_len as u32);
+        array_set_length(vm, ptr, new_len as u32)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
         return Ok(());
     }
     if !obj.is_object() {

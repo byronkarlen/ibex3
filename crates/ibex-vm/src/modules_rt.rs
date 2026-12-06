@@ -278,6 +278,11 @@ impl Vm {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
+        if self.resolver_active {
+            return Err(VmError::Verify(
+                "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
+            ));
+        }
         let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
         let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
         let manifest = view.cap_manifest();
@@ -325,10 +330,16 @@ impl Vm {
         let mut func_metas = Vec::with_capacity(nf);
         let mut funcs = Vec::with_capacity(nf);
         let mut ics_storage = Vec::with_capacity(nf);
+        let mut distinct_pkgs: HashSet<String> = declared_caps.iter().map(|(p, _)| p.clone()).collect();
         for i in 0..nf {
             let meta = view
                 .function_meta(i as u32)
                 .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
+            if meta.package_str != u32::MAX
+                && let Some(p) = view.string_to_rust(meta.package_str)
+            {
+                distinct_pkgs.insert(p);
+            }
             let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
             let ics_ptr = ics.as_mut_ptr();
             funcs.push(FuncExecMeta {
@@ -346,6 +357,21 @@ impl Vm {
             });
             func_metas.push(meta);
             ics_storage.push(ics);
+        }
+        // Multi-package capability bundles MUST run on a frozen `globalThis` so ungranted packages
+        // cannot communicate via ambient `globalThis` properties or shadow globals seen by granted packages.
+        if distinct_pkgs.len() > 1 && !declared_caps.is_empty() {
+            let g = self.roots.intrinsics.global_obj;
+            let g_frozen = !g.is_null() && unsafe {
+                let hdr = *(self.heap.ptr_to_raw(g) as *const CellHeader);
+                hdr.is_frozen_cell() || self.shapes.is_frozen(hdr.extra)
+            };
+            if !g_frozen {
+                return Err(VmError::Verify(
+                    "multi-package bundle requires frozen globalThis (call lockdown_intrinsics_with_options(true))"
+                        .into(),
+                ));
+            }
         }
         let funcs = funcs.into_boxed_slice();
         let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
@@ -421,11 +447,12 @@ impl Vm {
     }
 
     /// Lazily resolve a module string ID in the active module into a realm `AtomId`.
-    pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> u32 {
+    /// Returns `None` on `AtomTable` OOM without caching live atom `0` (`"length"`).
+    pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> Option<u32> {
         let mid = self.active_module as usize;
         let idx = mod_str_id as usize;
         if self.modules[mid].mod_str_atoms[idx] != u32::MAX {
-            return self.modules[mid].mod_str_atoms[idx];
+            return Some(self.modules[mid].mod_str_atoms[idx]);
         }
         let (bytes, start, end, is_two_byte) = {
             let m = &self.modules[mid];
@@ -437,7 +464,7 @@ impl Vm {
         let raw_slice = &bytes[start..end];
         let atom = if !is_two_byte {
             let s = core::str::from_utf8(raw_slice).unwrap_or("");
-            self.roots.atoms.intern(s)
+            self.roots.atoms.try_intern(&mut self.heap, s).ok()?
         } else {
             let units: Vec<u16> = raw_slice
                 .as_chunks::<2>()
@@ -446,10 +473,10 @@ impl Vm {
                 .map(|&c| u16::from_le_bytes(c))
                 .collect();
             let s = String::from_utf16_lossy(&units);
-            self.roots.atoms.intern(&s)
+            self.roots.atoms.try_intern(&mut self.heap, &s).ok()?
         };
         self.modules[mid].mod_str_atoms[idx] = atom;
-        atom
+        Some(atom)
     }
 
     /// Lazily materialize a module string ID in the active module into a heap string `HeapPtr32`.
@@ -520,7 +547,10 @@ impl Vm {
         let alloc_bytes = ibex_heap::object_size(inline_cap) as u32;
         let saved = self.roots.handles.len();
         for (str_id, lit) in entries {
-            let atom = self.resolve_mod_atom(str_id);
+            let Some(atom) = self.resolve_mod_atom(str_id) else {
+                self.pop_roots(saved);
+                return Err(OutOfMemory);
+            };
             if let Some((next_shape, _slot)) =
                 self.shapes.transition_add(shape_id, atom, crate::shape::PROP_DEFAULT)
             {
@@ -668,8 +698,18 @@ fn read_brand_record(vm: &Vm, brand_ptr: HeapPtr32, atom: u32, target: Value) ->
 /// @ref LLP 0006.005#phase-0-prerequisites-two-live-lockdown-gaps-in-ibex3-fix-first — internal #private brand allocation
 /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — O(1) unforgeable private brand slots
 pub(crate) fn builtin_private_brand_new(vm: &mut Vm) -> Result<Value, Value> {
-    let atom = vm.roots.atoms.alloc_private_atom();
-    let a1 = vm.roots.atoms.alloc_private_atom();
+    let Some(atom) = vm.roots.atoms.try_alloc_private_atom() else {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(Value::UNDEFINED);
+    };
+    let Some(a1) = vm.roots.atoms.try_alloc_private_atom() else {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(Value::UNDEFINED);
+    };
+    if vm.sync_atom_aux_bytes().is_err() {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(Value::UNDEFINED);
+    }
     let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 2)
         .map_err(|_| vm.make_range_error("out of memory"))?;
     let mut scope = vm.root_scope();
@@ -861,7 +901,11 @@ pub(crate) fn builtin_call_super_spread(vm: &mut Vm, args: &[Value]) -> Result<V
     let h_this = scope.root(this_val);
     let h_arr = scope.root(arr);
     let mut elems = Vec::new();
-    if let Some(arr_ptr) = scope.get(h_arr).as_ptr() {
+    if let Some(arr_ptr) = scope.get(h_arr).as_ptr().filter(|_| scope.get(h_arr).is_object()) {
+        let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(arr_ptr) as *const CellHeader) };
+        if hdr.kind() != Some(CellKind::Array) {
+            return Err(scope.vm().make_type_error("CallSuperSpread requires an Array"));
+        }
         let len = crate::array::array_len(scope.vm_ref(), arr_ptr);
         elems.reserve(len.min(256));
         for i in 0..len {
@@ -896,6 +940,9 @@ pub(crate) fn builtin_call_super_forward(vm: &mut Vm, args: &[Value]) -> Result<
             let count = (f.argc as usize).min(f.num_regs as usize);
             if !f.regs.is_null() && count > 0 {
                 let slice = core::slice::from_raw_parts(f.regs as *const Value, count);
+                if slice.iter().any(|v| v.is_cell()) {
+                    return Err(vm.make_type_error("invalid call frame argument"));
+                }
                 fwd.extend_from_slice(slice);
             }
         }
@@ -934,12 +981,34 @@ pub(crate) fn builtin_host_cap_resolve(vm: &mut Vm, args: &[Value]) -> Result<Va
             "undeclared capability {cap_spec:?} for package {pkg_id:?} in module CapManifest"
         )));
     }
+    // Runtime defense-in-depth: enforce that calling frame's attributed `FunctionMeta::package_str`
+    // matches `pkg_id` (mirroring the `.ibc` verifier check).
+    if !vm.state.fp.is_null()
+        && vm.state.fp >= vm.state.frames_base
+        && let Some(m) = vm.modules.get(caller_mod)
+    {
+        let fn_id = unsafe { (*vm.state.fp).fn_id } as usize;
+        if let Some(meta) = m.func_metas.get(fn_id)
+            && meta.package_str != u32::MAX
+        {
+            let expected = verify_module_header(&m.bytes)
+                .ok()
+                .and_then(|v| v.string_to_rust(meta.package_str));
+            if expected.as_deref() != Some(pkg_id.as_str()) {
+                return Err(vm.make_type_error(&format!(
+                    "HostCapResolve package {pkg_id:?} does not match calling function package {expected:?}"
+                )));
+            }
+        }
+    }
     let Some(mut resolver) = vm.capability_resolver.take() else {
         return Err(vm.make_type_error(&format!(
             "no capability resolver installed for package {pkg_id:?} capability {cap_spec:?}"
         )));
     };
+    vm.resolver_active = true;
     let res = resolver.resolve(vm, &pkg_id, &cap_spec);
+    vm.resolver_active = false;
     if vm.capability_resolver.is_none() {
         vm.capability_resolver = Some(resolver);
     }

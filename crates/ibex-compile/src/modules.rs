@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ibex_bc::{FuncBuild, ModuleBuilder, verify_function, verify_module_header};
+use ibex_bc::{ModuleBuilder, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::Parser;
@@ -28,7 +28,7 @@ use crate::{
         build_run_dep_fn, path_to_file_url,
     },
     pool::Pools,
-    scope::{Analysis, ImportTarget, ModuleExport, ModulePlan, Unit},
+    scope::{Analysis, ImportTarget, ModuleExport, ModulePlan},
 };
 
 /// Compile an entry file and its relative static & lazy-literal `import("./...")` dependencies
@@ -338,11 +338,7 @@ impl<'a> Graph<'a> {
             .collect::<Result<Vec<_>>>()?;
         validate_graph(&self.files, &meta)?;
 
-        // 2. Arguments are captured directly from `CallFrame` (`NewRestArray` + `FUNC_FLAG_NEEDS_ARGC`),
-        // so bundled modules do not need a shared `ArgsState` side-channel.
-        let any_uses_arguments = false;
-
-        // 2b. Propagate async-module status across the static dependency DAG.
+        // 2. Propagate async-module status across the static dependency DAG.
         let mut is_async: Vec<bool> = self.files.iter().map(|f| f.has_own_tla).collect();
         let mut changed = true;
         while changed {
@@ -366,7 +362,6 @@ impl<'a> Graph<'a> {
                 &meta,
                 &star_bindings,
                 &is_async,
-                any_uses_arguments,
             )?);
         }
 
@@ -419,10 +414,6 @@ impl<'a> Graph<'a> {
             ]
             .map(str::to_string),
         );
-        if any_uses_arguments {
-            all_atoms
-                .extend(["Function", "prototype", "call", "apply", "Reflect"].map(str::to_string));
-        }
         for analysis in &analyses {
             all_atoms.extend(analysis.atom_names());
         }
@@ -441,17 +432,14 @@ impl<'a> Graph<'a> {
 
         // 6. Compute function ID bases:
         //    fn#0 = bundle bootstrap
-        //    fn#1 = shared ArgsPrepare (only if any_uses_arguments)
-        //    next 3 = bundle runtime helpers (run_dep, import_lazy, resolve_ns)
+        //    fn#1..3 = bundle runtime helpers (run_dep, import_lazy, resolve_ns)
         //    then each module's functions contiguously.
-        let args_prep_fn_id: Option<u16> = any_uses_arguments.then_some(1);
-        let helper_base: u16 = if any_uses_arguments { 2 } else { 1 };
         let helpers = BundleHelperIds {
-            run_dep: helper_base,
-            import_lazy: helper_base + 1,
-            resolve_ns: helper_base + 2,
+            run_dep: 1,
+            import_lazy: 2,
+            resolve_ns: 3,
         };
-        let mut cursor: usize = (helper_base + 3) as usize;
+        let mut cursor: usize = 4;
         let mut fn_bases = Vec::with_capacity(num_files);
         for analysis in &analyses {
             if cursor + analysis.functions.len() > u16::MAX as usize + 1 {
@@ -471,7 +459,6 @@ impl<'a> Graph<'a> {
             &fn_bases,
             &is_async,
             entry_idx,
-            args_prep_fn_id,
             helpers,
             false,
             options.return_module_namespace,
@@ -480,17 +467,8 @@ impl<'a> Graph<'a> {
         debug_assert_eq!(boot_id, 0);
         module.set_func_source_file_id(boot_id, entry_file_str);
 
-        // 8. Emit fn#1: shared ArgsPrepare helper (if any module uses `arguments`).
-        if any_uses_arguments {
-            let empty_line_index = LineIndex::new("");
-            let prep_fn = build_shared_args_prepare(&mut module, &mut pools, &empty_line_index)?;
-            let prep_id = module.add_function(prep_fn);
-            debug_assert_eq!(prep_id, 1);
-            module.set_func_source_file_id(prep_id, entry_file_str);
-        }
-
-        // 8b. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
-        let run_dep_fn = build_run_dep_fn(&mut module, any_uses_arguments)?;
+        // 8. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
+        let run_dep_fn = build_run_dep_fn(&mut module)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
         module.set_func_source_file_id(run_dep_id, entry_file_str);
@@ -548,32 +526,6 @@ impl<'a> Graph<'a> {
         }
         Ok(bytes)
     }
-}
-
-pub(crate) fn build_shared_args_prepare_pub(
-    module: &mut ModuleBuilder,
-    pools: &mut Pools,
-    line_index: &LineIndex<'_>,
-) -> Result<FuncBuild> {
-    build_shared_args_prepare(module, pools, line_index)
-}
-
-fn build_shared_args_prepare(
-    module: &mut ModuleBuilder,
-    pools: &mut Pools,
-    line_index: &LineIndex<'_>,
-) -> Result<FuncBuild> {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, "", SourceType::mjs()).parse();
-    let semantic = SemanticBuilder::new()
-        .with_build_nodes(true)
-        .build(&parsed.program)
-        .semantic;
-    let mut analysis = Analysis::new(&parsed.program, semantic)?;
-    let prep_local = analysis.push_helper_unit(Unit::ArgsPrepare);
-    let (func, _) =
-        Lower::new(module, pools, &analysis, prep_local)?.compile(Unit::ArgsPrepare, line_index)?;
-    Ok(func)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -828,7 +780,6 @@ fn build_module_plan(
     meta: &[ModuleMeta],
     star_bindings: &[(String, usize)],
     is_async_table: &[bool],
-    shared_args_state: bool,
 ) -> Result<ModulePlan> {
     let semantic = &file.semantic;
     let root = semantic.scoping().root_scope_id();
@@ -1053,7 +1004,6 @@ fn build_module_plan(
         static_deps,
         dynamic_imports: file.dynamic_imports.clone(),
         is_async: is_async_table[id],
-        shared_args_state,
         ..ModulePlan::default()
     })
 }

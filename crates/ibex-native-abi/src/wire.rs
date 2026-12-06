@@ -344,8 +344,12 @@ pub fn js_buffer_to_shared_bytes(vm: &mut Vm, val: Value) -> Result<SharedBytes,
         Some(CellKind::Object) => {
             if let Some((ab_ptr, off, len)) = try_dataview_parts(vm, val) {
                 let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+                let ab_len = ab.header.extra as usize;
                 if ab.data_ptr.is_null() {
                     return Err(vm.make_type_error("detached DataView"));
+                }
+                if off.checked_add(len).is_none_or(|end| end > ab_len) {
+                    return Err(vm.make_range_error("DataView out of bounds"));
                 }
                 unsafe { core::slice::from_raw_parts(ab.data_ptr.add(off), len) }.to_vec()
             } else {
@@ -537,10 +541,7 @@ fn encode_js_dynamic(
             _ => {
                 let saved = vm.push_root(val);
                 let keys: Vec<String> =
-                    ibex_vm::descriptor::collect_own_property_names(vm, vm.root_at(saved))
-                        .into_iter()
-                        .filter(|k| !ibex_vm::collections::is_hidden_prop_key(k))
-                        .collect();
+                    ibex_vm::descriptor::collect_own_property_names(vm, vm.root_at(saved));
                 writer.write_u8(DYN_OBJECT).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                 writer.write_u32(keys.len() as u32).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                 for kname in keys {

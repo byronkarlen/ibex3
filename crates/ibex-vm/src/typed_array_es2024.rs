@@ -4,7 +4,7 @@
 //! support, and `TypedArray.prototype.toLocaleString`.
 
 use crate::coerce::{to_number, to_string_val};
-use crate::collections::{SYM_ITERATOR, symbol_to_prop_key};
+use crate::collections::SYM_ITERATOR;
 use crate::object::{get_prop_result, to_int32};
 use crate::string::js_f64_to_string;
 use crate::typed_array::{
@@ -56,24 +56,23 @@ pub fn valid_ta_index(vm: &Vm, ta_ptr: HeapPtr32, n: f64) -> Option<usize> {
     if idx < len { Some(idx) } else { None }
 }
 
-/// Look up the intrinsic TypedArray constructor function for `kind`.
+/// Look up the intrinsic TypedArray constructor function for `kind` (never touches `globalThis`).
 pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
-    let name = match kind {
-        TypedArrayKind::Uint8 => "Uint8Array",
-        TypedArrayKind::Int8 => "Int8Array",
-        TypedArrayKind::Uint8Clamped => "Uint8ClampedArray",
-        TypedArrayKind::Int16 => "Int16Array",
-        TypedArrayKind::Uint16 => "Uint16Array",
-        TypedArrayKind::Int32 => "Int32Array",
-        TypedArrayKind::Uint32 => "Uint32Array",
-        TypedArrayKind::Float32 => "Float32Array",
-        TypedArrayKind::Float64 => "Float64Array",
-        TypedArrayKind::BigInt64 => "BigInt64Array",
-        TypedArrayKind::BigUint64 => "BigUint64Array",
+    let intr = &vm.roots.intrinsics;
+    let ptr = match kind {
+        TypedArrayKind::Uint8 => intr.uint8_array_ctor,
+        TypedArrayKind::Int8 => intr.extra_ta_ctors[0],
+        TypedArrayKind::Uint8Clamped => intr.extra_ta_ctors[1],
+        TypedArrayKind::Int16 => intr.extra_ta_ctors[2],
+        TypedArrayKind::Uint16 => intr.extra_ta_ctors[3],
+        TypedArrayKind::Int32 => intr.int32_array_ctor,
+        TypedArrayKind::Uint32 => intr.extra_ta_ctors[4],
+        TypedArrayKind::Float32 => intr.extra_ta_ctors[5],
+        TypedArrayKind::Float64 => intr.float64_array_ctor,
+        TypedArrayKind::BigInt64 => intr.extra_ta_ctors[6],
+        TypedArrayKind::BigUint64 => intr.extra_ta_ctors[7],
     };
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a = vm.roots.atoms.intern(name);
-    crate::object::get_prop_by_atom(vm, g, a)
+    Value::from_object(ptr)
 }
 
 /// ES2024 §23.2.4.1 `TypedArrayCreate(constructor, argumentList)`:
@@ -315,7 +314,7 @@ pub fn builtin_typed_array_from_es2024(
         .vm()
         .roots
         .atoms
-        .intern(&symbol_to_prop_key(SYM_ITERATOR));
+        .intern_symbol(SYM_ITERATOR);
     let iter_fn = get_prop_result(scope.vm(), src, a_iter, None)?;
     let items = if !iter_fn.is_undefined() && !iter_fn.is_null() {
         if !crate::proxy::is_callable(scope.vm_ref(), iter_fn) {

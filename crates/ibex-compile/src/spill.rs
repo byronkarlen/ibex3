@@ -73,9 +73,7 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
     matches!(
         synth,
         SynthId::ModulesArray
-            | SynthId::ArgsState
             | SynthId::ImportMeta
-            | SynthId::SelfClosure(_)
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
             | SynthId::AsyncRawParam(_, _)
@@ -119,13 +117,9 @@ impl<'a> Analysis<'a> {
             let num_params = if matches!(unit, Unit::ResumableDriver(_)) {
                 2
             } else if matches!(unit, Unit::Script(_)) && self.is_module {
-                if self.shared_args_state { 2 } else { 1 }
+                1
             } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
-                if self.uses_arguments {
-                    0
-                } else {
-                    self.max_ctor_arity
-                }
+                0
             } else {
                 unit.params().map_or(0, |p| p.items.len())
             };
@@ -250,8 +244,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .map(|&s| usize::from(!self.locals.contains_key(&s)) + usize::from(analysis.needs_tdz(s)))
             .sum();
         let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
-        let has_raw_args = analysis.fns_using_arguments.contains(&id)
-            && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_));
+        let is_derived_empty_ctor = matches!(unit, Unit::DerivedEmptyConstructor(_));
+        let has_raw_args = (analysis.fns_using_arguments.contains(&id)
+            && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
+            || is_derived_empty_ctor;
         let fixed_est = self.next_reg as usize
             + owned_sym_regs
             + owned_synths.len()
@@ -301,8 +297,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         for &synth in owned_synths {
             if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
                 self.synth_locals.insert(synth, 0);
-            } else if synth == SynthId::ArgsState && analysis.shared_args_state && id == 0 {
-                self.synth_locals.insert(synth, 1);
             } else if !synth_must_stay_in_reg(synth)
                 && self.frame_spill.array_reg.is_some()
                 && self.next_reg + 16 >= MAX_FIXED_REGS

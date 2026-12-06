@@ -9,9 +9,7 @@
 
 use crate::array::{array_get, array_len};
 use crate::builtins::BuiltinId;
-use crate::collections::{
-    PRIVATE_KEY_PREFIX, parse_symbol_prop_key, same_value, symbol_to_prop_key,
-};
+use crate::collections::same_value;
 use crate::descriptor::{is_object_extensible, prevent_extensions};
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_push, delete_prop_by_atom,
@@ -114,10 +112,10 @@ fn get_trap(vm: &mut Vm, handler: Value, name: &str) -> Result<Option<Value>, Va
 }
 
 fn key_val_from_atom(vm: &mut Vm, atom: u32) -> Result<Value, Value> {
-    let name = vm.roots.atoms.get_str(atom).to_string();
-    if let Some(sym) = parse_symbol_prop_key(&name) {
+    if let Some(sym) = vm.roots.atoms.symbol_for_atom(atom) {
         return Ok(Value::from_symbol(sym));
     }
+    let name = vm.roots.atoms.get_str(atom).to_string();
     let p = vm
         .alloc_str(&name)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -997,7 +995,7 @@ pub fn builtin_proxy_revocable(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
 
 pub fn prop_key_to_atom(vm: &mut Vm, key: Value) -> u32 {
     if let Some(sym) = key.as_symbol() {
-        return vm.roots.atoms.intern(&symbol_to_prop_key(sym));
+        return vm.roots.atoms.intern_symbol(sym);
     }
     if key.is_string() {
         let (raw, is_two_byte, _, _) =
@@ -1299,11 +1297,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 };
                 let props = vm.shapes.own_keys_in_order(ps);
                 for (atom, _) in props {
-                    let name = vm.roots.atoms.get_str(atom);
-                    if name.starts_with(PRIVATE_KEY_PREFIX) {
-                        continue;
-                    }
-                    if let Some(sym) = parse_symbol_prop_key(name) {
+                    if let Some(sym) = vm.roots.atoms.symbol_for_atom(atom) {
                         array_push(
                             vm,
                             vm.root_at(ar).as_ptr().unwrap(),

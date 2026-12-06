@@ -230,7 +230,7 @@ fn views_f64_slice_bytes_latin1_shape_mutation_and_array_view() {
 
     // Growing length creates holes -> as_f64_slice MUST return None!
     let p = vm.root_at(rd).as_ptr().unwrap();
-    array_set_length(&mut vm, p, 8);
+    array_set_length(&mut vm, p, 8).unwrap();
     assert_eq!(as_f64_slice(&vm, vm.root_at(rd)), None);
     let holey_view = ArrayView::new(&vm, vm.root_at(rd)).unwrap();
     assert_eq!(holey_view.len(), 8);

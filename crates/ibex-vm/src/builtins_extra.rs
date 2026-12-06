@@ -7,7 +7,7 @@
 
 use crate::builtins::BuiltinId;
 use crate::collections::{
-    PRIVATE_KEY_PREFIX, SYM_ITERATOR, collect_iterable, make_iterator_obj, parse_symbol_prop_key,
+    PRIVATE_KEY_PREFIX, SYM_ITERATOR, collect_iterable, make_iterator_obj,
     prop_key_to_atom, same_value, step_iterator, symbol_to_prop_key,
 };
 use crate::object::{
@@ -244,8 +244,7 @@ pub fn call_builtin_extra(
                     let ps = unsafe { (*(vm.heap.ptr_to_raw(props_ptr) as *const ibex_heap::ObjectCell)).header.extra };
                     let props = vm.shapes.own_keys_in_order(ps);
                     for (atom, _) in props {
-                        let name = vm.roots.atoms.get_str(atom).to_string();
-                        if let Some(sym) = parse_symbol_prop_key(&name) {
+                        if let Some(sym) = vm.roots.atoms.symbol_for_atom(atom) {
                             array_push(vm, vm.root_at(ar).as_ptr().unwrap(), Value::from_symbol(sym))
                                 .map_err(|_| {
                                     vm.pop_roots(saved);
@@ -1069,7 +1068,7 @@ pub fn builtin_array_from(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let map_root = vm.push_root(map_fn);
     let this_root = vm.push_root(this_arg);
 
-    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let iter_fn = match crate::object::get_prop_result(vm, vm.root_at(saved), a_iter, None) {
         Ok(f) => f,
         Err(e) => {
@@ -1344,7 +1343,8 @@ fn structured_clone_val(
             let len = array_len(vm, ptr);
             let out = alloc_array(vm, len.max(4), ElementsKind::HoleyValues)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
-            array_set_length(vm, out, len as u32);
+            array_set_length(vm, out, len as u32)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_dst = vm.push_root(Value::from_object(out));
             seen.push((r_src, r_dst));
             for i in 0..len {
@@ -1373,8 +1373,14 @@ fn structured_clone_val(
                     };
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, len) };
                 }
-                let dv = crate::dataview::alloc_dataview(vm, new_ab, 0, len)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                let r_ab = vm.push_root(Value::from_object(new_ab));
+                let ab_live = vm.root_at(r_ab).as_ptr().unwrap();
+                let dv = crate::dataview::alloc_dataview(vm, ab_live, 0, len)
+                    .map_err(|_| {
+                        vm.pop_roots(r_ab);
+                        vm.make_range_error("Out of memory")
+                    })?;
+                vm.pop_roots(r_ab);
                 return Ok(Value::from_object(dv));
             }
             let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
@@ -1388,7 +1394,8 @@ fn structured_clone_val(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_dst = vm.push_root(Value::from_object(dst));
             seen.push((r_src, r_dst));
-            let shape_id = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+            let src_live = vm.root_at(r_src).as_ptr().unwrap();
+            let shape_id = unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const ObjectCell)).header.extra };
             let keys: Vec<(u32, crate::shape::PropDesc)> = crate::descriptor::order_own_prop_keys(
                 &vm.roots.atoms,
                 vm.shapes.own_keys_in_order(shape_id),
@@ -1396,7 +1403,7 @@ fn structured_clone_val(
             .into_iter()
             .filter(|&(a, d)| {
                 (d.attrs & crate::shape::PROP_ENUMERABLE) != 0
-                    && !crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(a))
+                    && !vm.roots.atoms.is_hidden_atom(a)
             })
             .collect();
             for (atom, desc) in keys {

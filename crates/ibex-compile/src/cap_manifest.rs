@@ -28,6 +28,9 @@ pub struct PackagePolicy {
     pub default_deny_imports: bool,
     /// When true, any package not listed in `allowed_capabilities` has `{}` capabilities.
     pub default_deny_capabilities: bool,
+    /// When true, freeze CJS `module.exports` and `module` upon module initialization so
+    /// cross-package CJS importers cannot mutate shared exports as a covert channel or tamper sink.
+    pub freeze_cjs_exports: bool,
 }
 
 /// Return `true` when `specifier` is a relative filesystem/module path (`./`, `../`, `.`, `..`).
@@ -43,6 +46,18 @@ pub fn is_relative_specifier(specifier: &str) -> bool {
 }
 
 impl PackagePolicy {
+    /// Fail-closed multi-package OCap policy: denies undeclared cross-package imports, denies
+    /// undeclared capabilities, and freezes CJS `module.exports` after module initialization.
+    pub fn strict() -> Self {
+        Self {
+            allowed_imports: HashMap::new(),
+            allowed_capabilities: HashMap::new(),
+            default_deny_imports: true,
+            default_deny_capabilities: true,
+            freeze_cjs_exports: true,
+        }
+    }
+
     pub fn allow_import(
         &mut self,
         importer_pkg: impl Into<String>,
@@ -182,11 +197,10 @@ pub(crate) fn build_virtual_cap_init(
     mod_id: usize,
     package_id: &str,
     cap_spec: &str,
-    has_args_state: bool,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mods_arr = 0u8;
-    let base = if has_args_state { 2u8 } else { 1u8 };
+    let base = 1u8;
     let pkg_reg = base;
     let cap_reg = base + 1;
     let res_reg = base + 2;
@@ -212,7 +226,7 @@ pub(crate) fn build_virtual_cap_init(
     ir.emit(Opcode::PutByVal, &[mods_arr, idx_reg, res_reg]);
     ir.emit(Opcode::RetUndef, &[]);
 
-    let num_params = if has_args_state { 2u16 } else { 1u16 };
+    let num_params = 1u16;
     let mut max_regs = (idx_reg as u16) + 1;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(num_params, num_params, &mut max_regs, &empty)?;

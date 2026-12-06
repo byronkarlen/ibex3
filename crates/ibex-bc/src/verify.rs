@@ -335,6 +335,15 @@ fn verify_function_structure(
             ),
         ));
     }
+    if meta.package_str != u32::MAX && meta.package_str >= module.header.num_strings {
+        return Err(VerifyError::new(
+            "func.package_str",
+            format!(
+                "function package_str {} out of bounds (num_strings={})",
+                meta.package_str, module.header.num_strings
+            ),
+        ));
+    }
     if meta.num_regs == 0 || meta.num_regs > 256 {
         return Err(VerifyError::new("func.regs", "num_regs must be in 1..=256"));
     }
@@ -587,6 +596,43 @@ fn verify_function_structure(
     })
 }
 
+/// Explicit compiler-emitted `Opcode::CallBuiltin` allowlist (ID + arity).
+///
+/// Only compiler-generated helper IDs are permitted in bytecode `CallBuiltin` instructions;
+/// all other `BuiltinId` variants (including host-bound dispatchers and internal Promise
+/// executor/combinator callbacks) must only be invoked through host/VM-minted `NativeFnCell`s.
+pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
+    match bid {
+        14 => argc >= 1,               // ObjectAssign
+        16 => argc == 1,               // ObjectFreeze
+        170 => argc <= 2,              // RegExpCtor
+        256 => argc == 1,              // ReflectOwnKeys
+        261 => argc == 2,              // ObjectSetProto
+        262 => argc == 3,              // ObjectDefineProp
+        400 => argc == 0,              // PrivateBrandNew
+        401..=403 => argc == 2,        // PrivateBrandInit / Get / Has
+        404 => argc == 1,              // InternalThrowTypeError
+        405 => argc == 2,              // HostCapResolve
+        406 => argc == 1,              // InternalBytesFromHex
+        407 => argc >= 1,              // ObjectRest
+        408 => argc == 1 || argc == 2, // IsFastArray
+        410 => argc == 3,              // RegExpLitTest
+        411 => argc == 2,              // ArrayAppendIterable
+        412 => argc >= 2,              // CallSuper
+        413 => argc == 3,              // CallSuperSpread
+        414 => argc == 0,              // CallArgc
+        415 => argc == 2,              // CallSuperForward
+        462 => argc == 0,              // GetNewTarget
+        502 | 503 | 549 => argc == 1,  // TagArgumentsObj / SetGeneratorProto / ToPropertyKey
+        550 => argc == 2,              // UpdateNumeric
+        563 => argc == 3,              // SetFunctionName
+        565 => argc == 1 || argc == 2, // GetTemplateObject
+        568 => argc == 1,              // ForInKeys
+        570 => argc == 1,              // HardenExportGraph
+        _ => false,
+    }
+}
+
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 struct UpvalMask([u64; 4]);
 
@@ -644,6 +690,7 @@ impl UpvalDemands {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum RegType {
     Any,
+    ConstStr(u32),
     Cell,
     Upval(u8),
     Object,
@@ -691,7 +738,7 @@ fn join_reg_type(a: RegType, b: RegType, child_demands: &HashMap<u32, UpvalDeman
             } else if is_closure_initialized(f1, c1, child_demands)
                 && is_closure_initialized(f2, c2, child_demands)
             {
-                RegType::Object
+                RegType::Any
             } else {
                 RegType::UninitClosure
             }
@@ -709,7 +756,7 @@ fn join_reg_type(a: RegType, b: RegType, child_demands: &HashMap<u32, UpvalDeman
             },
         ) => {
             if is_closure_initialized(fn_id, cell_init, child_demands) {
-                RegType::Object
+                RegType::Any
             } else {
                 RegType::UninitClosure
             }
@@ -912,7 +959,7 @@ fn analyze_fn_types(
                                 demands: &mut UpvalDemands|
              -> Result<(), VerifyError> {
                 match ty {
-                    RegType::Any | RegType::Object => Ok(()),
+                    RegType::Any | RegType::Object | RegType::ConstStr(_) => Ok(()),
                     RegType::Upval(u) => {
                         demands.value.set(u);
                         if demands.cell.contains(u) {
@@ -1019,16 +1066,28 @@ fn analyze_fn_types(
                 | Opcode::LoadI8
                 | Opcode::LoadI32
                 | Opcode::LoadConstF64
-                | Opcode::LoadStr
                 | Opcode::GetGlobalById => {
                     state[ins[1] as usize] = RegType::Any;
                 }
+                Opcode::LoadStr => {
+                    state[ins[1] as usize] = RegType::ConstStr(rd_u32(ins, 2));
+                }
                 Opcode::LoadGlobal
-                | Opcode::NewObject
-                | Opcode::NewObjectWithBuffer
                 | Opcode::NewArray
-                | Opcode::NewArrayWithBuffer
-                | Opcode::NewRestArray => {
+                | Opcode::NewArrayWithBuffer => {
+                    state[ins[1] as usize] = RegType::Any;
+                }
+                Opcode::NewRestArray => {
+                    // NewRestArray reads incoming frame slots `fp->regs[start..fp->argc]`, where
+                    // `argc` can exceed `num_params` and reach any frame register >= `start`.
+                    // Prove no `UpvalCell` or uninitialized closure can leak into the rest array.
+                    let start = (ins[2] as usize).min(decoded.num_regs);
+                    for &ty in &state[start..decoded.num_regs] {
+                        check_js_val(ty, &mut my_demands)?;
+                    }
+                    state[ins[1] as usize] = RegType::Any;
+                }
+                Opcode::NewObject | Opcode::NewObjectWithBuffer => {
                     state[ins[1] as usize] = RegType::Object;
                 }
                 Opcode::NewObjectWithProto => {
@@ -1060,32 +1119,13 @@ fn analyze_fn_types(
                 }
                 Opcode::PutOwnBySlot => {
                     let obj_ty = state[ins[1] as usize];
-                    match obj_ty {
-                        RegType::Object => {}
-                        RegType::Closure {
-                            fn_id: cfn,
-                            cell_init,
-                            ..
-                        } => {
-                            if enforce_complete
-                                && !is_closure_initialized(cfn, cell_init, child_demands)
-                            {
-                                return Err(VerifyError::new(
-                                    "inst.closure_uninit",
-                                    format!(
-                                        "fn {func_id} pc {pc}: uninitialized closure in PutOwnBySlot"
-                                    ),
-                                ));
-                            }
-                        }
-                        _ => {
-                            return Err(VerifyError::new(
-                                "inst.object_type",
-                                format!(
-                                    "fn {func_id} pc {pc}: PutOwnBySlot requires verified object"
-                                ),
-                            ));
-                        }
+                    if !matches!(obj_ty, RegType::Object) {
+                        return Err(VerifyError::new(
+                            "inst.object_type",
+                            format!(
+                                "fn {func_id} pc {pc}: PutOwnBySlot requires verified ordinary object"
+                            ),
+                        ));
                     }
                     check_js_val(state[ins[3] as usize], &mut my_demands)?;
                 }
@@ -1289,8 +1329,63 @@ fn analyze_fn_types(
                     state[ins[1] as usize] = RegType::Any;
                 }
                 Opcode::CallBuiltin => {
+                    let bid = u16::from_le_bytes([ins[2], ins[3]]);
                     let base = ins[4] as usize;
                     let argc = ins[5] as usize;
+                    // Enforce the explicit compiler-emitted CallBuiltin allowlist (ID + arity).
+                    if !is_allowed_call_builtin(bid, argc as u8) {
+                        return Err(VerifyError::new(
+                            "inst.forbidden_builtin",
+                            format!("fn {func_id} pc {pc}: forbidden CallBuiltin id {bid} argc {argc}"),
+                        ));
+                    }
+                    if bid == 405 {
+                        // HostCapResolve(pkg_id, cap_spec): operands MUST be static string constants
+                        // matching `meta.package_str` (when attributed) and declared in `CapManifest`.
+                        let (RegType::ConstStr(pkg_sid), RegType::ConstStr(cap_sid)) =
+                            (state[base], state[base + 1])
+                        else {
+                            return Err(VerifyError::new(
+                                "inst.cap_operand",
+                                format!(
+                                    "fn {func_id} pc {pc}: HostCapResolve requires constant string operands"
+                                ),
+                            ));
+                        };
+                        if meta.package_str != u32::MAX && pkg_sid != meta.package_str {
+                            return Err(VerifyError::new(
+                                "inst.cap_package",
+                                format!(
+                                    "fn {func_id} pc {pc}: HostCapResolve package_str {pkg_sid} does not match function package_str {}",
+                                    meta.package_str
+                                ),
+                            ));
+                        }
+                        let pkg_s = module.string_to_rust(pkg_sid).ok_or_else(|| {
+                            VerifyError::new("inst.cap_operand", "invalid HostCapResolve package string")
+                        })?;
+                        let cap_s = module.string_to_rust(cap_sid).ok_or_else(|| {
+                            VerifyError::new("inst.cap_operand", "invalid HostCapResolve capability string")
+                        })?;
+                        let declared = module
+                            .cap_manifest()
+                            .is_some_and(|m| m.capabilities.iter().any(|(p, c)| p == &pkg_s && c == &cap_s));
+                        if !declared {
+                            return Err(VerifyError::new(
+                                "inst.cap_undeclared",
+                                format!(
+                                    "fn {func_id} pc {pc}: HostCapResolve({pkg_s:?}, {cap_s:?}) not declared in CapManifest"
+                                ),
+                            ));
+                        }
+                    }
+                    if bid == 415 {
+                        // CallSuperForward reads `fp->regs[0..fp->argc]`; prove every frame register
+                        // holds a valid JS value (no UpvalCell or uninitialized closure).
+                        for &ty in &state[0..decoded.num_regs] {
+                            check_js_val(ty, &mut my_demands)?;
+                        }
+                    }
                     for &ty in &state[base..base + argc] {
                         check_js_val(ty, &mut my_demands)?;
                     }

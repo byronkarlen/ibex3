@@ -54,7 +54,7 @@ pub const FUNC_FLAG_GENERATOR: u16 = 1 << 3;
 pub const FUNC_FLAG_HAS_SPEC_LENGTH: u16 = 1 << 4;
 pub const FUNC_SPEC_LENGTH_SHIFT: u16 = 8;
 
-/// Metadata for one compiled function inside `.ibc` (28 bytes).
+/// Metadata for one compiled function inside `.ibc` (32 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct FunctionMeta {
@@ -68,9 +68,12 @@ pub struct FunctionMeta {
     pub num_ics: u16,
     pub num_upvalues: u16,
     pub flags: u16,
+    /// Optional interned package identifier string ID (`u32::MAX` = unattributed).
+    /// Enforced by the `.ibc` verifier and `BuiltinId::HostCapResolve` (`405`).
+    pub package_str: u32,
 }
 
-pub const FUNC_META_SIZE: usize = 28;
+pub const FUNC_META_SIZE: usize = 32;
 
 /// Exception handler entry (12 bytes): if throw happens in `[try_start, try_end)`, jump to
 /// `handler_pc` and store exception into `exc_reg`.
@@ -206,6 +209,7 @@ pub struct ModuleBuilder {
     source_file: Option<u32>,
     func_lines: Vec<Vec<LineEntry>>,
     func_source_files: Vec<Option<u32>>,
+    func_packages: Vec<u32>,
     cap_manifest: Option<CapManifest>,
 }
 
@@ -324,6 +328,15 @@ impl ModuleBuilder {
             self.func_source_files.resize(idx + 1, None);
         }
         self.func_source_files[idx] = Some(str_id);
+    }
+
+    /// Record an already-interned package identifier string ID for `fn_id` in `FunctionMeta::package_str`.
+    pub fn set_func_package_str(&mut self, fn_id: u16, str_id: u32) {
+        let idx = fn_id as usize;
+        if self.func_packages.len() <= idx {
+            self.func_packages.resize(idx + 1, u32::MAX);
+        }
+        self.func_packages[idx] = str_id;
     }
 
     /// Attach a compact `.ibc` `requires` & capability manifest section.
@@ -465,6 +478,8 @@ impl ModuleBuilder {
             out.extend_from_slice(&f.num_ics.to_le_bytes());
             out.extend_from_slice(&f.num_upvalues.to_le_bytes());
             out.extend_from_slice(&f.flags.to_le_bytes());
+            let pkg_str = self.func_packages.get(i).copied().unwrap_or(u32::MAX);
+            out.extend_from_slice(&pkg_str.to_le_bytes());
         }
 
         // 8. Optional trailing debug section: [u32 source_file_str, u32 num_entries,
@@ -731,6 +746,7 @@ impl<'a> ModuleView<'a> {
             num_ics: rd_u16(b, 22),
             num_upvalues: rd_u16(b, 24),
             flags: rd_u16(b, 26),
+            package_str: rd_u32(b, 28),
         })
     }
 

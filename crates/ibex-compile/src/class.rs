@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub(crate) const BUILTIN_OBJECT_ASSIGN: u16 = 14;
+pub(crate) const BUILTIN_OBJECT_FREEZE: u16 = 16;
 pub(crate) const BUILTIN_REFLECT_OWN_KEYS: u16 = 256;
 pub(crate) const BUILTIN_OBJECT_SET_PROTO: u16 = 261;
 pub(crate) const BUILTIN_REGEXP_CTOR: u16 = 170;
@@ -33,7 +34,7 @@ pub(crate) const BUILTIN_ARRAY_APPEND_ITERABLE: u16 = 411;
 pub(crate) const BUILTIN_CALL_SUPER: u16 = 412;
 pub(crate) const BUILTIN_CALL_SUPER_SPREAD: u16 = 413;
 pub(crate) const BUILTIN_CALL_ARGC: u16 = 414;
-pub(crate) const BUILTIN_CALL_SUPER_FORWARD: u16 = 415;
+pub(crate) const BUILTIN_HARDEN_EXPORT_GRAPH: u16 = 570;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
@@ -593,15 +594,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let base = self.alloc()?;
         self.load_synth(base, SynthId::ClassBase(class_id))?;
         let ret = self.alloc()?;
-        if self.analysis.uses_arguments {
-            self.init_fn_arguments(crate::scope::Unit::DerivedEmptyConstructor(class_id))?;
-            let args_reg = self.alloc()?;
-            self.load_synth(args_reg, SynthId::FnArguments(self.id))?;
-            self.call_builtin(ret, BUILTIN_CALL_SUPER_SPREAD, &[base, raw_this, args_reg])?;
-        } else {
-            self.needs_argc = true;
-            self.call_builtin(ret, BUILTIN_CALL_SUPER_FORWARD, &[base, raw_this])?;
-        }
+        let raw_args = self
+            .raw_args_reg
+            .expect("DerivedEmptyConstructor must capture raw_args_reg at instruction 0");
+        self.call_builtin(ret, BUILTIN_CALL_SUPER_SPREAD, &[base, raw_this, raw_args])?;
         let self_reg = self.alloc()?;
         let is_obj = self.ir.label();
         let after = self.ir.label();
@@ -902,13 +898,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                 }
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_spread_call(dst, method, recv, arr, false)?;
-            } else {
-                let apply = self.alloc()?;
-                self.get_id(apply, method, "apply")?;
-                self.call_registers(dst, apply, Some(method), &[recv, arr])?;
-            }
+            let apply = self.alloc()?;
+            self.get_id(apply, method, "apply")?;
+            self.call_registers(dst, apply, Some(method), &[recv, arr])?;
         } else {
             let call_base = self.alloc_n(arguments.len() + 2)?;
             self.mov(call_base, method);
@@ -916,11 +908,7 @@ impl<'a> Lower<'_, '_, 'a> {
             for (i, arg) in arguments.iter().enumerate() {
                 self.expr_into(arg.to_expression(), call_base + 2 + i as u8)?;
             }
-            if self.analysis.uses_arguments {
-                self.emit_tracked_call_window(dst, call_base, arguments.len(), false)?;
-            } else {
-                self.emit(Opcode::Call, &[dst, call_base, arguments.len() as u8]);
-            }
+            self.emit(Opcode::Call, &[dst, call_base, arguments.len() as u8]);
         }
         self.release(mark);
         Ok(())

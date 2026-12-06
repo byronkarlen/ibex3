@@ -654,7 +654,7 @@ fn emit_inst(
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
             let _ = writeln!(out, "          uint32_t _off = (uint32_t)r{obj}; uint8_t *_o = cage + _off; uint32_t _m; memcpy(&_m, _o, 4);");
             let _ = writeln!(out, "          uint32_t _sv;");
-            let _ = writeln!(out, "          if (__builtin_expect((_m & 0xffu) == CELL_OBJECT && {slot}u < (_m >> 16) && try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{");
+            let _ = writeln!(out, "          if (__builtin_expect((_m & (0xffu | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO)) == CELL_OBJECT && {slot}u < (_m >> 16) && try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{");
             let _ = writeln!(out, "              memcpy(_o + 16 + (size_t){slot}u * 4u, &_sv, 4);");
             let _ = writeln!(out, "              check_write_barrier(vm, cage, _off, _sv); _done = 1;");
             let _ = writeln!(out, "          }}");
@@ -724,6 +724,10 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::LoadCell { dst, cell } => {
+            let _ = writeln!(
+                out,
+                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) {{ vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR; }}"
+            );
             if ctx.use_ool_helpers {
                 let _ = writeln!(out, "    r{dst} = {}_ool_load_cell(cage, r{cell});", ctx.prefix);
             } else {
@@ -731,6 +735,10 @@ fn emit_inst(
             }
         }
         DecodedOp::StoreCell { cell, val } => {
+            let _ = writeln!(
+                out,
+                "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) {{ vm->fp = fp; SAVE_BUDGET(); vm->status = DISPATCH_VERIFY_ERR; return DISPATCH_VERIFY_ERR; }}"
+            );
             let _ = write!(out, "    {{ uint32_t _sv; ");
             ctx.pack_sv(out, "_sv", val, inst_idx, pc, live_in);
             if ctx.use_ool_helpers {

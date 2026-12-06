@@ -492,3 +492,228 @@ fn pooled_realm_template_rebinds_prelude_ctor_cap_and_isolates_live_session_gran
         );
     }
 }
+
+#[test]
+fn security_hardening_esm_freeze_cjs_strict_template_cache_and_reentrant_resolver() {
+    use ibex_compile::{
+        ModuleFormat, ModuleResolver, PackagePolicy, ResolveError, ResolveRequest, ResolvedModule,
+        compile_with_resolver,
+    };
+    use ibex_vm::modules_rt::CapabilityResolver;
+    use std::collections::HashMap;
+
+    struct MapResolver {
+        files: HashMap<String, (String, ModuleFormat, String)>,
+    }
+    impl ModuleResolver for MapResolver {
+        fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
+            let key = match req.specifier {
+                "./a.mjs" => "a.mjs",
+                "./b.mjs" => "b.mjs",
+                "./counter.mjs" => "counter.mjs",
+                "./empty.mjs" => "empty.mjs",
+                "shared-cjs" => "shared.cjs",
+                "exact:reenter" => {
+                    return Ok(ResolvedModule {
+                        id: "exact:reenter".into(),
+                        source: String::new(),
+                        format: ModuleFormat::VirtualCap,
+                        package_id: req.importer_package.unwrap_or("app").into(),
+                        side_effects: true,
+                        inject_globals: Vec::new(),
+                    });
+                }
+                other => other,
+            };
+            let (src, fmt, pkg) = self
+                .files
+                .get(key)
+                .ok_or_else(|| ResolveError::new(format!("not found: {key}")))?;
+            Ok(ResolvedModule {
+                id: key.into(),
+                source: src.clone(),
+                format: *fmt,
+                package_id: pkg.clone(),
+                side_effects: true,
+                inject_globals: Vec::new(),
+            })
+        }
+    }
+
+    // 1. Multi-file tagged template collision (identical byte offsets) + frozen ESM namespaces
+    //    (live `let` bindings preserved, `.then` mutation blocked, 0-export ESM frozen) +
+    //    PackagePolicy::strict() freezing shared CJS module.exports.
+    let mut files = HashMap::new();
+    files.insert(
+        "a.mjs".into(),
+        (
+            "export const tag = (s) => s;\nexport function getT() { return tag`alpha`; }\n".into(),
+            ModuleFormat::Esm,
+            "app".into(),
+        ),
+    );
+    files.insert(
+        "b.mjs".into(),
+        (
+            "export const tag = (s) => s;\nexport function getT() { return tag`beta!`; }\n".into(),
+            ModuleFormat::Esm,
+            "app".into(),
+        ),
+    );
+    files.insert(
+        "counter.mjs".into(),
+        (
+            "export let count = 1;\nexport function inc() { count += 1; }\n".into(),
+            ModuleFormat::Esm,
+            "app".into(),
+        ),
+    );
+    files.insert(
+        "empty.mjs".into(),
+        ("const internalOnly = 1;\n".into(), ModuleFormat::Esm, "app".into()),
+    );
+    files.insert(
+        "shared.cjs".into(),
+        (
+            "module.exports = { token: 'ok', count: 7 };\n".into(),
+            ModuleFormat::Cjs,
+            "pkg-shared".into(),
+        ),
+    );
+    files.insert(
+        "entry.mjs".into(),
+        (
+            r#"
+            import { getT as getA } from "./a.mjs";
+            import { getT as getB } from "./b.mjs";
+            import * as counter from "./counter.mjs";
+            import * as emptyNs from "./empty.mjs";
+            import shared from "shared-cjs";
+
+            const ta1 = getA();
+            const ta2 = getA();
+            const tb1 = getB();
+            const tplDistinct = ta1 === ta2 && ta1 !== tb1 && ta1[0] === "alpha" && tb1[0] === "beta!"
+                && Object.isFrozen(ta1) && Object.isFrozen(tb1)
+                && globalThis["\0#tpl_cache"] === undefined;
+
+            const before = counter.count;
+            counter.inc();
+            const after = counter.count;
+            let nsThenThrew = false;
+            try { counter.then = () => {}; } catch (e) { nsThenThrew = e instanceof TypeError; }
+            let emptyNsThrew = false;
+            try { emptyNs.x = 1; } catch (e) { emptyNsThrew = e instanceof TypeError; }
+            const esmOk = before === 1 && after === 2
+                && Object.isFrozen(counter) && !Object.isExtensible(counter)
+                && Object.isFrozen(emptyNs) && !Object.isExtensible(emptyNs)
+                && nsThenThrew && emptyNsThrew;
+
+            let cjsMutThrew = false;
+            try { shared.token = "pwn"; } catch (e) { cjsMutThrew = e instanceof TypeError; }
+            const cjsOk = Object.isFrozen(shared) && cjsMutThrew && shared.token === "ok";
+
+            export const summary = JSON.stringify({ tplDistinct, esmOk, cjsOk });
+            "#
+            .into(),
+            ModuleFormat::Esm,
+            "app".into(),
+        ),
+    );
+
+    let mut policy = PackagePolicy::strict();
+    policy.allow_import("app", "pkg-shared");
+    let opts = CompileOptions {
+        package_policy: Some(policy),
+        return_module_namespace: true,
+        ..CompileOptions::default()
+    };
+    let mut resolver = MapResolver { files };
+    let ibc = compile_with_resolver("entry.mjs", &mut resolver, &opts).expect("compile bundle");
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.lockdown_intrinsics_with_options(true);
+    let ns = vm.run_module(ibc.clone()).expect("run bundle");
+    let a_sum = vm.roots.atoms.intern("summary");
+    let sv = ibex_vm::object::get_prop_by_atom(&mut vm, ns, a_sum);
+    assert_eq!(
+        value_as_string(&vm, sv),
+        r#"{"tplDistinct":true,"esmOk":true,"cjsOk":true}"#
+    );
+
+    // 2. RealmTemplate::verify_host_caps rejects a HostCap hidden inside BoundCallback::BoundFn!
+    {
+        let mut cap_vm = Vm::new(VmConfig::default()).unwrap();
+        let (cap_val, _slot) = cap_vm
+            .mint_host_cap("secretCap", Box::new(|_, _, _| Ok(Value::TRUE)))
+            .unwrap();
+        let g = cap_vm.roots.intrinsics.global_obj;
+        let a_cap = cap_vm.roots.atoms.intern("__secretCap");
+        put_own_prop_unchecked(&mut cap_vm, g, a_cap, cap_val).unwrap();
+        let bind_ibc = compile_source(
+            "globalThis.__bound = Function.prototype.bind.call(function(x){ return x; }, null, __secretCap); delete globalThis.__secretCap;",
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        cap_vm.run_module(bind_ibc).unwrap();
+        let err = cap_vm.capture_realm_template().err().expect("must reject HostCap in BoundCallback");
+        assert!(matches!(err, VmError::Verify(_)), "expected Verify error, got {err:?}");
+    }
+
+    // 3. Re-entrant load_module_id inside CapabilityResolver::resolve fails closed with VmError::Verify.
+    {
+        struct ReentrantResolver {
+            nested_ibc: Vec<u8>,
+            nested_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        }
+        impl CapabilityResolver for ReentrantResolver {
+            fn allows(&self, _package_id: &str, _cap_spec: &str) -> bool {
+                true
+            }
+            fn resolve(
+                &mut self,
+                vm: &mut Vm,
+                _package_id: &str,
+                _cap_spec: &str,
+            ) -> Result<Value, Value> {
+                match vm.load_module_id(self.nested_ibc.clone()) {
+                    Ok(_) => *self.nested_err.lock().unwrap() = Some("unexpected ok".into()),
+                    Err(e) => *self.nested_err.lock().unwrap() = Some(format!("{e:?}")),
+                }
+                Ok(Value::UNDEFINED)
+            }
+        }
+        let mut rfiles = HashMap::new();
+        rfiles.insert(
+            "reentry.mjs".into(),
+            (
+                "import cap from 'exact:reenter'; export const v = cap;\n".into(),
+                ModuleFormat::Esm,
+                "app".into(),
+            ),
+        );
+        let mut rres = MapResolver { files: rfiles };
+        let cap_ibc = compile_with_resolver(
+            "reentry.mjs",
+            &mut rres,
+            &CompileOptions {
+                return_module_namespace: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap();
+        let nested_ibc = compile_source("1 + 1;", &CompileOptions::default()).unwrap();
+        let nested_err = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut vm_re = Vm::new(VmConfig::default()).unwrap();
+        vm_re.set_cap_resolver(Box::new(ReentrantResolver {
+            nested_ibc,
+            nested_err: std::sync::Arc::clone(&nested_err),
+        }));
+        let _ = vm_re.run_module(cap_ibc);
+        let msg = nested_err.lock().unwrap().clone().expect("resolver ran");
+        assert!(
+            msg.contains("Verify") && msg.contains("re-entrant"),
+            "expected re-entrant load_module_id Verify error, got {msg}"
+        );
+    }
+}

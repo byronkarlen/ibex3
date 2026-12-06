@@ -48,21 +48,20 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
 }
 
 #[inline]
-fn proto_for_kind(vm: &mut Vm, kind: TypedArrayKind) -> HeapPtr32 {
+fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
+    let intr = &vm.roots.intrinsics;
     match kind {
-        TypedArrayKind::Uint8 => vm.roots.intrinsics.uint8_array_proto,
-        TypedArrayKind::Int32 => vm.roots.intrinsics.int32_array_proto,
-        TypedArrayKind::Float64 => vm.roots.intrinsics.float64_array_proto,
-        _ => {
-            let ctor = crate::typed_array_es2024::default_ta_ctor(vm, kind);
-            if ctor.is_object() {
-                let pv = crate::object::get_prop_by_atom(vm, ctor, vm.wk.prototype);
-                if pv.is_object() {
-                    return pv.as_ptr().unwrap();
-                }
-            }
-            vm.roots.intrinsics.uint8_array_proto
-        }
+        TypedArrayKind::Uint8 => intr.uint8_array_proto,
+        TypedArrayKind::Int8 => intr.extra_ta_protos[0],
+        TypedArrayKind::Uint8Clamped => intr.extra_ta_protos[1],
+        TypedArrayKind::Int16 => intr.extra_ta_protos[2],
+        TypedArrayKind::Uint16 => intr.extra_ta_protos[3],
+        TypedArrayKind::Int32 => intr.int32_array_proto,
+        TypedArrayKind::Uint32 => intr.extra_ta_protos[4],
+        TypedArrayKind::Float32 => intr.extra_ta_protos[5],
+        TypedArrayKind::Float64 => intr.float64_array_proto,
+        TypedArrayKind::BigInt64 => intr.extra_ta_protos[6],
+        TypedArrayKind::BigUint64 => intr.extra_ta_protos[7],
     }
 }
 
@@ -168,9 +167,9 @@ pub fn alloc_typed_array_view_with_auto(
     let elem_size = typed_array_elem_size(kind);
     let byte_len = elem_len.checked_mul(elem_size).ok_or(OutOfMemory)?;
     let saved = vm.push_root(Value::from_object(ab_ptr));
-    let ta = vm.alloc_gc(core::mem::size_of::<TypedArrayCell>())?;
+    let ta = vm.alloc_gc(core::mem::size_of::<TypedArrayCell>()).inspect_err(|_| vm.pop_roots(saved))?;
     let ab_live = vm.root_at(saved).as_ptr().unwrap();
-    vm.pop_roots(saved);
+    let proto = proto_for_kind(vm, kind);
     let base_ptr = unsafe {
         let ab = vm.heap.ptr_to_raw(ab_live) as *mut ArrayBufferCell;
         let views = (*ab).header.aux().saturating_add(1);
@@ -189,7 +188,6 @@ pub fn alloc_typed_array_view_with_auto(
     } else {
         unsafe { base_ptr.add(byte_offset) }
     };
-    let proto = proto_for_kind(vm, kind);
     let ta_flags = if auto_len { FLAG_TA_AUTO_LEN } else { 0 };
     unsafe {
         let cell = vm.heap.ptr_to_raw(ta) as *mut TypedArrayCell;
@@ -203,6 +201,7 @@ pub fn alloc_typed_array_view_with_auto(
         (*cell).props = HeapPtr32::NULL;
         (*cell).pad = 0;
     }
+    vm.pop_roots(saved);
     vm.heap.write_barrier_ptr(ta, ab_live);
     Ok(ta)
 }
@@ -551,9 +550,7 @@ pub fn alloc_ta_from_arg(
             }
             _ => {
                 let saved = vm.push_root(first);
-                let sym_iter_key =
-                    crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
-                let iter_atom = vm.roots.atoms.intern(&sym_iter_key);
+                let iter_atom = vm.roots.atoms.intern_symbol(crate::collections::SYM_ITERATOR);
                 let iter_fn = get_prop_result(vm, vm.root_at(saved), iter_atom, None)
                     .inspect_err(|_| vm.pop_roots(saved))?;
                 if !iter_fn.is_undefined() && !iter_fn.is_null() {

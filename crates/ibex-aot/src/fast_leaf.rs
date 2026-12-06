@@ -296,6 +296,10 @@ pub fn emit_fast_leaf_helper(
             DecodedOp::LoadCell { dst, cell } => {
                 let _ = writeln!(
                     out,
+                    "    if (__builtin_expect((r{cell} & PTAG_MASK) != PTAG_CELL || (uint32_t)r{cell} == 0u, 0)) FL_BAIL();"
+                );
+                let _ = writeln!(
+                    out,
                     "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)r{cell} + 8u, 4); r{dst} = unpack_sv(cage, _sv); }}"
                 );
             }
@@ -613,9 +617,9 @@ fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
     let _ = writeln!(out, "                  uint32_t _ke = _pic->entries[_k].kind_epoch, _kd = _ke & 0xffu;");
     let _ = writeln!(out, "                  if (_kd == PIC_OWN_OVERFLOW && __builtin_expect(_fic_{cse_id} == _pic->entries[_k].aux_u32, 1)) {{");
     let _ = writeln!(out, "                      uint32_t _ov; memcpy(&_ov, _fo_{cse_id} + 8, 4); uint32_t _sv; memcpy(&_sv, cage + _ov + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                  }} else if (_kd == PIC_PROTO_INLINE && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, cage + _pic->entries[_k].aux_u32 + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == vm->proto_epoch) {{");
+    let _ = writeln!(out, "                  }} else if (_kd == PIC_ABSENT && (_ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {{");
     let _ = writeln!(out, "                      r{dst} = ETAG_UNDEFINED; _hit = 1;");
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "                  break;");

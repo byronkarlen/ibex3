@@ -2,7 +2,7 @@
 //! primitive string receivers.
 
 use crate::coerce::{to_number, to_string_val};
-use crate::collections::{SYM_MATCH, SYM_REPLACE, symbol_to_prop_key};
+use crate::collections::{SYM_MATCH, SYM_REPLACE};
 use crate::object::{get_prop_result, to_int32};
 use crate::string::value_to_bool;
 use crate::vm::Vm;
@@ -66,11 +66,7 @@ pub fn is_regexp_es2024(vm: &mut Vm, val: Value) -> Result<bool, Value> {
     }
     let mut scope = vm.root_scope();
     let h_v = scope.root(val);
-    let a_match = scope
-        .vm()
-        .roots
-        .atoms
-        .intern(&symbol_to_prop_key(SYM_MATCH));
+    let a_match = scope.vm().roots.atoms.intern_symbol(SYM_MATCH);
     let matcher = get_prop_result(scope.vm(), val, a_match, None)?;
     if !matcher.is_undefined() {
         return Ok(unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), matcher) });
@@ -569,11 +565,7 @@ pub fn builtin_string_replace(
 
     // Step 2: If searchValue is an Object, dispatch Symbol.replace.
     if search.is_object() {
-        let a_sym = scope
-            .vm()
-            .roots
-            .atoms
-            .intern(&symbol_to_prop_key(SYM_REPLACE));
+        let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_REPLACE);
         let replacer = get_prop_result(scope.vm(), search, a_sym, None)?;
         if !replacer.is_undefined() && !replacer.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), replacer) {
@@ -673,11 +665,7 @@ pub fn builtin_string_replace_all(
             }
         }
         let s_live = scope.get(h_search);
-        let a_sym = scope
-            .vm()
-            .roots
-            .atoms
-            .intern(&symbol_to_prop_key(SYM_REPLACE));
+        let a_sym = scope.vm().roots.atoms.intern_symbol(SYM_REPLACE);
         let replacer = get_prop_result(scope.vm(), s_live, a_sym, None)?;
         if !replacer.is_undefined() && !replacer.is_null() {
             if !crate::proxy::is_callable(scope.vm_ref(), replacer) {

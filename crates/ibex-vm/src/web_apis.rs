@@ -8,7 +8,7 @@
 
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_string_val;
-use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, symbol_to_prop_key};
+use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use crate::dataview::try_dataview_parts;
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
@@ -113,15 +113,13 @@ fn install_class(
         def_wa_method(vm, p, m_name, cap)?;
     }
     if let Some(ic) = iter_cap {
-        let iter_key = symbol_to_prop_key(SYM_ITERATOR);
+        let fn_ptr = alloc_native_fn(vm, BuiltinId::WebApi as u32, "[Symbol.iterator]", ic)?;
+        let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
         let p = vm.root_at(r_proto).as_ptr().unwrap();
-        def_wa_method(vm, p, &iter_key, ic)?;
+        put_own_prop_unchecked(vm, p, a_iter, Value::from_object(fn_ptr))?;
     }
     let tag_s = vm.alloc_ascii(name.as_bytes())?;
-    let a_tag = vm
-        .roots
-        .atoms
-        .intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
+    let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
     put_own_prop_unchecked(
         vm,
         vm.root_at(r_proto).as_ptr().unwrap(),

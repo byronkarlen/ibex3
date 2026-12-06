@@ -71,7 +71,7 @@ pub fn restore_snapshot_with_caps(
 
     // 1. Intrinsics
     let intr_len = r.u32()? as usize;
-    if intr_len != 64 {
+    if intr_len != 86 {
         return Err(VmError::Verify("invalid IBS0 intrinsics table".into()));
     }
     let mut intr_vec = Vec::with_capacity(intr_len);
@@ -86,8 +86,10 @@ pub fn restore_snapshot_with_caps(
     let atom_len = r.u32()? as usize;
     let mut atoms = AtomTable::with_capacity(atom_len.min(4096));
     for _ in 0..atom_len {
-        let s = r.str()?;
-        atoms.push_restored(s, r.ptr()?);
+        let (s, ptr, tag, sid) = (r.str()?, r.ptr()?, r.u8()?, r.u32()?);
+        let kind = AtomTable::decode_kind(tag, sid)
+            .ok_or_else(|| VmError::Verify("invalid IBS0 atom kind".into()))?;
+        atoms.push_restored(s, ptr, kind);
     }
 
     // 3. SymbolTable
@@ -504,10 +506,10 @@ fn validate_snapshot_roots(
         "intrinsics.global_obj",
     )?;
     let intr_all = intrinsics.to_u32_vec();
-    for &p in &intr_all[..56] {
+    for &p in &intr_all[..78] {
         validate_ptr_kind(cells, HeapPtr32::new(p), true, is_object_family, "intrinsics")?;
     }
-    for &p in &intr_all[56..64] {
+    for &p in &intr_all[78..86] {
         validate_ptr_kind(
             cells,
             HeapPtr32::new(p),

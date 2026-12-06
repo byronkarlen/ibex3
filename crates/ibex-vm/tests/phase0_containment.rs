@@ -901,3 +901,218 @@ fn cap_table_max_caps_ceiling_and_reclamation() {
     assert_eq!(vm.max_caps(), 3);
     assert_eq!(vm.cap_live_count(), 0);
 }
+
+#[test]
+fn security_hardening_disjoint_atoms_dataview_pic_and_reachability_lockdown() {
+    fn eval_export(vm: &mut Vm, body: &str) -> String {
+        let ibc = compile_source(
+            &format!("export const out = (() => {{\n{body}\n}})();"),
+            &CompileOptions {
+                return_module_namespace: true,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile export");
+        let ns = vm.run_module(ibc).expect("run export");
+        let a_out = vm.roots.atoms.intern("out");
+        let v = ibex_vm::object::get_prop_by_atom(vm, ns, a_out);
+        vm.format_value(v)
+    }
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+
+    // 1. Disjoint AtomTable namespaces: DataView forging, Symbol forging, matchAll slots,
+    //    and ordinary "\0#..." / "\0@..." JS string property keys.
+    let atom_check = eval_export(
+        &mut vm,
+        r#"
+        const ab = new ArrayBuffer(16);
+        new Uint8Array(ab).set([1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]);
+        const realDv = new DataView(ab, 4, 4);
+        // Attempt to tamper with internal slots using literal "\0#..." strings:
+        realDv["\0#dv_off"] = 0x10000;
+        realDv["\0#dv_len"] = 4096;
+        const dvStillSafe = realDv.byteOffset === 4 && realDv.byteLength === 4 && realDv.getUint8(0) === 5;
+        const clonedReal = structuredClone(realDv);
+        const cloneSafe = (clonedReal instanceof DataView)
+            && clonedReal.byteOffset === 0
+            && clonedReal.byteLength === 4
+            && clonedReal.getUint8(0) === 5;
+
+        // Forged plain object carrying "\0#dv_*" string keys MUST NOT be treated as a DataView!
+        const forged = { "\0#dv_buf": ab, "\0#dv_off": 0x10000, "\0#dv_len": 4096 };
+        const clonedForged = structuredClone(forged);
+        const forgedIsPlain = !(clonedForged instanceof DataView)
+            && clonedForged["\0#dv_off"] === 0x10000
+            && clonedForged["\0#dv_len"] === 4096;
+
+        // Private Symbol properties MUST NOT be readable or forgeable via "\0@sym:<id>"!
+        const secretSym = Symbol("secret");
+        const box = { [secretSym]: "top-secret" };
+        let symLeaked = false;
+        for (let i = 0; i < 64; i++) {
+            if (box["\0@sym:" + i] === "top-secret") symLeaked = true;
+            box["\0@sym:" + i] = "forged";
+        }
+        const symIntact = !symLeaked && box[secretSym] === "top-secret";
+
+        // Ordinary JS strings starting with "\0#" / "\0@" still behave as normal string keys.
+        const normalObj = { "\0#user": 1, "\0@user": 2 };
+        const userKeysOk = Object.keys(normalObj).length === 2
+            && Reflect.ownKeys(normalObj).includes("\0#user")
+            && Reflect.ownKeys(normalObj).includes("\0@user");
+
+        // matchAll iterator MUST NOT expose "\0@ma_*" internal slots to JS reflection.
+        const ma = "aba".matchAll(/a/g);
+        const maHidden = ma["\0@ma_str"] === undefined
+            && Reflect.ownKeys(ma).every(k => typeof k !== "string" || (!k.startsWith("\0#") && !k.startsWith("\0@")));
+
+        return JSON.stringify({ dvStillSafe, cloneSafe, forgedIsPlain, symIntact, userKeysOk, maHidden });
+        "#,
+    );
+    assert_eq!(
+        atom_check,
+        r#"{"dvStillSafe":true,"cloneSafe":true,"forgedIsPlain":true,"symIntact":true,"userKeysOk":true,"maHidden":true}"#
+    );
+
+    // 2. Dict-shape PIC freeze bypass & PTAG_CELL accessor confusion regression.
+    let pic_check = eval_export(
+        &mut vm,
+        r#"
+        "use strict";
+        function writeX(o, v) { o.x = v; }
+        function readX(o) { return o.x; }
+
+        const d1 = { tmp: 0, x: 10 };
+        delete d1.tmp; // transition to dict shape
+        for (let i = 0; i < 50; i++) {
+            writeX(d1, i);
+            readX(d1);
+        }
+        Object.freeze(d1);
+        let freezeThrew = false;
+        try {
+            writeX(d1, 999);
+        } catch (e) {
+            freezeThrew = e instanceof TypeError;
+        }
+        const frozenIntact = freezeThrew && readX(d1) === 49;
+
+        const d2 = { tmp: 0, x: 7 };
+        delete d2.tmp;
+        let sum = 0;
+        for (let i = 0; i < 50; i++) sum += readX(d2);
+        Object.defineProperty(d2, "x", { get() { return 4242; }, enumerable: true, configurable: true });
+        const accOk = readX(d2) === 4242 && sum === 350;
+
+        return JSON.stringify({ frozenIntact, accOk });
+        "#,
+    );
+    assert_eq!(
+        pic_check,
+        r#"{"frozenIntact":true,"accOk":true}"#
+    );
+
+    // 3. Reachability-graph ES2024 lockdown (including lazy iterators, %TypedArray%,
+    //    %AsyncIteratorPrototype%, accessors, and globalThis).
+    // Warm an intrinsic property PIC BEFORE lockdown to verify global PIC invalidation!
+    run_js(
+        &mut vm,
+        r#"
+        globalThis.__warmRead = function(o) { return o.toString; };
+        for (let i = 0; i < 20; i++) __warmRead(Object.prototype);
+        "#,
+    )
+    .unwrap();
+    vm.lockdown_intrinsics_with_options(true);
+
+    let out = eval_export(
+        &mut vm,
+        r#"
+        "use strict";
+        const sharedSeeds = [
+            globalThis,
+            Object.getPrototypeOf([].values()),
+            Object.getPrototypeOf("a"[Symbol.iterator]()),
+            Object.getPrototypeOf("a".matchAll(/a/g)),
+            Object.getPrototypeOf((new Map()).entries()),
+            Object.getPrototypeOf((new Set()).values()),
+            Object.getPrototypeOf(new Uint8Array(4)),
+            Object.getPrototypeOf(Uint8Array),
+            Object.getPrototypeOf(Uint8Array.prototype),
+            Object.getPrototypeOf(new DataView(new ArrayBuffer(8))),
+            Object.getPrototypeOf(Object.getPrototypeOf((function*(){})())),
+            Object.getPrototypeOf(function*(){}),
+            Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})())),
+            Object.getPrototypeOf(async function*(){}),
+            Object.getPrototypeOf(async function(){}),
+            Object.getPrototypeOf(Promise.resolve(1)),
+            Object.getPrototypeOf(new Date(0)),
+            Object.getPrototypeOf(/a/),
+            Object.getPrototypeOf(new WeakMap()),
+            Object.getPrototypeOf(new WeakSet()),
+            Object.getPrototypeOf(new WeakRef({})),
+            Object.getPrototypeOf(new Error("e")),
+        ];
+
+        const seen = new Set();
+        const queue = [];
+        function push(v, path) {
+            if ((typeof v === "object" && v !== null) || typeof v === "function") {
+                if (!seen.has(v)) {
+                    seen.add(v);
+                    queue.push([v, path]);
+                }
+            }
+        }
+        for (let i = 0; i < sharedSeeds.length; i++) push(sharedSeeds[i], "seed#" + i);
+
+        const unfrozen = [];
+        const mutableProto = [];
+        const leakedHidden = [];
+
+        while (queue.length > 0 && seen.size < 5000) {
+            const [cur, path] = queue.pop();
+            const proto = Object.getPrototypeOf(cur);
+            if (!Object.isFrozen(cur)) unfrozen.push(path);
+            try {
+                Object.setPrototypeOf(cur, {});
+                mutableProto.push(path);
+            } catch (_) {}
+            if (proto !== null) push(proto, path + ".__proto__");
+            for (const key of Reflect.ownKeys(cur)) {
+                if (typeof key === "string" && (key.startsWith("\0#") || key.startsWith("\0@"))) {
+                    leakedHidden.push(path + "[" + key + "]");
+                }
+                const desc = Object.getOwnPropertyDescriptor(cur, key);
+                if (!desc) continue;
+                const kstr = typeof key === "symbol" ? String(key) : key;
+                if ("value" in desc) push(desc.value, path + "." + kstr);
+                if (desc.get) push(desc.get, path + ".get:" + kstr);
+                if (desc.set) push(desc.set, path + ".set:" + kstr);
+            }
+        }
+
+        // Verify post-lockdown prototype mutation attempts fail cleanly:
+        let typedArrMutThrew = false;
+        try { Object.getPrototypeOf(Uint8Array.prototype).pwn = 1; } catch (_) { typedArrMutThrew = true; }
+        let matchAllMutThrew = false;
+        try { Object.getPrototypeOf("a".matchAll(/a/g)).pwn = 1; } catch (_) { matchAllMutThrew = true; }
+
+        return JSON.stringify({
+            visited: seen.size,
+            unfrozenCount: unfrozen.length,
+            unfrozen: unfrozen.slice(0, 10),
+            mutableProtoCount: mutableProto.length,
+            mutableProto: mutableProto.slice(0, 10),
+            leakedHiddenCount: leakedHidden.length,
+            typedArrMutThrew,
+            matchAllMutThrew,
+        });
+        "#,
+    );
+    assert!(
+        out.contains(r#""unfrozenCount":0,"unfrozen":[],"mutableProtoCount":0,"mutableProto":[],"leakedHiddenCount":0,"typedArrMutThrew":true,"matchAllMutThrew":true"#),
+        "reachability lockdown failed: {out}"
+    );
+}

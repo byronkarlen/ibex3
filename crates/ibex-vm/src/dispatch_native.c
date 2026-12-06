@@ -475,40 +475,46 @@ int ibex_try_call_native_fast(
             uint16_t ek = (uint16_t)(ameta >> 16);
             uint64_t needle = slow_args[0];
             if (st_off != 0u && ek == 0u && needle < FIRST_TAG_BITS) {
-                const double *dp = (const double *)(cage + st_off + 16);
-                double nd = u64_to_f64(needle);
-                uint32_t found = 0u;
-                if (nd == nd) {
-                    for (uint32_t _i = 0; _i < alen; _i++) {
-                        if (dp[_i] == nd) { found = 1u; break; }
-                    }
-                } else {
-                    for (uint32_t _i = 0; _i < alen; _i++) {
-                        if (dp[_i] != dp[_i]) { found = 1u; break; }
-                    }
-                }
-                *out_res = ETAG_BOOL | (uint64_t)found;
-                return 1;
-            } else if (st_off != 0u && ek == 1u && (needle & PTAG_MASK) != PTAG_STRING) {
-                const uint32_t *sp = (const uint32_t *)(cage + st_off + 16);
-                uint32_t found = 0u;
-                if (needle < FIRST_TAG_BITS) {
+                uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
+                if (alen <= st_len) {
+                    const double *dp = (const double *)(cage + st_off + 16);
                     double nd = u64_to_f64(needle);
-                    int nd_nan = (nd != nd);
-                    for (uint32_t _i = 0; _i < alen; _i++) {
-                        uint64_t ev = unpack_sv(cage, sp[_i]);
-                        if (ev < FIRST_TAG_BITS) {
-                            double ed = u64_to_f64(ev);
-                            if (nd_nan ? (ed != ed) : (ed == nd)) { found = 1u; break; }
+                    uint32_t found = 0u;
+                    if (nd == nd) {
+                        for (uint32_t _i = 0; _i < alen; _i++) {
+                            if (dp[_i] == nd) { found = 1u; break; }
+                        }
+                    } else {
+                        for (uint32_t _i = 0; _i < alen; _i++) {
+                            if (dp[_i] != dp[_i]) { found = 1u; break; }
                         }
                     }
-                } else {
-                    for (uint32_t _i = 0; _i < alen; _i++) {
-                        if (unpack_sv(cage, sp[_i]) == needle) { found = 1u; break; }
-                    }
+                    *out_res = ETAG_BOOL | (uint64_t)found;
+                    return 1;
                 }
-                *out_res = ETAG_BOOL | (uint64_t)found;
-                return 1;
+            } else if (st_off != 0u && ek == 1u && (needle & PTAG_MASK) != PTAG_STRING) {
+                uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
+                if (alen <= st_len) {
+                    const uint32_t *sp = (const uint32_t *)(cage + st_off + 16);
+                    uint32_t found = 0u;
+                    if (needle < FIRST_TAG_BITS) {
+                        double nd = u64_to_f64(needle);
+                        int nd_nan = (nd != nd);
+                        for (uint32_t _i = 0; _i < alen; _i++) {
+                            uint64_t ev = unpack_sv(cage, sp[_i]);
+                            if (ev < FIRST_TAG_BITS) {
+                                double ed = u64_to_f64(ev);
+                                if (nd_nan ? (ed != ed) : (ed == nd)) { found = 1u; break; }
+                            }
+                        }
+                    } else {
+                        for (uint32_t _i = 0; _i < alen; _i++) {
+                            if (unpack_sv(cage, sp[_i]) == needle) { found = 1u; break; }
+                        }
+                    }
+                    *out_res = ETAG_BOOL | (uint64_t)found;
+                    return 1;
+                }
             }
         }
     } else if (bid == 70u && (slow_this & PTAG_MASK) == PTAG_STRING) {

@@ -175,8 +175,7 @@ fn internalize_json_property(
                     )
                     .into_iter()
                     .filter(|&(a, d)| {
-                        (d.attrs & PROP_ENUMERABLE) != 0
-                            && !crate::collections::is_hidden_prop_key(vm.roots.atoms.get_str(a))
+                        (d.attrs & PROP_ENUMERABLE) != 0 && !vm.roots.atoms.is_hidden_atom(a)
                     })
                     .map(|(a, _)| (a, vm.roots.atoms.get_str(a).to_owned()))
                     .collect()

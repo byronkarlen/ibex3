@@ -8,7 +8,7 @@ use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::Value;
 use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
 use ibex_vm::collections::{
-    SYM_ITERATOR, SYM_TO_STRING_TAG, collect_iterable, is_hidden_prop_key, symbol_to_prop_key,
+    SYM_ITERATOR, SYM_TO_STRING_TAG, collect_iterable,
 };
 use ibex_vm::descriptor::{order_own_prop_keys, read_own_prop_value};
 use ibex_vm::object::{
@@ -71,8 +71,7 @@ const ITER_KIND_KEY: &str = "\0#usp_it_kind";
 
 pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let op = vm.roots.intrinsics.object_proto;
-    let a_tag = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_TO_STRING_TAG));
-    let iter_key = symbol_to_prop_key(SYM_ITERATOR);
+    let a_tag = vm.roots.atoms.intern_symbol(SYM_TO_STRING_TAG);
 
     // URLSearchParams.prototype & URLSearchParams
     let usp_proto = alloc_object_with_proto(vm, op, 20).map_err(|_| VmError::OutOfMemory)?;
@@ -93,7 +92,11 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     ] {
         def_method(vm, vm.root_at(r_uspp).as_ptr().unwrap(), name, mod_id, op_id)?;
     }
-    def_method(vm, vm.root_at(r_uspp).as_ptr().unwrap(), &iter_key, mod_id, OP_USP_ENTRIES)?;
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    let fn_ptr = ibex_vm::alloc_external_native_fn(vm, "[Symbol.iterator]", mod_id, OP_USP_ENTRIES)
+        .map_err(|_| VmError::OutOfMemory)?;
+    put_own_prop_unchecked(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_iter, Value::from_object(fn_ptr))
+        .map_err(|_| VmError::OutOfMemory)?;
     def_accessor(vm, vm.root_at(r_uspp).as_ptr().unwrap(), "size", mod_id, Some(OP_USP_SIZE), None)?;
     let usp_tag = vm.alloc_ascii(b"URLSearchParams").map_err(|_| VmError::OutOfMemory)?;
     put_own_prop_unchecked(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_tag, Value::from_string(usp_tag))
@@ -157,7 +160,7 @@ fn read_hidden_str(vm: &Vm, obj: Value, key: &str) -> Option<String> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let atom = vm.roots.atoms.lookup(key)?;
+    let atom = vm.roots.atoms.lookup_internal(key)?;
     let desc = vm.shapes.lookup(hdr.extra, atom)?;
     let v = read_own_slot(vm, ptr, desc.slot);
     if v.is_string() {
@@ -173,14 +176,14 @@ fn read_hidden_val(vm: &Vm, obj: Value, key: &str) -> Option<Value> {
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let atom = vm.roots.atoms.lookup(key)?;
+    let atom = vm.roots.atoms.lookup_internal(key)?;
     let desc = vm.shapes.lookup(hdr.extra, atom)?;
     Some(read_own_slot(vm, ptr, desc.slot))
 }
 
 fn write_hidden_str(vm: &mut Vm, r_obj: usize, key: &str, s: &str) -> Result<(), Value> {
     let sp = vm.alloc_str(s).map_err(|_| vm.make_range_error("Out of memory"))?;
-    let atom = vm.roots.atoms.intern(key);
+    let atom = vm.roots.atoms.intern_internal(key);
     let ptr = vm.root_at(r_obj).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, atom, Value::from_string(sp))
         .map_err(|_| vm.make_range_error("Out of memory"))
@@ -224,7 +227,7 @@ fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, V
     })?;
     let r_obj = vm.push_root(Value::from_object(obj));
     write_hidden_str(vm, r_obj, USP_DATA_KEY, serialized).inspect_err(|_| vm.pop_roots(saved))?;
-    let a_owner = vm.roots.atoms.intern(USP_OWNER_KEY);
+    let a_owner = vm.roots.atoms.intern_internal(USP_OWNER_KEY);
     let owner_live = vm.root_at(saved);
     put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_owner, owner_live).map_err(
         |_| {
@@ -255,7 +258,7 @@ fn alloc_url_obj(vm: &mut Vm, parsed: &ParsedUrl) -> Result<Value, Value> {
         .inspect_err(|_| vm.pop_roots(r_obj))?;
     let q = parsed.query.as_deref().unwrap_or("");
     let params = alloc_usp_obj(vm, q, vm.root_at(r_obj)).inspect_err(|_| vm.pop_roots(r_obj))?;
-    let a_params = vm.roots.atoms.intern(URL_PARAMS_KEY);
+    let a_params = vm.roots.atoms.intern_internal(URL_PARAMS_KEY);
     put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_params, params).map_err(
         |_| {
             vm.pop_roots(r_obj);
@@ -371,9 +374,9 @@ fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Res
         vm.make_range_error("Out of memory")
     })?;
     let r_it = vm.push_root(Value::from_object(it));
-    let a_list = vm.roots.atoms.intern(ITER_LIST_KEY);
-    let a_idx = vm.roots.atoms.intern(ITER_IDX_KEY);
-    let a_kind = vm.roots.atoms.intern(ITER_KIND_KEY);
+    let a_list = vm.roots.atoms.intern_internal(ITER_LIST_KEY);
+    let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
+    let a_kind = vm.roots.atoms.intern_internal(ITER_KIND_KEY);
     let arr_v = vm.root_at(r_arr);
     let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_list, arr_v);
     let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_idx, Value::from_f64(0.0));
@@ -404,7 +407,7 @@ fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Res
         vm.pop_roots(r_arr);
         vm.make_range_error("Out of memory")
     })?;
-    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
     let _ = put_own_prop_unchecked(
         vm,
         vm.root_at(r_it).as_ptr().unwrap(),
@@ -672,7 +675,7 @@ pub fn dispatch(
                     parse_urlencoded(&raw)
                 } else {
                     let r_init = vm.push_root(init);
-                    let a_iter = vm.roots.atoms.intern(&symbol_to_prop_key(SYM_ITERATOR));
+                    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
                     let iter_fn = get_prop_result(vm, init, a_iter, None)
                         .inspect_err(|_| vm.pop_roots(r_init))?;
                     let res = if !iter_fn.is_undefined() && !iter_fn.is_null() {
@@ -715,7 +718,7 @@ pub fn dispatch(
                                 .into_iter()
                                 .filter(|&(a, d)| {
                                     (d.attrs & PROP_ENUMERABLE) != 0
-                                        && !is_hidden_prop_key(vm.roots.atoms.get_str(a))
+                                        && !vm.roots.atoms.is_hidden_atom(a)
                                 })
                                 .map(|(a, d)| (a, d, vm.roots.atoms.get_str(a).to_owned()))
                                 .collect();
@@ -943,7 +946,7 @@ pub fn dispatch(
                 let len = array_len(vm, lp);
                 if idx < len {
                     let elem = array_get(vm, lp, idx);
-                    let a_idx = vm.roots.atoms.intern(ITER_IDX_KEY);
+                    let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
                     let _ = put_own_prop_unchecked(
                         vm,
                         vm.root_at(r_this).as_ptr().unwrap(),
