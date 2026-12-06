@@ -11,6 +11,7 @@ mod cjs;
 mod class;
 mod class_scope;
 mod debug_info;
+pub mod dts;
 mod expr;
 mod facts;
 mod ir;
@@ -52,6 +53,10 @@ pub use admit::{
     admit_source, is_node_builtin_specifier,
 };
 pub use cap_manifest::PackagePolicy;
+pub use dts::{
+    ExtractedModuleDts, extract_module_dts, extract_module_dts_with_ts,
+    parse_dts_ibc_sha256_header,
+};
 pub use limits::CompileLimits;
 pub use modules::compile_file;
 pub use resolver::{

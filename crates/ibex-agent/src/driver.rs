@@ -87,6 +87,7 @@ pub enum AsyncReturnPayload {
 pub struct AsyncCallRequest {
     pub call_id: u64,
     pub call_seq: u64,
+    pub turn_epoch: u64,
     pub idempotency_key: String,
     pub run_generation: u64,
     pub tool_name: String,
@@ -95,6 +96,7 @@ pub struct AsyncCallRequest {
     pub requested_args_sha256: String,
     pub effective_args_sha256: String,
     pub artifacts: Vec<(String, ArtifactHandleRecord)>,
+    pub artifact_handle_ids: Vec<(String, OpaqueHandleId)>,
     pub input_artifact_taint: u64,
     pub cancel_token: CancelToken,
 }

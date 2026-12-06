@@ -5,12 +5,12 @@
 //! @ref LLP 0016.000#26-complete-compilecache-key--preparedturn — complete CompileCache key
 
 use crate::preflight::{
-    PreflightDiagnostic, PreflightReport, StaticCapabilityManifest, analyze_parsed_program,
-    analyze_workspace_imports,
+    PreflightDiagnostic, PreflightEnv, PreflightReport, StaticCapabilityManifest,
+    analyze_parsed_program, analyze_workspace_imports,
 };
 use crate::replay::sha256_hex;
 use crate::tools::ToolMeta;
-use crate::web_core::WebCoreProfile;
+use crate::web_core::{LivePreludeModuleMeta, WebCoreProfile};
 use crate::workspace::{AgentWorkspace, WorkspaceResolver};
 use ibex_compile::{
     AdmitPolicy, CompileDiagnostic, CompileError, CompileLimits, CompileOptions,
@@ -57,6 +57,8 @@ pub struct CompileCacheKey {
     pub limits_digest: String,
     pub admit_policy_digest: String,
     pub strict_preflight: bool,
+    pub freeze_global_this: bool,
+    pub global_env_digest: String,
     pub abi_tag: &'static str,
 }
 
@@ -179,6 +181,10 @@ pub fn digest_tool_metas(metas: &[ToolMeta], visible_filter: Option<&BTreeSet<St
         buf.push(if m.is_async { 'A' } else { 'S' });
         buf.push('|');
         buf.push_str(&m.input_schema.to_json_string());
+        if let Some(ref os) = m.output_schema {
+            buf.push('|');
+            buf.push_str(&os.to_json_string());
+        }
         buf.push('\n');
     }
     sha256_hex(buf.as_bytes())
@@ -195,6 +201,9 @@ pub struct SnippetCompileRequest<'a> {
     pub visible_filter: Option<&'a BTreeSet<String>>,
     pub workspace: &'a AgentWorkspace,
     pub web_core: &'a WebCoreProfile,
+    pub global_env_names: &'a BTreeSet<String>,
+    pub freeze_global_this: bool,
+    pub live_preludes: &'a [LivePreludeModuleMeta],
     pub limits: &'a CompileLimits,
     pub admit_policy: Option<&'a AdmitPolicy>,
     pub strict_preflight: bool,
@@ -320,16 +329,29 @@ pub fn compile_agent_snippet(req: &SnippetCompileRequest<'_>) -> Result<Compiled
     }
 
     // 8. Run single-parse capability manifest & three-valued pre-flight validation on the AST!
+    let trailing_expr_stmt_span = async_body.statements.last().and_then(|s| match s {
+        Statement::ExpressionStatement(es) => Some(es.span),
+        _ => None,
+    });
+    let preflight_env = PreflightEnv {
+        metas: req.metas,
+        visible_filter: req.visible_filter,
+        persisted_bindings: req.persisted_bindings,
+        web_core: req.web_core,
+        global_env_names: req.global_env_names,
+        freeze_global_this: req.freeze_global_this,
+        live_preludes: req.live_preludes,
+        workspace: req.workspace,
+        importer_id: None,
+        trailing_expr_stmt_span,
+    };
     let mut preflight: PreflightReport = analyze_parsed_program(
         &wrapped_initial,
         req.filename,
         1,
         program,
         &built.semantic,
-        req.metas,
-        req.visible_filter,
-        req.persisted_bindings,
-        req.web_core,
+        &preflight_env,
     );
 
     // 9. Compute non-overlapping AST byte-splice edits:
@@ -392,14 +414,7 @@ pub fn compile_agent_snippet(req: &SnippetCompileRequest<'_>) -> Result<Compiled
         let bytes = compile_with_resolver(req.filename, &mut resolver, &opts)?;
         resolved_workspace_modules = resolver.resolved_modules;
         // Merge transitive workspace module manifests & diagnostics into `preflight`!
-        analyze_workspace_imports(
-            &mut preflight,
-            &resolved_workspace_modules,
-            req.workspace,
-            req.metas,
-            req.visible_filter,
-            req.web_core,
-        );
+        analyze_workspace_imports(&mut preflight, &resolved_workspace_modules, &preflight_env);
         bytes
     } else {
         compile_module_with_exports(&final_source, &opts)?

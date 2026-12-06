@@ -9,7 +9,8 @@ use crate::driver::AsyncCallRequest;
 use crate::json::JsonValue;
 use crate::os_sandbox::OsSandboxLevel;
 use crate::preflight::{PreflightDiagnostic, StaticCapabilityManifest};
-use crate::sandbox::AgentTurnReport;
+use crate::sandbox::{AgentTurnReport, CheckReport, SessionBindingSummary};
+use crate::session::CheckpointArtifactManifestEntry;
 use crate::tools::{EffectClass, ToolMeta, ToolRegistry};
 use crate::trace::console_level_str;
 use ibex_compile::CompileDiagnostic;
@@ -110,12 +111,17 @@ pub fn manifest_to_json(m: &StaticCapabilityManifest) -> JsonValue {
     JsonValue::Object(out)
 }
 
-pub fn make_tool_call_frame(run_id: &str, req: &AsyncCallRequest) -> JsonValue {
+pub fn make_tool_call_frame(
+    run_id: &str,
+    req: &AsyncCallRequest,
+    wire_artifact_ids: &[Option<u64>],
+) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("type".into(), JsonValue::String("toolCall".into()));
     m.insert("runId".into(), JsonValue::String(run_id.to_owned()));
     m.insert("callId".into(), JsonValue::Number(req.call_id as f64));
     m.insert("callSeq".into(), JsonValue::Number(req.call_seq as f64));
+    m.insert("turnEpoch".into(), JsonValue::Number(req.turn_epoch as f64));
     m.insert(
         "runGeneration".into(),
         JsonValue::Number(req.run_generation as f64),
@@ -123,6 +129,14 @@ pub fn make_tool_call_frame(run_id: &str, req: &AsyncCallRequest) -> JsonValue {
     m.insert(
         "idempotencyKey".into(),
         JsonValue::String(req.idempotency_key.clone()),
+    );
+    m.insert(
+        "requestedArgsSha256".into(),
+        JsonValue::String(req.requested_args_sha256.clone()),
+    );
+    m.insert(
+        "effectiveArgsSha256".into(),
+        JsonValue::String(req.effective_args_sha256.clone()),
     );
     m.insert("tool".into(), JsonValue::String(req.tool_name.clone()));
     m.insert(
@@ -134,17 +148,22 @@ pub fn make_tool_call_frame(run_id: &str, req: &AsyncCallRequest) -> JsonValue {
         let arts = req
             .artifacts
             .iter()
-            .map(|(path, rec)| {
-                JsonValue::object([
-                    ("path", JsonValue::String(path.clone())),
-                    ("sha256", JsonValue::String(rec.internal_sha256.clone())),
-                    ("byteLength", JsonValue::Number(rec.bytes.len() as f64)),
-                    ("mediaType", JsonValue::String(rec.media_type.clone())),
-                    (
-                        "taintMaskHex",
-                        JsonValue::String(format!("0x{:x}", rec.taint_mask)),
-                    ),
-                ])
+            .enumerate()
+            .map(|(idx, (path, rec))| {
+                let mut am = BTreeMap::new();
+                if let Some(Some(wid)) = wire_artifact_ids.get(idx) {
+                    am.insert("artifactId".into(), JsonValue::Number(*wid as f64));
+                }
+                am.insert("path".into(), JsonValue::String(path.clone()));
+                am.insert("sha256".into(), JsonValue::String(rec.internal_sha256.clone()));
+                am.insert("byteLength".into(), JsonValue::Number(rec.bytes.len() as f64));
+                am.insert("mediaType".into(), JsonValue::String(rec.media_type.clone()));
+                am.insert(
+                    "taintMaskHex".into(),
+                    JsonValue::String(format!("0x{:x}", rec.taint_mask)),
+                );
+                am.insert("guestReadable".into(), JsonValue::Bool(rec.guest_readable));
+                JsonValue::Object(am)
             })
             .collect();
         m.insert("artifacts".into(), JsonValue::Array(arts));
@@ -196,20 +215,43 @@ pub fn make_paused_frame(
     ])
 }
 
+pub struct RunResultWireExtras<'a> {
+    pub dropped_logs: u64,
+    pub replay_bundle_json: Option<String>,
+    pub public_result_artifact_id: Option<u64>,
+    pub turn_epoch: u64,
+    pub base_state_digest: &'a str,
+    pub plan_id: Option<&'a str>,
+    pub pre_turn_checkpoint_id: Option<&'a str>,
+    pub effect_ledger: Option<JsonValue>,
+}
+
 pub fn turn_report_to_run_result_frame(
     run_id: &str,
     report: &AgentTurnReport,
-    dropped_logs: u64,
-    replay_bundle_json: Option<String>,
-    public_result_artifact_id: Option<u64>,
+    extras: RunResultWireExtras<'_>,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("type".into(), JsonValue::String("runResult".into()));
     m.insert("runId".into(), JsonValue::String(run_id.to_owned()));
     m.insert("ok".into(), JsonValue::Bool(report.ok));
     m.insert("exitCode".into(), JsonValue::Number(report.exit_code() as f64));
+    m.insert("turnEpoch".into(), JsonValue::Number(extras.turn_epoch as f64));
+    m.insert(
+        "baseStateDigest".into(),
+        JsonValue::String(extras.base_state_digest.to_owned()),
+    );
+    if let Some(pid) = extras.plan_id {
+        m.insert("planId".into(), JsonValue::String(pid.to_owned()));
+    }
+    if let Some(cid) = extras.pre_turn_checkpoint_id {
+        m.insert(
+            "preTurnCheckpointId".into(),
+            JsonValue::String(cid.to_owned()),
+        );
+    }
     if let Some(ref j) = report.result_json {
-        if let Some(pub_id) = public_result_artifact_id
+        if let Some(pub_id) = extras.public_result_artifact_id
             && let JsonValue::Object(mut obj) = j.clone()
             && obj.contains_key("artifactId")
         {
@@ -222,7 +264,7 @@ pub fn turn_report_to_run_result_frame(
     if let Some(ref s) = report.result_summary {
         m.insert("resultSummary".into(), JsonValue::String(s.clone()));
     }
-    if let Some(pub_id) = public_result_artifact_id.or_else(|| report.result_artifact_id.map(|a| a.id as u64)) {
+    if let Some(pub_id) = extras.public_result_artifact_id {
         m.insert("resultArtifactId".into(), JsonValue::Number(pub_id as f64));
     }
     m.insert("fuelSpent".into(), JsonValue::Number(report.fuel_spent as f64));
@@ -234,7 +276,10 @@ pub fn turn_report_to_run_result_frame(
         "taintMaskHex".into(),
         JsonValue::String(format!("0x{:x}", report.taint_mask)),
     );
-    m.insert("droppedLogs".into(), JsonValue::Number(dropped_logs as f64));
+    m.insert(
+        "droppedLogs".into(),
+        JsonValue::Number(extras.dropped_logs as f64),
+    );
     m.insert(
         "cancelledDanglingCalls".into(),
         JsonValue::Number(report.cancelled_dangling_calls as f64),
@@ -271,6 +316,9 @@ pub fn turn_report_to_run_result_frame(
                     cm.insert("effect".into(), JsonValue::String(c.effect.as_str().into()));
                     if let Some(ref e) = c.error {
                         cm.insert("error".into(), JsonValue::String(e.clone()));
+                    }
+                    if let Some(ref sh) = c.result_shape {
+                        cm.insert("resultShape".into(), JsonValue::String(sh.clone()));
                     }
                     JsonValue::Object(cm)
                 })
@@ -418,8 +466,11 @@ pub fn turn_report_to_run_result_frame(
         }
         m.insert("error".into(), JsonValue::Object(em));
     }
-    if let Some(bundle_str) = replay_bundle_json {
+    if let Some(bundle_str) = extras.replay_bundle_json {
         m.insert("replayBundle".into(), JsonValue::String(bundle_str));
+    }
+    if let Some(ledger_val) = extras.effect_ledger {
+        m.insert("effectLedger".into(), ledger_val);
     }
     JsonValue::Object(m)
 }
@@ -496,6 +547,9 @@ pub fn make_describe_frame(
     dts: &str,
     workspace_paths: &[String],
     session_id: &str,
+    bindings: &[SessionBindingSummary],
+    base_state_digest: &str,
+    turn_epoch: u64,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
     m.insert("type".into(), JsonValue::String("describeResult".into()));
@@ -507,6 +561,11 @@ pub fn make_describe_frame(
         JsonValue::Number(WORKER_PROTOCOL_VERSION as f64),
     );
     m.insert("sessionId".into(), JsonValue::String(session_id.to_owned()));
+    m.insert(
+        "baseStateDigest".into(),
+        JsonValue::String(base_state_digest.to_owned()),
+    );
+    m.insert("turnEpoch".into(), JsonValue::Number(turn_epoch as f64));
     m.insert(
         "sandboxOsActive".into(),
         JsonValue::Bool(sandbox_level.is_active()),
@@ -544,5 +603,95 @@ pub fn make_describe_frame(
                 .collect(),
         ),
     );
+    m.insert(
+        "bindings".into(),
+        JsonValue::Array(
+            bindings
+                .iter()
+                .map(|b| {
+                    JsonValue::object([
+                        ("name", JsonValue::String(b.name.clone())),
+                        ("isConst", JsonValue::Bool(b.is_const)),
+                        ("summary", JsonValue::String(b.summary.clone())),
+                        ("inferredTsType", JsonValue::String(b.inferred_ts_type.clone())),
+                    ])
+                })
+                .collect(),
+        ),
+    );
     JsonValue::Object(m)
+}
+
+pub fn make_check_result_frame(id: Option<&str>, rep: &CheckReport) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("type".into(), JsonValue::String("checkResult".into()));
+    if let Some(rid) = id {
+        m.insert("id".into(), JsonValue::String(rid.to_owned()));
+    }
+    m.insert("ok".into(), JsonValue::Bool(rep.ok));
+    if let Some(ref man) = rep.manifest {
+        m.insert("manifest".into(), manifest_to_json(man));
+    }
+    m.insert(
+        "preflightDiagnostics".into(),
+        JsonValue::Array(
+            rep.preflight_diagnostics
+                .iter()
+                .map(preflight_diag_to_json)
+                .collect(),
+        ),
+    );
+    if !rep.compile_diagnostics.is_empty() {
+        m.insert(
+            "compileDiagnostics".into(),
+            JsonValue::Array(
+                rep.compile_diagnostics
+                    .iter()
+                    .map(compile_diag_to_json)
+                    .collect(),
+            ),
+        );
+    }
+    m.insert(
+        "declaredBindings".into(),
+        JsonValue::Array(
+            rep.declared_bindings
+                .iter()
+                .cloned()
+                .map(JsonValue::String)
+                .collect(),
+        ),
+    );
+    if let Some(ref err) = rep.error {
+        m.insert("error".into(), JsonValue::String(err.clone()));
+    }
+    JsonValue::Object(m)
+}
+
+pub fn artifact_manifest_to_json(
+    entries: &[(CheckpointArtifactManifestEntry, Option<u64>)],
+) -> JsonValue {
+    JsonValue::Array(
+        entries
+            .iter()
+            .map(|(e, wire_id)| {
+                let mut m = BTreeMap::new();
+                if let Some(aid) = wire_id {
+                    m.insert("artifactId".into(), JsonValue::Number(*aid as f64));
+                }
+                m.insert("sha256".into(), JsonValue::String(e.sha256.clone()));
+                m.insert("byteLength".into(), JsonValue::Number(e.byte_length as f64));
+                m.insert("mediaType".into(), JsonValue::String(e.media_type.clone()));
+                if let Some(ref lbl) = e.label {
+                    m.insert("label".into(), JsonValue::String(lbl.clone()));
+                }
+                m.insert(
+                    "taintMaskHex".into(),
+                    JsonValue::String(format!("0x{:x}", e.taint_mask)),
+                );
+                m.insert("guestReadable".into(), JsonValue::Bool(e.guest_readable));
+                JsonValue::Object(m)
+            })
+            .collect(),
+    )
 }

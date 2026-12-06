@@ -8,7 +8,10 @@
 //! @ref LLP 0016.001#24-in-memory-virtual-module-workspace-cratesibex-agentsrcworkspacers-cratesibex-compilesrcresolverrs — AgentWorkspace over ModuleResolver
 
 use crate::replay::sha256_hex;
-use ibex_compile::{ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule};
+use ibex_compile::{
+    ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
+    extract_module_dts,
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Declaration, Statement};
 use oxc_parser::Parser;
@@ -242,27 +245,60 @@ impl AgentWorkspace {
         }
     }
 
-    /// Emit compact per-module export summaries (valid human/LLM reference comments; avoids
-    /// invalid TS2436 ambient `declare module "./path.ts"` declarations).
+    /// Emit rich per-module export signatures extracted via Oxc span-slicing (valid comment
+    /// reference block avoiding invalid TS2436 ambient `declare module "./path.ts"` syntax).
+    ///
+    /// @ref LLP 0017.003#21-shared-zero-crate-oxc-span-slicing-export-summarizer-ibex-compilesrcdtsrs-ibex3c-workspacers — workspace rich signature emission
     pub fn emit_export_summaries(&self, max_bytes: usize) -> String {
         if self.modules.is_empty() {
             return String::new();
         }
-        let mut out = String::from("// Workspace modules (import via static ESM `import ... from \"./path.ts\"`):\n");
+        let mut out = String::from(
+            "// Workspace modules (import via static ESM `import ... from \"./path.ts\"`):\n",
+        );
         for (path, m) in &self.modules {
-            let exports = extract_module_exports(&m.source, path.ends_with(".ts") || path.ends_with(".tsx"));
-            let line = if exports.is_empty() {
-                format!("//   {path} (no static exports)\n")
-            } else {
-                format!("//   {path}: exports [{}]\n", exports.join(", "))
+            let block = match extract_module_dts(&m.source, path, None) {
+                Ok(ex) if !ex.dts.trim().is_empty() => {
+                    let mut b = format!("//   {path}:\n");
+                    for line in ex.dts.split(['\n', '\r', '\u{2028}', '\u{2029}']) {
+                        if !line.trim().is_empty() {
+                            b.push_str("//     ");
+                            b.push_str(line);
+                            b.push('\n');
+                        }
+                    }
+                    b
+                }
+                _ => {
+                    let exports = extract_module_exports(
+                        &m.source,
+                        path.ends_with(".ts") || path.ends_with(".tsx"),
+                    );
+                    if exports.is_empty() {
+                        format!("//   {path} (no static exports)\n")
+                    } else {
+                        format!("//   {path}: exports [{}]\n", exports.join(", "))
+                    }
+                }
             };
-            if out.len().saturating_add(line.len()) > max_bytes {
+            if out.len().saturating_add(block.len()) > max_bytes {
                 out.push_str("//   ... (workspace summary truncated)\n");
                 break;
             }
-            out.push_str(&line);
+            out.push_str(&block);
         }
         out
+    }
+
+    /// Return exported `async` function names for a relative workspace specifier (used by
+    /// `LLP 0017.002` pre-flight missing-`await` check).
+    pub fn async_exports_for(&self, spec: &str, importer_id: Option<&str>) -> Vec<String> {
+        let Ok(m) = self.resolve_specifier(spec, importer_id) else {
+            return Vec::new();
+        };
+        extract_module_dts(&m.source, &m.path, None)
+            .map(|ex| ex.async_export_names)
+            .unwrap_or_default()
     }
 
     /// Snapshot module contents as `(path, source)` map (for `ReplayBundle`).

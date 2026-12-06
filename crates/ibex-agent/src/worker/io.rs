@@ -11,7 +11,7 @@ use crate::json::JsonValue;
 use ibex_vm::InterruptHandle;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -45,7 +45,19 @@ pub struct BoundedStdinReader {
 }
 
 impl BoundedStdinReader {
-    pub fn spawn(max_frame_bytes: usize, interrupt: InterruptHandle) -> Result<Self, String> {
+    /// Spawn the bounded stdin NDJSON reader thread.
+    ///
+    /// When `abort_on_stdin_eof` is `true`, closing stdin (e.g. parent process `SIGKILL`)
+    /// immediately calls `interrupt.request_abort()` so compute-bound JS turns and parked waits
+    /// terminate promptly (`LLP 0017.001 §2.4`).
+    ///
+    /// @ref LLP 0017.001#24-cross-platform-parent-death-preemption-workeriors-binibex3-agentrs-sdk — opt-in abort-on-stdin-eof preemption
+    pub fn spawn(
+        max_frame_bytes: usize,
+        interrupt: InterruptHandle,
+        abort_on_stdin_eof: bool,
+        peer_dead: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let shared = Arc::new((Mutex::new(InboundQueue::default()), Condvar::new()));
         let shared_w = Arc::clone(&shared);
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -66,6 +78,10 @@ impl BoundedStdinReader {
                         let available = match reader.fill_buf() {
                             Ok([]) => {
                                 if total_bytes == 0 {
+                                    if abort_on_stdin_eof {
+                                        peer_dead.store(true, Ordering::SeqCst);
+                                        interrupt.request_abort();
+                                    }
                                     push_inbound(&shared_w, InboundFrame::Eof, 0, true, true);
                                     return;
                                 }
@@ -73,6 +89,10 @@ impl BoundedStdinReader {
                             }
                             Ok(buf) => buf,
                             Err(_) => {
+                                if abort_on_stdin_eof {
+                                    peer_dead.store(true, Ordering::SeqCst);
+                                    interrupt.request_abort();
+                                }
                                 push_inbound(&shared_w, InboundFrame::Eof, 0, true, true);
                                 return;
                             }
@@ -121,7 +141,7 @@ impl BoundedStdinReader {
                         continue;
                     }
                     let frame_bytes = line.len();
-                    match JsonValue::parse(line) {
+                    match JsonValue::parse_with_max_bytes(line, max_frame_bytes) {
                         Ok(j) => {
                             // Out-of-band peek for immediate preemption of active JS turns!
                             let mut is_preempt = false;
@@ -240,6 +260,16 @@ impl BoundedStdinReader {
         }
     }
 
+    /// Bounded wait for next frame that wakes on `deadline` or `InterruptKind::Abort` ONLY
+    /// (never spinning on `InterruptKind::Pause`, safe for approval and pause wait loops).
+    pub fn recv_abort_timeout(
+        &self,
+        deadline: Option<Instant>,
+        interrupt: Option<&InterruptHandle>,
+    ) -> Option<InboundFrame> {
+        self.recv_timeout_inner(deadline, interrupt, false)
+    }
+
     /// Push a frame back to the front of the queue (used when buffering out-of-order frames
     /// arriving while parked on approval or pause).
     pub fn push_front(&self, frame: InboundFrame) {
@@ -306,7 +336,10 @@ pub struct BoundedStdoutWriter {
 }
 
 impl BoundedStdoutWriter {
-    pub fn spawn() -> Result<Self, String> {
+    pub fn spawn(
+        abort_on_broken_pipe: Option<InterruptHandle>,
+        peer_dead: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
         let shared = Arc::new((Mutex::new(OutboundQueue::default()), Condvar::new()));
         let shared_w = Arc::clone(&shared);
         let dropped_logs = Arc::new(AtomicU64::new(0));
@@ -344,6 +377,10 @@ impl BoundedStdoutWriter {
                         || out.write_all(b"\n").is_err()
                         || out.flush().is_err()
                     {
+                        if let Some(ref ih) = abort_on_broken_pipe {
+                            peer_dead.store(true, Ordering::SeqCst);
+                            ih.request_abort();
+                        }
                         break;
                     }
                 }

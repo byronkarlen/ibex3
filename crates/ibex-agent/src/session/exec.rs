@@ -7,13 +7,47 @@ impl AgentSession {
     pub(super) fn execute_compiled(
         &mut self,
         compiled: CompiledSnippet,
+        source: &str,
+        filename: &str,
+        effect_mode: EffectMode,
+        replay_journal: Option<Arc<Mutex<ReplayJournal>>>,
+        replay_ctx: Option<(&mut ReplayAsyncHost, &BTreeMap<String, Vec<u8>>)>,
+        opts: TurnOptions<'_>,
+    ) -> AgentTurnReport {
+        self.execute_compiled_with_plan_guard(
+            compiled,
+            source,
+            filename,
+            effect_mode,
+            replay_journal,
+            replay_ctx,
+            None,
+            opts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_compiled_with_plan_guard(
+        &mut self,
+        compiled: CompiledSnippet,
         _source: &str,
         _filename: &str,
         effect_mode: EffectMode,
         replay_journal: Option<Arc<Mutex<ReplayJournal>>>,
         mut replay_ctx: Option<(&mut ReplayAsyncHost, &BTreeMap<String, Vec<u8>>)>,
+        plan_guard: Option<crate::tools::PlanEffectGuard>,
         mut opts: TurnOptions<'_>,
     ) -> AgentTurnReport {
+        // Optional pre-turn checkpoint for safe `rollback_on_invalid_result` (ONLY used when 0
+        // Effect/Idempotent calls ran during the turn, ~33 µs zero-mmap!) (`LLP 0017.002 §2.4`).
+        let pre_schema_ckpt = if opts.result_schema.is_some()
+            && opts.rollback_on_invalid_result
+            && self.stateful_session
+        {
+            self.checkpoint().ok()
+        } else {
+            None
+        };
         self.turn_count += 1;
         let base_state_digest = self.compute_base_state_digest();
         let grant_policy = opts
@@ -127,6 +161,7 @@ impl AgentSession {
         let run_generation = {
             let mut st = self.tool_state.lock().unwrap();
             st.begin_turn(effect_mode, self.stateful_session);
+            st.plan_guard = plan_guard;
             st.run_generation = st.run_generation.saturating_add(1);
             st.allowed_tools = effective_allowed;
             st.replay_journal = replay_journal.clone();
@@ -268,6 +303,17 @@ impl AgentSession {
             )
         })();
 
+        // Pin the settled JS return/rejection Value across dangling-call cancellation (which may
+        // allocate errors/jobs on `self.vm` and trigger GC!).
+        let mut result_root = if !self.vm.heap.is_corrupt() {
+            match &run_result {
+                Ok(v) | Err(TurnRunErr::Rejected(v)) => Some(self.vm.push_root(*v)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         // Detach profiler & interrupt cleanly.
         let _ = self.vm.take_profiler();
         self.vm.set_interrupt_handle(None);
@@ -281,7 +327,7 @@ impl AgentSession {
         );
         let mut to_cancel_on_host: Vec<u64> = Vec::new();
         let mut dangling_to_finalize: Vec<(u64, u64, String, EffectReceiptStatus)> = Vec::new();
-        {
+        let finished_plan_guard = {
             let mut st = self.tool_state.lock().unwrap();
             // Cancel still-queued calls (`NotDispatched` — never sent to host!).
             while let Some(queued) = st.queued_async_calls.pop_front() {
@@ -360,7 +406,8 @@ impl AgentSession {
             st.run_generation = st.run_generation.saturating_add(1);
             st.allowed_tools = prev_allowed;
             st.replay_journal = None;
-        }
+            st.plan_guard.take()
+        };
         // Finalize dangling records & notify host AFTER dropping `tool_state` lock (zero deadlock risk!).
         for (call_id, call_seq, err_msg, status) in dangling_to_finalize {
             self.finalize_async_unlocked(call_id, call_seq, false, Some(err_msg), 0, status);
@@ -462,7 +509,10 @@ impl AgentSession {
 
         let (mut ok, result_json, result_summary, result_replay, result_artifact_id, mut error, hint) =
             match run_result {
-                Ok(val) => {
+                Ok(raw_val) => {
+                    let val = result_root
+                        .map(|r| self.vm.root_at(r))
+                        .unwrap_or(raw_val);
                     let is_art = read_opaque_handle_js(
                         &self.vm,
                         self.artifact_brand,
@@ -472,7 +522,82 @@ impl AgentSession {
                     .ok();
                     let tainted_res = self.config.redaction.redact_result
                         && self.config.redaction.is_tainted(taint_mask);
-                    if let Some(hid) = is_art {
+                    // Validate optional `resultSchema` against the ACTUAL unredacted JS value BEFORE
+                    // redaction or `$_` retention (`LLP 0017.002 §2.4`).
+                    // @ref LLP 0017.002#24-inert-hidden-class-dts-confidentiality-safe-observed-resultshape--safe-resultschema-gate — unredacted resultSchema gate + effect-safe rollback
+                    let schema_violation: Option<String> = if let Some(ref schema) = opts.result_schema {
+                        let redact_vals = taint_mask != 0 || self.config.redaction.redact_errors;
+                        match crate::json::js_to_json_with_artifacts(
+                            &self.vm,
+                            val,
+                            Some(self.artifact_brand),
+                            Some(crate::artifacts::ARTIFACT_HANDLE_TAG),
+                        ) {
+                            Ok((unredacted_json, art_handles)) => {
+                                let art_paths: HashSet<String> =
+                                    art_handles.into_iter().map(|(p, _)| p).collect();
+                                validate_json_schema_with_artifacts(
+                                    schema,
+                                    &unredacted_json,
+                                    &art_paths,
+                                    redact_vals,
+                                )
+                                .err()
+                            }
+                            Err(e) => Some(if redact_vals {
+                                "turn result could not be validated against resultSchema [redacted]"
+                                    .to_owned()
+                            } else {
+                                format!("turn result is not JSON-compatible for resultSchema: {e}")
+                            }),
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(schema_msg) = schema_violation {
+                        // Zero split-brain rollback (Pass B 5/5 consensus): ONLY roll back when
+                        // ZERO Effect/Idempotent calls ran during this turn!
+                        let has_side_effects = tool_calls.iter().any(|c| {
+                            !c.staged
+                                && matches!(
+                                    c.effect,
+                                    crate::tools::EffectClass::Effect
+                                        | crate::tools::EffectClass::Idempotent
+                                )
+                        });
+                        if opts.rollback_on_invalid_result
+                            && !has_side_effects
+                            && let Some(ref ckpt) = pre_schema_ckpt
+                        {
+                            if let Some(r) = result_root.take() {
+                                self.vm.pop_roots(r);
+                            }
+                            let _ = self.rollback(ckpt);
+                        }
+                        let full_msg = if opts.rollback_on_invalid_result && has_side_effects {
+                            format!(
+                                "resultSchema validation failed (rollback skipped because side-effecting tool(s) already ran): {schema_msg}"
+                            )
+                        } else {
+                            format!("resultSchema validation failed: {schema_msg}")
+                        };
+                        (
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(TurnError {
+                                kind: "result_schema_invalid".into(),
+                                message: full_msg,
+                                diagnostics: Vec::new(),
+                                thrown: None,
+                                stop_context: None,
+                            }),
+                            Some("return a value matching resultSchema".into()),
+                        )
+                    } else if let Some(hid) = is_art {
                         let rec = self.artifact_store.lock().unwrap().get(hid).cloned();
                         let art_taint = rec.as_ref().map(|r| r.taint_mask).unwrap_or(0);
                         let redact_art_meta = self.config.redaction.redact_result
@@ -566,7 +691,12 @@ impl AgentSession {
                 }
                 Err(TurnRunErr::Vm(VmError::Thrown(_))) | Err(TurnRunErr::Rejected(_)) => {
                     let mut thrown = match run_result {
-                        Err(TurnRunErr::Rejected(val)) => self.vm.inspect_thrown(val),
+                        Err(TurnRunErr::Rejected(raw_val)) => {
+                            let val = result_root
+                                .map(|r| self.vm.root_at(r))
+                                .unwrap_or(raw_val);
+                            self.vm.inspect_thrown(val)
+                        }
                         _ => self.vm.inspect_pending_exception(),
                     };
                     let raw_summary = thrown.summary.clone();
@@ -583,13 +713,31 @@ impl AgentSession {
                     {
                         None
                     } else {
-                        runtime_error_hint(
+                        let base_hint = runtime_error_hint(
                             &raw_summary,
                             &self.registry.metas(),
                             self.tool_state.lock().unwrap().allowed_tools.as_ref(),
                             &self.config.web_core,
                         )
-                        .or(preflight_hint)
+                        .or(preflight_hint);
+                        // On TypeError, attach the last untainted tool call's observed structural
+                        // `resultShape` so the agent sees the real keys returned (`LLP 0017.002 §2.4`).
+                        let shape_hint = if taint_mask == 0
+                            && (raw_summary.contains("TypeError")
+                                || thrown.name.as_deref() == Some("TypeError"))
+                        {
+                            tool_calls.iter().rev().find_map(|c| {
+                                c.result_shape.as_ref().map(|sh| {
+                                    format!("last untainted tool '{}' returned shape: {}", c.tool, sh)
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        match (base_hint, shape_hint) {
+                            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                            (a, b) => a.or(b),
+                        }
                     };
                     let msg = thrown.format_with_stack();
                     (
@@ -665,6 +813,50 @@ impl AgentSession {
                     preflight_hint,
                 ),
             };
+
+        if let Some(r) = result_root.take()
+            && !self.vm.heap.is_corrupt()
+        {
+            self.vm.pop_roots(r);
+        }
+
+        // Enforce PlanEffectGuard post-condition: guest `try/catch` must never swallow a
+        // `plan_diverged` denial, nor silently omit approved trailing effects!
+        if ok
+            && let Some(ref guard) = finished_plan_guard
+        {
+            let mismatch = guard.diverged_reason.clone().or_else(|| {
+                if guard.cursor < guard.approved_effects.len() {
+                    Some(format!(
+                        "commitPlan diverged: executed {} of {} approved effect(s)",
+                        guard.cursor,
+                        guard.approved_effects.len()
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some(reason_msg) = mismatch {
+                ok = false;
+                let thrown_err = if !self.vm.heap.is_corrupt() {
+                    let cap_val = self.vm.make_cap_denied_error(
+                        "plan_diverged",
+                        "commitPlan",
+                        &reason_msg,
+                    );
+                    Some(self.vm.inspect_thrown(cap_val))
+                } else {
+                    None
+                };
+                error = Some(TurnError {
+                    kind: "cap_denied".into(),
+                    message: reason_msg,
+                    diagnostics: Vec::new(),
+                    thrown: thrown_err,
+                    stop_context: None,
+                });
+            }
+        }
 
         if ok && !unhandled_rejections.is_empty() {
             ok = false;
@@ -980,6 +1172,10 @@ impl AgentSession {
                             let eff_sha = canonical_args_sha256(&new_args, &rec.digests);
                             tracked.req.args = new_args;
                             tracked.req.artifacts = rec.artifacts;
+                            tracked
+                                .req
+                                .artifact_handle_ids
+                                .retain(|(p, _)| rec.paths.contains(p));
                             tracked.req.input_artifact_taint = rec.taint_mask;
                             tracked.req.effective_args_sha256 = eff_sha.clone();
                             if let Some(j) = replay_journal {

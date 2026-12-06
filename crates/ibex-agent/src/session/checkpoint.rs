@@ -1,10 +1,38 @@
-//! Fast `Arc<RealmTemplate>` [`Checkpoint`], durable `IBS0` envelope, rollback, reset, and single-`Vm` `fork()`.
+//! Fast `Arc<RealmTemplate>` [`Checkpoint`], binary `IBXC` v2 durable envelope with exact
+//! `HandleTable` topology & per-blob host authority, atomic cross-session-safe `rollback()`,
+//! `reset()`, and single-`Vm` `fork()` (`LLP 0016.000 §2.5`, `LLP 0017.000 §2.2`).
+//!
+//! @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — binary IBXC v2 envelope, exact HandleTable topology, host authority & atomic cross-session rollback
 
 use super::*;
+use crate::artifacts::ARTIFACT_HANDLE_TAG;
+use crate::sandbox::{ImportBlobAuthority, ImportHostAuthority};
+use ibex_seam::handle::{HandleSlotSnapshot, HandleTableSnapshot};
+
+pub const IBXC_ENVELOPE_MAGIC: &[u8; 4] = b"IBXC";
+pub const IBXC_ENVELOPE_VERSION: u32 = 2;
+const MAX_IBXC_META_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IBXC_RAW_IBS0_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum safe integer representable losslessly in JSON numbers (`2^52`) to prevent
+/// `turn_epoch` saturation (`u64::MAX`) or JSON f64 precision loss on checkpoint import.
+const MAX_SAFE_TURN_EPOCH: u64 = 1u64 << 52;
+
+/// Metadata summary for one live artifact handle required to rehydrate an `IBXC` v2 checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointArtifactManifestEntry {
+    pub handle: OpaqueHandleId,
+    pub uid: u64,
+    pub sha256: String,
+    pub byte_length: usize,
+    pub media_type: String,
+    pub label: Option<String>,
+    pub taint_mask: u64,
+    pub guest_readable: bool,
+}
 
 /// Fast in-memory checkpoint backed by an immutable `Arc<RealmTemplate>` (~33 µs zero-`mmap`
-/// rollback, single-`Vm` fork), plus explicit versioned `to_ibs0_bytes()` / `from_ibs0_bytes()`
-/// for trusted durable storage (`LLP 0016.000 §2.5`).
+/// rollback, single-`Vm` fork), plus explicit binary `IBXC` v2 `to_ibs0_bytes()` /
+/// `from_ibs0_bytes_with_blobs()` for trusted durable storage (`LLP 0016.000`, `LLP 0017.000`).
 #[derive(Clone)]
 pub struct Checkpoint {
     pub(crate) template: Arc<RealmTemplate>,
@@ -16,12 +44,14 @@ pub struct Checkpoint {
     pub(crate) artifact_store: ArtifactStore,
     pub(crate) session_binding_names: BTreeSet<String>,
     pub(crate) taint_mask: u64,
+    pub(crate) turn_epoch: u64,
     pub(crate) driver_now_ms: i64,
     pub(crate) driver_initial_ms: i64,
     pub(crate) driver_next_timer_id: u32,
     pub(crate) rng_state: u64,
     pub(crate) base_state_digest: String,
     pub(crate) is_stateful: bool,
+    pub(crate) imported: bool,
 }
 
 impl Checkpoint {
@@ -34,12 +64,41 @@ impl Checkpoint {
         self.taint_mask
     }
 
+    pub fn turn_epoch(&self) -> u64 {
+        self.turn_epoch
+    }
+
+    pub fn base_state_digest(&self) -> &str {
+        &self.base_state_digest
+    }
+
     pub fn session_binding_names(&self) -> &BTreeSet<String> {
         &self.session_binding_names
     }
 
-    /// Serialize this checkpoint to a versioned trusted durable envelope containing an `IBS0` v10
-    /// snapshot plus agent metadata (workspace, binding names, clock, RNG, heap geometry).
+    /// Return the manifest of live artifact handles referenced by this checkpoint (no raw bytes).
+    pub fn artifact_manifest(&self) -> Vec<CheckpointArtifactManifestEntry> {
+        self.artifact_store
+            .iter_live()
+            .map(|(handle, rec)| CheckpointArtifactManifestEntry {
+                handle,
+                uid: rec.uid,
+                sha256: rec.internal_sha256.clone(),
+                byte_length: rec.bytes.len(),
+                media_type: rec.media_type.clone(),
+                label: rec.label.clone(),
+                taint_mask: rec.taint_mask,
+                guest_readable: rec.guest_readable,
+            })
+            .collect()
+    }
+
+    /// Serialize this checkpoint to a binary `IBXC` v2 durable envelope:
+    /// `[4B b"IBXC" | 4B u32 LE version=2 | 4B u32 LE meta_len | meta_json_utf8 | raw_ibs0_bytes]`.
+    ///
+    /// Eliminates the 4 MiB JSON parser cap and base64 bloat, and persists exact `HandleTable`
+    /// slot topology (both live metadata AND vacant-slot generation fences) with ZERO raw artifact
+    /// bytes embedded.
     pub fn to_ibs0_bytes(&self) -> Result<Vec<u8>, AgentError> {
         let mut dummy_bindings = Vec::with_capacity(self.tool_slots.len() + self.artifact_slots.len());
         for (_, slot) in self.tool_slots.iter().chain(self.artifact_slots.iter()) {
@@ -64,10 +123,43 @@ impl Checkpoint {
         let ibs0 = save_snapshot_with_prelude_caps(&mut vm, &prelude_slots)
             .map_err(|e| AgentError::Snapshot(format!("IBS0 save failed: {e}")))?;
 
+        let art_snap = self.artifact_store.snapshot_topology();
+        let art_slots_json: Vec<JsonValue> = art_snap
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let mut obj = BTreeMap::new();
+                obj.insert("slot".into(), JsonValue::Number(entry.slot_idx as f64));
+                obj.insert("gen".into(), JsonValue::Number(entry.generation as f64));
+                obj.insert("tag".into(), JsonValue::Number(entry.tag as f64));
+                obj.insert(
+                    "epoch".into(),
+                    JsonValue::Number(entry.partition_epoch as f64),
+                );
+                if let Some(rec) = entry.value {
+                    obj.insert("live".into(), JsonValue::Bool(true));
+                    obj.insert("sha256".into(), JsonValue::String(rec.internal_sha256));
+                    obj.insert("byteLength".into(), JsonValue::Number(rec.bytes.len() as f64));
+                    obj.insert("mediaType".into(), JsonValue::String(rec.media_type));
+                    if let Some(lbl) = rec.label {
+                        obj.insert("label".into(), JsonValue::String(lbl));
+                    }
+                    obj.insert(
+                        "taintMaskHex".into(),
+                        JsonValue::String(format!("0x{:x}", rec.taint_mask)),
+                    );
+                    obj.insert("guestReadable".into(), JsonValue::Bool(rec.guest_readable));
+                } else {
+                    obj.insert("live".into(), JsonValue::Bool(false));
+                }
+                JsonValue::Object(obj)
+            })
+            .collect();
+
         let mut env = BTreeMap::new();
         env.insert(
             "envelopeVersion".into(),
-            JsonValue::Number(CHECKPOINT_ENVELOPE_VERSION as f64),
+            JsonValue::Number(IBXC_ENVELOPE_VERSION as f64),
         );
         env.insert("abiTag".into(), JsonValue::String(AGENT_COMPILER_ABI_TAG.into()));
         env.insert("maxHeapBytes".into(), JsonValue::Number(self.max_heap_bytes as f64));
@@ -79,6 +171,7 @@ impl Checkpoint {
             "taintMaskHex".into(),
             JsonValue::String(format!("0x{:x}", self.taint_mask)),
         );
+        env.insert("turnEpoch".into(), JsonValue::Number(self.turn_epoch as f64));
         env.insert(
             "driverNowMs".into(),
             JsonValue::Number(self.driver_now_ms as f64),
@@ -140,6 +233,17 @@ impl Checkpoint {
                     .collect(),
             ),
         );
+        env.insert(
+            "artifactPartitionEpoch".into(),
+            JsonValue::Number(art_snap.partition_epoch as f64),
+        );
+        env.insert("artifactSlotsState".into(), JsonValue::Array(art_slots_json));
+        if let Some(ref fl) = art_snap.free_list {
+            env.insert(
+                "artifactFreeList".into(),
+                JsonValue::Array(fl.iter().map(|&idx| JsonValue::Number(idx as f64)).collect()),
+            );
+        }
         let ws_map: BTreeMap<String, JsonValue> = self
             .workspace
             .to_source_map()
@@ -147,30 +251,91 @@ impl Checkpoint {
             .map(|(k, v)| (k, JsonValue::String(v)))
             .collect();
         env.insert("workspace".into(), JsonValue::Object(ws_map));
-        env.insert("ibs0B64".into(), JsonValue::String(base64_encode(&ibs0)));
-        Ok(JsonValue::Object(env).to_json_string().into_bytes())
+
+        let meta_bytes = JsonValue::Object(env).to_json_string().into_bytes();
+        if meta_bytes.len() > MAX_IBXC_META_BYTES {
+            return Err(AgentError::Snapshot(format!(
+                "checkpoint metadata ({} bytes) exceeds limit ({MAX_IBXC_META_BYTES})",
+                meta_bytes.len()
+            )));
+        }
+        let mut framed = Vec::with_capacity(12 + meta_bytes.len() + ibs0.len());
+        framed.extend_from_slice(IBXC_ENVELOPE_MAGIC);
+        framed.extend_from_slice(&IBXC_ENVELOPE_VERSION.to_le_bytes());
+        framed.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&meta_bytes);
+        framed.extend_from_slice(&ibs0);
+        Ok(framed)
     }
 
-    /// Restore a trusted durable envelope emitted by [`Self::to_ibs0_bytes`] back into a fast
-    /// `Arc<RealmTemplate>` [`Checkpoint`].
+    /// Restore a binary `IBXC` v2 envelope with no external artifact blobs (fails closed if the
+    /// checkpoint contains any live `ArtifactRef` handles).
     pub fn from_ibs0_bytes(
         bytes: &[u8],
         registry: &ToolRegistry,
         config: &AgentSandboxConfig,
     ) -> Result<Self, AgentError> {
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| AgentError::Snapshot("checkpoint envelope is not valid UTF-8".into()))?;
-        let j = JsonValue::parse(s).map_err(AgentError::Snapshot)?;
-        let ver = j
-            .get("envelopeVersion")
-            .and_then(JsonValue::as_u64)
-            .ok_or_else(|| AgentError::Snapshot("missing envelopeVersion".into()))?
-            as u32;
-        if ver != CHECKPOINT_ENVELOPE_VERSION {
+        Self::from_ibs0_bytes_with_blobs(
+            bytes,
+            registry,
+            config,
+            &BTreeMap::new(),
+            ImportHostAuthority::default(),
+        )
+    }
+
+    /// Restore a binary `IBXC` v2 durable envelope with explicit host-authorized artifact blobs
+    /// (`blobs` keyed by lowercase hex `sha256`) and session-level authority floors (`host_floor`).
+    ///
+    /// Host authority dominates envelope claims:
+    /// - `taint_mask = env_taint | blob.min_taint_mask`
+    /// - `guest_readable = env_readable && blob.allow_guest_read`
+    /// - `session_taint = env_session_taint | host_floor.min_taint_mask`
+    /// - `turn_epoch = env_turn_epoch.max(host_floor.min_turn_epoch)`
+    pub fn from_ibs0_bytes_with_blobs(
+        bytes: &[u8],
+        registry: &ToolRegistry,
+        config: &AgentSandboxConfig,
+        blobs: &BTreeMap<String, ImportBlobAuthority>,
+        host_floor: ImportHostAuthority,
+    ) -> Result<Self, AgentError> {
+        if bytes.len() < 12 || &bytes[0..4] != IBXC_ENVELOPE_MAGIC {
+            return Err(AgentError::Snapshot(
+                "invalid checkpoint envelope: expected binary IBXC v2 magic header".into(),
+            ));
+        }
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if ver != IBXC_ENVELOPE_VERSION {
             return Err(AgentError::Snapshot(format!(
-                "unsupported checkpoint envelope version {ver}"
+                "unsupported checkpoint envelope version {ver} (expected {IBXC_ENVELOPE_VERSION})"
             )));
         }
+        let meta_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if meta_len == 0 || meta_len > MAX_IBXC_META_BYTES {
+            return Err(AgentError::Snapshot(format!(
+                "invalid checkpoint metadata length {meta_len}"
+            )));
+        }
+        let ibs0_offset = 12usize
+            .checked_add(meta_len)
+            .ok_or_else(|| AgentError::Snapshot("checkpoint header overflow".into()))?;
+        if ibs0_offset >= bytes.len() {
+            return Err(AgentError::Snapshot(
+                "truncated checkpoint envelope (missing raw IBS0 payload)".into(),
+            ));
+        }
+        let meta_str = std::str::from_utf8(&bytes[12..ibs0_offset])
+            .map_err(|_| AgentError::Snapshot("checkpoint metadata is not valid UTF-8".into()))?;
+        let ibs0 = &bytes[ibs0_offset..];
+        if ibs0.len() > MAX_IBXC_RAW_IBS0_BYTES {
+            return Err(AgentError::Snapshot(format!(
+                "checkpoint IBS0 payload ({} bytes) exceeds limit ({MAX_IBXC_RAW_IBS0_BYTES})",
+                ibs0.len()
+            )));
+        }
+        let j = JsonValue::parse_with_max_bytes(meta_str, MAX_IBXC_META_BYTES)
+            .map_err(AgentError::Snapshot)?;
+
         let abi = j
             .get("abiTag")
             .and_then(JsonValue::as_str)
@@ -200,11 +365,6 @@ impl Checkpoint {
                 config.max_heap_bytes
             )));
         }
-        let ibs0_b64 = j
-            .get("ibs0B64")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| AgentError::Snapshot("missing ibs0B64".into()))?;
-        let ibs0 = base64_decode(ibs0_b64, 128 * 1024 * 1024).map_err(AgentError::Snapshot)?;
         let parse_slots = |key: &str, max_count: usize| -> Result<Vec<(String, CapSlot)>, AgentError> {
             let arr = j
                 .get(key)
@@ -276,6 +436,194 @@ impl Checkpoint {
             }
         }
 
+        // Reconstruct exact HandleTable topology (preserving BOTH live handles AND vacant-slot
+        // generation fences) and apply host-dominant per-blob authority (`LLP 0017.000 §2.2`).
+        let art_epoch_raw_u64 = j
+            .get("artifactPartitionEpoch")
+            .and_then(JsonValue::as_u64)
+            .ok_or_else(|| {
+                AgentError::Snapshot("checkpoint missing artifactPartitionEpoch".into())
+            })?;
+        let art_epoch_raw = u32::try_from(art_epoch_raw_u64).map_err(|_| {
+            AgentError::Snapshot("checkpoint artifactPartitionEpoch out of u32 range".into())
+        })?;
+        if art_epoch_raw == 0 {
+            return Err(AgentError::Snapshot(
+                "checkpoint artifactPartitionEpoch must be >= 1".into(),
+            ));
+        }
+        let art_slots_arr = j
+            .get("artifactSlotsState")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| AgentError::Snapshot("missing artifactSlotsState".into()))?;
+        let default_store = ArtifactStore::default();
+        let mut snap_entries: Vec<HandleSlotSnapshot<ArtifactHandleRecord>> =
+            Vec::with_capacity(art_slots_arr.len());
+        let mut live_count = 0usize;
+        let mut live_total_bytes = 0usize;
+        let mut verified_shas: HashSet<String> = HashSet::new();
+        for item in art_slots_arr {
+            let slot_idx_u64 = item
+                .get("slot")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| AgentError::Snapshot("artifact slot missing slot".into()))?;
+            let slot_idx = u32::try_from(slot_idx_u64)
+                .map_err(|_| AgentError::Snapshot("artifact slot index out of u32 range".into()))?;
+            let gen_u64 = item
+                .get("gen")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| AgentError::Snapshot("artifact slot missing gen".into()))?;
+            let generation = u32::try_from(gen_u64)
+                .map_err(|_| AgentError::Snapshot("artifact slot gen out of u32 range".into()))?;
+            let tag_u64 = item
+                .get("tag")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(ARTIFACT_HANDLE_TAG as u64);
+            let tag = u16::try_from(tag_u64)
+                .map_err(|_| AgentError::Snapshot("artifact slot tag out of u16 range".into()))?;
+            let ep_u64 = item
+                .get("epoch")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(art_epoch_raw as u64);
+            let partition_epoch = u32::try_from(ep_u64)
+                .map_err(|_| AgentError::Snapshot("artifact slot epoch out of u32 range".into()))?;
+            let is_live = item
+                .get("live")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let value = if is_live {
+                if tag != ARTIFACT_HANDLE_TAG {
+                    return Err(AgentError::Snapshot(format!(
+                        "live artifact slot {slot_idx} has invalid tag {tag} (expected {ARTIFACT_HANDLE_TAG})"
+                    )));
+                }
+                live_count += 1;
+                if live_count > default_store.max_artifacts {
+                    return Err(AgentError::Snapshot(format!(
+                        "checkpoint live artifact count ({live_count}) exceeds max_artifacts ({})",
+                        default_store.max_artifacts
+                    )));
+                }
+                let sha256 = item
+                    .get("sha256")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| AgentError::Snapshot("live artifact slot missing sha256".into()))?
+                    .to_ascii_lowercase();
+                let expected_len = item
+                    .get("byteLength")
+                    .and_then(JsonValue::as_u64)
+                    .ok_or_else(|| {
+                        AgentError::Snapshot("live artifact slot missing byteLength".into())
+                    })? as usize;
+                let media_type = item
+                    .get("mediaType")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_owned();
+                let label = item
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .map(ToOwned::to_owned);
+                let env_taint = crate::replay::parse_hex_u64(
+                    item.get("taintMaskHex")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("0x0"),
+                )
+                .map_err(AgentError::Snapshot)?;
+                let env_readable = item
+                    .get("guestReadable")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let auth = blobs.get(&sha256).ok_or_else(|| {
+                    AgentError::Snapshot(format!(
+                        "missing host-authorized artifact blob for checkpoint handle (sha256={sha256})"
+                    ))
+                })?;
+                if auth.bytes.len() != expected_len {
+                    return Err(AgentError::Snapshot(format!(
+                        "artifact blob byteLength mismatch for sha256={sha256}: expected {expected_len}, got {}",
+                        auth.bytes.len()
+                    )));
+                }
+                live_total_bytes = live_total_bytes.saturating_add(auth.bytes.len());
+                if live_total_bytes > default_store.max_total_bytes {
+                    return Err(AgentError::Snapshot(format!(
+                        "checkpoint aggregate artifact bytes ({live_total_bytes}) exceeds max_total_bytes ({})",
+                        default_store.max_total_bytes
+                    )));
+                }
+                // Verify each distinct authorized blob's SHA-256 at most once!
+                if !verified_shas.contains(&sha256) {
+                    let actual_sha = sha256_hex(&auth.bytes);
+                    if actual_sha != sha256 {
+                        return Err(AgentError::Snapshot(format!(
+                            "artifact blob sha256 mismatch: expected {sha256}, computed {actual_sha}"
+                        )));
+                    }
+                    verified_shas.insert(sha256.clone());
+                }
+                // Host authority dominates envelope claims!
+                let final_taint = env_taint | auth.min_taint_mask;
+                let final_readable = env_readable && auth.allow_guest_read;
+                let mut rec = ArtifactHandleRecord::new(
+                    Arc::clone(&auth.bytes),
+                    media_type,
+                    label,
+                    final_taint,
+                    final_readable,
+                );
+                rec.internal_sha256 = sha256;
+                Some(rec)
+            } else {
+                None
+            };
+            snap_entries.push(HandleSlotSnapshot {
+                slot_idx,
+                generation,
+                tag,
+                partition_epoch,
+                value,
+            });
+        }
+
+        let free_list = if let Some(fl_arr) = j.get("artifactFreeList") {
+            let arr = fl_arr
+                .as_array()
+                .ok_or_else(|| AgentError::Snapshot("artifactFreeList must be an array".into()))?;
+            let mut fl = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw = item
+                    .as_u64()
+                    .ok_or_else(|| AgentError::Snapshot("artifactFreeList entry must be u32".into()))?;
+                let idx = u32::try_from(raw)
+                    .map_err(|_| AgentError::Snapshot("artifactFreeList entry out of u32 range".into()))?;
+                fl.push(idx);
+            }
+            Some(fl)
+        } else {
+            None
+        };
+
+        // If zero live AND zero vacant entries existed, advance partition_epoch so no stale
+        // persisted handle from epoch 1 can ever alias future uploads!
+        let restored_epoch = if live_count == 0 && snap_entries.is_empty() {
+            art_epoch_raw.saturating_add(1).max(2)
+        } else {
+            art_epoch_raw.max(1)
+        };
+        let artifact_store = ArtifactStore::from_snapshot_topology(
+            HandleTableSnapshot {
+                partition_epoch: restored_epoch,
+                entries: snap_entries,
+                free_list,
+            },
+            default_store.max_artifacts,
+            default_store.max_total_bytes,
+            default_store.max_read_bytes,
+            default_store.max_scan_bytes,
+        )
+        .map_err(AgentError::Snapshot)?;
+
         let mut workspace = AgentWorkspace::default();
         if let Some(ws) = j.get("workspace").and_then(JsonValue::as_object) {
             for (k, v) in ws {
@@ -292,12 +640,20 @@ impl Checkpoint {
                 }
             }
         }
-        let taint_mask = crate::replay::parse_hex_u64(
+        let env_taint = crate::replay::parse_hex_u64(
             j.get("taintMaskHex")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("0x0"),
         )
         .map_err(AgentError::Snapshot)?;
+        let taint_mask = env_taint | host_floor.min_taint_mask;
+        let env_turn_epoch = j.get("turnEpoch").and_then(JsonValue::as_u64).unwrap_or(0);
+        if env_turn_epoch > MAX_SAFE_TURN_EPOCH || host_floor.min_turn_epoch > MAX_SAFE_TURN_EPOCH {
+            return Err(AgentError::Snapshot(format!(
+                "checkpoint turnEpoch exceeds safe bound ({MAX_SAFE_TURN_EPOCH})"
+            )));
+        }
+        let turn_epoch = env_turn_epoch.max(host_floor.min_turn_epoch);
         let rng_state = j
             .get("rngStateHex")
             .and_then(JsonValue::as_str)
@@ -323,9 +679,10 @@ impl Checkpoint {
             external_natives: agent_external_natives(&config.web_core),
             ..VmConfig::default()
         };
-        let mut vm = restore_snapshot_with_caps(&ibs0, cfg, dummy_bindings)
+        let mut vm = restore_snapshot_with_caps(ibs0, cfg, dummy_bindings)
             .map_err(|e| AgentError::Snapshot(format!("IBS0 restore failed: {e}")))?;
-        let _ = crate::artifacts::recover_artifact_brand(&mut vm).map_err(AgentError::Snapshot)?;
+        // Verify authentic artifact brand sentinel NOW before accepting the imported envelope!
+        let _ = recover_artifact_brand(&mut vm).map_err(AgentError::Snapshot)?;
         let all_slots: Vec<CapSlot> = tool_slots
             .iter()
             .chain(artifact_slots.iter())
@@ -342,9 +699,10 @@ impl Checkpoint {
             tool_slots,
             artifact_slots,
             workspace,
-            artifact_store: ArtifactStore::default(),
+            artifact_store,
             session_binding_names,
             taint_mask,
+            turn_epoch,
             driver_now_ms: j
                 .get("driverNowMs")
                 .and_then(JsonValue::as_i64)
@@ -367,14 +725,21 @@ impl Checkpoint {
                 .get("isStateful")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true),
+            imported: true,
         })
     }
 }
 
-
 impl AgentSession {
     /// Reset a stateless session's VM back to its clean base `RealmTemplate` (~33 µs, zero `mmap`).
     pub(crate) fn reset_stateless_for_fresh_turn(&mut self) -> Result<(), AgentError> {
+        let tool_slots = self.base_tool_slots.clone();
+        let art_slots = self.base_artifact_slots.clone();
+        let tmpl = Arc::clone(&self.base_template);
+        let brand = self.restore_vm_from_template(&tmpl, &tool_slots, &art_slots, true)?;
+        self.tool_slots = tool_slots;
+        self.artifact_slots = art_slots;
+        self.adopted_checkpoint = false;
         self.driver.clear_timers(&mut self.vm);
         self.driver
             .restore_state(self.config.initial_now_ms, self.config.initial_now_ms, 1);
@@ -386,18 +751,30 @@ impl AgentSession {
         self.rng_state.store(seed, Ordering::Relaxed);
         self.session_binding_names.clear();
         self.artifact_store.lock().unwrap().clear();
+        self.artifact_brand = brand;
+        self.live_preludes = introspect_live_preludes(&self.vm);
+        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
         {
             let mut st = self.tool_state.lock().unwrap();
+            st.artifact_brand = Some(brand);
+            st.taint_mask = 0;
             st.clear_slab_cache();
             // Reset per-turn TaskBudget so isolated `AgentSandbox::eval` turns never leak quota.
             st.task_budget = Arc::new(TaskBudget::default());
         }
-        self.reset_vm_to_template(&Arc::clone(&self.base_template), true)
+        Ok(())
     }
 
     /// Reset this session back to its clean initial boot state (preserving monotonic `TaskBudget`
     /// and monotonic `run_generation`/`turn_epoch`, clearing session bindings, artifacts, and heap state).
     pub fn reset(&mut self) -> Result<(), AgentError> {
+        let tool_slots = self.base_tool_slots.clone();
+        let art_slots = self.base_artifact_slots.clone();
+        let tmpl = Arc::clone(&self.base_template);
+        let brand = self.restore_vm_from_template(&tmpl, &tool_slots, &art_slots, true)?;
+        self.tool_slots = tool_slots;
+        self.artifact_slots = art_slots;
+        self.adopted_checkpoint = false;
         self.driver.clear_timers(&mut self.vm);
         self.driver
             .restore_state(self.config.initial_now_ms, self.config.initial_now_ms, 1);
@@ -409,13 +786,17 @@ impl AgentSession {
         self.rng_state.store(seed, Ordering::Relaxed);
         self.session_binding_names.clear();
         self.artifact_store.lock().unwrap().clear();
+        self.artifact_brand = brand;
+        self.live_preludes = introspect_live_preludes(&self.vm);
+        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
         {
             let mut st = self.tool_state.lock().unwrap();
+            st.artifact_brand = Some(brand);
             st.run_generation = st.run_generation.saturating_add(1);
             st.turn_epoch = st.turn_epoch.saturating_add(1);
             st.clear_slab_cache();
         }
-        self.reset_vm_to_template(&Arc::clone(&self.base_template), false)
+        Ok(())
     }
 
     /// Fast worker-reuse reset for an independent `AgentPool` speculative branch (sets exact
@@ -427,6 +808,15 @@ impl AgentSession {
         fuel_budget: u64,
         task_budget: Arc<TaskBudget>,
     ) -> Result<(), AgentError> {
+        let brand = self.restore_vm_from_template(
+            &ckpt.template,
+            &ckpt.tool_slots,
+            &ckpt.artifact_slots,
+            !ckpt.imported,
+        )?;
+        self.tool_slots = ckpt.tool_slots.clone();
+        self.artifact_slots = ckpt.artifact_slots.clone();
+        self.artifact_brand = brand;
         self.driver.clear_timers(&mut self.vm);
         self.driver.restore_state(
             ckpt.driver_now_ms,
@@ -439,68 +829,74 @@ impl AgentSession {
         self.session_binding_names = ckpt.session_binding_names.clone();
         self.config.session_id = session_id.clone();
         self.config.fuel_budget = fuel_budget;
+        self.live_preludes = introspect_live_preludes(&self.vm);
+        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
         {
             let mut st = self.tool_state.lock().unwrap();
+            st.artifact_brand = Some(brand);
             st.session_id = session_id;
             st.task_budget = task_budget;
             st.taint_mask = ckpt.taint_mask;
             st.run_generation = st.run_generation.saturating_add(1);
-            st.turn_epoch = st.turn_epoch.saturating_add(1);
+            st.turn_epoch = st.turn_epoch.max(ckpt.turn_epoch).saturating_add(1);
             st.clear_slab_cache();
-        }
-        self.reset_vm_to_template(&ckpt.template, false)
-    }
-
-    fn reset_vm_to_template(
-        &mut self,
-        tmpl: &Arc<RealmTemplate>,
-        clear_taint: bool,
-    ) -> Result<(), AgentError> {
-        let bindings = self.build_all_cap_bindings()?;
-        let ok_inplace = if self.vm.heap.is_corrupt() {
-            false
-        } else {
-            self.vm.reset_from_template_with_caps(tmpl, bindings).is_ok()
-        };
-        if !ok_inplace {
-            // Transactional shell replacement on corrupt heap or failed in-place reset!
-            let fresh_bindings = self.build_all_cap_bindings()?;
-            let cfg = VmConfig {
-                max_heap_bytes: self.config.max_heap_bytes,
-                hardened_va_cage: self.config.hardened_va_cage,
-                fuel_budget: u64::MAX,
-                host_env: build_host_env(
-                    &self.driver,
-                    &self.config,
-                    Arc::clone(&self.rng_state),
-                    None,
-                    None,
-                    self.custom_rng.clone(),
-                ),
-                external_natives: agent_external_natives(&self.config.web_core),
-                ..VmConfig::default()
-            };
-            let (fresh_vm, _) = Vm::from_template_with_caps(tmpl, cfg, fresh_bindings)?;
-            self.vm = fresh_vm;
-        }
-        let brand = recover_artifact_brand(&mut self.vm).map_err(AgentError::Snapshot)?;
-        self.artifact_brand = brand;
-        let mut st = self.tool_state.lock().unwrap();
-        st.artifact_brand = Some(brand);
-        st.clear_slab_cache();
-        if clear_taint {
-            st.taint_mask = 0;
         }
         Ok(())
     }
 
-    fn build_all_cap_bindings(&self) -> Result<Vec<(CapSlot, ibex_vm::CapCallback)>, AgentError> {
+    /// Atomically restore `self.vm` from `tmpl` using `tool_slots` and `artifact_slots`
+    /// (binding strictly to the checkpoint's own slots — NEVER `self.tool_slots`!).
+    ///
+    /// If restoration fails (e.g., missing tool in registry or corrupt template), `self` is NOT
+    /// mutated on cross-session restores (`LLP 0017.000 §2.2`).
+    fn restore_vm_from_template(
+        &mut self,
+        tmpl: &Arc<RealmTemplate>,
+        tool_slots: &[(String, CapSlot)],
+        artifact_slots: &[(String, CapSlot)],
+        allow_inplace: bool,
+    ) -> Result<OpaqueHandleBrand, AgentError> {
+        let bindings = self.build_cap_bindings_for(tool_slots, artifact_slots)?;
+        let same_slot_layout =
+            self.tool_slots == tool_slots && self.artifact_slots == artifact_slots;
+        let can_reuse_inplace = allow_inplace && same_slot_layout && !self.vm.heap.is_corrupt();
+        if can_reuse_inplace && self.vm.reset_from_template_with_caps(tmpl, bindings).is_ok() {
+            return recover_artifact_brand(&mut self.vm).map_err(AgentError::Snapshot);
+        }
+        // Build a fresh VM shell first so any failure leaves `self.vm` completely untouched!
+        let fresh_bindings = self.build_cap_bindings_for(tool_slots, artifact_slots)?;
+        let cfg = VmConfig {
+            max_heap_bytes: self.config.max_heap_bytes,
+            hardened_va_cage: self.config.hardened_va_cage,
+            fuel_budget: u64::MAX,
+            host_env: build_host_env(
+                &self.driver,
+                &self.config,
+                Arc::clone(&self.rng_state),
+                None,
+                None,
+                self.custom_rng.clone(),
+            ),
+            external_natives: agent_external_natives(&self.config.web_core),
+            ..VmConfig::default()
+        };
+        let (mut fresh_vm, _) = Vm::from_template_with_caps(tmpl, cfg, fresh_bindings)?;
+        let brand = recover_artifact_brand(&mut fresh_vm).map_err(AgentError::Snapshot)?;
+        self.vm = fresh_vm;
+        Ok(brand)
+    }
+
+    fn build_cap_bindings_for(
+        &self,
+        tool_slots: &[(String, CapSlot)],
+        artifact_slots: &[(String, CapSlot)],
+    ) -> Result<Vec<(CapSlot, ibex_vm::CapCallback)>, AgentError> {
         let mut bindings = self
             .registry
-            .rebind_callbacks(&self.tool_slots, Arc::clone(&self.tool_state))
+            .rebind_callbacks(tool_slots, Arc::clone(&self.tool_state))
             .map_err(AgentError::Snapshot)?;
         bindings.extend(rebind_artifact_callbacks(
-            &self.artifact_slots,
+            artifact_slots,
             self.artifact_brand,
             Arc::clone(&self.artifact_store),
             Arc::clone(&self.tool_state),
@@ -547,7 +943,10 @@ impl AgentSession {
                 .map_err(|e| AgentError::Snapshot(format!("checkpoint capture failed: {e}")))?,
         );
         let (now_ms, initial_ms, next_tid) = self.driver.state_snapshot();
-        let taint = self.tool_state.lock().unwrap().taint_mask;
+        let (taint, turn_epoch) = {
+            let st = self.tool_state.lock().unwrap();
+            (st.taint_mask, st.turn_epoch)
+        };
         let arts = self.artifact_store.lock().unwrap().clone();
         Ok(Checkpoint {
             template,
@@ -559,19 +958,40 @@ impl AgentSession {
             artifact_store: arts,
             session_binding_names: self.session_binding_names.clone(),
             taint_mask: taint,
+            turn_epoch,
             driver_now_ms: now_ms,
             driver_initial_ms: initial_ms,
             driver_next_timer_id: next_tid,
             rng_state: self.rng_state.load(Ordering::Relaxed),
             base_state_digest: self.compute_base_state_digest(),
             is_stateful: self.stateful_session,
+            imported: false,
         })
     }
 
-    /// Transactionally roll back heap & workspace to `ckpt` (~33 µs zero-`mmap`), strictly
+    /// Transactionally roll back heap & workspace to `ckpt` (~33 µs zero-`mmap` within the same
+    /// session; atomic cross-session-safe `CapSlot` rebinding across workers!), strictly
     /// preserving monotonic lineage safety: `taint_mask` is OR-ed (never lowered!), `turn_epoch`
     /// and `run_generation` advance monotonically, and `TaskBudget` is never refunded!
     pub fn rollback(&mut self, ckpt: &Checkpoint) -> Result<(), AgentError> {
+        let is_cross_session =
+            self.tool_slots != ckpt.tool_slots || self.artifact_slots != ckpt.artifact_slots;
+        // 1. Validate & restore VM FIRST before mutating any session metadata!
+        //    Never mutate `self.vm` in-place when restoring an imported checkpoint so any
+        //    validation failure leaves the live session completely untouched.
+        let brand = self.restore_vm_from_template(
+            &ckpt.template,
+            &ckpt.tool_slots,
+            &ckpt.artifact_slots,
+            !ckpt.imported,
+        )?;
+        // 2. Atomically swap session state once VM restore + brand recovery succeeded!
+        self.tool_slots = ckpt.tool_slots.clone();
+        self.artifact_slots = ckpt.artifact_slots.clone();
+        self.artifact_brand = brand;
+        if ckpt.imported || is_cross_session {
+            self.adopted_checkpoint = true;
+        }
         self.driver.clear_timers(&mut self.vm);
         self.driver.restore_state(
             ckpt.driver_now_ms,
@@ -582,18 +1002,26 @@ impl AgentSession {
         self.workspace = ckpt.workspace.clone();
         *self.artifact_store.lock().unwrap() = ckpt.artifact_store.clone();
         self.session_binding_names = ckpt.session_binding_names.clone();
+        self.live_preludes = introspect_live_preludes(&self.vm);
+        self.global_env_names = Arc::new(enumerate_global_chain(&self.vm));
         {
             let mut st = self.tool_state.lock().unwrap();
+            st.artifact_brand = Some(brand);
             // Monotonic high-water taint & epochs (never launder taint or reuse idempotency keys!).
             st.taint_mask |= ckpt.taint_mask;
             st.run_generation = st.run_generation.saturating_add(1);
-            st.turn_epoch = st.turn_epoch.saturating_add(1);
+            st.turn_epoch = st.turn_epoch.max(ckpt.turn_epoch).saturating_add(1);
+            if ckpt.imported || is_cross_session {
+                self.fork_counter = self.fork_counter.saturating_add(1);
+                st.branch_id = format!("import-{}", self.fork_counter);
+            }
             st.clear_slab_cache();
         }
-        self.reset_vm_to_template(&ckpt.template, false)
+        Ok(())
     }
 
-    /// Adopt a winning branch [`Checkpoint`] (e.g., from `fork_batch`) into this session.
+    /// Adopt a winning branch [`Checkpoint`] (e.g., from `fork_batch` or `importCheckpoint`)
+    /// into this session.
     pub fn adopt_checkpoint(&mut self, ckpt: &Checkpoint) -> Result<(), AgentError> {
         self.rollback(ckpt)
     }
@@ -620,5 +1048,4 @@ impl AgentSession {
         child.tool_state.lock().unwrap().branch_id = format!("fork-{idx}");
         Ok(child)
     }
-
 }

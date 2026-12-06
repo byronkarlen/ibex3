@@ -8,6 +8,7 @@
 //! Links **0 bytes** into default `ibex-vm` / `ibex3` mobile runtimes when omitted.
 
 pub mod approval;
+pub mod artifact_json;
 pub mod artifacts;
 pub mod driver;
 pub mod hints;
@@ -61,17 +62,19 @@ pub use replay::{
 };
 pub use replay_exec::replay_bundle_offline;
 pub use sandbox::{
-    AgentError, AgentLogEntry, AgentSandbox, AgentSandboxConfig, AgentTurnReport,
-    IntendedEffectPlan, PreparedTurn, ReplayLimits, SecretRedactor, SessionBindingSummary,
-    TurnError, TurnOptions,
+    AgentError, AgentLogEntry, AgentSandbox, AgentSandboxConfig, AgentTurnReport, CheckReport,
+    ImportBlobAuthority, ImportHostAuthority, IntendedEffectPlan, PlanHandle, PreparedTurn,
+    ReplayLimits, SecretRedactor, SessionBindingSummary, TurnError, TurnOptions,
 };
-pub use session::{AgentSession, Checkpoint};
+pub use session::{AgentSession, Checkpoint, CheckpointArtifactManifestEntry};
 pub use snippet::{CompileCache, CompiledSnippet};
 pub use tools::{
-    EffectClass, EffectMode, StagedEffect, TaskBudget, ToolCallInput, ToolCallRecord, ToolError,
-    ToolHandler, ToolHandlerWithArtifacts, ToolMeta, ToolOutcome, ToolRegistry, ToolRuntimeState,
-    validate_tool_name,
+    EffectClass, EffectMode, PlanEffectGuard, StagedEffect, TaskBudget, ToolCallInput,
+    ToolCallRecord, ToolError, ToolHandler, ToolHandlerWithArtifacts, ToolMeta, ToolOutcome,
+    ToolRegistry, ToolRuntimeState, validate_tool_name,
 };
 pub use trace::{FuelHotspot, HeapShapeSummary, StateDiff, TurnTrace, render_turn_report};
-pub use web_core::{PreludeModule, WebCoreProfile, agent_external_natives};
+pub use web_core::{
+    LivePreludeModuleMeta, PreludeExportMeta, PreludeModule, WebCoreProfile, agent_external_natives,
+};
 pub use workspace::{AgentWorkspace, WorkspaceModule};

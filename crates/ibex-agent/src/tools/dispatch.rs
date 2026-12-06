@@ -1,5 +1,6 @@
 //! Tool invocation dispatch callback, sync/async admission, taint propagation, and replay materialization.
 
+use super::resume::{ResumeMatch, match_resume_prefix};
 use super::*;
 
 impl ToolRegistry {
@@ -47,6 +48,7 @@ impl ToolRegistry {
 
             // Resolve authentic artifact records & compute input artifact taint + digests.
             let mut resolved_artifacts: Vec<(String, ArtifactHandleRecord)> = Vec::new();
+            let mut artifact_handle_ids: Vec<(String, OpaqueHandleId)> = Vec::new();
             let mut artifact_paths: HashSet<String> = HashSet::new();
             let mut artifact_digests: Vec<(String, String)> = Vec::new();
             let mut input_artifact_taint: u64 = 0;
@@ -65,6 +67,7 @@ impl ToolRegistry {
                     input_artifact_taint |= rec.taint_mask;
                     artifact_digests.push((path.clone(), rec.internal_sha256.clone()));
                     artifact_paths.insert(path.clone());
+                    artifact_handle_ids.push((path.clone(), hid));
                     resolved_artifacts.push((path, rec));
                 }
             }
@@ -101,6 +104,7 @@ impl ToolRegistry {
                 },
                 EnqueueAsync {
                     seq: u64,
+                    turn_epoch: u64,
                     approx_bytes: usize,
                     idempotency_key: String,
                     run_generation: u64,
@@ -174,6 +178,7 @@ impl ToolRegistry {
                             seq,
                             tool: meta.name.clone(),
                             args: json_arg.clone(),
+                            requested_args_sha256: requested_args_sha256.clone(),
                         });
                         st.call_records.push(ToolCallRecord {
                             seq,
@@ -185,6 +190,7 @@ impl ToolRegistry {
                             effect: meta.effect,
                             error: None,
                             taint_bits: meta.taints,
+                            result_shape: None,
                         });
                         AdmissionAction::ReturnStaged(JsonValue::object([
                             ("staged", JsonValue::Bool(true)),
@@ -193,130 +199,50 @@ impl ToolRegistry {
                         ]))
                     }
                     _ => {
-                        // 3d. Check EffectLedger prefix resume (if active)!
-                        enum ResumeMatch {
-                            None,
-                            Committed(ReplayPayload, u64),
-                            Failed {
-                                error: String,
-                                cap_denied_reason: Option<String>,
-                            },
-                            ReuseIdemKey(String),
-                        }
-                        let mut resume_match = ResumeMatch::None;
-                        if let Some(ref mut resume) = st.resume_state
-                            && !resume.diverged_to_live
+                        // 3c2. Live-read `PlanEffectGuard` check (`LLP 0017.000 §2.5`):
+                        // Read/Pure run LIVE; Effect/Idempotent MUST match approved plan!
+                        if matches!(meta.effect, EffectClass::Effect | EffectClass::Idempotent)
+                            && let Some(ref mut guard) = st.plan_guard
+                            && let Err(msg) = guard.check_effect(&meta.name, &requested_args_sha256)
                         {
-                            let should_match = matches!(
-                                meta.effect,
-                                EffectClass::Effect | EffectClass::Idempotent
-                            ) || resume.options.replay_reads;
-                            if should_match {
-                                // Advance past any skipped Read/Pure entries when !replay_reads.
-                                while !resume.options.replay_reads
-                                    && resume.cursor < resume.options.ledger.entries.len()
-                                    && !matches!(
-                                        resume.options.ledger.entries[resume.cursor].effect_class,
-                                        EffectClass::Effect | EffectClass::Idempotent
-                                    )
-                                {
-                                    resume.cursor += 1;
-                                }
-                                if let Some(entry) =
-                                    resume.options.ledger.entries.get(resume.cursor).cloned()
-                                {
-                                    if entry.tool == meta.name
-                                        && entry.requested_args_sha256 == requested_args_sha256
-                                    {
-                                        match entry.status {
-                                            EffectReceiptStatus::Committed {
-                                                payload,
-                                                taint_bits,
-                                            } => {
-                                                resume.cursor += 1;
-                                                resume_match =
-                                                    ResumeMatch::Committed(payload, taint_bits);
-                                            }
-                                            EffectReceiptStatus::Failed {
-                                                error,
-                                                cap_denied_reason,
-                                            } => {
-                                                resume.cursor += 1;
-                                                resume_match = ResumeMatch::Failed {
-                                                    error,
-                                                    cap_denied_reason,
-                                                };
-                                            }
-                                            EffectReceiptStatus::Pending
-                                            | EffectReceiptStatus::Indeterminate => {
-                                                // Reuse original idempotency key so deduplicating
-                                                // hosts never double-execute an in-doubt effect!
-                                                resume.cursor += 1;
-                                                resume.diverged_to_live = true;
-                                                resume_match =
-                                                    ResumeMatch::ReuseIdemKey(entry.idempotency_key);
-                                            }
-                                            EffectReceiptStatus::NotDispatched => {
-                                                resume.cursor += 1;
-                                                resume.diverged_to_live = true;
-                                                st.turn_epoch = st.turn_epoch.saturating_add(1);
-                                            }
-                                        }
-                                    } else {
-                                        // Diverged! Check for orphaned committed Effects in remaining suffix!
-                                        let orphans: Vec<String> = resume.options.ledger.entries
-                                            [resume.cursor..]
-                                            .iter()
-                                            .filter(|e| {
-                                                e.effect_class == EffectClass::Effect
-                                                    && matches!(
-                                                        e.status,
-                                                        EffectReceiptStatus::Committed { .. }
-                                                    )
-                                            })
-                                            .map(|e| {
-                                                format!("{}#{}", e.tool, e.call_seq)
-                                            })
-                                            .collect();
-                                        if !orphans.is_empty()
-                                            && resume.options.divergence_policy
-                                                == DivergencePolicy::FailOnOrphanedCommitted
-                                        {
-                                            let div_seq = entry.call_seq;
-                                            resume.orphaned_error = Some((div_seq, orphans.clone()));
-                                            let msg = format!(
-                                                "resume diverged at call #{div_seq} with orphaned committed effects: [{}]",
-                                                orphans.join(", ")
-                                            );
-                                            return Err(vm.make_cap_denied_error(
-                                                "orphaned_committed_effects",
-                                                &meta.name,
-                                                &msg,
-                                            ));
-                                        }
-                                        resume.diverged_to_live = true;
-                                        // Fresh post-divergence turn_epoch prevents key collisions!
-                                        st.turn_epoch = st.turn_epoch.saturating_add(1);
-                                    }
-                                } else {
-                                    // Reached clean frontier: switch live under bumped turn_epoch!
-                                    resume.diverged_to_live = true;
-                                    st.turn_epoch = st.turn_epoch.saturating_add(1);
-                                }
-                            }
+                            return Err(vm.make_cap_denied_error("plan_diverged", &meta.name, &msg));
                         }
 
+                        // 3d. Check EffectLedger prefix resume (if active)!
+                        let resume_match = match_resume_prefix(&mut st, &meta, &requested_args_sha256);
+
                         match resume_match {
-                            ResumeMatch::Committed(payload, taint_bits) => {
+                            ResumeMatch::OrphanedCommitted { div_seq, orphans } => {
+                                let msg = format!(
+                                    "resume diverged at call #{div_seq} with orphaned committed effects: [{}]",
+                                    orphans.join(", ")
+                                );
+                                return Err(vm.make_cap_denied_error(
+                                    "orphaned_committed_effects",
+                                    &meta.name,
+                                    &msg,
+                                ));
+                            }
+                            ResumeMatch::Committed {
+                                payload,
+                                taint_bits,
+                                mut entry,
+                            } => {
                                 let seq = st.next_seq;
                                 st.next_seq += 1;
                                 // Blind artifact returns must NOT latch session taint until read!
+                                // Ordinary replayed values MUST include current `input_artifact_taint`
+                                // so tighter host bindings cannot be bypassed on resume!
                                 let latch = if matches!(payload, ReplayPayload::Artifact { .. }) {
                                     0
                                 } else {
-                                    taint_bits | meta.taints
+                                    taint_bits | meta.taints | input_artifact_taint
                                 };
                                 st.taint_mask |= latch;
+                                // Preserve replayed committed receipt in `st.ledger_entries` so
+                                // multi-attempt repair retains prior committed receipts (`LLP 0017.000 §2.1`)!
+                                entry.call_seq = seq;
+                                st.ledger_entries.push(entry);
                                 st.call_records.push(ToolCallRecord {
                                     seq,
                                     call_id,
@@ -327,15 +253,19 @@ impl ToolRegistry {
                                     effect: meta.effect,
                                     error: None,
                                     taint_bits: latch,
+                                    result_shape: None,
                                 });
                                 AdmissionAction::ReturnResumed(payload)
                             }
                             ResumeMatch::Failed {
                                 error,
                                 cap_denied_reason,
+                                mut entry,
                             } => {
                                 let seq = st.next_seq;
                                 st.next_seq += 1;
+                                entry.call_seq = seq;
+                                st.ledger_entries.push(entry);
                                 st.call_records.push(ToolCallRecord {
                                     seq,
                                     call_id,
@@ -346,6 +276,7 @@ impl ToolRegistry {
                                     effect: meta.effect,
                                     error: Some(error.clone()),
                                     taint_bits: 0,
+                                    result_shape: None,
                                 });
                                 AdmissionAction::ReturnResumedFailed {
                                     error,
@@ -370,11 +301,12 @@ impl ToolRegistry {
                                 }
                                 let seq = st.next_seq;
                                 st.next_seq += 1;
+                                let turn_epoch = st.turn_epoch;
                                 let idem_key = reused_key.unwrap_or_else(|| {
                                     compute_idempotency_key(
                                         &st.session_id,
                                         &st.branch_id,
-                                        st.turn_epoch,
+                                        turn_epoch,
                                         seq,
                                         &meta.name,
                                         &requested_args_sha256,
@@ -415,8 +347,6 @@ impl ToolRegistry {
                                     ApprovalRule::RequireApproval
                                         if !matches!(dispatch, ToolDispatchKind::AsyncHost) =>
                                     {
-                                        // Synchronous tool: resolve via ApprovalResolver while
-                                        // suspending turn wall-clock deadline!
                                         let Some(resolver) = resolver_opt else {
                                             return Err(vm.make_cap_denied_error(
                                                 "approval_requires_async",
@@ -528,6 +458,7 @@ impl ToolRegistry {
                                         st2.queued_async_bytes += approx_bytes;
                                         AdmissionAction::EnqueueAsync {
                                             seq,
+                                            turn_epoch,
                                             approx_bytes,
                                             idempotency_key: idem_key,
                                             run_generation: run_gen,
@@ -559,6 +490,7 @@ impl ToolRegistry {
                                             st2.queued_async_bytes += approx_bytes;
                                             AdmissionAction::EnqueueAsync {
                                                 seq,
+                                                turn_epoch,
                                                 approx_bytes,
                                                 idempotency_key: idem_key,
                                                 run_generation: run_gen,
@@ -629,10 +561,15 @@ impl ToolRegistry {
                         let proto = vm.roots.intrinsics.error_proto;
                         vm.make_error_with_proto(proto, "Error", &error)
                     };
-                    Err(js_err)
+                    if meta.is_async {
+                        wrap_rejected_promise(vm, js_err)
+                    } else {
+                        Err(js_err)
+                    }
                 }
                 AdmissionAction::EnqueueAsync {
                     seq,
+                    turn_epoch,
                     approx_bytes,
                     idempotency_key,
                     run_generation,
@@ -664,6 +601,7 @@ impl ToolRegistry {
                     let req = AsyncCallRequest {
                         call_id,
                         call_seq: seq,
+                        turn_epoch,
                         idempotency_key: idempotency_key.clone(),
                         run_generation,
                         tool_name: meta.name.clone(),
@@ -672,6 +610,7 @@ impl ToolRegistry {
                         requested_args_sha256: requested_args_sha256.clone(),
                         effective_args_sha256: requested_args_sha256,
                         artifacts: resolved_artifacts,
+                        artifact_handle_ids,
                         input_artifact_taint,
                         cancel_token: CancelToken::new(),
                     };
@@ -686,6 +625,7 @@ impl ToolRegistry {
                         effect: meta.effect,
                         error: None,
                         taint_bits: 0,
+                        result_shape: None,
                     });
                     st.queued_async_calls.push_back(TrackedAsyncCall {
                         req,
@@ -777,6 +717,7 @@ impl ToolRegistry {
                                 return Err(vm.make_type_error(&err_msg));
                             }
                             let payload = ReplayPayload::from_json(&out_json);
+                            let shape = Some(infer_ts_type_of_json(&out_json, 0));
                             record_sync_success(
                                 &state,
                                 &replay_journal,
@@ -786,6 +727,8 @@ impl ToolRegistry {
                                 effective_args,
                                 propagated_taint,
                                 payload,
+                                shape,
+                                false,
                             );
                             let js_val =
                                 json_to_js(vm, &out_json).map_err(|e| vm.make_type_error(&e))?;
@@ -796,6 +739,7 @@ impl ToolRegistry {
                             }
                         }
                         Ok(ToolOutcome::Bytes(bytes)) => {
+                            let shape = Some(format!("Uint8Array /* len={} */", bytes.len()));
                             let payload = ReplayPayload::Bytes(bytes.clone());
                             record_sync_success(
                                 &state,
@@ -806,6 +750,8 @@ impl ToolRegistry {
                                 effective_args,
                                 propagated_taint,
                                 payload,
+                                shape,
+                                false,
                             );
                             let js_val = alloc_vm_u8_array(vm, bytes)?;
                             if meta.is_async {
@@ -841,6 +787,7 @@ impl ToolRegistry {
                             } else {
                                 handle_id
                             };
+                            let art_tainted = art_rec.taint_mask != 0;
                             let payload = ReplayPayload::Artifact {
                                 sha256: art_rec.internal_sha256.clone(),
                                 byte_len: art_rec.bytes.len(),
@@ -869,6 +816,8 @@ impl ToolRegistry {
                                 effective_args,
                                 0, // taint-on-read!
                                 payload,
+                                Some("ArtifactRef".to_owned()),
+                                art_tainted,
                             );
                             let js_val = mint_artifact_ref_js(vm, b, final_hid)
                                 .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -900,6 +849,7 @@ impl ToolRegistry {
                             let js_val = slab
                                 .materialize_range_to_js(vm, &reg, 0..row_count)
                                 .map_err(|e| vm.make_range_error(&format!("slab materialize: {e}")))?;
+                            let shape = Some(crate::session::infer_ts_type_of_js(vm, js_val, brand, 0));
                             let rv = ReplayValue::from_js(vm, js_val)
                                 .unwrap_or(ReplayValue::Undefined);
                             record_sync_success(
@@ -911,6 +861,8 @@ impl ToolRegistry {
                                 effective_args,
                                 propagated_taint,
                                 ReplayPayload::Value(rv),
+                                shape,
+                                false,
                             );
                             if meta.is_async {
                                 wrap_resolved_promise(vm, js_val)
@@ -929,6 +881,7 @@ impl ToolRegistry {
                                 .is_ok()
                             });
                             let latch = if is_art { 0 } else { propagated_taint };
+                            let shape = Some(crate::session::infer_ts_type_of_js(vm, raw_val, brand, 0));
                             let rv = ReplayValue::from_js(vm, raw_val)
                                 .unwrap_or(ReplayValue::Undefined);
                             record_sync_success(
@@ -940,6 +893,8 @@ impl ToolRegistry {
                                 effective_args,
                                 latch,
                                 ReplayPayload::Value(rv),
+                                shape,
+                                is_art && propagated_taint != 0,
                             );
                             Ok(raw_val)
                         }
@@ -953,6 +908,8 @@ impl ToolRegistry {
                                 effective_args,
                                 propagated_taint,
                                 ReplayPayload::Value(ReplayValue::Undefined),
+                                Some("Promise<unknown>".to_owned()),
+                                false,
                             );
                             Ok(js_promise)
                         }
@@ -988,7 +945,11 @@ impl ToolRegistry {
                                 &err_msg,
                                 cap_reason,
                             );
-                            Err(js_err)
+                            if meta.is_async {
+                        wrap_rejected_promise(vm, js_err)
+                    } else {
+                        Err(js_err)
+                    }
                         }
                     }
                 }
@@ -1087,6 +1048,8 @@ fn record_sync_success(
     json_arg: JsonValue,
     taint_bits: u64,
     payload: ReplayPayload,
+    candidate_shape: Option<String>,
+    is_tainted_artifact: bool,
 ) {
     let status = EffectReceiptStatus::Committed {
         payload: payload.clone(),
@@ -1095,6 +1058,14 @@ fn record_sync_success(
     let (sink, record_tainted_outputs, secret_redactor) = {
         let mut st = state.lock().unwrap();
         st.taint_mask |= taint_bits;
+        // Strict confidentiality gate (`LLP 0017.002 §2.4`): record purely structural `result_shape`
+        // ONLY when completely untainted (`taint_bits == 0 && meta.taints == 0 && st.taint_mask == 0 && !is_tainted_artifact`).
+        let result_shape =
+            if taint_bits == 0 && meta.taints == 0 && st.taint_mask == 0 && !is_tainted_artifact {
+                candidate_shape
+            } else {
+                None
+            };
         st.call_records.push(ToolCallRecord {
             seq,
             call_id,
@@ -1105,6 +1076,7 @@ fn record_sync_success(
             effect: meta.effect,
             error: None,
             taint_bits,
+            result_shape,
         });
         if let Some(entry) = st.ledger_entries.iter_mut().find(|e| e.call_seq == seq) {
             entry.status = status.clone();
@@ -1232,6 +1204,7 @@ fn record_sync_failure(
             effect: meta.effect,
             error: Some(err_msg.to_owned()),
             taint_bits,
+            result_shape: None,
         });
         if let Some(entry) = st.ledger_entries.iter_mut().find(|e| e.call_seq == seq) {
             entry.status = status.clone();
@@ -1279,6 +1252,23 @@ pub fn wrap_resolved_promise(vm: &mut Vm, val: Value) -> Result<Value, Value> {
     Ok(scope.get(h_p))
 }
 
+pub fn wrap_rejected_promise(vm: &mut Vm, err_val: Value) -> Result<Value, Value> {
+    let mut scope = vm.root_scope();
+    let h_err = scope.root(err_val);
+    let p_ptr = ibex_vm::promise::alloc_promise(scope.vm()).map_err(|_| Value::UNDEFINED)?;
+    let h_p = scope.root(Value::from_object(p_ptr));
+    let live_p = scope.get_ptr(h_p);
+    let live_e = scope.get(h_err);
+    ibex_vm::promise::settle_promise(
+        scope.vm(),
+        live_p,
+        ibex_vm::promise::PROMISE_REJECTED,
+        live_e,
+    )
+    .map_err(|_| Value::UNDEFINED)?;
+    Ok(scope.get(h_p))
+}
+
 pub fn alloc_vm_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
     let len = bytes.len();
     let ab = alloc_array_buffer_from_box(vm, bytes.into_boxed_slice())
@@ -1318,23 +1308,28 @@ pub fn materialize_replay_payload(
             let b = brand.ok_or("missing artifact brand")?;
             let st = store.ok_or("missing artifact store")?;
             // Resolve from replay bundle bytes first, falling back to live ArtifactStore for
-            // `eval_resuming`! Never expose raw private `sha256` in guest-facing errors.
-            let bytes = replay_artifacts
-                .and_then(|m| m.get(sha256))
-                .cloned()
-                .or_else(|| {
-                    st.lock()
-                        .unwrap()
-                        .find_by_sha256(sha256)
-                        .map(|r| r.bytes.to_vec())
-                })
-                .ok_or_else(|| "missing artifact bytes for resumed/replayed handle".to_owned())?;
+            // `eval_resuming`! Floor permissions against any live store record so a ledger entry
+            // can NEVER unseal or clear taint on an existing artifact.
+            let (bytes, floor_taint, floor_readable) =
+                if let Some(b_vec) = replay_artifacts.and_then(|m| m.get(sha256)) {
+                    (b_vec.clone(), 0u64, true)
+                } else {
+                    let g = st.lock().unwrap();
+                    match g.find_by_sha256(sha256) {
+                        Some(r) => (r.bytes.to_vec(), r.taint_mask, r.guest_readable),
+                        None => {
+                            return Err(
+                                "missing artifact bytes for resumed/replayed handle".to_owned(),
+                            );
+                        }
+                    }
+                };
             let rec = ArtifactHandleRecord::new(
                 bytes,
                 media_type.clone(),
                 label.clone(),
-                *taint_mask,
-                *guest_readable,
+                *taint_mask | floor_taint,
+                *guest_readable && floor_readable,
             );
             let id = st.lock().unwrap().put(rec)?;
             mint_artifact_ref_js(vm, b, id).map_err(|e| format!("mint artifact: {e}"))

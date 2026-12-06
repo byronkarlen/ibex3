@@ -139,9 +139,17 @@ impl JsonValue {
 
     /// Parse an RFC 8259 JSON string with byte, depth, and node caps (`MAX_JSON_BYTES`, `MAX_JSON_DEPTH`, `MAX_JSON_NODES`).
     pub fn parse(src: &str) -> Result<Self, String> {
-        if src.len() > MAX_JSON_BYTES {
+        Self::parse_with_max_bytes(src, MAX_JSON_BYTES)
+    }
+
+    /// Parse an RFC 8259 JSON string with an explicit caller-supplied maximum byte length
+    /// (still enforcing `MAX_JSON_DEPTH` and `MAX_JSON_NODES`).
+    ///
+    /// @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — explicit byte cap for BoundedStdinReader
+    pub fn parse_with_max_bytes(src: &str, max_bytes: usize) -> Result<Self, String> {
+        if src.len() > max_bytes {
             return Err(format!(
-                "JSON input size {} exceeds limit ({MAX_JSON_BYTES})",
+                "JSON input size {} exceeds limit ({max_bytes})",
                 src.len()
             ));
         }
@@ -892,10 +900,15 @@ fn validate_schema_at(
                             };
                         }
                         Some(sub_schema) => {
+                            let child_path = if redact_values {
+                                join_json_pointer(path, "*")
+                            } else {
+                                join_json_pointer(path, k)
+                            };
                             validate_schema_at(
                                 sub_schema,
                                 v,
-                                &join_json_pointer(path, k),
+                                &child_path,
                                 depth + 1,
                                 artifact_paths,
                                 redact_values,
@@ -1242,4 +1255,71 @@ pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// Purely structural TypeScript type printer over a [`JsonValue`] (`LLP 0017.002 §2.4`).
+///
+/// NEVER emits raw scalar string/number/boolean values — strictly types & own property keys
+/// (capped at 12 keys, depth `<= 2`, O(1) element-0 sample for arrays).
+///
+/// @ref LLP 0017.002#24-inert-hidden-class-dts-confidentiality-safe-observed-resultshape--safe-resultschema-gate — purely structural TS type printer
+pub fn infer_ts_type_of_json(val: &JsonValue, depth: usize) -> String {
+    match val {
+        JsonValue::Null => "null".to_owned(),
+        JsonValue::Bool(_) => "boolean".to_owned(),
+        JsonValue::Number(_) => "number".to_owned(),
+        JsonValue::String(_) => "string".to_owned(),
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                "unknown[]".to_owned()
+            } else if depth >= 2 {
+                format!("unknown[] /* len={} */", items.len())
+            } else {
+                let elem = infer_ts_type_of_json(&items[0], depth + 1);
+                format!("Array<{elem}> /* len={} */", items.len())
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.is_empty() {
+                return "{}".to_owned();
+            }
+            if depth >= 2 {
+                return format!("Record<string, unknown> /* keys={} */", map.len());
+            }
+            let mut parts: Vec<String> = Vec::with_capacity(map.len().min(12));
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i >= 12 {
+                    parts.push(format!("/* +{} more */", map.len() - 12));
+                    break;
+                }
+                let ty = infer_ts_type_of_json(v, depth + 1);
+                let safe_k = if k.len() <= 64 {
+                    k.as_str()
+                } else {
+                    let mut cut = 64;
+                    while cut > 0 && !k.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    &k[..cut]
+                };
+                if is_simple_ts_key(safe_k) {
+                    parts.push(format!("{safe_k}: {ty}"));
+                } else {
+                    let mut quoted = String::new();
+                    write_json_str(&mut quoted, safe_k);
+                    parts.push(format!("{quoted}: {ty}"));
+                }
+            }
+            format!("{{ {} }}", parts.join("; "))
+        }
+    }
+}
+
+pub(crate) fn is_simple_ts_key(k: &str) -> bool {
+    let mut chars = k.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }

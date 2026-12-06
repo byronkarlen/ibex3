@@ -435,7 +435,27 @@ pub fn replay_bundle_offline_with_limits(
     let mut session = if let Some(ckpt) = explicit_checkpoint {
         AgentSession::from_checkpoint_with_registry(ckpt, stub_registry, replay_cfg)?
     } else if let Some(ref env_bytes) = bundle.base_checkpoint_envelope {
-        let ckpt = Checkpoint::from_ibs0_bytes(env_bytes, &stub_registry, &replay_cfg)?;
+        let blobs: BTreeMap<String, crate::sandbox::ImportBlobAuthority> = bundle
+            .artifacts
+            .iter()
+            .map(|(sha, bytes)| {
+                (
+                    sha.to_ascii_lowercase(),
+                    crate::sandbox::ImportBlobAuthority {
+                        bytes: Arc::from(bytes.as_slice()),
+                        min_taint_mask: 0,
+                        allow_guest_read: true,
+                    },
+                )
+            })
+            .collect();
+        let ckpt = Checkpoint::from_ibs0_bytes_with_blobs(
+            env_bytes,
+            &stub_registry,
+            &replay_cfg,
+            &blobs,
+            crate::sandbox::ImportHostAuthority::default(),
+        )?;
         AgentSession::from_checkpoint_with_registry(&ckpt, stub_registry, replay_cfg)?
     } else {
         AgentSession::new_with_shared_cache(

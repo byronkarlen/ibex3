@@ -204,7 +204,8 @@ fn generate_default_session_id() -> String {
 
 pub type StreamLogSink = Arc<dyn Fn(ConsoleLevel, &str) + Send + Sync>;
 
-/// Per-turn execution overrides (`grant`, `input`, `trace`, `stream_log_sink`, `max_render_bytes`).
+/// Per-turn execution overrides (`grant`, `input`, `trace`, `stream_log_sink`, `max_render_bytes`,
+/// `result_schema`, `rollback_on_invalid_result`).
 #[derive(Default)]
 pub struct TurnOptions<'a> {
     pub input: Option<JsonValue>,
@@ -217,6 +218,11 @@ pub struct TurnOptions<'a> {
     pub async_host: Option<&'a mut dyn AsyncToolHost>,
     pub pause_handler: Option<&'a mut dyn PauseHandler>,
     pub stream_log_sink: Option<StreamLogSink>,
+    /// Optional JSON Schema validated against the unredacted turn return value (`LLP 0017.002 §2.4`).
+    pub result_schema: Option<JsonValue>,
+    /// When `true` AND `result_schema` fails AND 0 `Effect`/`Idempotent` calls ran during the turn,
+    /// roll back heap state automatically (NEVER rolls back after committed side effects!).
+    pub rollback_on_invalid_result: bool,
 }
 
 /// Captured console / print log line from a turn.
@@ -232,6 +238,8 @@ pub struct SessionBindingSummary {
     pub name: String,
     pub is_const: bool,
     pub summary: String,
+    /// Purely structural inferred TypeScript type (zero scalar values, zero getter invocation).
+    pub inferred_ts_type: String,
 }
 
 /// Structured error attached to a failed [`AgentTurnReport`].
@@ -309,12 +317,57 @@ impl AgentTurnReport {
     }
 }
 
+/// Lightweight, zero-heap-copy handle returned by `AgentSession::plan()` and consumed by
+/// `AgentSession::commit_plan()` (`LLP 0017.000 §2.5`).
+#[derive(Clone, Debug)]
+pub struct PlanHandle {
+    pub base_state_digest: String,
+    pub expected_turn_count: u64,
+    pub source: String,
+    pub filename: String,
+    pub input: Option<JsonValue>,
+    /// Effective tool grant policy active during `plan()` (intersected on `commit_plan()` so
+    /// committing can never widen the tool grant!).
+    pub grant_policy: TurnGrantPolicy,
+    /// Ordered `(tool_name, requested_args_sha256)` sequence staged during `plan()`.
+    pub approved_effects: Vec<(String, String)>,
+}
+
 /// Output of `AgentSession::plan()` — dry-run execution where `Effect`/`Idempotent` tools are
 /// staged without executing and the heap is rolled back cleanly after the turn.
 #[derive(Clone, Debug)]
 pub struct IntendedEffectPlan {
     pub report: AgentTurnReport,
     pub staged_effects: Vec<StagedEffect>,
+    pub handle: PlanHandle,
+}
+
+/// Zero-fuel static check report returned by `AgentSession::check()` (`LLP 0017.002 §2.3`).
+#[derive(Clone, Debug)]
+pub struct CheckReport {
+    pub ok: bool,
+    pub manifest: Option<StaticCapabilityManifest>,
+    pub preflight_diagnostics: Vec<PreflightDiagnostic>,
+    pub compile_diagnostics: Vec<CompileDiagnostic>,
+    pub declared_bindings: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Per-blob host authority passed when importing a binary `IBXC` v2 checkpoint envelope
+/// (`LLP 0017.000 §2.2`). Host authority dominates envelope claims:
+/// `taint_mask = env_taint | min_taint_mask`, `guest_readable = env_readable && allow_guest_read`.
+#[derive(Clone, Debug)]
+pub struct ImportBlobAuthority {
+    pub bytes: Arc<[u8]>,
+    pub min_taint_mask: u64,
+    pub allow_guest_read: bool,
+}
+
+/// Session-level host authority floors enforced on `IBXC` v2 checkpoint import (`LLP 0017.000 §2.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportHostAuthority {
+    pub min_taint_mask: u64,
+    pub min_turn_epoch: u64,
 }
 
 /// Immutable compiled snippet handle (`LLP 0016.000 §2.6`) reusable across parameterized inputs.
@@ -350,6 +403,10 @@ impl PreparedTurn {
     pub fn preflight_diagnostics(&self) -> &[PreflightDiagnostic] {
         &self.compiled.preflight_diagnostics
     }
+
+    pub fn declared_bindings(&self) -> &[String] {
+        &self.compiled.declared_bindings
+    }
 }
 
 /// Errors returned by sandbox construction, checkpointing, replay, or durable resume APIs.
@@ -368,6 +425,7 @@ pub enum AgentError {
         orphaned: Vec<String>,
     },
     BudgetExhausted(String),
+    PlanStale(String),
     InvalidConfig(String),
 }
 
@@ -395,6 +453,7 @@ impl fmt::Display for AgentError {
                 orphaned.join(", ")
             ),
             Self::BudgetExhausted(m) => write!(f, "budget exhausted: {m}"),
+            Self::PlanStale(m) => write!(f, "plan stale: {m}"),
             Self::InvalidConfig(m) => write!(f, "invalid config: {m}"),
         }
     }

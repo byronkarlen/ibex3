@@ -1,22 +1,25 @@
 //! Single-parse Oxc static capability manifest extraction, runtime attenuation policy,
-//! and three-valued zero-drift pre-flight diagnostics (`LLP 0016.003 §2.1–2.2`).
+//! and zero-false-positive three-valued pre-flight diagnostics (`LLP 0016.003`, `LLP 0017.002`).
 //!
 //! Runs strictly inside `crates/ibex-agent` (`ibex-compile` stays tool-agnostic).
 //!
 //! @ref LLP 0016.003#21-transitive-static-capability-manifest--runtime-attenuation-cratesibex-agentsrcpreflightrs — StaticCapabilityManifest & TurnGrantPolicy
-//! @ref LLP 0016.003#22-honest-three-valued-pre-flight-diagnostics--runtime-output_schema-validation-preflightrs-toolsrs — three-valued pre-flight diagnostics
+//! @ref LLP 0017.002#21-live-realm-anchored-unbound-value-identifier-check-preflight-sessioninspectrs — live-realm unbound value-identifier check
+//! @ref LLP 0017.002#22-sound-non-escaping-1-hop-const-propagation-outputschema-member-checks--asyncfloating-warnings — sound 1-hop const, outputSchema, floating call & async checks
 
-use crate::hints::{absent_global_hint, closest_tool_name};
+mod checks;
+
+use crate::hints::{absent_global_hint, closest_tool_name, levenshtein};
 use crate::json::{JsonValue, PreflightValue, SchemaCheckVerdict, validate_json_schema_tri};
 use crate::tools::{EffectClass, ToolMeta};
-use crate::web_core::WebCoreProfile;
+use crate::web_core::{LivePreludeModuleMeta, WebCoreProfile};
 use crate::workspace::AgentWorkspace;
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::Parser;
-use oxc_semantic::{NodeId, Semantic, SemanticBuilder};
+use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Static capability manifest computed across the entry snippet and its transitively imported
 /// workspace modules.
@@ -117,7 +120,10 @@ impl PreflightReport {
     pub fn blocking_errors(&self, strict: bool) -> Vec<&PreflightDiagnostic> {
         self.diagnostics
             .iter()
-            .filter(|d| d.severity == PreflightSeverity::Error || (strict && d.code != "W_MISSING_AWAIT"))
+            .filter(|d| {
+                d.severity == PreflightSeverity::Error
+                    || (strict && !matches!(d.code.as_str(), "W_MISSING_AWAIT" | "W_FLOATING_TOOL_CALL"))
+            })
             .collect()
     }
 
@@ -126,19 +132,31 @@ impl PreflightReport {
     }
 }
 
+/// Live realm + workspace environment anchored into static pre-flight (`LLP 0017.002`).
+pub struct PreflightEnv<'a> {
+    pub metas: &'a [ToolMeta],
+    pub visible_filter: Option<&'a BTreeSet<String>>,
+    pub persisted_bindings: &'a BTreeSet<String>,
+    pub web_core: &'a WebCoreProfile,
+    pub global_env_names: &'a BTreeSet<String>,
+    pub freeze_global_this: bool,
+    pub live_preludes: &'a [LivePreludeModuleMeta],
+    pub workspace: &'a AgentWorkspace,
+    pub importer_id: Option<&'a str>,
+    /// Span of the trailing expression statement in an entry snippet (excluded from `W_FLOATING_TOOL_CALL`
+    /// because the snippet compiler auto-returns it!).
+    pub trailing_expr_stmt_span: Option<Span>,
+}
+
 /// Analyze an already-parsed Oxc `Program` + `Semantic` for capability manifest + pre-flight
 /// diagnostics, using `line_offset` so wrapped entry snippets report exact user 1-based `(line, col)`.
-#[allow(clippy::too_many_arguments)]
 pub fn analyze_parsed_program<'a>(
     source: &str,
     filename: &str,
     line_offset: i32,
     program: &'a Program<'a>,
     semantic: &Semantic<'a>,
-    metas: &[ToolMeta],
-    visible_filter: Option<&BTreeSet<String>>,
-    persisted_bindings: &BTreeSet<String>,
-    web_core: &WebCoreProfile,
+    env: &PreflightEnv<'_>,
 ) -> PreflightReport {
     let mut ctx = PreflightCtx {
         line_starts: build_line_starts(source),
@@ -146,15 +164,27 @@ pub fn analyze_parsed_program<'a>(
         filename,
         line_offset,
         semantic,
-        metas,
-        visible_filter,
-        persisted_bindings,
-        web_core,
+        metas: env.metas,
+        visible_filter: env.visible_filter,
+        persisted_bindings: env.persisted_bindings,
+        web_core: env.web_core,
+        global_env_names: env.global_env_names,
+        freeze_global_this: env.freeze_global_this,
+        live_preludes: env.live_preludes,
+        workspace: env.workspace,
+        importer_id: env.importer_id,
+        trailing_expr_stmt_span: env.trailing_expr_stmt_span,
+        safe_const_values: HashMap::new(),
+        output_schema_bindings: HashMap::new(),
+        async_fn_symbols: HashSet::new(),
+        unawaited_promise_symbols: HashMap::new(),
         manifest: StaticCapabilityManifest::default(),
         diagnostics: Vec::new(),
         reported: BTreeSet::new(),
+        cached_candidates: None,
+        suggestions_remaining: 16,
     };
-    let _ = program;
+    ctx.collect_symbol_facts(program);
     ctx.walk_nodes();
     PreflightReport {
         manifest: ctx.manifest,
@@ -164,18 +194,14 @@ pub fn analyze_parsed_program<'a>(
 
 /// Analyze transitively imported [`AgentWorkspace`] modules and merge their manifests and
 /// pre-flight diagnostics into `entry_report`.
-#[allow(clippy::too_many_arguments)]
 pub fn analyze_workspace_imports(
     entry_report: &mut PreflightReport,
     resolved_paths: &[String],
-    workspace: &AgentWorkspace,
-    metas: &[ToolMeta],
-    visible_filter: Option<&BTreeSet<String>>,
-    web_core: &WebCoreProfile,
+    env: &PreflightEnv<'_>,
 ) {
     let empty_persisted = BTreeSet::new();
     for path in resolved_paths {
-        let Some(m) = workspace.get(path) else {
+        let Some(m) = env.workspace.get(path) else {
             entry_report.manifest.open = true;
             entry_report
                 .manifest
@@ -213,39 +239,65 @@ pub fn analyze_workspace_imports(
         let built = SemanticBuilder::new()
             .with_build_nodes(true)
             .build(&parsed.program);
+        let sub_env = PreflightEnv {
+            metas: env.metas,
+            visible_filter: env.visible_filter,
+            persisted_bindings: &empty_persisted,
+            web_core: env.web_core,
+            global_env_names: env.global_env_names,
+            freeze_global_this: env.freeze_global_this,
+            live_preludes: env.live_preludes,
+            workspace: env.workspace,
+            importer_id: Some(path.as_str()),
+            trailing_expr_stmt_span: None,
+        };
         let sub = analyze_parsed_program(
             &m.source,
             path,
             0,
             &parsed.program,
             &built.semantic,
-            metas,
-            visible_filter,
-            &empty_persisted,
-            web_core,
+            &sub_env,
         );
         entry_report.manifest.merge(sub.manifest);
         entry_report.diagnostics.extend(sub.diagnostics);
     }
 }
 
-struct PreflightCtx<'a, 's> {
-    source: &'s str,
-    line_starts: Vec<u32>,
-    filename: &'s str,
-    line_offset: i32,
-    semantic: &'s Semantic<'a>,
-    metas: &'s [ToolMeta],
-    visible_filter: Option<&'s BTreeSet<String>>,
-    persisted_bindings: &'s BTreeSet<String>,
-    web_core: &'s WebCoreProfile,
-    manifest: StaticCapabilityManifest,
-    diagnostics: Vec<PreflightDiagnostic>,
-    reported: BTreeSet<(u32, String)>,
+pub(crate) struct OutputSchemaBinding {
+    pub tool_name: String,
+    pub allowed_props: BTreeSet<String>,
+}
+
+pub(crate) struct PreflightCtx<'a, 's> {
+    pub(crate) source: &'s str,
+    pub(crate) line_starts: Vec<u32>,
+    pub(crate) filename: &'s str,
+    pub(crate) line_offset: i32,
+    pub(crate) semantic: &'s Semantic<'a>,
+    pub(crate) metas: &'s [ToolMeta],
+    pub(crate) visible_filter: Option<&'s BTreeSet<String>>,
+    pub(crate) persisted_bindings: &'s BTreeSet<String>,
+    pub(crate) web_core: &'s WebCoreProfile,
+    pub(crate) global_env_names: &'s BTreeSet<String>,
+    pub(crate) freeze_global_this: bool,
+    pub(crate) live_preludes: &'s [LivePreludeModuleMeta],
+    pub(crate) workspace: &'s AgentWorkspace,
+    pub(crate) importer_id: Option<&'s str>,
+    pub(crate) trailing_expr_stmt_span: Option<Span>,
+    pub(crate) safe_const_values: HashMap<SymbolId, PreflightValue>,
+    pub(crate) output_schema_bindings: HashMap<SymbolId, OutputSchemaBinding>,
+    pub(crate) async_fn_symbols: HashSet<SymbolId>,
+    pub(crate) unawaited_promise_symbols: HashMap<SymbolId, String>,
+    pub(crate) manifest: StaticCapabilityManifest,
+    pub(crate) diagnostics: Vec<PreflightDiagnostic>,
+    pub(crate) reported: BTreeSet<(u32, String)>,
+    pub(crate) cached_candidates: Option<Vec<String>>,
+    pub(crate) suggestions_remaining: usize,
 }
 
 impl<'a> PreflightCtx<'a, '_> {
-    fn line_col(&self, offset: u32) -> (u32, u32) {
+    pub(crate) fn line_col(&self, offset: u32) -> (u32, u32) {
         let clamped = (offset as usize).min(self.source.len()) as u32;
         let line_idx = self
             .line_starts
@@ -263,14 +315,26 @@ impl<'a> PreflightCtx<'a, '_> {
         (line, col)
     }
 
-    fn is_unbound(&self, id: &IdentifierReference<'a>) -> bool {
+    pub(crate) fn is_unbound(&self, id: &IdentifierReference<'a>) -> bool {
         id.reference_id
             .get()
             .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id())
             .is_none()
     }
 
-    fn mark_open(&mut self, reason: impl Into<String>) {
+    pub(crate) fn is_unbound_value_ref(&self, id: &IdentifierReference<'a>) -> bool {
+        let Some(ref_id) = id.reference_id.get() else {
+            return false;
+        };
+        let r = self.semantic.scoping().get_reference(ref_id);
+        if r.symbol_id().is_some() {
+            return false;
+        }
+        let flags = r.flags();
+        flags.is_value() && !flags.is_value_as_type()
+    }
+
+    pub(crate) fn mark_open(&mut self, reason: impl Into<String>) {
         self.manifest.open = true;
         let r = reason.into();
         if !self.manifest.open_reasons.contains(&r) {
@@ -278,7 +342,7 @@ impl<'a> PreflightCtx<'a, '_> {
         }
     }
 
-    fn push_diag(
+    pub(crate) fn push_diag(
         &mut self,
         span: Span,
         severity: PreflightSeverity,
@@ -301,7 +365,7 @@ impl<'a> PreflightCtx<'a, '_> {
         });
     }
 
-    fn find_meta(&self, name: &str) -> Option<&ToolMeta> {
+    pub(crate) fn find_meta(&self, name: &str) -> Option<&ToolMeta> {
         self.metas.iter().find(|m| {
             m.name == name
                 && self
@@ -310,7 +374,7 @@ impl<'a> PreflightCtx<'a, '_> {
         })
     }
 
-    fn is_namespace_prefix(&self, prefix: &str) -> bool {
+    pub(crate) fn is_namespace_prefix(&self, prefix: &str) -> bool {
         let dot = format!("{prefix}.");
         self.metas.iter().any(|m| {
             m.name.starts_with(&dot)
@@ -324,47 +388,75 @@ impl<'a> PreflightCtx<'a, '_> {
         let nodes = self.semantic.nodes();
         for node in nodes.iter() {
             match node.kind() {
-                AstKind::IdentifierReference(id) if self.is_unbound(id) => {
-                    let name = id.name.as_str();
-                    if name == "tools" || name == "globalThis" {
-                        self.inspect_root_usage(node.id(), name);
-                    } else if self.persisted_bindings.contains(name) {
-                        // A persisted session binding may hold an earlier closure or tool alias.
-                        self.mark_open(format!("references persisted session binding '{name}'"));
-                    } else if let Some(hint) =
-                        absent_global_hint(name, self.metas, self.visible_filter, self.web_core)
-                        && !self.is_typeof_operand(node.id())
+                AstKind::IdentifierReference(id) => {
+                    if self.is_unbound_value_ref(id) {
+                        let name = id.name.as_str();
+                        if name == "tools" || name == "globalThis" {
+                            self.inspect_root_usage(node.id(), name);
+                        } else if name == "prelude" {
+                            self.inspect_prelude_usage(node.id(), id.span);
+                        } else if self.persisted_bindings.contains(name) {
+                            self.mark_open(format!("references persisted session binding '{name}'"));
+                        } else if let Some(hint) =
+                            absent_global_hint(name, self.metas, self.visible_filter, self.web_core)
+                            && !self.is_typeof_operand(node.id())
+                        {
+                            self.push_diag(
+                                id.span,
+                                PreflightSeverity::Warning,
+                                "W_ABSENT_GLOBAL",
+                                format!("'{name}' is not defined in this ibex3 sandbox"),
+                                Some(hint),
+                            );
+                        } else {
+                            self.inspect_unbound_value_ident(node.id(), id);
+                        }
+                    } else if let Some(ref_id) = id.reference_id.get()
+                        && let Some(sym_id) = self.semantic.scoping().get_reference(ref_id).symbol_id()
                     {
-                        self.push_diag(
-                            id.span,
-                            PreflightSeverity::Warning,
-                            "W_ABSENT_GLOBAL",
-                            format!("'{name}' is not defined in this ibex3 sandbox"),
-                            Some(hint),
-                        );
+                        self.inspect_bound_symbol_read(node.id(), id, sym_id);
                     }
                 }
                 AstKind::CallExpression(call) => {
                     self.inspect_call(node.id(), call);
+                    self.inspect_async_local_call(node.id(), call);
                 }
                 _ => {}
             }
         }
     }
 
-    fn is_typeof_operand(&self, node_id: NodeId) -> bool {
-        matches!(
-            self.semantic.nodes().parent_kind(node_id),
-            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
-        )
+    pub(crate) fn is_typeof_operand(&self, node_id: NodeId) -> bool {
+        let nodes = self.semantic.nodes();
+        let mut cur = node_id;
+        while let Some(pid) = self.parent_node(cur) {
+            match nodes.kind(pid) {
+                AstKind::ParenthesizedExpression(_) => cur = pid,
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => return true,
+                _ => return false,
+            }
+        }
+        false
     }
 
-    fn parent_node(&self, cur: NodeId) -> Option<NodeId> {
+    pub(crate) fn parent_node(&self, cur: NodeId) -> Option<NodeId> {
         let pid = self.semantic.nodes().parent_id(cur);
         (pid != cur).then_some(pid)
     }
 
-    fn is_guarded_or_optional(&self, start_id: NodeId, call_optional: bool) -> bool {
+    pub(crate) fn is_inside_regular_function(&self, start_id: NodeId) -> bool {
+        let nodes = self.semantic.nodes();
+        let mut cur = start_id;
+        while let Some(pid) = self.parent_node(cur) {
+            if matches!(nodes.kind(pid), AstKind::Function(_)) {
+                return true;
+            }
+            cur = pid;
+        }
+        false
+    }
+
+    pub(crate) fn is_guarded_or_optional(&self, start_id: NodeId, call_optional: bool) -> bool {
         if call_optional {
             return true;
         }
@@ -378,9 +470,6 @@ impl<'a> PreflightCtx<'a, '_> {
                 | AstKind::ConditionalExpression(_)
                 | AstKind::LogicalExpression(_) => return true,
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => {
-                    // Only ignore our exact outer/inner wrapper arrows (`export default (...) =>
-                    // { return (async () => { ... })(); }`), skipping intermediate parentheses,
-                    // NOT user callbacks passed as arguments (e.g. `arr.map(() => tools.bad())`)!
                     let mut gp_opt = self.parent_node(pid);
                     while let Some(gp) = gp_opt
                         && matches!(nodes.kind(gp), AstKind::ParenthesizedExpression(_))
@@ -445,15 +534,12 @@ impl<'a> PreflightCtx<'a, '_> {
                                 cur = pid;
                                 continue;
                             } else if prop == "globalThis" {
-                                // `globalThis.globalThis.tools.*` keeps walking through globalThis!
                                 cur = pid;
                                 continue;
                             } else {
-                                // Accessing `globalThis.Math` etc. does not touch `tools`.
                                 return;
                             }
                         }
-                        // Treat `.call`/`.apply`/`.bind` on a known leaf tool as referencing that tool.
                         if matches!(prop, "call" | "apply" | "bind") && !segments.is_empty() {
                             let leaf = segments.join(".");
                             if self.find_meta(&leaf).is_some() {
@@ -474,8 +560,6 @@ impl<'a> PreflightCtx<'a, '_> {
                             if !saw_tools {
                                 if prop == "tools" {
                                     saw_tools = true;
-                                    // Using `globalThis["tools"]` is dynamic-style; mark open if
-                                    // chained further or not directly calling a known tool.
                                     self.mark_open("computed access on globalThis[\"tools\"]");
                                     cur = pid;
                                     continue;
@@ -522,17 +606,13 @@ impl<'a> PreflightCtx<'a, '_> {
                     return;
                 }
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => {
-                    // `typeof tools.foo` is a safe feature probe.
                     return;
                 }
                 _ => break,
             }
         }
 
-        // Reached non-call parent: deny-by-default for any escaped bare `globalThis` or `tools`!
         if !saw_tools {
-            // Any bare `globalThis` reference not consumed directly by a non-tools static member
-            // read or `typeof` could escape via comma/ternary/logical/IIFE/for-in/default param!
             self.mark_open("globalThis escaped by value or non-static expression");
             return;
         }
@@ -547,7 +627,6 @@ impl<'a> PreflightCtx<'a, '_> {
         if self.is_namespace_prefix(&path) {
             self.mark_open(format!("tool namespace 'tools.{path}' escaped without call"));
         } else if self.find_meta(&path).is_some() {
-            // Referencing a tool function by value (e.g. `rows.map(tools.x)`): record it in manifest!
             self.record_tool_path(&path);
         }
     }
@@ -562,9 +641,7 @@ impl<'a> PreflightCtx<'a, '_> {
         }
     }
 
-    /// Extract static `tools.<a.b>` path from a call callee expression if root is unbound `tools`
-    /// or `globalThis.tools`.
-    fn extract_static_tool_callee(&self, expr: &Expression<'a>) -> Option<String> {
+    pub(crate) fn extract_static_tool_callee(&self, expr: &Expression<'a>) -> Option<String> {
         let mut parts: Vec<String> = Vec::new();
         let mut cur = expr.without_parentheses();
         loop {
@@ -643,7 +720,7 @@ impl<'a> PreflightCtx<'a, '_> {
             );
         }
 
-        // 2. Three-valued schema check on static literal argument.
+        // 2. Three-valued schema check on static literal OR sound non-escaping 1-hop const!
         let arg_val = match call.arguments.first() {
             None => {
                 if meta.input_schema.get("type").and_then(JsonValue::as_str) == Some("object") {
@@ -655,7 +732,7 @@ impl<'a> PreflightCtx<'a, '_> {
             Some(Argument::SpreadElement(_)) => PreflightValue::Unknown,
             Some(arg) => arg
                 .as_expression()
-                .map(expr_to_preflight_value)
+                .map(|e| self.resolve_arg_preflight_value(e))
                 .unwrap_or(PreflightValue::Unknown),
         };
         if let SchemaCheckVerdict::Invalid(reason) =
@@ -670,36 +747,49 @@ impl<'a> PreflightCtx<'a, '_> {
             );
         }
 
-        // 3. Advisory forgotten-`await` check on `is_async` tools.
-        if meta.is_async
-            && let Some(pid) = self.parent_node(call_node_id)
-        {
-            let missing_await = match self.semantic.nodes().kind(pid) {
-                AstKind::StaticMemberExpression(m) => {
-                    let p = m.property.name.as_str();
-                    !matches!(p, "then" | "catch" | "finally")
-                        && m.object.span().contains_inclusive(call.span)
-                }
-                AstKind::BinaryExpression(_) | AstKind::TemplateLiteral(_) => true,
-                _ => false,
-            };
-            if missing_await {
-                self.push_diag(
-                    call.span,
-                    PreflightSeverity::Warning,
-                    "W_MISSING_AWAIT",
-                    format!(
-                        "tools.{} is async and returns a Promise; accessing its result directly without `await`",
-                        meta.name
-                    ),
-                    Some(format!("did you forget `await tools.{}(...)`?", meta.name)),
-                );
-            }
+        // 3. Advisory forgotten-`await` AND floating bare statement checks on `is_async` tools.
+        if meta.is_async {
+            self.check_async_tool_usage(call_node_id, call, &meta.name);
         }
     }
 }
 
-fn expr_to_preflight_value(expr: &Expression<'_>) -> PreflightValue {
+pub(crate) fn closest_name<'a>(
+    needle: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+    max_dist: usize,
+) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    let needle_len = needle.len();
+    for cand in candidates {
+        if cand == needle || cand.starts_with("__ibex$") {
+            continue;
+        }
+        if needle_len.abs_diff(cand.len()) > max_dist * 4 {
+            continue;
+        }
+        let d = levenshtein(needle, cand);
+        if d <= max_dist && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+            if d == 1 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, s)| s.to_owned())
+}
+
+fn is_unshadowed_ident(id: &IdentifierReference<'_>, semantic: &Semantic<'_>) -> bool {
+    id.reference_id
+        .get()
+        .and_then(|r| semantic.scoping().get_reference(r).symbol_id())
+        .is_none()
+}
+
+pub(crate) fn expr_to_preflight_value(
+    expr: &Expression<'_>,
+    semantic: &Semantic<'_>,
+) -> PreflightValue {
     match expr.without_parentheses() {
         Expression::NullLiteral(_) => PreflightValue::Known(JsonValue::Null),
         Expression::BooleanLiteral(b) => PreflightValue::Known(JsonValue::Bool(b.value)),
@@ -722,7 +812,9 @@ fn expr_to_preflight_value(expr: &Expression<'_>) -> PreflightValue {
             }
             _ => PreflightValue::Unknown,
         },
-        Expression::Identifier(id) if id.name == "NaN" || id.name == "Infinity" => {
+        Expression::Identifier(id)
+            if (id.name == "NaN" || id.name == "Infinity") && is_unshadowed_ident(id, semantic) =>
+        {
             PreflightValue::Known(JsonValue::Null)
         }
         Expression::ArrayExpression(arr) => {
@@ -737,7 +829,7 @@ fn expr_to_preflight_value(expr: &Expression<'_>) -> PreflightValue {
                     _ => {
                         let pv = el
                             .as_expression()
-                            .map(expr_to_preflight_value)
+                            .map(|e| expr_to_preflight_value(e, semantic))
                             .unwrap_or(PreflightValue::Unknown);
                         if !matches!(pv, PreflightValue::Known(_)) {
                             all_known = false;
@@ -784,15 +876,15 @@ fn expr_to_preflight_value(expr: &Expression<'_>) -> PreflightValue {
                         if key_str == "__proto__" {
                             continue;
                         }
-                        // `undefined` properties are omitted by `js_to_json`.
                         if matches!(
                             p.value.without_parentheses(),
-                            Expression::Identifier(id) if id.name == "undefined"
+                            Expression::Identifier(id)
+                                if id.name == "undefined" && is_unshadowed_ident(id, semantic)
                         ) {
                             fields.remove(key_str.as_str());
                             continue;
                         }
-                        let pv = expr_to_preflight_value(&p.value);
+                        let pv = expr_to_preflight_value(&p.value, semantic);
                         if !matches!(pv, PreflightValue::Known(_)) {
                             all_known = false;
                         }

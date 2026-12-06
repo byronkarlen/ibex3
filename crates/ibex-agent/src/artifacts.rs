@@ -6,14 +6,18 @@
 //! @ref LLP 0016.004#21-unforgeable-artifactref--brand-sentinel-recovery-cratesibex-seamsrchandlers-cratesibex-agentsrcartifactsrs — ArtifactStore & brand sentinel
 //! @ref LLP 0016.004#22-explicit-flow-taint-aware-output-redaction-policy-cratesibex-agentsrcartifactsrs-srcsessionrs — RedactionPolicy
 
-use crate::json::{JsonValue, json_to_js};
+use crate::artifact_json::{
+    JsonOutlineOptions, JsonScanError, JsonSelectOptions, json_outline_bytes, json_select_bytes,
+};
+use crate::json::{JsonValue, js_to_json, json_to_js};
 use crate::replay::sha256_hex;
 use crate::tools::ToolRuntimeState;
 use crate::web_core::alloc_null_proto_object;
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, TypedArrayCell};
 use ibex_seam::direct::set_plain_prop;
 use ibex_seam::handle::{
-    HandleTable, OpaqueHandleBrand, OpaqueHandleId, mint_opaque_handle_js, read_opaque_handle_js,
+    HandleTable, HandleTableSnapshot, OpaqueHandleBrand, OpaqueHandleId, mint_opaque_handle_js,
+    read_opaque_handle_js,
 };
 use ibex_value::Value;
 use ibex_vm::object::{freeze_intrinsic, get_prop_by_atom};
@@ -24,7 +28,14 @@ use ibex_vm::typed_array::{
 use ibex_vm::inspect_hooks::ResolvedFrame;
 use ibex_vm::{CapCallback, CapSlot, ThrownReport, Vm, VmError};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static NEXT_ARTIFACT_RECORD_UID: AtomicU64 = AtomicU64::new(1);
+
+fn next_artifact_record_uid() -> u64 {
+    NEXT_ARTIFACT_RECORD_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Free `vm.web_slots` index reserved for `ibex-agent`'s internal realm container
 /// (`ibex-web-core` uses slots `0..=2`; slot `3` is GC-traced, `RealmTemplate`-relocated,
@@ -46,6 +57,10 @@ const BRAND_SENTINEL_KEY: &str = "brand_sentinel";
 /// `guest_readable`) from immutable shared bytes (`Arc<[u8]>`).
 #[derive(Clone, Debug)]
 pub struct ArtifactHandleRecord {
+    /// Immutable process-unique record identity (preserved across in-memory checkpoint `Clone`,
+    /// freshly allocated on every `new()` and `IBXC` import) so `WireArtifactTable` can never
+    /// alias two distinct artifacts that happen to share an `(id, gen, epoch)` slot!
+    pub uid: u64,
     pub bytes: Arc<[u8]>,
     /// Host-only SHA-256 content digest (NEVER disclosed to guest JS when `taint_mask != 0`
     /// or `!guest_readable`, preventing low-entropy secret brute-force oracles).
@@ -71,6 +86,7 @@ impl ArtifactHandleRecord {
         let bytes: Arc<[u8]> = bytes.into();
         let internal_sha256 = sha256_hex(&bytes);
         Self {
+            uid: next_artifact_record_uid(),
             bytes,
             internal_sha256,
             media_type: media_type.into(),
@@ -179,6 +195,53 @@ impl ArtifactStore {
     pub fn bump_partition_epoch(&mut self) -> u32 {
         self.total_bytes = 0;
         self.table.bump_partition_epoch()
+    }
+
+    /// Iterate all live `(OpaqueHandleId, &ArtifactHandleRecord)` pairs in slot order.
+    pub fn iter_live(&self) -> impl Iterator<Item = (OpaqueHandleId, &ArtifactHandleRecord)> {
+        self.table.iter_live(Some(ARTIFACT_HANDLE_TAG))
+    }
+
+    /// Snapshot the exact `HandleTable` slot topology (live entries + vacant-slot generation
+    /// fences + `partition_epoch` + `free_list`) for checkpoint serialization (`LLP 0017.000 §2.2`).
+    ///
+    /// @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — ArtifactStore topology snapshot
+    pub fn snapshot_topology(&self) -> HandleTableSnapshot<ArtifactHandleRecord> {
+        self.table.snapshot()
+    }
+
+    /// Restore an [`ArtifactStore`] from a verified [`HandleTableSnapshot`], enforcing limits.
+    pub fn from_snapshot_topology(
+        snap: HandleTableSnapshot<ArtifactHandleRecord>,
+        max_artifacts: usize,
+        max_total_bytes: usize,
+        max_read_bytes: usize,
+        max_scan_bytes: usize,
+    ) -> Result<Self, String> {
+        let table = HandleTable::from_snapshot(snap)?;
+        let live_count = table.live_count();
+        if live_count > max_artifacts {
+            return Err(format!(
+                "restored artifact handle count ({live_count}) exceeds max_artifacts ({max_artifacts})"
+            ));
+        }
+        let mut total_bytes = 0usize;
+        for (_, rec) in table.iter_live(Some(ARTIFACT_HANDLE_TAG)) {
+            total_bytes = total_bytes.saturating_add(rec.bytes.len());
+        }
+        if total_bytes > max_total_bytes {
+            return Err(format!(
+                "restored artifact store bytes ({total_bytes}) exceeds max_total_bytes ({max_total_bytes})"
+            ));
+        }
+        Ok(Self {
+            table,
+            total_bytes,
+            max_artifacts: max_artifacts.max(1),
+            max_total_bytes: max_total_bytes.max(1024),
+            max_read_bytes: max_read_bytes.max(1024),
+            max_scan_bytes: max_scan_bytes.max(4096),
+        })
     }
 }
 
@@ -383,6 +446,8 @@ pub const ARTIFACT_CAP_NAMES: &[&str] = &[
     "__artifacts_text",
     "__artifacts_lines",
     "__artifacts_grep",
+    "__artifacts_jsonOutline",
+    "__artifacts_jsonSelect",
     "__artifacts_fromBytes",
     "__artifacts_fromText",
 ];
@@ -403,6 +468,8 @@ pub fn install_artifacts_namespace(
         ("text", "__artifacts_text"),
         ("lines", "__artifacts_lines"),
         ("grep", "__artifacts_grep"),
+        ("jsonOutline", "__artifacts_jsonOutline"),
+        ("jsonSelect", "__artifacts_jsonSelect"),
         ("fromBytes", "__artifacts_fromBytes"),
         ("fromText", "__artifacts_fromText"),
     ];
@@ -704,6 +771,96 @@ fn make_artifact_callback(
                 ]);
                 json_to_js(vm, &res).map_err(|e| vm.make_type_error(&e))
             }
+            "__artifacts_jsonOutline" => {
+                let id = extract_handle(vm, brand, arg(0))?;
+                let (rec, _max_read, max_scan) = fetch_readable_with_scan_and_latch(
+                    vm,
+                    &store,
+                    &tool_state,
+                    id,
+                    "jsonOutline",
+                )?;
+                let mut opts = JsonOutlineOptions::default();
+                if max_scan < DEFAULT_MAX_ARTIFACT_SCAN_BYTES {
+                    opts.max_scan_bytes = opts.max_scan_bytes.min(max_scan);
+                }
+                let opts_val = arg(1);
+                if !opts_val.is_undefined() && !opts_val.is_null() {
+                    let j = js_to_json(vm, opts_val)
+                        .map_err(|e| vm.make_type_error(&format!("artifacts.jsonOutline opts: {e}")))?;
+                    if let Some(d) = j.get("maxDepth").and_then(JsonValue::as_u64) {
+                        opts.max_depth = d as usize;
+                    }
+                    if let Some(k) = j.get("maxKeys").and_then(JsonValue::as_u64) {
+                        opts.max_keys = k as usize;
+                    }
+                    if let Some(c) = j.get("maxSampleChars").and_then(JsonValue::as_u64) {
+                        opts.max_sample_chars = c as usize;
+                    }
+                }
+                let outline = json_outline_bytes(&rec.bytes, &opts, |delta| {
+                    vm.charge_runtime_fuel((delta / 64).max(1) as u64)
+                        .map_err(|_| JsonScanError::OutOfFuel)
+                })
+                .map_err(|e| map_json_scan_err(vm, "jsonOutline", e))?;
+                json_to_js(vm, &outline).map_err(|e| vm.make_type_error(&e))
+            }
+            "__artifacts_jsonSelect" => {
+                let id = extract_handle(vm, brand, arg(0))?;
+                let ptr_val = arg(1);
+                let pointer = if ptr_val.is_undefined() || ptr_val.is_null() {
+                    String::new()
+                } else if ptr_val.is_string() {
+                    unsafe { heap_string_to_rust(&vm.heap, ptr_val.as_ptr().unwrap()) }
+                } else {
+                    return Err(vm.make_type_error(
+                        "artifacts.jsonSelect: pointer must be a string (RFC 6901)",
+                    ));
+                };
+                let (rec, max_read, max_scan) = fetch_readable_with_scan_and_latch(
+                    vm,
+                    &store,
+                    &tool_state,
+                    id,
+                    "jsonSelect",
+                )?;
+                let mut opts = JsonSelectOptions {
+                    max_bytes: JsonSelectOptions::default().max_bytes.min(max_read),
+                    ..JsonSelectOptions::default()
+                };
+                if max_scan < DEFAULT_MAX_ARTIFACT_SCAN_BYTES {
+                    opts.max_scan_bytes = opts.max_scan_bytes.min(max_scan);
+                }
+                let opts_val = arg(2);
+                if !opts_val.is_undefined() && !opts_val.is_null() {
+                    let j = js_to_json(vm, opts_val)
+                        .map_err(|e| vm.make_type_error(&format!("artifacts.jsonSelect opts: {e}")))?;
+                    if let Some(o) = j.get("offset").and_then(JsonValue::as_u64) {
+                        opts.offset = o as usize;
+                    }
+                    if let Some(l) = j.get("limit").and_then(JsonValue::as_u64) {
+                        opts.limit = l as usize;
+                    }
+                    if let Some(mb) = j.get("maxBytes").and_then(JsonValue::as_u64) {
+                        opts.max_bytes = (mb as usize).min(max_read);
+                    }
+                    if let Some(arr) = j.get("fields").and_then(JsonValue::as_array) {
+                        let fields: Vec<String> = arr
+                            .iter()
+                            .filter_map(JsonValue::as_str)
+                            .take(64)
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        opts.fields = Some(fields);
+                    }
+                }
+                let res = json_select_bytes(&rec.bytes, &pointer, &opts, |delta| {
+                    vm.charge_runtime_fuel((delta / 64).max(1) as u64)
+                        .map_err(|_| JsonScanError::OutOfFuel)
+                })
+                .map_err(|e| map_json_scan_err(vm, "jsonSelect", e))?;
+                json_to_js(vm, &res).map_err(|e| vm.make_type_error(&e))
+            }
             "__artifacts_fromBytes" => {
                 let byte_len = inspect_guest_bytes_len(vm, arg(0))?;
                 store
@@ -961,6 +1118,20 @@ fn read_opt_bounded_meta_string(
     Ok(Some(s))
 }
 
+fn map_json_scan_err(vm: &mut Vm, method: &str, err: JsonScanError) -> Value {
+    match err {
+        JsonScanError::OutOfFuel => Value::UNDEFINED,
+        JsonScanError::InvalidJson(m) => {
+            vm.make_type_error(&format!("artifacts.{method}: invalid JSON ({m})"))
+        }
+        JsonScanError::InvalidPointer(m) => {
+            vm.make_type_error(&format!("artifacts.{method}: {m}"))
+        }
+        JsonScanError::NotFound(m) => vm.make_range_error(&format!("artifacts.{method}: {m}")),
+        JsonScanError::TooLarge(m) => vm.make_range_error(&format!("artifacts.{method}: {m}")),
+    }
+}
+
 /// Static ambient TypeScript declarations for `globalThis.artifacts`.
 pub const ARTIFACTS_DTS_FRAGMENT: &str = r#"// Opaque Host Artifacts (installed)
 declare interface ArtifactRef { readonly __brand: unique symbol; }
@@ -971,6 +1142,8 @@ declare const artifacts: {
   text(ref: ArtifactRef, start?: number, end?: number): string;
   lines(ref: ArtifactRef, startLine?: number, maxLines?: number): { lines: string[]; truncated: boolean; scannedBytes: number };
   grep(ref: ArtifactRef, needle: string, maxMatches?: number, ignoreCase?: boolean): { matches: Array<{ line: number; text: string }>; truncated: boolean; scannedBytes: number };
+  jsonOutline(ref: ArtifactRef, opts?: { maxDepth?: number; maxKeys?: number; maxSampleChars?: number }): Record<string, unknown>;
+  jsonSelect(ref: ArtifactRef, pointer: string, opts?: { offset?: number; limit?: number; fields?: string[]; maxBytes?: number }): { value: unknown; totalLength?: number; truncated: boolean; scannedBytes: number };
   fromBytes(bytes: Uint8Array | ArrayBuffer, mediaType?: string, label?: string): ArtifactRef;
   fromText(text: string, mediaType?: string, label?: string): ArtifactRef;
 };

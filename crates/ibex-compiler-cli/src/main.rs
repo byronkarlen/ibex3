@@ -12,16 +12,17 @@ use std::{
 
 use ibex_compile::{
     AdmitPolicy, CompileDiagnostic, CompileError, CompileLimits, CompileOptions, compile_file,
-    compile_source,
+    compile_source, extract_module_dts_with_ts,
 };
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--admit] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]";
+const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
     input: PathBuf,
     output: Option<PathBuf>,
     emit_c: Option<PathBuf>,
+    emit_dts: Option<PathBuf>,
     filename: Option<String>,
     return_exports: bool,
     admit: bool,
@@ -43,6 +44,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut input = None;
     let mut output = None;
     let mut emit_c = None;
+    let mut emit_dts = None;
     let mut filename = None;
     let mut return_exports = false;
     let mut admit = false;
@@ -79,6 +81,14 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 );
             }
             Some("--return-exports") => return_exports = true,
+            Some("--emit-dts") => {
+                if emit_dts.is_some() {
+                    return Err("--emit-dts specified twice".into());
+                }
+                emit_dts = Some(PathBuf::from(
+                    args.next().ok_or("--emit-dts requires an output .d.ts path")?,
+                ));
+            }
             Some("--admit") => admit = true,
             Some("--diagnostics-json") => diagnostics_json = true,
             Some("--max-source-mb") => {
@@ -174,13 +184,19 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 .into(),
         );
     }
-    if output.is_none() && emit_c.is_none() && !aot_text_report && !disasm {
+    if output.is_none() && emit_c.is_none() && emit_dts.is_none() && !aot_text_report && !disasm {
         return Err("missing -o <output.ibc>".into());
+    }
+    // `--emit-dts` on a module implies `--return-exports` so compiled prelude `.ibc` files
+    // directly expose their module namespace for `ibex3-agent --prelude-ibc` (`LLP 0017.003 §2.1`).
+    if emit_dts.is_some() && !script {
+        return_exports = true;
     }
     Ok(Some(Arguments {
         input,
         output,
         emit_c,
+        emit_dts,
         filename,
         return_exports,
         admit,
@@ -293,13 +309,13 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     let options = CompileOptions {
         is_typescript: args.typescript,
         is_script: args.script,
-        filename: virtual_name,
+        filename: virtual_name.clone(),
         return_module_namespace: args.return_exports,
         admit_policy: args.admit.then(AdmitPolicy::strict_app),
         limits,
         ..Default::default()
     };
-    let bytes = if args.input == std::path::Path::new("-") {
+    let (source_for_dts, bytes) = if args.input == std::path::Path::new("-") {
         let mut src = String::new();
         let cap = if options.limits.max_source_bytes > 0 {
             options.limits.max_source_bytes.saturating_add(1) as u64
@@ -311,10 +327,31 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
             .take(cap)
             .read_to_string(&mut src)
             .map_err(|e| format!("failed to read stdin: {e}"))?;
-        compile_source(&src, &options)?
+        let compiled = compile_source(&src, &options)?;
+        (Some(src), compiled)
     } else {
-        compile_file(&args.input, &options)?
+        let compiled = compile_file(&args.input, &options)?;
+        let src = if args.emit_dts.is_some() {
+            Some(
+                std::fs::read_to_string(&args.input)
+                    .map_err(|e| format!("{}: {e}", args.input.display()))?,
+            )
+        } else {
+            None
+        };
+        (src, compiled)
     };
+    if let Some(ref dts_path) = args.emit_dts {
+        let src = source_for_dts.as_deref().unwrap_or("");
+        let ibc_sha = sha256_hex_bytes(&bytes);
+        let extracted =
+            extract_module_dts_with_ts(src, &virtual_name, Some(args.typescript), Some(&ibc_sha))?;
+        for w in &extracted.warnings {
+            eprintln!("ibex3c: warning: {w}");
+        }
+        std::fs::write(dts_path, &extracted.dts)
+            .map_err(|e| format!("{}: {e}", dts_path.display()))?;
+    }
     let module = ibex_bc::verify_module_header(&bytes).map_err(|e| e.to_string())?;
     let ubsan = args.ubsan || std::env::var("IBEX3_AOT_UBSAN").as_deref() == Ok("1");
     let is_auto_select = args.aot_select.as_deref() == Some(std::path::Path::new("auto"));
@@ -410,6 +447,16 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
     Ok(())
 }
 
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let wants_json = raw_args.iter().any(|a| a == "--diagnostics-json");
@@ -457,6 +504,7 @@ mod tests {
             input,
             output,
             emit_c: None,
+            emit_dts: None,
             filename: None,
             return_exports: false,
             admit: false,
@@ -625,5 +673,41 @@ mod tests {
         std::fs::write(&dependency, "function (").unwrap();
         assert!(run(config()).unwrap_err().message.contains("dependency.ts"));
         assert_eq!(std::fs::read(&output).unwrap(), bytes);
+    }
+
+    #[test]
+    fn emit_dts_implies_return_exports_and_binds_ibc_sha256() {
+        let directory =
+            std::env::temp_dir().join(format!("ibex3c-test-{}-dts", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let input = directory.join("prelude.ts");
+        let output = directory.join("prelude.ibc");
+        let dts_out = directory.join("prelude.d.ts");
+        std::fs::write(
+            &input,
+            "interface Vec2 { x: number; y: number; }\nexport function dot(a: Vec2, b: Vec2): number { return a.x * b.x + a.y * b.y; }\n",
+        )
+        .unwrap();
+        let parsed = parse(&[
+            input.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+            "--emit-dts",
+            dts_out.to_str().unwrap(),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(parsed.return_exports, "--emit-dts must imply --return-exports");
+        run(parsed).unwrap();
+        let ibc = std::fs::read(&output).unwrap();
+        let dts = std::fs::read_to_string(&dts_out).unwrap();
+        assert_eq!(
+            ibex_compile::parse_dts_ibc_sha256_header(&dts).unwrap().as_deref(),
+            Some(sha256_hex_bytes(&ibc).as_str())
+        );
+        assert!(dts.contains("interface Vec2"));
+        assert!(dts.contains("export function dot(a: Vec2, b: Vec2): number;"));
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

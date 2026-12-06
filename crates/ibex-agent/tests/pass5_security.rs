@@ -287,14 +287,22 @@ fn pass5_preflight_computed_global_this_and_mts_fail_closed() {
     let ws_paths = vec!["broken.ts".to_owned()];
     let mut ws = ibex_agent::workspace::AgentWorkspace::default();
     ws.put_module("./broken.ts", "export const x = {{{;").unwrap();
-    ibex_agent::preflight::analyze_workspace_imports(
-        &mut dummy_report,
-        &ws_paths,
-        &ws,
-        &sess.registry().metas(),
-        None,
-        &sess.config().web_core,
-    );
+    let metas = sess.registry().metas();
+    let empty_persisted = std::collections::BTreeSet::new();
+    let empty_globals = std::collections::BTreeSet::new();
+    let pf_env = ibex_agent::preflight::PreflightEnv {
+        metas: &metas,
+        visible_filter: None,
+        persisted_bindings: &empty_persisted,
+        web_core: &sess.config().web_core,
+        global_env_names: &empty_globals,
+        freeze_global_this: sess.config().freeze_global_this,
+        live_preludes: &[],
+        workspace: &ws,
+        importer_id: None,
+        trailing_expr_stmt_span: None,
+    };
+    ibex_agent::preflight::analyze_workspace_imports(&mut dummy_report, &ws_paths, &pf_env);
     assert!(
         dummy_report.manifest.open,
         "unparseable workspace module must fail closed with manifest.open = true"
@@ -332,7 +340,19 @@ fn pass5_checkpoint_from_ibs0_requires_abi_webcore_and_valid_slots() {
     let mut sess = AgentSession::new(reg.clone(), cfg.clone(), Arc::new(TaskBudget::default())).unwrap();
     let ckpt = sess.checkpoint().unwrap();
     let raw = ckpt.to_ibs0_bytes().unwrap();
-    let valid_json = JsonValue::parse(std::str::from_utf8(&raw).unwrap()).unwrap();
+    assert_eq!(&raw[0..4], b"IBXC");
+    let meta_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+    let valid_json = JsonValue::parse(std::str::from_utf8(&raw[12..12 + meta_len]).unwrap()).unwrap();
+    let raw_ibs0 = &raw[12 + meta_len..];
+    let reframe = |meta: JsonValue| -> Vec<u8> {
+        let s = meta.to_json_string();
+        let mut out = Vec::with_capacity(12 + s.len() + raw_ibs0.len());
+        out.extend_from_slice(&raw[0..8]);
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+        out.extend_from_slice(raw_ibs0);
+        out
+    };
 
     // Valid round-trip succeeds.
     assert!(Checkpoint::from_ibs0_bytes(&raw, &reg, &cfg).is_ok());
@@ -340,13 +360,13 @@ fn pass5_checkpoint_from_ibs0_requires_abi_webcore_and_valid_slots() {
     // 1. Missing abiTag fails closed.
     let mut no_abi = valid_json.as_object().unwrap().clone();
     no_abi.remove("abiTag");
-    let bytes = JsonValue::Object(no_abi).to_json_string().into_bytes();
+    let bytes = reframe(JsonValue::Object(no_abi));
     assert!(Checkpoint::from_ibs0_bytes(&bytes, &reg, &cfg).is_err());
 
     // 2. Missing webCore fails closed.
     let mut no_wc = valid_json.as_object().unwrap().clone();
     no_wc.remove("webCore");
-    let bytes = JsonValue::Object(no_wc).to_json_string().into_bytes();
+    let bytes = reframe(JsonValue::Object(no_wc));
     assert!(Checkpoint::from_ibs0_bytes(&bytes, &reg, &cfg).is_err());
 
     // 3. Unknown artifactSlots name fails closed.
@@ -356,7 +376,7 @@ fn pass5_checkpoint_from_ibs0_requires_abi_webcore_and_valid_slots() {
     {
         first.insert("name".into(), JsonValue::String("__evil_cap".into()));
     }
-    let bytes = JsonValue::Object(bad_art).to_json_string().into_bytes();
+    let bytes = reframe(JsonValue::Object(bad_art));
     assert!(Checkpoint::from_ibs0_bytes(&bytes, &reg, &cfg).is_err());
 }
 

@@ -16,11 +16,11 @@ use crate::driver::{
     TrackedAsyncCall, alloc_global_call_id,
 };
 use crate::json::{
-    JsonValue, js_to_json_with_artifacts, json_to_js, schema_to_ts,
+    JsonValue, infer_ts_type_of_json, js_to_json_with_artifacts, json_to_js, schema_to_ts,
     validate_json_schema_with_artifacts,
 };
 use crate::replay::{
-    DivergencePolicy, EffectLedger, EffectLedgerEntry, EffectReceiptStatus, EffectSink,
+    EffectLedger, EffectLedgerEntry, EffectReceiptStatus, EffectSink,
     ReplayEvent, ReplayJournal, ReplayPayload, ReplayValue, ResumeOptions, canonical_args_sha256,
     compute_idempotency_key,
 };
@@ -393,6 +393,9 @@ pub struct ToolCallRecord {
     pub effect: EffectClass,
     pub error: Option<String>,
     pub taint_bits: u64,
+    /// Confidentiality-safe purely structural TypeScript shape of an untainted tool return
+    /// (`None` whenever tainted, failed, or staged) (`LLP 0017.002 §2.4`).
+    pub result_shape: Option<String>,
 }
 
 /// Staged effect captured by `plan()` (`EffectMode::StageDryRun`).
@@ -401,6 +404,7 @@ pub struct StagedEffect {
     pub seq: u64,
     pub tool: String,
     pub args: JsonValue,
+    pub requested_args_sha256: String,
 }
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -446,6 +450,7 @@ pub struct ToolRuntimeState {
     pub ledger_entries: Vec<EffectLedgerEntry>,
     pub effect_sink: Option<Arc<dyn EffectSink>>,
     pub resume_state: Option<ResumeState>,
+    pub plan_guard: Option<PlanEffectGuard>,
     pub approval_gate: Option<Arc<dyn ApprovalGate>>,
     pub approval_resolver: Option<Arc<dyn ApprovalResolver>>,
     pub task_budget: Arc<TaskBudget>,
@@ -470,7 +475,7 @@ impl ToolRuntimeState {
         Self {
             session_id: "session-0".to_owned(),
             branch_id: "main".to_owned(),
-            turn_epoch: 1,
+            turn_epoch: 0,
             run_generation: 1,
             taint_mask: 0,
             effect_mode: EffectMode::Allow,
@@ -482,6 +487,7 @@ impl ToolRuntimeState {
             ledger_entries: Vec::new(),
             effect_sink: None,
             resume_state: None,
+            plan_guard: None,
             approval_gate: None,
             approval_resolver: None,
             task_budget,
@@ -503,13 +509,24 @@ impl ToolRuntimeState {
         if !preserve_taint {
             self.taint_mask = 0;
         }
+        // Strictly monotonic `turn_epoch` across EVERY turn (`LLP 0017.000 §2.1`) so consecutive
+        // stateful turns never collide on `idempotencyKey`!
+        // @ref LLP 0017.000#21-strictly-monotonic-external-ids-turn_epoch-branch_id-wire-artifactid — monotonic turn_epoch increment
+        self.turn_epoch = self.turn_epoch.saturating_add(1);
         self.effect_mode = effect_mode;
         self.next_seq = 1;
         self.call_records.clear();
         self.staged_effects.clear();
         self.ledger_entries.clear();
+        self.plan_guard = None;
         self.queued_async_calls.clear();
         self.queued_async_bytes = 0;
+    }
+
+    pub fn set_call_result_shape(&mut self, call_id: u64, shape: Option<String>) {
+        if let Some(rec) = self.call_records.iter_mut().find(|r| r.call_id == call_id) {
+            rec.result_shape = shape;
+        }
     }
 
     pub fn clear_slab_cache(&mut self) {
@@ -1017,4 +1034,6 @@ pub fn format_describe_compact(
 
 
 pub(crate) mod dispatch;
+pub mod resume;
 pub use dispatch::{alloc_vm_u8_array, materialize_replay_payload, wrap_resolved_promise};
+pub use resume::PlanEffectGuard;

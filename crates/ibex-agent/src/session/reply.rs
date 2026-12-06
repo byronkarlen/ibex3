@@ -29,16 +29,20 @@ impl AgentSession {
         match reply.outcome {
             Ok(payload) => {
                 let mut is_artifact_return = false;
+                let mut is_tainted_artifact = false;
+                let mut candidate_shape: Option<String> = None;
                 let mat_res: Result<(Value, ReplayPayload, Option<JsonValue>), MaterializeErr> =
                     match payload {
                         AsyncReturnPayload::Json(j) => match json_to_js(&mut self.vm, &j) {
                             Ok(v) => {
+                                candidate_shape = Some(crate::json::infer_ts_type_of_json(&j, 0));
                                 let rp = ReplayPayload::from_json(&j);
                                 Ok((v, rp, Some(j)))
                             }
                             Err(e) => Err(MaterializeErr::Reject(e)),
                         },
                         AsyncReturnPayload::Bytes(b) => {
+                            candidate_shape = Some(format!("Uint8Array /* len={} */", b.len()));
                             let rp = ReplayPayload::Bytes(b.clone());
                             match alloc_vm_u8_array(&mut self.vm, b) {
                                 Ok(v) => Ok((v, rp, None)),
@@ -65,6 +69,8 @@ impl AgentSession {
                                     } else {
                                         Ok(hid)
                                     };
+                                    is_tainted_artifact = rec.taint_mask != 0;
+                                    candidate_shape = Some("ArtifactRef".to_owned());
                                     match target_hid {
                                         Err(e) => Err(e),
                                         Ok(final_hid) => {
@@ -101,6 +107,8 @@ impl AgentSession {
                         AsyncReturnPayload::NewArtifact(mut rec) => {
                             is_artifact_return = true;
                             rec.taint_mask |= combined_out_taint;
+                            is_tainted_artifact = rec.taint_mask != 0;
+                            candidate_shape = Some("ArtifactRef".to_owned());
                             if let Some(journal) = replay_journal
                                 && (self.config.record_tainted_outputs
                                     || (rec.guest_readable && rec.taint_mask == 0))
@@ -160,6 +168,12 @@ impl AgentSession {
                                     let rows = slab.row_count();
                                     match slab.materialize_range_to_js(&mut self.vm, &reg, 0..rows) {
                                         Ok(v) => {
+                                            candidate_shape = Some(infer_ts_type_of_js(
+                                                &self.vm,
+                                                v,
+                                                Some(self.artifact_brand),
+                                                0,
+                                            ));
                                             let rv = ReplayValue::from_js(&self.vm, v)
                                                 .unwrap_or(ReplayValue::Undefined);
                                             Ok((v, ReplayPayload::Value(rv), None))
@@ -172,8 +186,9 @@ impl AgentSession {
                             }
                         }
                         AsyncReturnPayload::Replay(rp) => {
-                            if matches!(rp, ReplayPayload::Artifact { .. }) {
+                            if let ReplayPayload::Artifact { taint_mask, .. } = &rp {
                                 is_artifact_return = true;
+                                is_tainted_artifact = *taint_mask != 0;
                             }
                             match materialize_replay_payload(
                                 &mut self.vm,
@@ -182,7 +197,15 @@ impl AgentSession {
                                 Some(&self.artifact_store),
                                 replay_artifacts,
                             ) {
-                                Ok(v) => Ok((v, rp, None)),
+                                Ok(v) => {
+                                    candidate_shape = Some(infer_ts_type_of_js(
+                                        &self.vm,
+                                        v,
+                                        Some(self.artifact_brand),
+                                        0,
+                                    ));
+                                    Ok((v, rp, None))
+                                }
                                 Err(e) => Err(MaterializeErr::Reject(e)),
                             }
                         }
@@ -267,6 +290,18 @@ impl AgentSession {
                         taint_bits: taint_to_latch,
                     },
                 );
+                // Strict confidentiality gate (`LLP 0017.002 §2.4`): record purely structural
+                // `result_shape` ONLY when completely untainted!
+                {
+                    let mut st = self.tool_state.lock().unwrap();
+                    if combined_out_taint == 0
+                        && tracked.meta_taints == 0
+                        && st.taint_mask == 0
+                        && !is_tainted_artifact
+                    {
+                        st.set_call_result_shape(tracked.req.call_id, candidate_shape);
+                    }
+                }
                 if let Some(journal) = replay_journal {
                     let rec_payload = crate::tools::dispatch::redact_replay_payload_for_journal(
                         replay_payload,

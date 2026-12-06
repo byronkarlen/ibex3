@@ -19,7 +19,7 @@ use crate::driver::{
     with_active_driver_scope,
 };
 use crate::hints::{build_environment_card, runtime_error_hint};
-use crate::json::{JsonValue, base64_decode, base64_encode, js_to_json, json_to_js, validate_json_schema_with_artifacts};
+use crate::json::{JsonValue, js_to_json, json_to_js, validate_json_schema_with_artifacts};
 use crate::preflight::TurnGrantPolicy;
 use crate::replay::{
     EffectReceiptStatus, REPLAY_FORMAT_VERSION, ReplayBundle, ReplayEvent, ReplayJournal,
@@ -43,8 +43,8 @@ use crate::trace::{
     AgentFuelProfiler, StateDiff, TurnTrace, capture_oom_shape_census, render_turn_report,
 };
 use crate::web_core::{
-    WebCoreProfile, agent_external_natives, install_aot_preludes, install_web_core,
-    lockdown_agent_realm, web_core_dts_fragment,
+    LivePreludeModuleMeta, WebCoreProfile, agent_external_natives, install_aot_preludes,
+    install_web_core, introspect_live_preludes, lockdown_agent_realm, web_core_dts_fragment,
 };
 use crate::workspace::AgentWorkspace;
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
@@ -63,13 +63,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CHECKPOINT_ENVELOPE_VERSION: u32 = 1;
 const DEFAULT_SEED_NONZERO: u64 = 0x9e37_79b9_7f4a_7c15;
 
 mod checkpoint;
 mod exec;
+mod inspect;
+mod plan;
 mod reply;
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, CheckpointArtifactManifestEntry};
+pub use inspect::{enumerate_global_chain, infer_ts_type_of_js};
 use exec::TurnRunErr;
 use reply::{extract_scope_cell_inert, store_result_register};
 
@@ -84,6 +86,9 @@ pub struct AgentSession {
     tool_state: Arc<Mutex<ToolRuntimeState>>,
     tool_slots: Vec<(String, CapSlot)>,
     artifact_slots: Vec<(String, CapSlot)>,
+    base_tool_slots: Vec<(String, CapSlot)>,
+    base_artifact_slots: Vec<(String, CapSlot)>,
+    adopted_checkpoint: bool,
     artifact_brand: OpaqueHandleBrand,
     artifact_store: Arc<Mutex<ArtifactStore>>,
     workspace: AgentWorkspace,
@@ -95,6 +100,8 @@ pub struct AgentSession {
     fork_counter: u64,
     base_state_chain: String,
     custom_rng: Option<HostRng>,
+    live_preludes: Vec<LivePreludeModuleMeta>,
+    global_env_names: Arc<BTreeSet<String>>,
 }
 
 impl AgentSession {
@@ -181,6 +188,8 @@ impl AgentSession {
         }
 
         lockdown_agent_realm(&mut vm, &config.web_core, config.freeze_global_this);
+        let live_preludes = introspect_live_preludes(&vm);
+        let global_env_names = Arc::new(enumerate_global_chain(&vm));
 
         let all_slots: Vec<CapSlot> = tool_slots
             .iter()
@@ -199,8 +208,11 @@ impl AgentSession {
             config,
             stateful_session,
             tool_state,
-            tool_slots,
-            artifact_slots,
+            tool_slots: tool_slots.clone(),
+            artifact_slots: artifact_slots.clone(),
+            base_tool_slots: tool_slots,
+            base_artifact_slots: artifact_slots,
+            adopted_checkpoint: false,
             artifact_brand,
             artifact_store,
             workspace: AgentWorkspace::default(),
@@ -212,6 +224,8 @@ impl AgentSession {
             fork_counter: 0,
             base_state_chain: String::new(),
             custom_rng: None,
+            live_preludes,
+            global_env_names,
         };
         sess.base_state_chain = sess.compute_base_state_digest();
         Ok(sess)
@@ -280,6 +294,10 @@ impl AgentSession {
         let mut st = ToolRuntimeState::new(task_budget);
         st.session_id = config.session_id.clone();
         st.taint_mask = ckpt.taint_mask;
+        st.turn_epoch = ckpt.turn_epoch;
+        if ckpt.imported {
+            st.branch_id = "import-1".to_owned();
+        }
         st.validate_outputs = config.validate_tool_outputs;
         st.approval_gate = config.approval_gate.clone();
         st.approval_resolver = config.approval_resolver.clone();
@@ -331,6 +349,8 @@ impl AgentSession {
             Arc::clone(&tool_state),
         ));
         vm.reset_from_template_with_caps(&ckpt.template, real_bindings)?;
+        let live_preludes = introspect_live_preludes(&vm);
+        let global_env_names = Arc::new(enumerate_global_chain(&vm));
 
         let cache = shared_cache
             .unwrap_or_else(|| Arc::new(Mutex::new(CompileCache::new(config.compile_cache_capacity))));
@@ -343,6 +363,9 @@ impl AgentSession {
             tool_state,
             tool_slots: ckpt.tool_slots.clone(),
             artifact_slots: ckpt.artifact_slots.clone(),
+            base_tool_slots: ckpt.tool_slots.clone(),
+            base_artifact_slots: ckpt.artifact_slots.clone(),
+            adopted_checkpoint: ckpt.imported,
             artifact_brand,
             artifact_store,
             workspace: ckpt.workspace.clone(),
@@ -354,6 +377,8 @@ impl AgentSession {
             fork_counter: 0,
             base_state_chain: ckpt.base_state_digest.clone(),
             custom_rng: None,
+            live_preludes,
+            global_env_names,
         })
     }
 
@@ -434,93 +459,6 @@ impl AgentSession {
         self.custom_rng = Some(rng);
     }
 
-    pub fn emit_dts(&self) -> String {
-        let mut s = self.registry.emit_dts(&self.vm);
-        let wc = web_core_dts_fragment(&self.config.web_core);
-        if !wc.is_empty() {
-            s.push('\n');
-            s.push_str(&wc);
-        }
-        s.push('\n');
-        s.push_str(ARTIFACTS_DTS_FRAGMENT);
-        let ws = self.workspace.emit_export_summaries(4096);
-        if !ws.is_empty() {
-            s.push('\n');
-            s.push_str(&ws);
-        }
-        s
-    }
-
-    pub fn emit_dts_filtered(
-        &self,
-        prefix: Option<&str>,
-        max_bytes: Option<usize>,
-        compact: bool,
-        visible_filter: Option<&BTreeSet<String>>,
-    ) -> String {
-        self.registry
-            .emit_dts_filtered(&self.vm, prefix, max_bytes, compact, visible_filter)
-    }
-
-    pub fn environment_card(&self) -> String {
-        let allowed = self.tool_state.lock().unwrap().allowed_tools.clone();
-        let metas = self.registry.metas();
-        let ws_paths = self.workspace.paths();
-        build_environment_card(
-            self.config.is_typescript,
-            self.stateful_session,
-            &self.config.web_core,
-            self.config.max_heap_bytes,
-            self.config.fuel_budget,
-            &metas,
-            allowed.as_ref(),
-            &ws_paths,
-            !self.config.prelude_ibcs.is_empty(),
-        )
-    }
-
-    /// Inert inspection of all persisted session bindings in `__ibex$scope` (`LLP 0016.000 §2.3`).
-    /// Never runs getters, Proxies, or `toJSON`.
-    pub fn bindings(&mut self) -> Vec<SessionBindingSummary> {
-        if self.vm.heap.is_corrupt() {
-            return Vec::new();
-        }
-        let Some(scope_val) = get_session_scope_object(&mut self.vm) else {
-            return Vec::new();
-        };
-        let Some(scope_ptr) = scope_val.as_ptr() else {
-            return Vec::new();
-        };
-        let sh = unsafe { (*(self.vm.heap.ptr_to_raw(scope_ptr) as *const ObjectCell)).header.extra };
-        let mut out = Vec::new();
-        let keys: Vec<(u32, u32, u8)> = self
-            .vm
-            .shapes
-            .own_keys_in_order(sh)
-            .into_iter()
-            .map(|(a, d)| (a, d.slot, d.attrs))
-            .collect();
-        for (atom, slot, attrs) in keys {
-            if (attrs & PROP_ENUMERABLE) == 0 || (attrs & PROP_ACCESSOR) != 0 {
-                continue;
-            }
-            if (atom as usize) >= self.vm.roots.atoms.cells.len() {
-                continue;
-            }
-            let name = self.vm.roots.atoms.get_str(atom).to_owned();
-            let cell_val = read_own_slot(&self.vm, scope_ptr, slot);
-            let (inner_val, is_const) = extract_scope_cell_inert(&self.vm, cell_val);
-            let summary = summarize_value_shape(&self.vm, inner_val, 256);
-            out.push(SessionBindingSummary {
-                name,
-                is_const,
-                summary,
-            });
-        }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
-    }
-
     pub fn compute_base_state_digest(&self) -> String {
         let prelude_dig = self.prelude_digest();
         let raw = format!(
@@ -537,16 +475,31 @@ impl AgentSession {
         sha256_hex(raw.as_bytes())
     }
 
+    /// Monotonically advance `turn_epoch` to at least `floor` (used when rebuilding a session
+    /// on worker `initTools` so idempotency keys NEVER collide across registry replacements!).
+    pub fn advance_turn_epoch_to(&mut self, floor: u64) {
+        let mut st = self.tool_state.lock().unwrap();
+        if st.turn_epoch < floor {
+            st.turn_epoch = floor;
+        }
+    }
+
     fn prelude_digest(&self) -> String {
-        if self.config.prelude_ibcs.is_empty() {
+        if self.config.prelude_ibcs.is_empty() && self.live_preludes.is_empty() {
             return "none".to_owned();
         }
-        let joined: String = self
-            .config
-            .prelude_ibcs
-            .iter()
-            .map(|p| format!("{}={}\n", p.name, p.digest()))
-            .collect();
+        let mut joined = String::new();
+        for p in &self.config.prelude_ibcs {
+            joined.push_str(&format!("cfg:{}={}\n", p.name, p.digest()));
+        }
+        for lp in &self.live_preludes {
+            joined.push_str(&format!("live:{}:", lp.name));
+            for e in &lp.exports {
+                joined.push_str(&e.name);
+                joined.push(',');
+            }
+            joined.push('\n');
+        }
         sha256_hex(joined.as_bytes())
     }
 
@@ -719,50 +672,6 @@ impl AgentSession {
         self.execute_compiled(compiled, source, filename, effect_mode, None, None, opts)
     }
 
-    /// Dry-run plan: executes the snippet with `Effect`/`Idempotent` tools staged instead of
-    /// executed, then rolls back heap state cleanly so the session is untouched!
-    pub fn plan(
-        &mut self,
-        source: &str,
-        filename: &str,
-    ) -> Result<IntendedEffectPlan, AgentError> {
-        self.plan_with_options(source, filename, TurnOptions::default())
-    }
-
-    pub fn plan_with_options(
-        &mut self,
-        source: &str,
-        filename: &str,
-        opts: TurnOptions<'_>,
-    ) -> Result<IntendedEffectPlan, AgentError> {
-        let ckpt = self.checkpoint()?;
-        let compiled = match self.compile_or_cached(source, filename) {
-            Ok(c) => c,
-            Err(e) => {
-                let report = self.make_compile_error_report(e);
-                return Ok(IntendedEffectPlan {
-                    staged_effects: Vec::new(),
-                    report,
-                });
-            }
-        };
-        let report = self.execute_compiled(
-            compiled,
-            source,
-            filename,
-            EffectMode::StageDryRun,
-            None,
-            None,
-            opts,
-        );
-        let staged_effects = report.staged_effects.clone();
-        self.rollback(&ckpt)?;
-        Ok(IntendedEffectPlan {
-            report,
-            staged_effects,
-        })
-    }
-
     /// Evaluate a turn while recording a complete v2 causal [`ReplayBundle`].
     pub fn eval_with_record(
         &mut self,
@@ -779,22 +688,40 @@ impl AgentSession {
         opts: TurnOptions<'_>,
     ) -> (AgentTurnReport, ReplayBundle) {
         let base_state_digest = self.compute_base_state_digest();
-        // Capture standalone pre-turn checkpoint envelope for multi-turn stateful recording
-        // ONLY when the pre-turn session is untainted (or `record_tainted_outputs` is opted in),
-        // preventing raw IBS0 heap snapshots containing prior-turn secrets from leaking!
+        let journal = Arc::new(Mutex::new(ReplayJournal::new()));
+        // Capture standalone pre-turn IBXC v2 checkpoint envelope + live artifact blobs for
+        // multi-turn stateful recording (`LLP 0017.000 §2.2`), ONLY when the pre-turn session
+        // is untainted (or `record_tainted_outputs` is opted in), preventing raw IBS0 heap
+        // snapshots containing prior-turn secrets from leaking!
         let pre_turn_taint = self.taint_mask();
         let base_checkpoint_envelope = if self.stateful_session
-            && self.turn_count > 0
+            && (self.turn_count > 0 || self.adopted_checkpoint)
             && (self.config.record_tainted_outputs
                 || (pre_turn_taint == 0 && !self.config.redaction.is_tainted(pre_turn_taint)))
         {
-            self.checkpoint().ok().and_then(|c| c.to_ibs0_bytes().ok())
+            if let Ok(ckpt) = self.checkpoint() {
+                if let Ok(env_bytes) = ckpt.to_ibs0_bytes() {
+                    let mut jg = journal.lock().unwrap();
+                    for (_, rec) in ckpt.artifact_store.iter_live() {
+                        // Never export blind (`!guest_readable`) or restricted tainted blobs!
+                        if rec.guest_readable
+                            && (rec.taint_mask == 0 || self.config.record_tainted_outputs)
+                        {
+                            jg.store_artifact_bytes(&rec.internal_sha256, &rec.bytes);
+                        }
+                    }
+                    Some(env_bytes)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
         let start_now_ms = self.driver.now_ms();
         let start_seed = self.rng_state.load(Ordering::Relaxed);
-        let journal = Arc::new(Mutex::new(ReplayJournal::new()));
 
         let compiled = match self.compile_or_cached(source, filename) {
             Ok(c) => c,
@@ -928,6 +855,19 @@ impl AgentSession {
         if !unresolved.is_empty() {
             return Err(AgentError::UnresolvedIndeterminateEffects(unresolved));
         }
+        // Verify ledger `base_state_digest` when provided so resuming against a mismatched
+        // session state fails closed (`LLP 0017.000 §2.5`)!
+        if !resume.ledger.base_state_digest.is_empty() {
+            let actual = self.compute_base_state_digest();
+            if actual != resume.ledger.base_state_digest {
+                return Err(AgentError::ReplayDiverged(
+                    crate::replay::ReplayDivergence::BaseStateMismatch {
+                        expected: resume.ledger.base_state_digest.clone(),
+                        actual,
+                    },
+                ));
+            }
+        }
         let compiled = match self.compile_or_cached(source, filename) {
             Ok(c) => c,
             Err(e) => return Ok(self.make_compile_error_report(e)),
@@ -947,7 +887,26 @@ impl AgentSession {
         );
         let orphaned = {
             let mut st = self.tool_state.lock().unwrap();
-            let err = st.resume_state.as_ref().and_then(|r| r.orphaned_error.clone());
+            let mut err = st.resume_state.as_ref().and_then(|r| r.orphaned_error.clone());
+            // Also catch early return that silently skipped trailing Committed Effect entries!
+            if err.is_none()
+                && report.ok
+                && let Some(ref r) = st.resume_state
+                && !r.diverged_to_live
+                && r.options.divergence_policy == crate::replay::DivergencePolicy::FailOnOrphanedCommitted
+            {
+                let trailing: Vec<String> = r.options.ledger.entries[r.cursor..]
+                    .iter()
+                    .filter(|e| {
+                        e.effect_class == crate::tools::EffectClass::Effect
+                            && matches!(e.status, crate::replay::EffectReceiptStatus::Committed { .. })
+                    })
+                    .map(|e| e.idempotency_key.clone())
+                    .collect();
+                if !trailing.is_empty() {
+                    err = Some((r.cursor as u64 + 1, trailing));
+                }
+            }
             st.resume_state = None;
             err
         };
@@ -993,6 +952,19 @@ impl AgentSession {
         let metas = self.registry.metas();
         let (limits_digest, admit_policy_digest) =
             compute_config_limits_and_admit_digests(&self.config);
+        let live_globals_owned = if !self.config.freeze_global_this {
+            Some(enumerate_global_chain(&self.vm))
+        } else {
+            None
+        };
+        let global_env_names: &BTreeSet<String> = live_globals_owned
+            .as_ref()
+            .unwrap_or(&self.global_env_names);
+        let global_env_digest = if self.config.freeze_global_this {
+            String::new()
+        } else {
+            digest_binding_names(global_env_names)
+        };
         let key = CompileCacheKey {
             source: source.to_owned(),
             filename: filename.to_owned(),
@@ -1006,6 +978,8 @@ impl AgentSession {
             limits_digest,
             admit_policy_digest,
             strict_preflight: self.config.strict_preflight,
+            freeze_global_this: self.config.freeze_global_this,
+            global_env_digest,
             abi_tag: AGENT_COMPILER_ABI_TAG,
         };
         if let Some(hit) = self.cache.lock().unwrap().get(&key) {
@@ -1021,6 +995,9 @@ impl AgentSession {
             visible_filter: allowed.as_ref(),
             workspace: &self.workspace,
             web_core: &self.config.web_core,
+            global_env_names,
+            freeze_global_this: self.config.freeze_global_this,
+            live_preludes: &self.live_preludes,
             limits: &self.config.compile_limits,
             admit_policy: self.config.admit_policy.as_ref(),
             strict_preflight: self.config.strict_preflight,
@@ -1033,34 +1010,7 @@ impl AgentSession {
     fn make_compile_error_report(&self, err: ibex_compile::CompileError) -> AgentTurnReport {
         let msg = err.to_string();
         let diags = err.diagnostics.clone();
-        let preflight_diagnostics: Vec<crate::preflight::PreflightDiagnostic> = diags
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d.code.as_str(),
-                    "E_UNKNOWN_TOOL" | "E_TOOL_ARITY" | "E_TOOL_SCHEMA" | "W_MISSING_AWAIT"
-                )
-            })
-            .map(|d| {
-                let extracted_hint = d
-                    .message
-                    .split_once("; ")
-                    .map(|(_, h)| h.to_owned());
-                crate::preflight::PreflightDiagnostic {
-                    file: d.file.clone(),
-                    line: d.line,
-                    col: d.col,
-                    severity: if d.code.starts_with('W') {
-                        crate::preflight::PreflightSeverity::Warning
-                    } else {
-                        crate::preflight::PreflightSeverity::Error
-                    },
-                    code: d.code.clone(),
-                    message: d.message.clone(),
-                    hint: extracted_hint,
-                }
-            })
-            .collect();
+        let preflight_diagnostics = extract_preflight_from_compile_diags(&diags);
         let hint = preflight_diagnostics
             .iter()
             .find_map(|d| d.hint.clone())
@@ -1114,6 +1064,43 @@ impl AgentSession {
     }
 }
 
+pub(super) fn extract_preflight_from_compile_diags(
+    diags: &[ibex_compile::CompileDiagnostic],
+) -> Vec<crate::preflight::PreflightDiagnostic> {
+    diags
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.code.as_str(),
+                "E_UNKNOWN_TOOL"
+                    | "E_TOOL_ARITY"
+                    | "E_TOOL_SCHEMA"
+                    | "E_UNBOUND_IDENT"
+                    | "E_UNKNOWN_PRELUDE_MEMBER"
+                    | "W_MISSING_AWAIT"
+                    | "W_UNKNOWN_OUTPUT_PROP"
+                    | "W_FLOATING_TOOL_CALL"
+            )
+        })
+        .map(|d| {
+            let extracted_hint = d.message.split_once("; ").map(|(_, h)| h.to_owned());
+            crate::preflight::PreflightDiagnostic {
+                file: d.file.clone(),
+                line: d.line,
+                col: d.col,
+                severity: if d.code.starts_with('W') {
+                    crate::preflight::PreflightSeverity::Warning
+                } else {
+                    crate::preflight::PreflightSeverity::Error
+                },
+                code: d.code.clone(),
+                message: d.message.clone(),
+                hint: extracted_hint,
+            }
+        })
+        .collect()
+}
+
 pub(super) fn derive_branch_seed(parent_seed: u64, session_id: &str, branch_idx: u64) -> u64 {
     let digest = sha256_hex(format!("{parent_seed:016x}|{session_id}|{branch_idx}").as_bytes());
     u64::from_str_radix(&digest[..16], 16)
@@ -1139,7 +1126,10 @@ fn xorshift_step(state: &AtomicU64) -> u64 {
 }
 
 /// Cryptographic OS entropy source for live Web Crypto (isolated from deterministic `Math.random`).
-fn fill_os_random_bytes(dest: &mut [u8]) -> Result<(), String> {
+pub(crate) fn fill_os_random_bytes(dest: &mut [u8]) -> Result<(), String> {
+    if dest.is_empty() {
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     {
         let mut off = 0usize;
@@ -1162,7 +1152,30 @@ fn fill_os_random_bytes(dest: &mut [u8]) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    ))]
+    {
+        // FD-free CSPRNG matching `crates/ibex-vm/src/host.rs`: works even after Stage 3
+        // `RLIMIT_NOFILE = 0` (`LLP 0017.001 §2.3`).
+        // @ref LLP 0017.001#23-fix-live-macos-entropy-bug-sessionmodrs — FD-free arc4random_buf on Apple/BSD
+        unsafe {
+            libc::arc4random_buf(dest.as_mut_ptr() as *mut libc::c_void, dest.len());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+    )))]
     {
         use std::io::Read;
         let mut f = std::fs::File::open("/dev/urandom")

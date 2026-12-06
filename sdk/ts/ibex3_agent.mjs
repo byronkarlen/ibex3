@@ -1,10 +1,14 @@
-// Zero-dependency Node.js / Bun ES module client for `ibex3-agent` NDJSON v1 (`LLP 0016.005 §2.5`).
-// Uses only built-in `node:child_process` and `node:readline`; spawns with `env: {}` by default.
+// Zero-dependency Node.js / Bun ES module client for `ibex3-agent` NDJSON v1
+// (`LLP 0016.005 §2.5`, `LLP 0017.000 §2.6`, `LLP 0017.001 §2.4`, `LLP 0017.002 §2.3–2.4`).
+// Uses only built-in `node:child_process` and `node:readline`; spawns with `env: {}` and
+// `--abort-on-stdin-eof` by default.
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 
 const CHUNK_RAW_BYTES = 512 * 1024;
+const MAX_HOST_DOWNLOAD_BYTES = 128 * 1024 * 1024;
 
 export class WorkerError extends Error {
   constructor(code, message) {
@@ -20,6 +24,71 @@ export class ArtifactResult {
   }
 }
 
+export class EffectLedgerRecorder {
+  constructor(sessionId = "", baseStateDigest = "") {
+    this.sessionId = sessionId;
+    this.baseStateDigest = baseStateDigest;
+    this.turnEpoch = 0;
+    this._entries = new Map();
+    this._byCallId = new Map();
+  }
+
+  recordIntent(callFrame) {
+    this.turnEpoch = Math.max(this.turnEpoch, Number(callFrame.turnEpoch ?? 0));
+    const seq = Number(callFrame.callSeq ?? this._entries.size + 1);
+    const entry = {
+      callSeq: seq,
+      idempotencyKey: callFrame.idempotencyKey ?? "",
+      tool: callFrame.tool,
+      effectClass: callFrame.effectClass ?? "effect",
+      requestedArgsSha256: callFrame.requestedArgsSha256 ?? "",
+      effectiveArgsSha256: callFrame.effectiveArgsSha256 ?? callFrame.requestedArgsSha256 ?? "",
+      isAsync: true,
+      status: "pending",
+    };
+    this._entries.set(seq, entry);
+    if (callFrame.callId !== undefined) this._byCallId.set(Number(callFrame.callId), entry);
+  }
+
+  recordCommitted(callSeq, result, taintMaskHex = "0x0", opts = {}) {
+    const entry =
+      opts.callId !== undefined
+        ? this._byCallId.get(Number(opts.callId))
+        : this._entries.get(Number(callSeq));
+    if (entry) {
+      entry.status = "committed";
+      entry.taintMaskHex = taintMaskHex;
+      if (opts.taggedPayload !== undefined) {
+        entry.payload = opts.taggedPayload;
+      } else {
+        entry.result = result ?? null;
+      }
+    }
+  }
+
+  recordFailed(callSeq, error, capDeniedReason = undefined, opts = {}) {
+    const entry =
+      opts.callId !== undefined
+        ? this._byCallId.get(Number(opts.callId))
+        : this._entries.get(Number(callSeq));
+    if (entry) {
+      entry.status = "failed";
+      entry.error = String(error);
+      if (capDeniedReason !== undefined) entry.capDeniedReason = capDeniedReason;
+    }
+  }
+
+  toLedger(overrides = {}) {
+    const sorted = [...this._entries.keys()].sort((a, b) => a - b).map((k) => ({ ...this._entries.get(k) }));
+    return {
+      sessionId: overrides.sessionId ?? this.sessionId,
+      turnEpoch: this.turnEpoch,
+      baseStateDigest: overrides.baseStateDigest ?? this.baseStateDigest,
+      entries: sorted,
+    };
+  }
+}
+
 export class IbexAgentClient {
   constructor(options = {}) {
     const binary = options.binary ?? "ibex3-agent";
@@ -31,6 +100,7 @@ export class IbexAgentClient {
       "--timeout-ms",
       String(options.timeoutMs ?? 5_000),
     ];
+    if (options.abortOnStdinEof !== false) args.push("--abort-on-stdin-eof");
     if (options.sandboxOs) args.push(`--sandbox-os=${options.sandboxOs}`);
     if (options.webCore) args.push(`--web-core=${options.webCore}`);
     if (options.deterministicCryptoRng) args.push("--deterministic-crypto-rng");
@@ -51,6 +121,8 @@ export class IbexAgentClient {
     this._toolCallCounts = new Map();
     this._queue = [];
     this._waiters = [];
+    this._pendingById = new Map();
+    this._inTurn = false;
     this._closed = false;
 
     const rl = createInterface({ input: this._proc.stdout, crlfDelay: Infinity });
@@ -64,9 +136,15 @@ export class IbexAgentClient {
           "invalid_json",
           `malformed worker frame: ${err instanceof Error ? err.message : String(err)}`,
         );
-        while (this._waiters.length > 0) {
-          this._waiters.shift().reject(parseErr);
-        }
+        while (this._waiters.length > 0) this._waiters.shift().reject(parseErr);
+        for (const p of this._pendingById.values()) p.reject(parseErr);
+        this._pendingById.clear();
+        return;
+      }
+      if (msg.id !== undefined && this._pendingById.has(msg.id)) {
+        const pending = this._pendingById.get(msg.id);
+        this._pendingById.delete(msg.id);
+        pending.resolve(msg);
         return;
       }
       const waiter = this._waiters.shift();
@@ -79,9 +157,9 @@ export class IbexAgentClient {
         "eof",
         `worker exited (code=${code}, signal=${signal}): ${this._stderr.trim()}`,
       );
-      while (this._waiters.length > 0) {
-        this._waiters.shift().reject(err);
-      }
+      while (this._waiters.length > 0) this._waiters.shift().reject(err);
+      for (const p of this._pendingById.values()) p.reject(err);
+      this._pendingById.clear();
     });
   }
 
@@ -106,28 +184,44 @@ export class IbexAgentClient {
   }
 
   async _request(frame, expectedType) {
-    const reqId = frame.id;
-    this._send(frame);
-    while (true) {
-      const resp = await this._recv();
-      if (resp.type === "controlAck" || resp.type === "log" || resp.type === "cancelTool") {
-        continue;
+    const reqId = frame.id ?? this._nextId("req");
+    frame.id = reqId;
+    const resp = await new Promise((resolve, reject) => {
+      if (this._closed) {
+        reject(new WorkerError("closed", "worker is closed"));
+        return;
       }
-      if (reqId !== undefined && resp.id !== undefined && resp.id !== reqId) {
-        continue;
+      this._pendingById.set(reqId, { resolve, reject });
+      try {
+        this._send(frame);
+      } catch (err) {
+        this._pendingById.delete(reqId);
+        reject(err);
       }
-      if (resp.type === "error") {
-        throw new WorkerError(resp.code ?? "error", resp.message ?? "unknown error");
-      }
-      if (resp.type !== expectedType) {
-        throw new WorkerError("protocol_error", `expected ${expectedType}, got ${resp.type}`);
-      }
-      return resp;
+    });
+    if (resp.type === "error") {
+      throw new WorkerError(resp.code ?? "error", resp.message ?? "unknown error");
     }
+    if (resp.type !== expectedType) {
+      throw new WorkerError("protocol_error", `expected ${expectedType}, got ${resp.type}`);
+    }
+    return resp;
   }
 
-  async describe() {
-    return this._request({ type: "describe", id: this._nextId("desc") }, "describeResult");
+  async describe(options = {}) {
+    const frame = { type: "describe", id: this._nextId("desc") };
+    if (options.dtsPrefix !== undefined) frame.dtsPrefix = options.dtsPrefix;
+    if (options.dtsMaxBytes !== undefined) frame.dtsMaxBytes = options.dtsMaxBytes;
+    if (options.dtsCompact) frame.dtsCompact = true;
+    if (options.dtsTools !== undefined) frame.dtsTools = options.dtsTools;
+    return this._request(frame, "describeResult");
+  }
+
+  async check(code, filename = "turn.ts") {
+    return this._request(
+      { type: "check", id: this._nextId("chk"), code, filename },
+      "checkResult",
+    );
   }
 
   async initTools(tools, options = {}) {
@@ -150,7 +244,6 @@ export class IbexAgentClient {
     const frame = { type: "initTools", id: this._nextId("tools"), tools: wire };
     if (options.approvalPolicy) frame.approvalPolicy = options.approvalPolicy;
     const res = await this._request(frame, "initToolsResult");
-    // Install atomically ONLY after worker accepts initTools!
     this._tools = staged;
     return res;
   }
@@ -213,6 +306,225 @@ export class IbexAgentClient {
     );
   }
 
+  async artifactGet(artifactId, options = {}) {
+    const chunkBytes = options.chunkBytes ?? CHUNK_RAW_BYTES;
+    const maxTotalBytes = options.maxTotalBytes ?? MAX_HOST_DOWNLOAD_BYTES;
+    if (!Number.isInteger(chunkBytes) || chunkBytes < 1) {
+      throw new RangeError("chunkBytes must be a positive integer");
+    }
+    const parts = [];
+    let offset = 0;
+    let totalReceived = 0;
+    let expectedTotal = null;
+    let expectedSha = null;
+    let meta = {};
+    while (true) {
+      const resp = await this._request(
+        {
+          type: "artifactGet",
+          id: this._nextId("aget"),
+          artifactId: Number(artifactId),
+          offset,
+          maxBytes: chunkBytes,
+        },
+        "artifactGetResult",
+      );
+      const respOff = Number(resp.offset ?? offset);
+      if (respOff !== offset) {
+        throw new WorkerError(
+          "protocol_error",
+          `artifactGet offset mismatch: expected ${offset}, got ${respOff}`,
+        );
+      }
+      const tot = Number(resp.totalBytes ?? 0);
+      if (tot > maxTotalBytes) {
+        throw new WorkerError(
+          "download_too_large",
+          `artifact totalBytes (${tot}) exceeds maxTotalBytes (${maxTotalBytes})`,
+        );
+      }
+      if (expectedTotal === null) {
+        expectedTotal = tot;
+        expectedSha = String(resp.sha256 ?? "");
+      } else if (tot !== expectedTotal) {
+        throw new WorkerError("protocol_error", "artifactGet totalBytes changed mid-stream");
+      }
+      const chunk = Buffer.from(resp.bytesBase64 ?? "", "base64");
+      totalReceived += chunk.length;
+      if (totalReceived > maxTotalBytes) {
+        throw new WorkerError("download_too_large", "artifact download exceeded host byte cap");
+      }
+      parts.push(chunk);
+      meta = resp;
+      if (resp.eof ?? true) break;
+      if (chunk.length === 0) {
+        throw new WorkerError("protocol_error", "artifactGet made zero progress before eof");
+      }
+      offset += chunk.length;
+    }
+    const bytes = new Uint8Array(Buffer.concat(parts));
+    if (expectedTotal !== null && bytes.length !== expectedTotal) {
+      throw new WorkerError(
+        "protocol_error",
+        `artifactGet length mismatch: expected ${expectedTotal}, got ${bytes.length}`,
+      );
+    }
+    if (expectedSha) {
+      const actualSha = createHash("sha256").update(bytes).digest("hex");
+      if (actualSha !== expectedSha.toLowerCase()) {
+        throw new WorkerError(
+          "integrity_error",
+          `artifactGet sha256 mismatch: expected ${expectedSha}, got ${actualSha}`,
+        );
+      }
+    }
+    return {
+      artifactId: Number(artifactId),
+      bytes,
+      totalBytes: bytes.length,
+      sha256: meta.sha256 ?? "",
+      mediaType: meta.mediaType ?? "application/octet-stream",
+      label: meta.label,
+      taintMaskHex: meta.taintMaskHex ?? "0x0",
+      guestReadable: Boolean(meta.guestReadable ?? true),
+    };
+  }
+
+  async exportCheckpoint(checkpointId, options = {}) {
+    const chunkBytes = options.chunkBytes ?? CHUNK_RAW_BYTES;
+    const maxTotalBytes = options.maxTotalBytes ?? MAX_HOST_DOWNLOAD_BYTES;
+    if (!Number.isInteger(chunkBytes) || chunkBytes < 1) {
+      throw new RangeError("chunkBytes must be a positive integer");
+    }
+    const res = await this._request(
+      { type: "exportCheckpoint", id: this._nextId("exp"), checkpointId },
+      "exportCheckpointResult",
+    );
+    const expectedTotal = Number(res.totalBytes ?? 0);
+    if (expectedTotal > maxTotalBytes) {
+      throw new WorkerError(
+        "download_too_large",
+        `checkpoint totalBytes (${expectedTotal}) exceeds maxTotalBytes (${maxTotalBytes})`,
+      );
+    }
+    let raw;
+    if (res.bytesBase64 !== undefined) {
+      raw = new Uint8Array(Buffer.from(res.bytesBase64, "base64"));
+    } else {
+      const parts = [];
+      let offset = 0;
+      let totalReceived = 0;
+      while (true) {
+        const ch = await this._request(
+          {
+            type: "exportCheckpointChunk",
+            id: this._nextId("expc"),
+            exportId: res.exportId,
+            offset,
+            maxBytes: chunkBytes,
+          },
+          "exportCheckpointChunkResult",
+        );
+        const chOff = Number(ch.offset ?? offset);
+        if (chOff !== offset) {
+          throw new WorkerError(
+            "protocol_error",
+            `exportCheckpointChunk offset mismatch: expected ${offset}, got ${chOff}`,
+          );
+        }
+        const part = Buffer.from(ch.bytesBase64 ?? "", "base64");
+        totalReceived += part.length;
+        if (totalReceived > maxTotalBytes) {
+          throw new WorkerError("download_too_large", "checkpoint download exceeded byte cap");
+        }
+        parts.push(part);
+        if (ch.eof ?? true) break;
+        if (part.length === 0) {
+          throw new WorkerError(
+            "protocol_error",
+            "exportCheckpointChunk made zero progress before eof",
+          );
+        }
+        offset += part.length;
+      }
+      raw = new Uint8Array(Buffer.concat(parts));
+    }
+    if (expectedTotal && raw.length !== expectedTotal) {
+      throw new WorkerError(
+        "protocol_error",
+        `exportCheckpoint length mismatch: expected ${expectedTotal}, got ${raw.length}`,
+      );
+    }
+    const expectedSha = String(res.sha256 ?? "");
+    if (expectedSha) {
+      const actualSha = createHash("sha256").update(raw).digest("hex");
+      if (actualSha !== expectedSha.toLowerCase()) {
+        throw new WorkerError(
+          "integrity_error",
+          `exportCheckpoint sha256 mismatch: expected ${expectedSha}, got ${actualSha}`,
+        );
+      }
+    }
+    return {
+      bytes: raw,
+      totalBytes: raw.length,
+      sha256: expectedSha,
+      taintMaskHex: res.taintMaskHex ?? "0x0",
+      turnEpoch: Number(res.turnEpoch ?? 0),
+      baseStateDigest: res.baseStateDigest ?? "",
+      artifactManifest: res.artifactManifest ?? [],
+    };
+  }
+
+  async importCheckpoint(envelopeBytes, options = {}) {
+    const buf = Buffer.from(envelopeBytes);
+    const chunkBytes = options.chunkBytes ?? CHUNK_RAW_BYTES;
+    if (!Number.isInteger(chunkBytes) || chunkBytes < 1) {
+      throw new RangeError("chunkBytes must be a positive integer");
+    }
+    const extra = { activate: Boolean(options.activate) };
+    if (options.artifactBindings !== undefined) extra.artifactBindings = options.artifactBindings;
+    if (options.minTaintMaskHex !== undefined) extra.minTaintMaskHex = options.minTaintMaskHex;
+    if (options.minTurnEpoch !== undefined) extra.minTurnEpoch = Number(options.minTurnEpoch);
+
+    if (buf.length <= chunkBytes) {
+      return this._request(
+        {
+          type: "importCheckpoint",
+          id: this._nextId("imp"),
+          envelopeBase64: buf.toString("base64"),
+          ...extra,
+        },
+        "importCheckpointResult",
+      );
+    }
+    const begin = await this._request(
+      { type: "importCheckpointBegin", id: this._nextId("impb") },
+      "importCheckpointBeginResult",
+    );
+    for (let off = 0; off < buf.length; off += chunkBytes) {
+      const slice = buf.subarray(off, Math.min(buf.length, off + chunkBytes));
+      await this._request(
+        {
+          type: "importCheckpointChunk",
+          id: this._nextId("impc"),
+          importId: begin.importId,
+          bytesBase64: slice.toString("base64"),
+        },
+        "importCheckpointChunkResult",
+      );
+    }
+    return this._request(
+      {
+        type: "importCheckpointFinish",
+        id: this._nextId("impf"),
+        importId: begin.importId,
+        ...extra,
+      },
+      "importCheckpointFinishResult",
+    );
+  }
+
   async prepare(code, filename = "turn.ts") {
     return this._request(
       { type: "prepare", id: this._nextId("prep"), code, filename },
@@ -243,6 +555,46 @@ export class IbexAgentClient {
     if (options.trace !== undefined) frame.trace = options.trace;
     if (options.maxRenderBytes !== undefined) frame.maxRenderBytes = options.maxRenderBytes;
     if (options.grantPolicy !== undefined) frame.grantPolicy = options.grantPolicy;
+    if (options.autoCheckpoint) frame.autoCheckpoint = true;
+    if (options.resultSchema !== undefined) frame.resultSchema = options.resultSchema;
+    if (options.rollbackOnInvalidResult) frame.rollbackOnInvalidResult = true;
+    if (options.resume !== undefined) frame.resume = options.resume;
+    return this._driveTurn(runId, frame, options);
+  }
+
+  async plan(code, filenameOrOptions = "plan.ts", maybeOptions = {}) {
+    const opts =
+      typeof filenameOrOptions === "object" && filenameOrOptions !== null
+        ? filenameOrOptions
+        : { filename: filenameOrOptions, ...maybeOptions };
+    const runId = this._nextId("plan");
+    const frame = {
+      type: "plan",
+      id: runId,
+      code,
+      filename: opts.filename ?? "plan.ts",
+    };
+    if (opts.input !== undefined) frame.input = opts.input;
+    if (opts.grantPolicy !== undefined) frame.grantPolicy = opts.grantPolicy;
+    return this._driveTurn(runId, frame, opts);
+  }
+
+  async commitPlan(planId, options = {}) {
+    const runId = this._nextId("cplan");
+    const frame = {
+      type: "commitPlan",
+      id: runId,
+      planId,
+      streamLogs: Boolean(options.streamLogs),
+    };
+    if (options.input !== undefined) frame.input = options.input;
+    if (options.fuelBudget !== undefined) frame.fuelBudget = options.fuelBudget;
+    if (options.timeoutMs !== undefined) frame.timeoutMs = options.timeoutMs;
+    if (options.trace !== undefined) frame.trace = options.trace;
+    if (options.maxRenderBytes !== undefined) frame.maxRenderBytes = options.maxRenderBytes;
+    if (options.grantPolicy !== undefined) frame.grantPolicy = options.grantPolicy;
+    if (options.resultSchema !== undefined) frame.resultSchema = options.resultSchema;
+    if (options.rollbackOnInvalidResult) frame.rollbackOnInvalidResult = true;
     return this._driveTurn(runId, frame, options);
   }
 
@@ -258,20 +610,35 @@ export class IbexAgentClient {
   }
 
   async _driveTurn(runId, frame, options = {}) {
+    if (this._inTurn) {
+      throw new WorkerError("worker_busy", "cannot start overlapping turn on the same worker");
+    }
     const allowlist = this._extractAllowlist(options.grantPolicy);
+    const recorder = options.ledgerRecorder ?? null;
     let turnDone = false;
     const cancelledCalls = new Set();
     const seenCalls = new Set();
+    this._inTurn = true;
 
     const sendIfActive = (callId, payload) => {
       if (turnDone || cancelledCalls.has(callId) || this._closed) return;
-      this._send(payload);
+      try {
+        this._send(payload);
+      } catch {
+        // Transport failure must never overwrite an already-committed ledger receipt.
+      }
     };
 
-    this._send(frame);
+    try {
+      this._send(frame);
+    } catch (err) {
+      this._inTurn = false;
+      throw err;
+    }
 
     const dispatchTool = async (call) => {
       const callId = call.callId;
+      const callSeq = Number(call.callSeq ?? 0);
       if (turnDone || cancelledCalls.has(callId) || seenCalls.has(callId)) return;
       seenCalls.add(callId);
       const spec = this._tools.get(call.tool);
@@ -299,40 +666,74 @@ export class IbexAgentClient {
         });
         return;
       }
+      if (recorder) recorder.recordIntent(call);
+      let val;
       try {
-        const val = await spec.handler(call.args ?? {});
-        if (val instanceof ArtifactResult) {
-          sendIfActive(callId, {
-            type: "toolResult",
-            callId,
-            runGeneration: call.runGeneration ?? 0,
-            ok: true,
-            artifactId: val.artifactId,
-          });
-        } else if (val instanceof Uint8Array) {
-          sendIfActive(callId, {
-            type: "toolResult",
-            callId,
-            runGeneration: call.runGeneration ?? 0,
-            ok: true,
-            bytesBase64: Buffer.from(val).toString("base64"),
-          });
-        } else {
-          sendIfActive(callId, {
-            type: "toolResult",
-            callId,
-            runGeneration: call.runGeneration ?? 0,
-            ok: true,
-            result: val ?? null,
-          });
-        }
+        val = await spec.handler(call.args ?? {}, call);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (recorder) recorder.recordFailed(callSeq, msg, undefined, { callId });
         sendIfActive(callId, {
           type: "toolResult",
           callId,
           runGeneration: call.runGeneration ?? 0,
           ok: false,
-          error: err instanceof Error ? err.message : String(err),
+          error: msg,
+        });
+        return;
+      }
+      if (val instanceof ArtifactResult) {
+        if (recorder) {
+          try {
+            const ameta = await this._request(
+              { type: "artifactMeta", id: this._nextId("ameta"), artifactId: val.artifactId },
+              "artifactMetaResult",
+            );
+            recorder.recordCommitted(callSeq, null, ameta.taintMaskHex ?? "0x0", {
+              callId,
+              taggedPayload: {
+                kind: "artifact",
+                sha256: ameta.sha256 ?? "",
+                byteLength: Number(ameta.byteLength ?? 0),
+                mediaType: ameta.mediaType ?? "application/octet-stream",
+                taintMaskHex: ameta.taintMaskHex ?? "0x0",
+                guestReadable: Boolean(ameta.guestReadable ?? true),
+              },
+            });
+          } catch {
+            // Ignore metadata failure if worker closed mid-turn.
+          }
+        }
+        sendIfActive(callId, {
+          type: "toolResult",
+          callId,
+          runGeneration: call.runGeneration ?? 0,
+          ok: true,
+          artifactId: val.artifactId,
+        });
+      } else if (val instanceof Uint8Array) {
+        const b64 = Buffer.from(val).toString("base64");
+        if (recorder) {
+          recorder.recordCommitted(callSeq, null, "0x0", {
+            callId,
+            taggedPayload: { kind: "bytes", bytesBase64: b64 },
+          });
+        }
+        sendIfActive(callId, {
+          type: "toolResult",
+          callId,
+          runGeneration: call.runGeneration ?? 0,
+          ok: true,
+          bytesBase64: b64,
+        });
+      } else {
+        if (recorder) recorder.recordCommitted(callSeq, val ?? null, "0x0", { callId });
+        sendIfActive(callId, {
+          type: "toolResult",
+          callId,
+          runGeneration: call.runGeneration ?? 0,
+          ok: true,
+          result: val ?? null,
         });
       }
     };
@@ -378,14 +779,8 @@ export class IbexAgentClient {
       }
     } finally {
       turnDone = true;
+      this._inTurn = false;
     }
-  }
-
-  async plan(code, filename = "plan.ts") {
-    return this._request(
-      { type: "plan", id: this._nextId("plan"), code, filename },
-      "runResult",
-    );
   }
 
   async checkpoint() {

@@ -330,6 +330,7 @@ dependencies = [
  "ibex-aot",
  "ibex-bc",
  "ibex-compile",
+ "sha2",
 ]
 
 [[package]]

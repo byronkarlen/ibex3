@@ -1008,14 +1008,45 @@ fn llp_0016_004_opaque_artifacts_taint_redaction_and_zero_copy_seam() {
     );
 
     let env_bytes = ckpt.to_ibs0_bytes().unwrap();
-    let ckpt2 = Checkpoint::from_ibs0_bytes(&env_bytes, &reg, &cfg).unwrap();
+    // LLP 0017.000 §2.2: `from_ibs0_bytes` fails closed when live artifacts have no host blobs!
+    assert!(matches!(
+        Checkpoint::from_ibs0_bytes(&env_bytes, &reg, &cfg),
+        Err(AgentError::Snapshot(_))
+    ));
+    // Providing host-authorized blobs restores exact HandleTable topology + brand sentinel!
+    let mut blobs = std::collections::BTreeMap::new();
+    for entry in ckpt.artifact_manifest() {
+        let raw = sess
+            .artifact_store()
+            .lock()
+            .unwrap()
+            .find_by_sha256(&entry.sha256)
+            .unwrap()
+            .bytes
+            .clone();
+        blobs.insert(
+            entry.sha256,
+            ibex_agent::sandbox::ImportBlobAuthority {
+                bytes: raw,
+                min_taint_mask: 0,
+                allow_guest_read: true,
+            },
+        );
+    }
+    let ckpt2 = Checkpoint::from_ibs0_bytes_with_blobs(
+        &env_bytes,
+        &reg,
+        &cfg,
+        &blobs,
+        ibex_agent::sandbox::ImportHostAuthority::default(),
+    )
+    .unwrap();
     let mut sess2 =
         AgentSession::from_checkpoint(&ckpt2, reg.clone(), cfg.clone(), Arc::new(TaskBudget::default()))
             .unwrap();
-    // Stale cross-process handle is safely closed until host re-attaches; recovered brand mints valid fresh handles!
     assert_eq!(
-        sess2.eval("artifacts.isArtifact(logRef)", "art_ibs0_stale.ts").result_json,
-        Some(JsonValue::Bool(false))
+        sess2.eval("artifacts.isArtifact(logRef)", "art_ibs0_live.ts").result_json,
+        Some(JsonValue::Bool(true))
     );
     assert_eq!(
         sess2.eval("const fresh = artifacts.fromText('hello'); artifacts.isArtifact(fresh)", "art_ibs0_brand.ts").result_json,

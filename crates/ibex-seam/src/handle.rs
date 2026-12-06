@@ -49,6 +49,29 @@ impl core::fmt::Display for HandleError {
 
 impl std::error::Error for HandleError {}
 
+/// Serializable exact-topology snapshot of one slot (live OR vacant) in a [`HandleTable`].
+/// Preserving vacant-slot generations prevents stale handles from ever being revived on restore.
+///
+/// @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — exact-topology slot snapshot
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleSlotSnapshot<T> {
+    pub slot_idx: u32,
+    pub generation: u32,
+    pub tag: u16,
+    pub partition_epoch: u32,
+    pub value: Option<T>,
+}
+
+/// Exact-topology snapshot of a [`HandleTable`] (partition epoch + all live and vacant slots).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandleTableSnapshot<T> {
+    pub partition_epoch: u32,
+    pub entries: Vec<HandleSlotSnapshot<T>>,
+    /// Exact LIFO free-list order of vacant slot indices (optional; when `Some`, validated to
+    /// contain every vacant slot exactly once).
+    pub free_list: Option<Vec<u32>>,
+}
+
 #[derive(Clone)]
 struct SlotEntry<T> {
     generation: u32,
@@ -92,6 +115,104 @@ impl<T> HandleTable<T> {
     #[inline]
     pub fn live_count(&self) -> usize {
         self.live_count
+    }
+
+    /// Capture an exact-topology snapshot preserving both live entries and vacant-slot generations.
+    ///
+    /// @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — HandleTable::snapshot
+    pub fn snapshot(&self) -> HandleTableSnapshot<T>
+    where
+        T: Clone,
+    {
+        let entries = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| HandleSlotSnapshot {
+                slot_idx: idx as u32,
+                generation: e.generation,
+                tag: e.tag,
+                partition_epoch: e.partition_epoch,
+                value: e.value.clone(),
+            })
+            .collect();
+        HandleTableSnapshot {
+            partition_epoch: self.partition_epoch,
+            entries,
+            free_list: Some(self.free_list.clone()),
+        }
+    }
+
+    /// Reconstruct a [`HandleTable`] with identical slot indices, generations, vacant-slot
+    /// fences, and `partition_epoch`, failing closed on malformed or out-of-order snapshots.
+    ///
+    /// @ref LLP 0017.000#22-exact-topology-handletable-snapshotrestore-binary-ibxc-v2-envelope--per-blob-host-authority-ibex-seam-sessioncheckpointrs — HandleTable::from_snapshot
+    pub fn from_snapshot(snap: HandleTableSnapshot<T>) -> Result<Self, String> {
+        if snap.partition_epoch == 0 {
+            return Err("HandleTableSnapshot partition_epoch must be >= 1".into());
+        }
+        let mut entries = Vec::with_capacity(snap.entries.len());
+        let mut vacant_slots = Vec::new();
+        let mut live_count = 0usize;
+        for (expected_idx, slot) in snap.entries.into_iter().enumerate() {
+            if slot.slot_idx as usize != expected_idx {
+                return Err(format!(
+                    "HandleTableSnapshot slot_idx mismatch: expected {expected_idx}, got {}",
+                    slot.slot_idx
+                ));
+            }
+            if slot.generation == 0 {
+                return Err(format!(
+                    "HandleTableSnapshot slot {} has invalid generation 0",
+                    slot.slot_idx
+                ));
+            }
+            if slot.value.is_some() {
+                if slot.partition_epoch != snap.partition_epoch {
+                    return Err(format!(
+                        "HandleTableSnapshot live slot {} epoch {} != table epoch {}",
+                        slot.slot_idx, slot.partition_epoch, snap.partition_epoch
+                    ));
+                }
+                live_count += 1;
+            } else {
+                vacant_slots.push(slot.slot_idx);
+            }
+            entries.push(SlotEntry {
+                generation: slot.generation,
+                tag: slot.tag,
+                partition_epoch: slot.partition_epoch,
+                value: slot.value,
+            });
+        }
+        let free_list = if let Some(fl) = snap.free_list {
+            if fl.len() != vacant_slots.len() {
+                return Err(format!(
+                    "HandleTableSnapshot free_list length {} != vacant slot count {}",
+                    fl.len(),
+                    vacant_slots.len()
+                ));
+            }
+            let mut seen = vec![false; entries.len()];
+            for &idx in &fl {
+                let i = idx as usize;
+                if i >= entries.len() || entries[i].value.is_some() || seen[i] {
+                    return Err(format!(
+                        "HandleTableSnapshot free_list contains invalid or duplicate slot {idx}"
+                    ));
+                }
+                seen[i] = true;
+            }
+            fl
+        } else {
+            vacant_slots
+        };
+        Ok(Self {
+            entries,
+            free_list,
+            partition_epoch: snap.partition_epoch,
+            live_count,
+        })
     }
 
     /// Insert a host resource under `tag` in the current partition epoch.
@@ -393,4 +514,36 @@ pub fn read_opaque_handle_js(
         tag,
         account_partition_epoch: epoch,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_table_snapshot_preserves_live_and_vacant_generation_fences() {
+        let mut tbl: HandleTable<String> = HandleTable::new(3);
+        let h0 = tbl.insert(7, "alpha".into());
+        let h1 = tbl.insert(7, "beta".into());
+        assert!(tbl.close(h0, None).is_ok());
+
+        let snap = tbl.snapshot();
+        assert_eq!(snap.partition_epoch, 3);
+        assert_eq!(snap.entries.len(), 2);
+        assert!(snap.entries[0].value.is_none());
+        assert_eq!(snap.entries[0].generation, h0.generation + 1);
+
+        let mut restored = HandleTable::from_snapshot(snap).unwrap();
+        assert_eq!(restored.partition_epoch(), 3);
+        assert_eq!(restored.live_count(), 1);
+        assert_eq!(restored.get(h1, Some(7)).map(String::as_str), Ok("beta"));
+        assert_eq!(restored.get(h0, Some(7)), Err(HandleError::StaleGeneration));
+
+        // Re-inserting reuses slot 0 with bumped generation — old `h0` MUST remain stale!
+        let h2 = restored.insert(7, "gamma".into());
+        assert_eq!(h2.id, 0);
+        assert_ne!(h2.generation, h0.generation);
+        assert_eq!(restored.get(h0, Some(7)), Err(HandleError::StaleGeneration));
+        assert_eq!(restored.get(h2, Some(7)).map(String::as_str), Ok("gamma"));
+    }
 }

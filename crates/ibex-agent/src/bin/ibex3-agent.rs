@@ -21,6 +21,8 @@ fn real_main() -> Result<(), String> {
     let mut max_total_fuel: u64 = u64::MAX;
     let mut max_total_tool_calls: u32 = u32::MAX;
     let mut selftest = false;
+    let mut explicit_prelude_dts: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0usize;
@@ -45,6 +47,9 @@ fn real_main() -> Result<(), String> {
             }
             "--selftest" => {
                 selftest = true;
+            }
+            "--abort-on-stdin-eof" => {
+                cfg.abort_on_stdin_eof = true;
             }
             "--sandbox-os" => {
                 cfg.os_sandbox = OsSandboxMode::Auto;
@@ -143,15 +148,50 @@ fn real_main() -> Result<(), String> {
                     .ok_or("--prelude-ibc expects <name>=<path.ibc>")?;
                 let bytes = std::fs::read(path)
                     .map_err(|e| format!("failed to read prelude '{path}': {e}"))?;
-                cfg.sandbox_config
-                    .prelude_ibcs
-                    .push(PreludeModule::new(name, bytes));
+                // Auto-discover sibling `<stem>.d.ts` before Stage 1 FD close (`LLP 0017.003 §2.2`).
+                let sibling_dts = std::path::Path::new(path).with_extension("d.ts");
+                let mut pm = PreludeModule::new(name, bytes);
+                if sibling_dts.exists() {
+                    let dts_text = std::fs::read_to_string(&sibling_dts).map_err(|e| {
+                        format!(
+                            "failed to read sibling prelude .d.ts '{}': {e}",
+                            sibling_dts.display()
+                        )
+                    })?;
+                    pm.dts = Some(dts_text);
+                }
+                cfg.sandbox_config.prelude_ibcs.push(pm);
+            }
+            "--prelude-dts" => {
+                // Loaded BEFORE Stage 1 FD close / Stage 3 RLIMIT_NOFILE=0!
+                i += 1;
+                let spec = next_arg(&args, i, "--prelude-dts")?;
+                let (name, path) = spec
+                    .split_once('=')
+                    .ok_or("--prelude-dts expects <name>=<path.d.ts>")?;
+                let dts_text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("failed to read prelude .d.ts '{path}': {e}"))?;
+                explicit_prelude_dts.insert(name.to_owned(), dts_text);
             }
             other => {
                 return Err(format!("unknown argument '{other}' (try --help)"));
             }
         }
         i += 1;
+    }
+
+    for (name, dts_text) in explicit_prelude_dts {
+        let Some(pm) = cfg
+            .sandbox_config
+            .prelude_ibcs
+            .iter_mut()
+            .find(|p| p.name == name)
+        else {
+            return Err(format!(
+                "--prelude-dts '{name}=...' specified without matching --prelude-ibc '{name}=...'"
+            ));
+        };
+        pm.dts = Some(dts_text);
     }
 
     if selftest {
@@ -195,9 +235,11 @@ fn print_help() {
            --web-core[=tier1|crypto|compression|all]\n\
            --deterministic-crypto-rng    Seed Web Crypto from session RNG (test/replay only)\n\
            --prelude-ibc <name=path>     Preload AOT .ibc prelude onto globalThis.prelude.<name>\n\
-           --sandbox-os[=auto|strict]    Enable layered Linux x86_64 seccomp-bpf allowlist\n\
+           --prelude-dts <name=path>     Attach verified .d.ts declarations for AOT prelude <name>\n\
+           --sandbox-os[=auto|strict]    Enable layered Linux x86_64/aarch64 seccomp-bpf allowlist\n\
            --hardened-va-cage            Force 44 GiB PROT_NONE guard VA cage (default on 64-bit Unix)\n\
            --no-hardened-va-cage         Disable 44 GiB PROT_NONE guard VA cage\n\
+           --abort-on-stdin-eof          Abort active JS turn immediately on stdin EOF / broken pipe\n\
            --selftest                    Verify OS sandbox enforcement and exit\n\
            --session-id <id>             Host-supplied globally unique session ID\n\
            --js                          Disable TypeScript type stripping"
