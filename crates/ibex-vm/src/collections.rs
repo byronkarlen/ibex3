@@ -111,6 +111,7 @@ pub fn alloc_collection(
         (*c).clear_epoch = 0;
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
+        (*c).pad = 0;
     }
     Ok(ptr)
 }
@@ -388,17 +389,9 @@ pub fn map_set(
     if is_weak {
         vm.heap.write_barrier_sv(col_live, key_sv);
         vm.heap.write_barrier_sv(col_live, val_sv);
-    } else {
-        let kv_live = scope.get(h_key);
-        let col_now = scope.get_ptr(h_col);
-        crate::collection_hash::hash_insert_after_append(
-            scope.vm(),
-            col_now,
-            kv_live,
-            new_entry_idx,
-            2,
-        )?;
     }
+    let (kv_live, col_now) = (scope.get(h_key), scope.get_ptr(h_col));
+    crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 2)?;
     Ok(())
 }
 
@@ -500,17 +493,9 @@ pub fn set_add(
     vm.heap.write_barrier_sv(e_ptr, key_sv);
     if is_weak {
         vm.heap.write_barrier_sv(col_live, key_sv);
-    } else {
-        let kv_live = scope.get(h_key);
-        let col_now = scope.get_ptr(h_col);
-        crate::collection_hash::hash_insert_after_append(
-            scope.vm(),
-            col_now,
-            kv_live,
-            new_entry_idx,
-            1,
-        )?;
     }
+    let (kv_live, col_now) = (scope.get(h_key), scope.get_ptr(h_col));
+    crate::collection_hash::hash_insert_after_append(scope.vm(), col_now, kv_live, new_entry_idx, 1)?;
     Ok(())
 }
 
@@ -551,6 +536,7 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
         (*c).header = CellHeader::new(kind, flags, 0, 0);
         (*c).clear_epoch = (*c).clear_epoch.wrapping_add(1);
         (*c).hash_table = HeapPtr32::NULL;
+        (*c).pad = 0;
         let entries = (*c).entries;
         if !entries.is_null() {
             let raw = vm.heap.ptr_to_raw(entries);
@@ -1277,7 +1263,7 @@ pub fn builtin_map_method(
     let k = args.first().copied().unwrap_or(Value::UNDEFINED);
     let v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     match op {
-        0 => Ok(map_get(vm, ptr, k).unwrap_or(Value::UNDEFINED)),
+        0 => Ok(crate::collection_hash::map_get_refresh(vm, ptr, k).unwrap_or(Value::UNDEFINED)),
         1 => {
             let saved = vm.push_root(this);
             map_set(vm, ptr, k, v, false).map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -1285,7 +1271,7 @@ pub fn builtin_map_method(
             vm.pop_roots(saved);
             Ok(out)
         }
-        2 => Ok(Value::from_bool(map_get(vm, ptr, k).is_some())),
+        2 => Ok(Value::from_bool(crate::collection_hash::map_get_refresh(vm, ptr, k).is_some())),
         3 => Ok(Value::from_bool(map_delete(vm, ptr, k))),
         4 => {
             collection_clear(vm, ptr);
@@ -1370,7 +1356,7 @@ pub fn builtin_set_method(
             vm.pop_roots(saved);
             Ok(out)
         }
-        1 => Ok(Value::from_bool(set_has(vm, ptr, k))),
+        1 => Ok(Value::from_bool(crate::collection_hash::set_has_refresh(vm, ptr, k))),
         2 => Ok(Value::from_bool(set_delete(vm, ptr, k))),
         3 => {
             collection_clear(vm, ptr);
@@ -1440,7 +1426,7 @@ pub fn builtin_weakmap_method(
     let v = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     match op {
         0 => Ok(if can_be_held_weakly(vm, k) {
-            map_get(vm, ptr, k).unwrap_or(Value::UNDEFINED)
+            crate::collection_hash::map_get_refresh(vm, ptr, k).unwrap_or(Value::UNDEFINED)
         } else {
             Value::UNDEFINED
         }),
@@ -1455,7 +1441,7 @@ pub fn builtin_weakmap_method(
             Ok(out)
         }
         2 => Ok(Value::from_bool(
-            can_be_held_weakly(vm, k) && map_get(vm, ptr, k).is_some(),
+            can_be_held_weakly(vm, k) && crate::collection_hash::map_get_refresh(vm, ptr, k).is_some(),
         )),
         3 => Ok(Value::from_bool(
             can_be_held_weakly(vm, k) && map_delete(vm, ptr, k),

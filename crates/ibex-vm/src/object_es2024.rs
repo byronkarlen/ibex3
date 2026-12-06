@@ -1156,16 +1156,14 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
                     && vm_r.shapes.lookup(hdr.extra, tag_atom).is_none()
                 {
                     let sh = hdr.extra;
-                    let kt = 0xffff_fffeu32;
-                    let h = (sh.wrapping_mul(2654435761) ^ (((kt >> 3) ^ kt).wrapping_mul(40503))) & 1023;
                     let vm_m = scope.vm();
-                    vm_m.caches_dirty |= 1;
-                    vm_m.by_val_get[h as usize] = crate::abi::ByValEntry {
-                        shape_id: sh,
-                        key_str: kt,
-                        slot_kind: crate::abi::PIC_ABSENT << 24,
-                        new_shape_id: 0,
-                    };
+                    crate::pic_cache::record_by_val_get_raw(
+                        vm_m,
+                        sh,
+                        0xffff_fffeu32,
+                        crate::abi::PIC_ABSENT << 24,
+                        0,
+                    );
                     if let Ok(p) = vm_m.get_atom_str_cell(vm_m.obj_to_str_atoms[7]) {
                         return Ok(Value::from_string(p));
                     }

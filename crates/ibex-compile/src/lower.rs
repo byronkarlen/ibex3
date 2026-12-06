@@ -553,6 +553,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match *key {
             Key::Register(key) => self.emit(Opcode::GetByVal, &[dst, obj, key]),
             Key::Id(atom) => {
+                if self.module.string_ascii(atom as u32) == Some("length") {
+                    // @ref LLP 0007.016#21-length-lowering--synth_shape_array-pic_coll_size-lowerrs-objectrs — emit GetLength for destructuring/key .length
+                    self.emit(Opcode::GetLength, &[dst, obj]);
+                    return Ok(());
+                }
                 if let Some(ic) = self.try_ic() {
                     let [a, b] = atom.to_le_bytes();
                     self.emit(Opcode::GetById, &[dst, obj, a, b, ic]);

@@ -726,19 +726,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 let mut tmp = Pic4::default();
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
-                    let e = tmp.entries[0];
-                    if e.shape_id == sh {
-                        let k = e.kind_epoch & 0xff;
-                        let h = crate::pic_cache::by_val_str_slot(vm, sh, key_ptr);
-                        if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
-                            let real_slot = if k == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
-                            if real_slot <= 0x00ff_ffff {
-                                vm.caches_dirty |= 1; vm.by_val_get[h] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (crate::abi::PIC_OWN_INLINE << 24) | real_slot, new_shape_id: 0 };
-                            }
-                        } else if k == crate::abi::PIC_ABSENT {
-                            vm.caches_dirty |= 1; vm.by_val_get[h] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: crate::abi::PIC_ABSENT << 24, new_shape_id: 0 };
-                        }
-                    }
+                    crate::pic_cache::record_by_val_get_from_pic(vm, sh, key_ptr, atom, tmp.entries[0]);
                 }
                 return res.raw();
             }
@@ -800,12 +788,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
                 return match put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
                     Ok(()) => {
                         if vm.shapes.proto_epoch == epoch_before {
-                            let e = tmp.entries[0];
-                            let kind = e.kind_epoch & 0xff;
-                            if e.shape_id == sh && (kind == crate::abi::PIC_OWN_INLINE || kind == crate::abi::PIC_ADD_INLINE || kind == crate::abi::PIC_OWN_OVERFLOW) {
-                                let h = crate::pic_cache::by_val_str_slot(vm, sh, key_ptr);
-                                vm.caches_dirty |= 2; vm.by_val_put[h] = crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind: (kind << 24) | (e.slot & 0x00ff_ffff), new_shape_id: e.aux_u32 };
-                            }
+                            crate::pic_cache::record_by_val_put_from_pic(vm, sh, key_ptr, atom, hdr.aux() as u32, tmp.entries[0]);
                         }
                         0
                     }

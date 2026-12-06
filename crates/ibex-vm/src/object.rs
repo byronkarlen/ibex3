@@ -380,12 +380,14 @@ pub fn put_own_prop_with_attrs(
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
     if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
+        let was_dict = vm.shapes.is_dict(shape_id);
         if desc.attrs != attrs {
             let new_shape = vm.shapes.derive_with_updated_attr(shape_id, atom, attrs, 0);
             unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).header.extra = new_shape; }
         }
         write_own_slot(vm, obj_ptr, desc.slot, val)?;
         if is_proto && desc.attrs != attrs { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
+        else if was_dict && desc.attrs != attrs { vm.sync_epoch_and_caches(); }
         return Ok(());
     }
     if vm.shapes.is_dict(shape_id) {
@@ -601,8 +603,14 @@ pub fn get_prop_result(
             lookup_proto_chain(vm, receiver, proto, atom, proto_pic, shape_id)
         }
         Some(CellKind::Array) => {
-            if atom == vm.wk.length { return Ok(Value::from_f64(hdr.extra as f64)); }
             let (arr_props, arr_proto) = unsafe { let a = &*(raw as *const ArrayCell); (a.props, a.proto) };
+            if atom == vm.wk.length {
+                if arr_props.is_null() && arr_proto == vm.roots.intrinsics.array_proto && let Some(p) = pic {
+                    // @ref LLP 0007.016#21-length-lowering--synth_shape_array-pic_coll_size-lowerrs-objectrs — cache Array.length as PIC_COLL_SIZE
+                    insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_ARRAY, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_COLL_SIZE, vm.shapes.proto_epoch) });
+                }
+                return Ok(Value::from_f64(hdr.extra as f64));
+            }
             if !arr_props.is_null() {
                 let ph = unsafe { (*(vm.heap.ptr_to_raw(arr_props) as *const ObjectCell)).header };
                 if let Some(desc) = vm.shapes.lookup(ph.extra, atom) {

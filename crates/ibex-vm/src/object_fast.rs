@@ -821,10 +821,20 @@ pub(crate) fn fast_object_assign_object(
                         vm.heap.write_barrier_sv(ov_ptr, sv);
                     }
                 }
+                if prop_count <= 8 && ov_ptr.is_null() && prop_count <= tgt_icap
+                    && unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const ObjectCell)).overflow.is_null() }
+                {
+                    crate::pic_cache::record_object_assign_cache(
+                        vm, vm.state.empty_shape_id, src_sh, target_sh, prop_count as u32, [0, 1, 2, 3, 4, 5, 6, 7],
+                    );
+                }
                 return Ok(true);
             }
         }
     }
+    let assign_pre = crate::pic_cache::assign_cache_precheck(
+        vm, tgt_val, vm.root_at(src_root).as_ptr().unwrap(), src_sh, clone_sh.is_some(),
+    );
     let src_has_acc = vm.shapes.has_accessor(src_sh);
     for k in 0..(n_str + n_sym) {
         let (atom, slot) = {
@@ -851,6 +861,10 @@ pub(crate) fn fast_object_assign_object(
         };
         let tgt_live = vm.root_at(tgt_root);
         put_prop_with_ic(vm, tgt_live, atom, val, None)?;
+    }
+    if assign_pre.is_some() {
+        let tgt_ptr = vm.root_at(tgt_root).as_ptr().unwrap();
+        crate::pic_cache::assign_cache_postrecord(vm, assign_pre, tgt_ptr, src_sh, n_str, n_sym);
     }
     Ok(true)
 }

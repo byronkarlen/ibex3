@@ -197,11 +197,8 @@ typedef struct {
     uint32_t pad;
 } RegExpCtorEntry;
 
-typedef struct {
-    uint32_t shape_id;
-    uint32_t count;
-    uint32_t keys[8];
-} ForInCacheEntry;
+typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[8]; } ForInCacheEntry;
+typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[8]; } ObjectAssignEntry;
 
 #define CAP_FAST_NONE      0u
 #define CAP_FAST_F64_1     1u
@@ -386,6 +383,8 @@ struct VmState {
     uint32_t pad4;
     uint8_t *str_append_base;
     uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
+    ObjectAssignEntry *assign_cache;
+    uint32_t array_ctor, array_ctor_slot;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -398,6 +397,7 @@ _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 40, "ForInCacheEntry size mismatch");
+_Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");

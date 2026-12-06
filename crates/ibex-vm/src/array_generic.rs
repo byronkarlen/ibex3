@@ -404,6 +404,9 @@ pub fn builtin_array_pop(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
 }
 
 pub fn builtin_array_shift(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    if let Some(res) = crate::pic_cache::try_fast_array_shift(vm, this_val)? {
+        return Ok(res);
+    }
     let this_val = require_coercible(vm, this_val, "shift")?;
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);
@@ -479,6 +482,9 @@ pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Re
 }
 
 pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(res) = crate::pic_cache::try_fast_array_slice(vm, this_val, args)? {
+        return Ok(res);
+    }
     let mut scope = vm.root_scope();
     let h_arg0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_arg1 = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));

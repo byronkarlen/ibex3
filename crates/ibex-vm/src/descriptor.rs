@@ -139,6 +139,7 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
     unsafe { (*(raw as *mut CellHeader)).meta |= FLAG_FROZEN; }
     if hdr.kind() == Some(CellKind::Object) {
         let need_bump = vm.shapes.is_proto(hdr.extra);
+        let was_dict = vm.shapes.is_dict(hdr.extra);
         let new_shape = vm.shapes.derive_with_attrs_cleared(
             hdr.extra,
             SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE,
@@ -147,6 +148,8 @@ pub fn freeze_object(vm: &mut Vm, ptr: HeapPtr32) {
         unsafe { let obj = vm.heap.ptr_to_raw(ptr) as *mut ObjectCell; (*obj).header.extra = new_shape; (*obj).header.meta |= ibex_heap::FLAG_NON_EXTENSIBLE | ibex_heap::FLAG_OBJ_NON_CONFIG; }
         if need_bump {
             vm.shapes.bump_proto_epoch();
+            vm.sync_epoch_and_caches();
+        } else if was_dict {
             vm.sync_epoch_and_caches();
         }
         return;
@@ -175,6 +178,7 @@ fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attr
     };
     let thdr = unsafe { *(vm.heap.ptr_to_raw(target) as *const CellHeader) };
     let need_bump = vm.shapes.is_proto(thdr.extra);
+    let was_dict = vm.shapes.is_dict(thdr.extra);
     let new_shape = vm.shapes.derive_with_attrs_cleared(thdr.extra, set_flags, clear_attrs);
     unsafe {
         if hdr.kind() == Some(CellKind::Array) { (*(vm.heap.ptr_to_raw(ptr) as *mut ArrayCell)).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS; }
@@ -185,6 +189,8 @@ fn apply_integrity_flags(vm: &mut Vm, ptr: HeapPtr32, set_flags: u16, clear_attr
     }
     if need_bump {
         vm.shapes.bump_proto_epoch();
+        vm.sync_epoch_and_caches();
+    } else if was_dict {
         vm.sync_epoch_and_caches();
     }
 }
@@ -805,6 +811,7 @@ pub fn builtin_define_property(
             let cur_sh =
                 unsafe { (*(vm.heap.ptr_to_raw(tgt_live) as *const ObjectCell)).header.extra };
             let is_proto = vm.shapes.is_proto(cur_sh);
+            let was_dict = vm.shapes.is_dict(cur_sh);
             if new_attrs != cur.attrs {
                 let extra = if new_is_acc {
                     SHAPE_FLAG_HAS_ACCESSOR
@@ -817,6 +824,8 @@ pub fn builtin_define_property(
                 unsafe { let c = vm.heap.ptr_to_raw(tgt_live) as *mut ObjectCell; (*c).header.extra = new_sh; (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
                 if is_proto {
                     vm.shapes.bump_proto_epoch();
+                    vm.sync_epoch_and_caches();
+                } else if was_dict {
                     vm.sync_epoch_and_caches();
                 }
             } else if is_proto && new_is_acc {

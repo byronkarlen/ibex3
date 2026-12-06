@@ -208,6 +208,20 @@ pub struct ForInCacheEntry {
     pub keys: [u32; 8],
 }
 
+/// 24-byte direct-mapped C cache entry for `Object.assign(dst, src)` (`LLP 0007.016` §2.3).
+///
+/// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — ObjectAssignEntry layout
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ObjectAssignEntry {
+    pub dst_shape: u32,
+    pub src_shape: u32,
+    pub out_shape: u32,
+    /// `(proto_epoch << 8) | (count & 0xff)`.
+    pub epoch_count: u32,
+    pub dst_slots: [u8; 8],
+}
+
 /// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
 ///
 /// @ref LLP 0004#settled-decisions-post-blind-panel — IbexAotFn calling convention
@@ -551,6 +565,11 @@ pub struct VmState {
     pub str_append_ept_handle: u32,
     pub str_append_used: u32,
     pub str_append_cap: u32,
+    /// 64-entry direct-mapped `Object.assign(dst, src)` C cache (`LLP 0007.016` §2.3).
+    pub assign_cache: *mut ObjectAssignEntry,
+    /// Intrinsic `Array` constructor & its inline slot on `Array.prototype` for `Array.slice` (`LLP 0007.016` §2.4).
+    pub array_ctor: HeapPtr32,
+    pub array_ctor_slot: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -604,6 +623,7 @@ const _: () = {
     assert!(core::mem::size_of::<MegaGetEntry>() == 24);
     assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
+    assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<CapFastEntry>() == 24);

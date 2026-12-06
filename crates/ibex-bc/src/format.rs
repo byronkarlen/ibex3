@@ -247,6 +247,14 @@ impl ModuleBuilder {
         id
     }
 
+    /// Return the ASCII string for pooled string `id`, if it is stored as ASCII.
+    pub fn string_ascii(&self, id: u32) -> Option<&str> {
+        match self.strings.get(id as usize)? {
+            PoolString::Ascii(s) => Some(s.as_str()),
+            PoolString::Utf16(_) => None,
+        }
+    }
+
     /// Intern a WTF-8 byte slice (such as an Oxc `Wtf8Atom`), preserving lone UTF-16 surrogates.
     pub fn intern_wtf8_bytes(&mut self, wtf8: &[u8]) -> u32 {
         if let Ok(s) = core::str::from_utf8(wtf8) {

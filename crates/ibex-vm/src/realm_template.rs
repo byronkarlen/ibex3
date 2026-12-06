@@ -1140,6 +1140,7 @@ impl Vm {
                 mega_put,
                 regexp_ctor_cache,
                 for_in_cache,
+                assign_cache,
                 priv_brand_cache,
                 caches_dirty,
                 obj_to_str_atoms,
@@ -1312,6 +1313,9 @@ impl Vm {
                 if (dirty & 128) != 0 {
                     for_in_cache.fill(crate::abi::ForInCacheEntry::default());
                 }
+                if (dirty & 256) != 0 {
+                    assign_cache.fill(crate::abi::ObjectAssignEntry::default());
+                }
                 *caches_dirty = 0;
             }
             *obj_to_str_atoms = [0; 8];
@@ -1378,6 +1382,7 @@ impl Vm {
         self.state.fast_array_valid_epoch = 0;
         self.state.to_string_tag_clean_epoch = 0;
         self.state.array_push_clean_epoch = 0;
+        self.state.array_ctor_slot = u32::MAX;
         self.state.obj_to_str = [HeapPtr32::NULL; 8];
         self.state.regexp_fast = self.regexps.fast_table.as_ptr();
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;
@@ -1445,6 +1450,9 @@ impl Vm {
             }
             if (dirty & 128) != 0 {
                 self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+            }
+            if (dirty & 256) != 0 {
+                self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
             }
             self.caches_dirty = 0;
         }

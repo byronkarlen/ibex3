@@ -360,18 +360,11 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = inline_by_val_str_slot(vm, cage, sh, kptr);
-                ByValEntry *be = &vm->by_val_get[h];
-                if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) {
-                    uint32_t bk = be->slot_kind >> 24;
-                    if (__builtin_expect(bk == PIC_OWN_INLINE, 1)) {
-                        uint64_t val;
-                        if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, be->slot_kind & 0x00ffffffu, &val), 1)) {
-                            regs[dst] = val;
-                            NEXT_AT(ip + OP_LEN_GET_BY_VAL);
-                        }
-                    } else if (bk == PIC_ABSENT) {
-                        regs[dst] = ETAG_UNDEFINED;
+                const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kptr);
+                if (__builtin_expect(be != NULL, 1)) {
+                    uint64_t val;
+                    if (__builtin_expect(inline_by_val_get_read(cage, obj, meta >> 16, be, &val), 1)) {
+                        regs[dst] = val;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
@@ -460,9 +453,8 @@
             if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
-                uint32_t h = inline_by_val_str_slot(vm, cage, sh, kptr);
-                ByValEntry *be = &vm->by_val_put[h];
-                if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) {
+                const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
+                if (__builtin_expect(be != NULL, 1)) {
                     uint32_t sk = be->slot_kind;
                     uint32_t slot = sk & 0x00ffffffu;
                     uint32_t bkind = sk >> 24;

@@ -887,7 +887,8 @@ impl ShapeTable {
             if base_id < self.rewind_base_len {
                 self.rewind_tainted = true;
             }
-            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            // @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — invalidate dict by_val caches on attr change
+            self.bump_proto_epoch();
             let sh = &mut self.shapes[base_id as usize];
             sh.flags = new_flags;
             if clear_attr_mask != 0
@@ -1017,7 +1018,7 @@ impl ShapeTable {
             if base_id < self.rewind_base_len {
                 self.rewind_tainted = true;
             }
-            self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.bump_proto_epoch();
             let sh = &mut self.shapes[base_id as usize];
             sh.flags |= extra_flags;
             if let Some(map) = sh.prop_map.as_mut()

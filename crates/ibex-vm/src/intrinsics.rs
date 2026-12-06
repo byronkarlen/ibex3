@@ -544,6 +544,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let rp = vm.roots.intrinsics.regexp_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.regexp_ctor, "prototype", Value::from_object(rp), false, false, false)?;
     define_getter(vm, vm.roots.intrinsics.array_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
+    // @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — mark Array ctor props IS_PROTO so Symbol.species mutation bumps proto_epoch
+    let ac_props = unsafe { (*(vm.heap.ptr_to_raw(vm.roots.intrinsics.array_ctor) as *const ibex_heap::NativeFnCell)).props };
+    if !ac_props.is_null() { crate::object::mark_as_prototype_chain(vm, ac_props); }
     define_getter(vm, vm.roots.intrinsics.regexp_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
 
     // Promise

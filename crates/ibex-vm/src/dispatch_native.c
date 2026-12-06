@@ -6,6 +6,8 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 
+extern int ibex_try_call_extra_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 static inline int ibex_try_str_indexof_1_inline(
     const uint8_t *cage, uint32_t bid, uint64_t tv, uint64_t a0, uint64_t *out_res
@@ -63,7 +65,10 @@ int ibex_try_call_native_fast(
     if ((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
-    if ((bid >= 211u && bid <= 231u) || bid == 283u || bid == 409u) {
+    if (bid == 14u || bid == 35u || bid == 49u || bid == 250u || (bid >= 231u && bid <= 233u)) {
+        return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
+    }
+    if ((bid >= 211u && bid <= 230u) || bid == 283u || bid == 409u) {
         return ibex_try_call_coll_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     if (bid == 73u && (slow_this & PTAG_MASK) == PTAG_STRING) {
@@ -1233,8 +1238,10 @@ int ibex_try_call_native_fast(
                     uint32_t osh, opr; memcpy(&osh, o + 4, 4); memcpy(&opr, o + 12, 4);
                     if (opr == vm->object_proto || opr == 0u) {
                         uint32_t kt = 0xfffffffeu;
-                        const ByValEntry *be = &vm->by_val_get[((osh * 2654435761u) ^ (((kt >> 3) ^ kt) * 40503u)) & 1023u];
-                        if (be->shape_id == osh && be->key_str == kt && (be->slot_kind >> 24) == PIC_ABSENT) {
+                        uint32_t b2 = ((osh * 2654435761u) ^ (((kt >> 3) ^ kt) * 40503u)) & 1022u;
+                        const ByValEntry *be = &vm->by_val_get[b2];
+                        if ((be->shape_id == osh && be->key_str == kt && (be->slot_kind >> 24) == PIC_ABSENT)
+                            || (be[1].shape_id == osh && be[1].key_str == kt && (be[1].slot_kind >> 24) == PIC_ABSENT)) {
                             *out_res = PTAG_STRING | (uint64_t)vm->obj_to_str[7];
                             return 1;
                         }
@@ -1251,13 +1258,13 @@ int ibex_try_call_native_fast(
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
                 uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
-                const ByValEntry *be = &vm->by_val_get[inline_by_val_str_slot(vm, cage, sh, kp)];
-                if (be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kp)) {
+                const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
+                if (be != NULL) {
                     uint32_t bk = be->slot_kind >> 24;
                     if (bk == PIC_OWN_INLINE) {
                         *out_res = ETAG_TRUE;
                         return 1;
-                    } else if (bk == PIC_ABSENT) {
+                    } else if (bk == PIC_ABSENT || bk == PIC_PROTO_INLINE) {
                         *out_res = ETAG_FALSE;
                         return 1;
                     }

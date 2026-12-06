@@ -89,6 +89,7 @@ pub(crate) fn all_ta_protos_clean_for(vm: &Vm, atom: u32) -> bool {
 #[inline]
 pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::PicEntry) {
     if e.shape_id != 0
+        && (e.kind_epoch & 0xff) != crate::abi::PIC_COLL_SIZE
         && (e.shape_id < 0x8000_0000
             || matches!(
                 e.shape_id,
@@ -165,7 +166,434 @@ pub(crate) fn refresh_array_push_clean_epoch(vm: &mut Vm) {
     };
     if !has_ro_idx(ap_sh) && !has_ro_idx(op_sh) {
         vm.state.array_push_clean_epoch = ep;
+        vm.state.array_ctor = vm.roots.intrinsics.array_ctor;
+        vm.state.array_ctor_slot = compute_array_slice_ctor_slot(vm, ap_sh);
     }
+}
+
+/// Verify `Array.prototype.constructor` (own data prop == `array_ctor`) and
+/// `Array[Symbol.species]` (intrinsic `ReturnThisSpecies` getter on `IS_PROTO` props)
+/// so C/Rust `Array.prototype.slice` fast paths preserve ES2024 §10.4.2.3 `ArraySpeciesCreate`.
+///
+/// @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — sound ArraySpeciesCreate verification
+fn compute_array_slice_ctor_slot(vm: &mut Vm, ap_sh: u32) -> u32 {
+    let a_ctor = vm.roots.atoms.intern("constructor");
+    let Some(cd) = vm.shapes.lookup(ap_sh, a_ctor) else {
+        return u32::MAX;
+    };
+    if (cd.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+        return u32::MAX;
+    }
+    if cd.slot >= 256 {
+        return u32::MAX;
+    }
+    let ac = vm.roots.intrinsics.array_ctor;
+    if ac.is_null() {
+        return u32::MAX;
+    }
+    let (ac_proto, ac_props) = unsafe {
+        let nf = &*(vm.heap.ptr_to_raw(ac) as *const ibex_heap::NativeFnCell);
+        (nf.proto, nf.props)
+    };
+    if ac_proto != vm.roots.intrinsics.function_proto || ac_props.is_null() {
+        return u32::MAX;
+    }
+    let ac_sh = unsafe { (*(vm.heap.ptr_to_raw(ac_props) as *const ObjectCell)).header.extra };
+    if !vm.shapes.is_proto(ac_sh) {
+        return u32::MAX;
+    }
+    let a_spec = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
+    let Some(sd) = vm.shapes.lookup(ac_sh, a_spec) else {
+        return u32::MAX;
+    };
+    if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+        return u32::MAX;
+    }
+    let pair_val = crate::object::read_own_slot(vm, ac_props, sd.slot);
+    let (getter, _) = crate::descriptor::read_accessor_pair(vm, pair_val);
+    if !getter.is_object() {
+        return u32::MAX;
+    }
+    let ghdr = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const ibex_heap::CellHeader) };
+    if ghdr.kind() == Some(ibex_heap::CellKind::NativeFn)
+        && ghdr.extra == crate::builtins::BuiltinId::ReturnThisSpecies as u32
+    {
+        cd.slot
+    } else {
+        u32::MAX
+    }
+}
+
+/// Record a validated `Object.assign(dst, src)` shape transition in `vm.assign_cache` (`LLP 0007.016` §2.3).
+///
+/// @ref LLP 0007.016#23-c-fast-path-for-objectassign-abirs-dispatch_abih-dispatch_fast_extrac-object_fastrs-vmrs-realm_templaters — populate assign_cache
+#[inline]
+pub(crate) fn record_object_assign_cache(
+    vm: &mut Vm,
+    dst_shape: u32,
+    src_shape: u32,
+    out_shape: u32,
+    count: u32,
+    dst_slots: [u8; 8],
+) {
+    if count == 0 || count > 8 {
+        return;
+    }
+    let idx = ((dst_shape.wrapping_mul(2654435761) ^ src_shape.wrapping_mul(40503)) & 63) as usize;
+    vm.caches_dirty |= 256;
+    vm.assign_cache[idx] = crate::abi::ObjectAssignEntry {
+        dst_shape,
+        src_shape,
+        out_shape,
+        epoch_count: ((vm.shapes.proto_epoch & 0x00ff_ffff) << 8) | (count & 0xff),
+        dst_slots,
+    };
+}
+
+/// Pre-check whether `Object.assign(dst, src)` is eligible to populate `vm.assign_cache` after its loop.
+#[inline]
+pub(crate) fn assign_cache_precheck(
+    vm: &mut Vm,
+    tgt_val: Value,
+    src_ptr: HeapPtr32,
+    src_sh: u32,
+    clone_eligible: bool,
+) -> Option<(u32, u32, usize)> {
+    let prop_count = vm.shapes.get(src_sh).prop_count as usize;
+    if !clone_eligible || prop_count == 0 || prop_count > 8 || !tgt_val.is_object() {
+        return None;
+    }
+    let tgt_ptr = tgt_val.as_ptr().unwrap();
+    let tgt_hdr = unsafe { *(vm.heap.ptr_to_raw(tgt_ptr) as *const ibex_heap::CellHeader) };
+    let src_ov_null = unsafe { (*(vm.heap.ptr_to_raw(src_ptr) as *const ObjectCell)).overflow.is_null() };
+    if !src_ov_null
+        || tgt_hdr.kind() != Some(ibex_heap::CellKind::Object)
+        || tgt_hdr.is_frozen_cell()
+        || vm.shapes.is_dict(tgt_hdr.extra)
+        || vm.shapes.has_accessor(tgt_hdr.extra)
+    {
+        return None;
+    }
+    let (tgt_proto, tgt_ov_null) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
+        (c.proto, c.overflow.is_null())
+    };
+    if tgt_ov_null
+        && (tgt_proto == vm.roots.intrinsics.object_proto || tgt_proto.is_null())
+        && crate::object_fast::is_obj_proto_assign_clean(vm)
+    {
+        Some((tgt_hdr.extra, vm.shapes.proto_epoch, prop_count))
+    } else {
+        None
+    }
+}
+
+/// Post-loop recording of a non-empty `Object.assign(dst, src)` transition into `vm.assign_cache`.
+#[inline]
+pub(crate) fn assign_cache_postrecord(
+    vm: &mut Vm,
+    pre: Option<(u32, u32, usize)>,
+    tgt_ptr: HeapPtr32,
+    src_sh: u32,
+    n_str: usize,
+    n_sym: usize,
+) {
+    let Some((dst_sh_before, epoch_before, prop_count)) = pre else {
+        return;
+    };
+    if vm.shapes.proto_epoch != epoch_before {
+        return;
+    }
+    let (out_sh, out_ov_null, out_icap) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
+        (c.header.extra, c.overflow.is_null(), c.header.aux() as u32)
+    };
+    if !out_ov_null || vm.shapes.is_dict(out_sh) || vm.shapes.has_accessor(out_sh) {
+        return;
+    }
+    let mut dst_slots = [0u8; 8];
+    let mut mapped = 0usize;
+    for k in 0..(n_str + n_sym) {
+        let (atom, slot) = {
+            let c = vm.shapes.get(src_sh).enum_cache.as_ref().unwrap();
+            if k < n_str { c.str_keys[k] } else { c.sym_keys[k - n_str] }
+        };
+        if (slot as usize) >= prop_count {
+            return;
+        }
+        let Some(d) = vm.shapes.lookup(out_sh, atom) else {
+            return;
+        };
+        if d.slot >= out_icap || d.slot >= 255 || (d.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+            return;
+        }
+        dst_slots[slot as usize] = d.slot as u8;
+        mapped += 1;
+    }
+    if mapped == prop_count {
+        record_object_assign_cache(vm, dst_sh_before, src_sh, out_sh, prop_count as u32, dst_slots);
+    }
+}
+
+/// Dense-storage Rust fast path for `Array.prototype.shift` (handles `len > 64` and warms `array_push_clean_epoch`).
+///
+/// @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — dense Array.prototype.shift
+pub(crate) fn try_fast_array_shift(vm: &mut Vm, this_val: Value) -> Result<Option<Value>, Value> {
+    refresh_array_push_clean_epoch(vm);
+    if !this_val.is_object() || vm.state.array_push_clean_epoch != vm.shapes.proto_epoch {
+        return Ok(None);
+    }
+    let ptr = this_val.as_ptr().unwrap();
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const ibex_heap::CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::Array)
+        || (hdr.meta & (ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS)) != 0
+    {
+        return Ok(None);
+    }
+    let (proto, storage, props) = unsafe {
+        let a = &*(raw as *const ibex_heap::ArrayCell);
+        (a.proto, a.storage, a.props)
+    };
+    if !props.is_null() || proto != vm.roots.intrinsics.array_proto {
+        return Ok(None);
+    }
+    let len = hdr.extra as usize;
+    if len == 0 {
+        return Ok(Some(Value::UNDEFINED));
+    }
+    if storage.is_null() {
+        return Ok(None);
+    }
+    if len >= 1024 {
+        vm.charge_runtime_fuel((len as u64) / 4).map_err(|_| Value::UNDEFINED)?;
+    }
+    let ek = hdr.aux();
+    let st_raw = vm.heap.ptr_to_raw(storage);
+    if ek == ibex_heap::ElementsKind::PackedDouble as u16 {
+        let da = unsafe { &mut *(st_raw as *mut ibex_heap::DoubleArrayCell) };
+        if (da.len as usize) < len {
+            return Ok(None);
+        }
+        let ds = unsafe {
+            core::slice::from_raw_parts_mut(
+                st_raw.add(core::mem::size_of::<ibex_heap::DoubleArrayCell>()) as *mut f64,
+                len,
+            )
+        };
+        let first = ds[0];
+        if len > 1 {
+            ds.copy_within(1..len, 0);
+        }
+        da.len = (len - 1) as u32;
+        unsafe { (*(raw as *mut ibex_heap::ArrayCell)).header.extra = (len - 1) as u32 };
+        return Ok(Some(Value::from_f64(first)));
+    }
+    if ek == ibex_heap::ElementsKind::PackedValues as u16
+        || ek == ibex_heap::ElementsKind::HoleyValues as u16
+    {
+        let sva = unsafe { &mut *(st_raw as *mut ibex_heap::SmallValueArrayCell) };
+        if (sva.len as usize) < len {
+            return Ok(None);
+        }
+        let ss = unsafe {
+            core::slice::from_raw_parts_mut(
+                st_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                    as *mut ibex_value::SmallValue,
+                len,
+            )
+        };
+        if ek == ibex_heap::ElementsKind::HoleyValues as u16
+            && ss.contains(&ibex_value::SmallValue::EMPTY)
+        {
+            return Ok(None);
+        }
+        let first = vm.unpack_small_value(ss[0]);
+        if len > 1 {
+            ss.copy_within(1..len, 0);
+        }
+        ss[len - 1] = ibex_value::SmallValue::EMPTY;
+        sva.len = (len - 1) as u32;
+        unsafe { (*(raw as *mut ibex_heap::ArrayCell)).header.extra = (len - 1) as u32 };
+        return Ok(Some(first));
+    }
+    Ok(None)
+}
+
+#[inline]
+fn clamp_slice_f64(n: f64, len: usize) -> usize {
+    if n.is_nan() || n == 0.0 {
+        0
+    } else if n.is_infinite() {
+        if n.is_sign_negative() { 0 } else { len }
+    } else {
+        let t = n.trunc();
+        if t < 0.0 {
+            let s = (len as f64) + t;
+            if s <= 0.0 { 0 } else { s as usize }
+        } else if t >= len as f64 {
+            len
+        } else {
+            t as usize
+        }
+    }
+}
+
+/// Dense-storage Rust fast path for `Array.prototype.slice` (handles `count > 64` and warms species state).
+///
+/// @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — dense Array.prototype.slice
+pub(crate) fn try_fast_array_slice(
+    vm: &mut Vm,
+    this_val: Value,
+    args: &[Value],
+) -> Result<Option<Value>, Value> {
+    refresh_array_push_clean_epoch(vm);
+    if !this_val.is_object()
+        || args.len() > 2
+        || vm.state.array_push_clean_epoch != vm.shapes.proto_epoch
+        || vm.state.array_ctor_slot >= 256
+    {
+        return Ok(None);
+    }
+    let ap = vm.roots.intrinsics.array_proto;
+    let ctor_live = crate::object::read_own_slot(vm, ap, vm.state.array_ctor_slot);
+    if ctor_live != Value::from_object(vm.roots.intrinsics.array_ctor) {
+        return Ok(None);
+    }
+    let ptr = this_val.as_ptr().unwrap();
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let hdr = unsafe { *(raw as *const ibex_heap::CellHeader) };
+    if hdr.kind() != Some(ibex_heap::CellKind::Array)
+        || (hdr.meta & (ibex_heap::FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS)) != 0
+    {
+        return Ok(None);
+    }
+    let (proto, storage, props) = unsafe {
+        let a = &*(raw as *const ibex_heap::ArrayCell);
+        (a.proto, a.storage, a.props)
+    };
+    if !props.is_null() || proto != ap {
+        return Ok(None);
+    }
+    let len = hdr.extra as usize;
+    let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let start = if a0.is_undefined() {
+        0
+    } else if let Some(n) = a0.as_f64() {
+        clamp_slice_f64(n, len)
+    } else {
+        return Ok(None);
+    };
+    let end = if a1.is_undefined() {
+        len
+    } else if let Some(n) = a1.as_f64() {
+        clamp_slice_f64(n, len)
+    } else {
+        return Ok(None);
+    };
+    let count = end.saturating_sub(start);
+    if count == 0 {
+        let out = crate::array::alloc_array(vm, 0, ibex_heap::ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        return Ok(Some(Value::from_object(out)));
+    }
+    if storage.is_null() {
+        return Ok(None);
+    }
+    let ek = hdr.aux();
+    let st_raw = vm.heap.ptr_to_raw(storage);
+    let is_dbl = ek == ibex_heap::ElementsKind::PackedDouble as u16;
+    if is_dbl {
+        let da_len = unsafe { (*(st_raw as *const ibex_heap::DoubleArrayCell)).len as usize };
+        if end > da_len {
+            return Ok(None);
+        }
+    } else if ek == ibex_heap::ElementsKind::PackedValues as u16
+        || ek == ibex_heap::ElementsKind::HoleyValues as u16
+    {
+        let sv_len = unsafe { (*(st_raw as *const ibex_heap::SmallValueArrayCell)).len as usize };
+        if end > sv_len {
+            return Ok(None);
+        }
+        if ek == ibex_heap::ElementsKind::HoleyValues as u16 {
+            let ss = unsafe {
+                core::slice::from_raw_parts(
+                    st_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                        as *const ibex_value::SmallValue,
+                    end,
+                )
+            };
+            if ss[start..end].contains(&ibex_value::SmallValue::EMPTY) {
+                return Ok(None);
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+    if count >= 1024 {
+        vm.charge_runtime_fuel((count as u64) / 4).map_err(|_| Value::UNDEFINED)?;
+    }
+    let mut scope = vm.root_scope();
+    let h_src = scope.root(this_val);
+    let out_kind = if is_dbl {
+        ibex_heap::ElementsKind::PackedDouble
+    } else {
+        ibex_heap::ElementsKind::PackedValues
+    };
+    let out_arr = crate::array::alloc_array(scope.vm(), count, out_kind)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let src_live = scope.get_ptr(h_src);
+    let vm = scope.vm();
+    let src_st = unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const ibex_heap::ArrayCell)).storage };
+    let out_st = unsafe { (*(vm.heap.ptr_to_raw(out_arr) as *const ibex_heap::ArrayCell)).storage };
+    if is_dbl {
+        unsafe {
+            let s_raw = vm.heap.ptr_to_raw(src_st);
+            let d_raw = vm.heap.ptr_to_raw(out_st);
+            let src_sl = core::slice::from_raw_parts(
+                s_raw.add(core::mem::size_of::<ibex_heap::DoubleArrayCell>()) as *const f64,
+                end,
+            );
+            let dst_sl = core::slice::from_raw_parts_mut(
+                d_raw.add(core::mem::size_of::<ibex_heap::DoubleArrayCell>()) as *mut f64,
+                count,
+            );
+            dst_sl.copy_from_slice(&src_sl[start..end]);
+            (*(d_raw as *mut ibex_heap::DoubleArrayCell)).len = count as u32;
+            (*(vm.heap.ptr_to_raw(out_arr) as *mut ibex_heap::ArrayCell)).header.extra = count as u32;
+        }
+    } else {
+        unsafe {
+            let s_raw = vm.heap.ptr_to_raw(src_st);
+            let d_raw = vm.heap.ptr_to_raw(out_st);
+            let src_sl = core::slice::from_raw_parts(
+                s_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                    as *const ibex_value::SmallValue,
+                end,
+            );
+            let dst_sl = core::slice::from_raw_parts_mut(
+                d_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                    as *mut ibex_value::SmallValue,
+                count,
+            );
+            dst_sl.copy_from_slice(&src_sl[start..end]);
+            (*(d_raw as *mut ibex_heap::SmallValueArrayCell)).len = count as u32;
+            (*(vm.heap.ptr_to_raw(out_arr) as *mut ibex_heap::ArrayCell)).header.extra = count as u32;
+        }
+        if !vm.heap.is_nursery(out_st) {
+            let d_raw = vm.heap.ptr_to_raw(out_st);
+            for i in 0..count {
+                let sv = unsafe {
+                    *(d_raw.add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                        as *const ibex_value::SmallValue)
+                        .add(i)
+                };
+                vm.heap.write_barrier_sv(out_st, sv);
+            }
+        }
+    }
+    Ok(Some(Value::from_object(out_arr)))
 }
 
 /// Slow-path `OP_GET_LENGTH` with `obj_len_shapes` + unified 2-way `mega_get` (`0xFFFF_FFFF`) population.
@@ -746,4 +1174,289 @@ pub(crate) fn by_val_str_slot(vm: &Vm, sh: u32, key_ptr: HeapPtr32) -> usize {
         (kp >> 3) ^ kp
     };
     ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 1023) as usize
+}
+
+#[inline]
+fn insert_by_val_2way(
+    table: &mut [crate::abi::ByValEntry; 1024],
+    base: usize,
+    entry: crate::abi::ByValEntry,
+) {
+    let e0 = table[base];
+    if e0.shape_id == 0 || (e0.shape_id == entry.shape_id && e0.key_str == entry.key_str) {
+        table[base] = entry;
+    } else {
+        let e1 = table[base + 1];
+        if e1.shape_id == 0 || (e1.shape_id == entry.shape_id && e1.key_str == entry.key_str) {
+            table[base + 1] = entry;
+        } else {
+            table[base + 1] = e0;
+            table[base] = entry;
+        }
+    }
+}
+
+/// Insert into 512x2-way `vm.by_val_get` for a string key (`LLP 0007.016` §2.5).
+///
+/// @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 2-way by_val_get insert
+#[inline]
+pub(crate) fn record_by_val_get(
+    vm: &mut Vm,
+    sh: u32,
+    key_ptr: HeapPtr32,
+    slot_kind: u32,
+    new_shape_id: u32,
+) {
+    let base = by_val_str_slot(vm, sh, key_ptr) & 1022;
+    vm.caches_dirty |= 1;
+    insert_by_val_2way(
+        &mut vm.by_val_get,
+        base,
+        crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
+    );
+}
+
+/// Insert into 512x2-way `vm.by_val_get` for a sentinel raw key (e.g. `0xffff_fffe` for `toStringTag`).
+#[inline]
+pub(crate) fn record_by_val_get_raw(
+    vm: &mut Vm,
+    sh: u32,
+    key_raw: u32,
+    slot_kind: u32,
+    new_shape_id: u32,
+) {
+    let base = ((sh.wrapping_mul(2654435761)
+        ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
+        & 1022) as usize;
+    vm.caches_dirty |= 1;
+    insert_by_val_2way(
+        &mut vm.by_val_get,
+        base,
+        crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id },
+    );
+}
+
+/// Insert into 512x2-way `vm.by_val_put` for a string key (`LLP 0007.016` §2.5).
+#[inline]
+pub(crate) fn record_by_val_put(
+    vm: &mut Vm,
+    sh: u32,
+    key_ptr: HeapPtr32,
+    slot_kind: u32,
+    new_shape_id: u32,
+) {
+    let base = by_val_str_slot(vm, sh, key_ptr) & 1022;
+    vm.caches_dirty |= 2;
+    insert_by_val_2way(
+        &mut vm.by_val_put,
+        base,
+        crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
+    );
+}
+
+/// Populate 2-way `by_val_get` from a `get_prop_with_ic` outcome, supporting `PIC_OWN_INLINE`/overflow,
+/// `PIC_PROTO_INLINE`, `PIC_ABSENT`, and existing own data slots on dictionary shapes.
+#[inline]
+pub(crate) fn record_by_val_get_from_pic(
+    vm: &mut Vm,
+    sh: u32,
+    key_ptr: HeapPtr32,
+    atom: u32,
+    e: crate::abi::PicEntry,
+) {
+    if vm.shapes.is_dict(sh) {
+        if atom != vm.wk.proto_key
+            && let Some(desc) = vm.shapes.lookup(sh, atom)
+            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+            && desc.slot <= 0x00ff_ffff
+        {
+            record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
+        }
+        return;
+    }
+    if e.shape_id != sh {
+        return;
+    }
+    let k = e.kind_epoch & 0xff;
+    if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
+        let real_slot = if k == crate::abi::PIC_OWN_INLINE {
+            e.slot
+        } else {
+            e.aux_u32.wrapping_add(e.slot)
+        };
+        if real_slot <= 0x00ff_ffff {
+            record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | real_slot, 0);
+        }
+    } else if k == crate::abi::PIC_PROTO_INLINE && e.slot <= 0x00ff_ffff && e.aux_u32 != 0 {
+        record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_PROTO_INLINE << 24) | e.slot, e.aux_u32);
+    } else if k == crate::abi::PIC_ABSENT {
+        record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+    }
+}
+
+/// Populate 2-way `by_val_put` from a `put_prop_with_ic` outcome, including existing writable own
+/// data slots on dictionary shapes.
+#[inline]
+pub(crate) fn record_by_val_put_from_pic(
+    vm: &mut Vm,
+    sh: u32,
+    key_ptr: HeapPtr32,
+    atom: u32,
+    inline_cap: u32,
+    e: crate::abi::PicEntry,
+) {
+    if vm.shapes.is_dict(sh) {
+        if atom != vm.wk.proto_key
+            && !vm.shapes.is_frozen(sh)
+            && let Some(desc) = vm.shapes.lookup(sh, atom)
+            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
+            && (desc.attrs & crate::shape::PROP_WRITABLE) != 0
+        {
+            if desc.slot < inline_cap {
+                record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
+            } else {
+                let ov_slot = desc.slot - inline_cap;
+                if ov_slot <= 0x00ff_ffff {
+                    record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_OVERFLOW << 24) | ov_slot, 0);
+                }
+            }
+        }
+        return;
+    }
+    let kind = e.kind_epoch & 0xff;
+    if e.shape_id == sh
+        && (kind == crate::abi::PIC_OWN_INLINE
+            || kind == crate::abi::PIC_ADD_INLINE
+            || kind == crate::abi::PIC_OWN_OVERFLOW)
+    {
+        record_by_val_put(vm, sh, key_ptr, (kind << 24) | (e.slot & 0x00ff_ffff), e.aux_u32);
+    }
+}
+
+/// Fast `Reflect.get(target, key[, receiver])` on plain `ObjectCell` + string key that also
+/// populates 2-way `by_val_get` for subsequent C fast-path hits (`LLP 0007.016` §2.5).
+#[inline]
+pub(crate) fn try_reflect_get_fast_and_cache(
+    vm: &mut Vm,
+    target: Value,
+    key: Value,
+    recv: Value,
+) -> Option<Result<Value, Value>> {
+    if !key.is_string() {
+        return None;
+    }
+    let ptr = target.as_ptr().unwrap();
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
+    if hdr.kind() == Some(ibex_heap::CellKind::Closure) {
+        let (c_proto, c_props) = unsafe { let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell); (c.proto, c.props) };
+        if c_proto != vm.roots.intrinsics.function_proto { return None; }
+        let atom = crate::collections::prop_key_to_atom(vm, key);
+        if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+            return Some(Err(vm.make_range_error("Out of memory")));
+        }
+        if atom == vm.wk.length || atom == vm.wk.name || atom == vm.wk.prototype || atom == vm.wk.proto_key { return None; }
+        let key_ptr = key.as_ptr().unwrap();
+        let (cache_sh, absent_tag) = if c_props.is_null() {
+            (crate::abi::SYNTH_SHAPE_FUNCTION, 0u32)
+        } else {
+            let p_sh = unsafe { (*(vm.heap.ptr_to_raw(c_props) as *const ObjectCell)).header.extra };
+            if let Some(desc) = vm.shapes.lookup(p_sh, atom) {
+                if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 { return None; }
+                let val = crate::object::read_own_slot(vm, c_props, desc.slot);
+                if desc.slot <= 0x00ff_ffff { record_by_val_get(vm, p_sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0); }
+                return Some(Ok(val));
+            }
+            if vm.shapes.is_dict(p_sh) { return None; }
+            (p_sh, 1u32)
+        };
+        let (fp, op) = (vm.roots.intrinsics.function_proto, vm.roots.intrinsics.object_proto);
+        let (fp_hdr, fp_pr, op_hdr, op_pr) = unsafe {
+            let (f, o) = (&*(vm.heap.ptr_to_raw(fp) as *const ObjectCell), &*(vm.heap.ptr_to_raw(op) as *const ObjectCell));
+            (f.header, f.proto, o.header, o.proto)
+        };
+        if fp_pr != op || !op_pr.is_null() { return None; }
+        for (hp, hhdr) in [(fp, fp_hdr), (op, op_hdr)] {
+            if let Some(d) = vm.shapes.lookup(hhdr.extra, atom) {
+                if (d.attrs & crate::shape::PROP_ACCESSOR) != 0 { return None; }
+                let val = crate::object::read_own_slot(vm, hp, d.slot);
+                if c_props.is_null() && d.slot < hhdr.aux() as u32 && d.slot <= 0x00ff_ffff && !vm.shapes.is_dict(hhdr.extra) {
+                    record_by_val_get(vm, crate::abi::SYNTH_SHAPE_FUNCTION, key_ptr, (crate::abi::PIC_PROTO_INLINE << 24) | d.slot, hp.raw());
+                }
+                return Some(Ok(val));
+            }
+        }
+        record_by_val_get(vm, cache_sh, key_ptr, crate::abi::PIC_ABSENT << 24, absent_tag);
+        return Some(Ok(Value::UNDEFINED));
+    }
+    if hdr.kind() != Some(ibex_heap::CellKind::Object) {
+        return None;
+    }
+    let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
+    let atom = crate::collections::prop_key_to_atom(vm, key);
+    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+        return Some(Err(vm.make_range_error("Out of memory")));
+    }
+    if target == recv {
+        let mut tmp = crate::abi::Pic4::default();
+        let res = crate::object::get_prop_result(vm, target, atom, Some(&mut tmp));
+        if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
+            record_by_val_get_from_pic(vm, sh, key_ptr, atom, tmp.entries[0]);
+        }
+        return Some(res);
+    }
+    // target != recv: fast-path non-accessor own / plain-proto-chain / absent reads (receiver unused).
+    if crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some() {
+        return None;
+    }
+    if let Some(desc) = vm.shapes.lookup(sh, atom) {
+        if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+            return None;
+        }
+        let val = crate::object::read_own_slot(vm, ptr, desc.slot);
+        if atom != vm.wk.proto_key && desc.slot <= 0x00ff_ffff {
+            record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
+        }
+        return Some(Ok(val));
+    }
+    let is_dict = vm.shapes.is_dict(sh);
+    let mut cur = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
+    for _ in 0..32 {
+        if cur.is_null() {
+            if !is_dict && atom != vm.wk.proto_key {
+                record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+            }
+            return Some(Ok(Value::UNDEFINED));
+        }
+        let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const ibex_heap::CellHeader) };
+        if chdr.kind() != Some(ibex_heap::CellKind::Object)
+            || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some()
+        {
+            return None;
+        }
+        let csh = chdr.extra;
+        if let Some(desc) = vm.shapes.lookup(csh, atom) {
+            if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
+                return None;
+            }
+            let val = crate::object::read_own_slot(vm, cur, desc.slot);
+            if !is_dict
+                && !vm.shapes.is_dict(csh)
+                && vm.shapes.is_proto(csh)
+                && atom != vm.wk.proto_key
+                && desc.slot < chdr.aux() as u32
+                && desc.slot <= 0x00ff_ffff
+            {
+                record_by_val_get(
+                    vm,
+                    sh,
+                    key_ptr,
+                    (crate::abi::PIC_PROTO_INLINE << 24) | desc.slot,
+                    cur.raw(),
+                );
+            }
+            return Some(Ok(val));
+        }
+        cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ObjectCell)).proto };
+    }
+    None
 }

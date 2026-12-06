@@ -1182,6 +1182,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
         0 => {
             // Reflect.get(target, prop, receiver?)
             let recv = args.get(2).copied().unwrap_or(target);
+            if let Some(r) = crate::pic_cache::try_reflect_get_fast_and_cache(vm, target, key, recv) { return r; }
             let mut scope = vm.root_scope();
             let h_t = scope.root(target);
             let h_r = scope.root(recv);

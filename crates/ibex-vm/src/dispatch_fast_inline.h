@@ -620,6 +620,46 @@ static inline int inline_by_val_str_eq(
     return b1 == b2 && (b1 == 0u || memcmp(p1, p2, b1) == 0);
 }
 
+/* @ref LLP 0007.016#25-2-way-dict-aware--proto-aware-by_val_getby_val_put--reflectget-c-fast-path-dispatch_fast_inlineh-dispatch_objincc-dispatch_nativec-dispatch_collc-dispatch_fast_extrac-emit_icrs-pic_cachers-slowrs-proxyrs-shapers-descriptorrs-objectrs — 512x2-way by_val lookup + PIC_PROTO_INLINE read */
+static inline const ByValEntry *inline_by_val_lookup_2way(
+    const VmState *vm,
+    uint8_t *cage,
+    const ByValEntry *table,
+    uint32_t sh,
+    uint32_t kptr
+) {
+    uint32_t base = inline_by_val_str_slot(vm, cage, sh, kptr) & 1022u;
+    const ByValEntry *be = &table[base];
+    if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) return be;
+    be++;
+    if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 0)) return be;
+    return NULL;
+}
+
+static inline int inline_by_val_get_read(
+    const uint8_t *cage,
+    const uint8_t *obj,
+    uint32_t icap,
+    const ByValEntry *be,
+    uint64_t *out_val
+) {
+    uint32_t bk = be->slot_kind >> 24;
+    if (__builtin_expect(bk == PIC_OWN_INLINE, 1)) {
+        return inline_read_own_slot(cage, obj, icap, be->slot_kind & 0x00ffffffu, out_val);
+    }
+    if (bk == PIC_PROTO_INLINE) {
+        uint32_t sv;
+        memcpy(&sv, cage + be->new_shape_id + 16 + (size_t)(be->slot_kind & 0x00ffffffu) * 4u, 4);
+        *out_val = unpack_sv(cage, sv);
+        return 1;
+    }
+    if (bk == PIC_ABSENT) {
+        *out_val = ETAG_UNDEFINED;
+        return 1;
+    }
+    return 0;
+}
+
 /* Format signed 32-bit integer into ASCII buffer (up to 11 bytes), returning byte length. */
 static inline uint32_t inline_fmt_i32_ascii(int32_t v, uint8_t buf[12]) {
     uint8_t tmp[12];

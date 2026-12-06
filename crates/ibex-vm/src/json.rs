@@ -1397,6 +1397,7 @@ mod tests {
             let p_live = vm.root_at(r).as_ptr().unwrap();
             crate::promise::settle_promise(&mut vm, p_live, 1, Value::from_f64(42.5)).unwrap();
             let _ = vm.heap.collect_major(&mut vm.roots);
+            vm.shapes.bump_proto_epoch();
             vm.sync_state_from_heap();
             vm.pop_roots(r);
         }

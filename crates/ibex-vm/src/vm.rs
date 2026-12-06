@@ -166,8 +166,9 @@ pub struct Vm {
     pub mega_put: Box<[crate::abi::MegaGetEntry; 1024]>,
     pub regexp_ctor_cache: Box<[crate::abi::RegExpCtorEntry; 256]>,
     pub for_in_cache: Box<[crate::abi::ForInCacheEntry; 64]>,
+    pub assign_cache: Box<[crate::abi::ObjectAssignEntry; 64]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
-    pub(crate) caches_dirty: u8,
+    pub(crate) caches_dirty: u16,
     pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
     pub active_module: u32,
@@ -265,6 +266,7 @@ impl Vm {
         let mut mega_put = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
         let mut regexp_ctor_cache = Box::new([crate::abi::RegExpCtorEntry::default(); 256]);
         let mut for_in_cache = Box::new([crate::abi::ForInCacheEntry::default(); 64]);
+        let mut assign_cache = Box::new([crate::abi::ObjectAssignEntry::default(); 64]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
@@ -364,8 +366,9 @@ impl Vm {
             str_append_base: core::ptr::null_mut(),
             str_append_ext_id: u32::MAX,
             str_append_ept_handle: 0,
-            str_append_used: 0,
-            str_append_cap: 0,
+            str_append_used: 0, str_append_cap: 0,
+            assign_cache: assign_cache.as_mut_ptr(),
+            array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -417,9 +420,7 @@ impl Vm {
             mega_get,
             mega_put,
             regexp_ctor_cache,
-            for_in_cache,
-            priv_brand_cache,
-            caches_dirty: 0,
+            for_in_cache, assign_cache, priv_brand_cache, caches_dirty: 0,
             obj_to_str_atoms: [0; 8],
             modules: Vec::new(),
             active_module: 0,
@@ -744,6 +745,7 @@ impl Vm {
         self.state.global_obj = self.roots.intrinsics.global_obj;
         self.state.object_proto = self.roots.intrinsics.object_proto;
         self.state.array_proto = self.roots.intrinsics.array_proto;
+        self.state.array_ctor = self.roots.intrinsics.array_ctor;
         self.state.function_proto = self.roots.intrinsics.function_proto;
         self.state.map_proto = self.roots.intrinsics.map_proto;
         self.state.set_proto = self.roots.intrinsics.set_proto;
