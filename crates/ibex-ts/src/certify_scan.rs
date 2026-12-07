@@ -160,6 +160,11 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
                 scan_expr_alloc_calls(a, alloc, calls);
             }
         }
+        ExprKind::CallParam { args, .. } => {
+            for a in args {
+                scan_expr_alloc_calls(a, alloc, calls);
+            }
+        }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. } => {
@@ -175,6 +180,7 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -192,6 +198,12 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
             val: base,
             lo: start,
             hi: end,
+            ..
+        }
+        | ExprKind::Quantifier {
+            lo: base,
+            hi: start,
+            body: end,
             ..
         } => {
             scan_expr_alloc_calls(base, alloc, calls);
@@ -221,7 +233,17 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
             scan_expr_alloc_calls(buf, alloc, calls);
             scan_expr_alloc_calls(index, alloc, calls);
         }
-        _ => {}
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => {}
     }
 }
 

@@ -16,7 +16,7 @@ static FALSIFY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 use crate::CheckedModule;
 use crate::diag::{Diagnostic, Severity, push_json_str};
 use crate::emit_js::{JsEmitOptions, emit_js};
-use crate::ir::ContractMode;
+use crate::ir::{ContractKind, ContractMode, Expr, ExprKind, Function, Stmt};
 use crate::types::{TaKind, Ty};
 use crate::verify_t1::ObligationStatus;
 
@@ -220,6 +220,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     js.push_str("const __ibxTargets = [\n");
     for &fi in &targets {
         let f = &module.functions[fi];
+        let (ex_i32, ex_u32, ex_i53) = extract_requires_seeds(f);
         let _ = write!(js, "  {{ name: {:?}, fn: {}, params: [", f.name, f.name);
         for (pi, &pid) in f.params.iter().enumerate() {
             if pi > 0 {
@@ -229,7 +230,10 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
             let kind = js_param_kind(p.ty);
             let _ = write!(js, "{{ name: {:?}, kind: {:?} }}", p.name, kind);
         }
-        js.push_str("] },\n");
+        let _ = writeln!(
+            js,
+            "], extraI32: {ex_i32:?}, extraU32: {ex_u32:?}, extraI53: {ex_i53:?} }},"
+        );
     }
     js.push_str("];\n");
     js.push_str("__ibxOrigLog(JSON.stringify(__ibxRunFalsify(__ibxTargets)));\n");
@@ -401,6 +405,72 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
         findings,
         diagnostics,
     })
+}
+
+fn extract_requires_seeds(f: &Function) -> (Vec<i32>, Vec<u32>, Vec<i64>) {
+    let mut s_i32 = std::collections::BTreeSet::new();
+    let mut s_u32 = std::collections::BTreeSet::new();
+    let mut s_i53 = std::collections::BTreeSet::new();
+    fn walk(
+        e: &Expr,
+        si: &mut std::collections::BTreeSet<i32>,
+        su: &mut std::collections::BTreeSet<u32>,
+        s5: &mut std::collections::BTreeSet<i64>,
+    ) {
+        match &e.kind {
+            ExprKind::LitI32(v) => {
+                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
+                    si.insert(c);
+                }
+            }
+            ExprKind::LitU32(v) => {
+                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
+                    su.insert(c);
+                }
+            }
+            ExprKind::LitI53(v) => {
+                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
+                    s5.insert(c);
+                }
+            }
+            ExprKind::Bin { left, right, .. }
+            | ExprKind::I53Bin { left, right, .. }
+            | ExprKind::IntDiv { left, right, .. }
+            | ExprKind::IndexGet { buf: left, index: right, .. } => {
+                walk(left, si, su, s5);
+                walk(right, si, su, s5);
+            }
+            ExprKind::Un { arg, .. }
+            | ExprKind::Cast { arg, .. }
+            | ExprKind::RangedCheck { expr: arg, .. } => walk(arg, si, su, s5),
+            ExprKind::Ternary { cond, then_expr, else_expr }
+            | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+                walk(cond, si, su, s5);
+                walk(then_expr, si, su, s5);
+                walk(else_expr, si, su, s5);
+            }
+            ExprKind::Call { args, .. } | ExprKind::Math { args, .. } => {
+                for a in args {
+                    walk(a, si, su, s5);
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &f.body {
+        match s {
+            Stmt::Contract { kind: ContractKind::Requires, cond, .. } => {
+                walk(cond, &mut s_i32, &mut s_u32, &mut s_i53);
+            }
+            Stmt::Contract { kind: ContractKind::Ensures, .. } => {}
+            _ => break,
+        }
+    }
+    (
+        s_i32.into_iter().take(24).collect(),
+        s_u32.into_iter().take(24).collect(),
+        s_i53.into_iter().take(24).collect(),
+    )
 }
 
 fn js_param_kind(ty: Ty) -> &'static str {
@@ -577,7 +647,10 @@ function __ibxFmtArg(v, kind) {
   if (v === -Infinity) return "-Infinity";
   return String(v);
 }
-function __ibxMakeVec(params, round) {
+function __ibxMakeVec(params, round, exI32, exU32, exI53) {
+  const i32Seeds = exI32 && exI32.length ? exI32.concat(__IBX_I32_SEEDS) : __IBX_I32_SEEDS;
+  const u32Seeds = exU32 && exU32.length ? exU32.concat(__IBX_U32_SEEDS) : __IBX_U32_SEEDS;
+  const i53Seeds = exI53 && exI53.length ? exI53.concat(__IBX_I53_SEEDS) : __IBX_I53_SEEDS;
   const args = new Array(params.length);
   const arrLens = [];
   for (let i = 0; i < params.length; i++) {
@@ -604,24 +677,24 @@ function __ibxMakeVec(params, round) {
       if (arrLens.length > 0 && round % 4 === 1) {
         const l = arrLens[0];
         args[i] = __ibxPick([l, l - 1, l + 1, 0, -1]);
-      } else if (round < __IBX_I32_SEEDS.length) {
-        args[i] = __IBX_I32_SEEDS[(round + i) % __IBX_I32_SEEDS.length];
+      } else if (round < i32Seeds.length) {
+        args[i] = i32Seeds[(round + i) % i32Seeds.length];
       } else {
-        args[i] = __ibxPick([__ibxPick(__IBX_I32_SEEDS), ((__ibxNextU32() % 33) - 16) | 0]);
+        args[i] = __ibxPick([__ibxPick(i32Seeds), ((__ibxNextU32() % 33) - 16) | 0]);
       }
     } else if (k === "u32") {
       if (arrLens.length > 0 && round % 4 === 1) {
         const l = arrLens[0];
         args[i] = Math.max(0, __ibxPick([l, Math.max(0, l - 1), l + 1, 0])) >>> 0;
-      } else if (round < __IBX_U32_SEEDS.length) {
-        args[i] = __IBX_U32_SEEDS[(round + i) % __IBX_U32_SEEDS.length];
+      } else if (round < u32Seeds.length) {
+        args[i] = u32Seeds[(round + i) % u32Seeds.length];
       } else {
-        args[i] = __ibxPick([__ibxPick(__IBX_U32_SEEDS), (__ibxNextU32() % 20) >>> 0]);
+        args[i] = __ibxPick([__ibxPick(u32Seeds), (__ibxNextU32() % 20) >>> 0]);
       }
     } else if (k === "i53") {
-      args[i] = round < __IBX_I53_SEEDS.length
-        ? __IBX_I53_SEEDS[(round + i) % __IBX_I53_SEEDS.length]
-        : __ibxPick([__ibxPick(__IBX_I53_SEEDS), (__ibxNextU32() % 1000) - 500]);
+      args[i] = round < i53Seeds.length
+        ? i53Seeds[(round + i) % i53Seeds.length]
+        : __ibxPick([__ibxPick(i53Seeds), (__ibxNextU32() % 1000) - 500]);
     } else if (k === "f64") {
       args[i] = __ibxPick(__IBX_F64_SEEDS);
     } else {
@@ -704,7 +777,7 @@ function __ibxRunFalsify(targets) {
     // Deterministic execution-count budget (independent of machine wall clock).
     const maxVec = t.params.length === 0 ? 1 : __ibxFalsifyMaxVec;
     for (let r = 0; r < maxVec; r++) {
-      const args = __ibxMakeVec(t.params, r);
+      const args = __ibxMakeVec(t.params, r, t.extraI32, t.extraU32, t.extraI53);
       tested++;
       const res = __ibxTestOnce(t.name, t.fn, args, t.params);
       if (res === "REQUIRES") { skippedRequires++; continue; }

@@ -220,18 +220,17 @@ pub fn check_theorem_lock(
         let Some(cf) = current.functions.iter().find(|f| f.fn_name == bf.fn_name) else {
             if bf.exported {
                 push_lock_viol(
-                    &current.file,
+                    &baseline.file,
                     (bf.line, bf.col),
                     &bf.fn_name,
                     "export-removed",
-                    format!("Exported function `{}` was removed", bf.fn_name),
+                    format!("Exported function `{}` was removed from `{}`", bf.fn_name, current.file),
                     &mut violations,
                     &mut diagnostics,
                 );
             }
             continue;
         };
-        let v_before = violations.len();
         if bf.exported && !cf.exported {
             push_lock_viol(
                 &current.file,
@@ -314,24 +313,6 @@ pub fn check_theorem_lock(
                     &mut diagnostics,
                 );
             }
-        }
-        // Catch-all invariant: any hash change that is not a strict monotonic strengthening fails closed.
-        let is_monotonic = cf.exported >= bf.exported
-            && cf.signature == bf.signature
-            && tier_rank(&cf.tier) <= tier_rank(&bf.tier)
-            && bf.facets.iter().all(|f| cf.facets.contains(f))
-            && cf.requires.iter().all(|r| bf.requires.contains(r))
-            && bf.ensures.iter().all(|e| cf.ensures.contains(e));
-        if bf.theorem_hash != cf.theorem_hash && violations.len() == v_before && !is_monotonic {
-            push_lock_viol(
-                &current.file,
-                (cf.line, cf.col),
-                &bf.fn_name,
-                "theorem-hash-changed",
-                format!("Function `{}` theorem surface hash changed unexpectedly", bf.fn_name),
-                &mut violations,
-                &mut diagnostics,
-            );
         }
     }
 

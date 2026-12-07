@@ -249,6 +249,9 @@ impl<'a> FnCEmitter<'a> {
         if is_rec {
             self.out.push_str("    (void)ibx_depth;\n");
         }
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
         for &vid in owned_vas {
             let _ = writeln!(self.out, "    (void)l_{};", vid.0);
         }
@@ -340,6 +343,9 @@ impl<'a> FnCEmitter<'a> {
         crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.out);
         self.out.push_str(" {\n");
         self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
         if is_rec {
             let _ = writeln!(
                 self.out,

@@ -42,12 +42,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         )
     });
     let fail_early = |code: u8, msg: String| -> ExitCode {
-        eprintln!("ibex3c --ibx: {msg}");
         if early_json {
             println!(
                 "{{\"ok\":false,\"diagnostics\":[],\"error\":{}}}",
                 json_quote(&msg)
             );
+        } else {
+            eprintln!("ibex3c --ibx: {msg}");
         }
         ExitCode::from(code)
     };
@@ -105,6 +106,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--self-audit" | "--probe-unreachable" => run_self_audit = true,
             "--spec-strength" => run_spec_strength = true,
             "--spec-lock" => {
+                if spec_lock_baseline.is_some() {
+                    return fail_early(2, "duplicate --spec-lock option; pass one baseline path".into());
+                }
                 i += 1;
                 let Some(v) = args.get(i) else {
                     return fail_early(2, "--spec-lock requires a baseline .ibx.ts path".into());
@@ -346,6 +350,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let Some(input_path) = input else {
         return fail_early(2, "missing input file".into());
     };
+    if output.as_deref() == Some(Path::new("-")) && early_json {
+        return fail_early(2, "cannot combine `-o -` (stdout) with JSON output flags".into());
+    }
 
     if auto_fix {
         if input_path == Path::new("-") {
@@ -516,12 +523,18 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 if !ar.ok {
                     overall_ok = false;
                     for v in &ar.violations {
+                        let (line, col) = checked
+                            .report
+                            .functions
+                            .iter()
+                            .find(|f| f.name == v.fn_name)
+                            .map_or((1, 1), |f| (f.line, f.col));
                         top_diags.push(Diagnostic {
                             code: "IBX4002",
                             severity: Severity::Error,
                             file: checked.module.filename.clone(),
-                            line: 1,
-                            col: 1,
+                            line,
+                            col,
                             message: format!("[SELF_AUDIT] `{}` ({}): {}", v.fn_name, v.kind, v.message),
                             why: "Differential audit between checked and optimized lowerings detected a soundness or parity mismatch.".to_owned(),
                             fix_hint: "Report this compiler soundness violation with the minimal reproducer.".to_owned(),
@@ -573,9 +586,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     "ibex3c --ibx --spec-lock baseline failed:\n{}",
                     format_diagnostics_human(&diags)
                 );
-                eprintln!("{msg}");
                 if json_stdout_active {
+                    top_diags.extend(diags);
                     emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                } else {
+                    eprintln!("{msg}");
                 }
                 return ExitCode::from(2);
             }

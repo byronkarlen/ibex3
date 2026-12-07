@@ -126,12 +126,25 @@ impl<'a> FnVerifier<'a> {
         let mut merged_facts: Option<LinFactStore> = None;
         let prev_in_block = self.cur_stmt_in_block;
         self.cur_stmt_in_block = false;
+        let mut pending_fallthrough: Option<Dbm> = None;
+        let mut pending_facts: Option<LinFactStore> = None;
         for a in arms {
             let mut arm_s = state.clone();
             if let Some(&tv) = self.vmap.union_tag_var.get(&scrutinee) {
                 arm_s.add_range(tv, a.tag as i128, a.tag as i128);
             }
-            self.facts = base_facts.clone();
+            let mut arm_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                arm_s = join_preserving_union_arms(&arm_s, &ft, self.vmap);
+                arm_facts = crate::verify_t1::join_opt_facts(Some(arm_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            if a.body.is_empty() {
+                pending_fallthrough = Some(arm_s);
+                pending_facts = Some(arm_facts);
+                continue;
+            }
+            self.facts = arm_facts;
             let o = self.exec_stmts(&mut a.body, arm_s);
             let arm_exit = o.normal.join(&o.breaks);
             if !o.normal.is_bottom() {
@@ -147,9 +160,20 @@ impl<'a> FnVerifier<'a> {
             continues = continues.join(&o.continues);
             returns.extend(o.returns);
         }
-        if !default_body.is_empty() {
-            self.facts = base_facts.clone();
-            let o = self.exec_stmts(default_body, state);
+        if !default_body.is_empty() || pending_fallthrough.is_some() {
+            let mut def_s = state;
+            let mut def_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                def_s = join_preserving_union_arms(&def_s, &ft, self.vmap);
+                def_facts = crate::verify_t1::join_opt_facts(Some(def_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            self.facts = def_facts;
+            let o = if default_body.is_empty() {
+                FlowOut::normal(def_s)
+            } else {
+                self.exec_stmts(default_body, def_s)
+            };
             let arm_exit = o.normal.join(&o.breaks);
             if !o.normal.is_bottom() {
                 merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
@@ -192,6 +216,8 @@ impl<'a> FnVerifier<'a> {
         let mut merged_facts: Option<LinFactStore> = None;
         let prev_in_block = self.cur_stmt_in_block;
         self.cur_stmt_in_block = false;
+        let mut pending_fallthrough: Option<Dbm> = None;
+        let mut pending_facts: Option<LinFactStore> = None;
         for (tag, body) in arms {
             let mut arm_s = state.clone();
             if let Some(lv) = s_lin
@@ -200,7 +226,19 @@ impl<'a> FnVerifier<'a> {
                 let target = (*tag as i128) - lv.off;
                 arm_s.add_range(lv.var, target, target);
             }
-            self.facts = base_facts.clone();
+            let mut arm_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                arm_s = arm_s.join(&ft);
+                arm_facts = crate::verify_t1::join_opt_facts(Some(arm_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            // Empty `case X:` falls directly into the next case or `default` (matching check_stmt/emit_c/emit_js).
+            if body.is_empty() {
+                pending_fallthrough = Some(arm_s);
+                pending_facts = Some(arm_facts);
+                continue;
+            }
+            self.facts = arm_facts;
             let o = self.exec_stmts(body, arm_s);
             let arm_exit = o.normal.join(&o.breaks);
             if !o.normal.is_bottom() {
@@ -216,11 +254,18 @@ impl<'a> FnVerifier<'a> {
             continues = continues.join(&o.continues);
             returns.extend(o.returns);
         }
-        self.facts = base_facts.clone();
+        let mut def_s = state;
+        let mut def_facts = base_facts.clone();
+        if let Some(ft) = pending_fallthrough.take() {
+            def_s = def_s.join(&ft);
+            def_facts = crate::verify_t1::join_opt_facts(Some(def_facts), pending_facts.take())
+                .unwrap_or_default();
+        }
+        self.facts = def_facts;
         let o_def = if default_body.is_empty() {
-            FlowOut::normal(state)
+            FlowOut::normal(def_s)
         } else {
-            self.exec_stmts(default_body, state)
+            self.exec_stmts(default_body, def_s)
         };
         let def_exit = o_def.normal.join(&o_def.breaks);
         if !o_def.normal.is_bottom() {
@@ -709,6 +754,7 @@ impl<'a> FnVerifier<'a> {
             for (m_expr, m_span) in &dec_exprs {
                 let proved = prove_while_decreases(
                     &body_in,
+                    cond,
                     m_expr,
                     body,
                     self.vmap,

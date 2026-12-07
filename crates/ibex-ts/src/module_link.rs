@@ -139,6 +139,18 @@ impl LinkedSource {
     /// back to its originating `.ibx.ts` file and byte-exact offsets (LLP 0017.007 §4.2).
     pub fn remap_report(&self, report: &mut CertReport) {
         self.remap_diagnostics(&mut report.diagnostics);
+        for f in &mut report.functions {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if f.line >= seg.start_line && f.line < end_line {
+                    let local_line = f.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, f.col);
+                    f.line = ol;
+                    f.col = oc;
+                    break;
+                }
+            }
+        }
         for pkt in &mut report.repair_packets {
             for seg in &self.segments {
                 let end_line = seg.start_line + seg.line_count;

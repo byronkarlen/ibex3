@@ -431,7 +431,7 @@ pub(crate) fn verify_fn_finite_f64(func: &Function, assume_requires: bool) -> Ve
         }
     }
     let mut violations = Vec::new();
-    check_finite_stmts(&func.body, &mut env, &mut violations);
+    let _ = check_finite_stmts(&func.body, env, &mut violations);
     violations
 }
 
@@ -719,46 +719,78 @@ fn eval_finite_expr(
     res
 }
 
+type FloatEnv = BTreeMap<LocalId, FloatInterval>;
+
+struct FiniteFlow {
+    normal: Option<FloatEnv>,
+    breaks: Option<FloatEnv>,
+}
+
+fn join_float_env(a: Option<FloatEnv>, b: Option<FloatEnv>) -> Option<FloatEnv> {
+    match (a, b) {
+        (Some(mut ea), Some(eb)) => {
+            for (k, vb) in eb {
+                ea.entry(k).and_modify(|va| *va = va.join(vb)).or_insert(vb);
+            }
+            Some(ea)
+        }
+        (Some(e), None) | (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
 fn check_finite_stmts(
     stmts: &[Stmt],
-    env: &mut BTreeMap<LocalId, FloatInterval>,
+    env_in: FloatEnv,
     violations: &mut Vec<(u32, String)>,
-) {
+) -> FiniteFlow {
+    let mut cur: Option<FloatEnv> = Some(env_in);
+    let mut breaks: Option<FloatEnv> = None;
     for s in stmts {
+        let Some(mut env) = cur else {
+            break;
+        };
         match s {
             Stmt::Let { local, init, .. } | Stmt::Assign { local, value: init, .. } => {
-                let iv = eval_finite_expr(init, env, violations, false);
+                let iv = eval_finite_expr(init, &env, violations, false);
                 if init.ty == Ty::F64 {
                     env.insert(*local, iv);
                 }
+                cur = Some(env);
             }
             Stmt::If { cond, then_body, else_body, .. } => {
-                let _ = eval_finite_expr(cond, env, violations, false);
+                let _ = eval_finite_expr(cond, &env, violations, false);
                 let mut et = env.clone();
-                let mut ef = env.clone();
+                let mut ef = env;
                 refine_float_cond(cond, true, &mut et);
                 refine_float_cond(cond, false, &mut ef);
-                check_finite_stmts(then_body, &mut et, violations);
-                check_finite_stmts(else_body, &mut ef, violations);
-                for (k, vt) in et {
-                    if let Some(&vf) = ef.get(&k) {
-                        env.insert(k, vt.join(vf));
-                    }
-                }
+                let ft = check_finite_stmts(then_body, et, violations);
+                let ff = check_finite_stmts(else_body, ef, violations);
+                cur = join_float_env(ft.normal, ff.normal);
+                breaks = join_float_env(breaks, join_float_env(ft.breaks, ff.breaks));
             }
             Stmt::Return { value: Some(v), .. } => {
-                let _ = eval_finite_expr(v, env, violations, false);
+                let _ = eval_finite_expr(v, &env, violations, false);
+                cur = None;
             }
-            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+            Stmt::Return { value: None, .. } | Stmt::Continue { .. } => {
+                cur = None;
+            }
+            Stmt::Break { .. } => {
+                breaks = join_float_env(breaks, Some(env));
+                cur = None;
+            }
             Stmt::IndexAssign { buf, index, value, .. } => {
-                let _ = eval_finite_expr(buf, env, violations, false);
-                let _ = eval_finite_expr(index, env, violations, false);
-                let _ = eval_finite_expr(value, env, violations, false);
+                let _ = eval_finite_expr(buf, &env, violations, false);
+                let _ = eval_finite_expr(index, &env, violations, false);
+                let _ = eval_finite_expr(value, &env, violations, false);
+                cur = Some(env);
             }
             Stmt::BinaryWrite { buf, offset, value, .. } => {
-                let _ = eval_finite_expr(buf, env, violations, false);
-                let _ = eval_finite_expr(offset, env, violations, false);
-                let _ = eval_finite_expr(value, env, violations, false);
+                let _ = eval_finite_expr(buf, &env, violations, false);
+                let _ = eval_finite_expr(offset, &env, violations, false);
+                let _ = eval_finite_expr(value, &env, violations, false);
+                cur = Some(env);
             }
             Stmt::While { cond, body, .. } => {
                 let mut modified = std::collections::BTreeSet::new();
@@ -766,64 +798,83 @@ fn check_finite_stmts(
                 for l in modified {
                     env.insert(l, FloatInterval::TOP);
                 }
-                let _ = eval_finite_expr(cond, env, violations, false);
+                let _ = eval_finite_expr(cond, &env, violations, false);
                 let mut eb = env.clone();
                 refine_float_cond(cond, true, &mut eb);
-                check_finite_stmts(body, &mut eb, violations);
+                let fb = check_finite_stmts(body, eb, violations);
+                cur = join_float_env(Some(env), fb.breaks);
             }
             Stmt::ForCounted(cf) => {
-                let _ = eval_finite_expr(&cf.init, env, violations, false);
-                let _ = eval_finite_expr(&cf.limit, env, violations, false);
+                let _ = eval_finite_expr(&cf.init, &env, violations, false);
+                let _ = eval_finite_expr(&cf.limit, &env, violations, false);
                 let mut modified = std::collections::BTreeSet::new();
                 crate::verify_v010::collect_assigned_locals(&cf.body, &mut modified);
                 for l in modified {
                     env.insert(l, FloatInterval::TOP);
                 }
-                let mut eb = env.clone();
-                check_finite_stmts(&cf.body, &mut eb, violations);
+                let eb = env.clone();
+                let fb = check_finite_stmts(&cf.body, eb, violations);
+                cur = join_float_env(Some(env), fb.breaks);
             }
             Stmt::SwitchUnion { arms, default_body, .. } => {
-                let base = env.clone();
+                let base = env;
+                let mut out_env: Option<FloatEnv> = None;
+                let mut pending: Option<FloatEnv> = None;
                 for arm in arms {
-                    let mut ea = base.clone();
-                    check_finite_stmts(&arm.body, &mut ea, violations);
-                    for (k, v) in ea {
-                        env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                    let ea = join_float_env(Some(base.clone()), pending.take()).unwrap();
+                    if arm.body.is_empty() {
+                        pending = Some(ea);
+                        continue;
                     }
+                    let fa = check_finite_stmts(&arm.body, ea, violations);
+                    out_env = join_float_env(out_env, join_float_env(fa.normal, fa.breaks));
                 }
-                let mut ed = base;
-                check_finite_stmts(default_body, &mut ed, violations);
-                for (k, v) in ed {
-                    env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
-                }
+                let ed = join_float_env(Some(base), pending.take()).unwrap();
+                let fd = check_finite_stmts(default_body, ed, violations);
+                out_env = join_float_env(out_env, join_float_env(fd.normal, fd.breaks));
+                cur = out_env;
             }
             Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
-                let _ = eval_finite_expr(scrutinee, env, violations, false);
-                let base = env.clone();
+                let _ = eval_finite_expr(scrutinee, &env, violations, false);
+                let base = env;
+                let mut out_env: Option<FloatEnv> = None;
+                let mut pending: Option<FloatEnv> = None;
                 for (_, body) in arms {
-                    let mut ea = base.clone();
-                    check_finite_stmts(body, &mut ea, violations);
-                    for (k, v) in ea {
-                        env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                    let ea = join_float_env(Some(base.clone()), pending.take()).unwrap();
+                    if body.is_empty() {
+                        pending = Some(ea);
+                        continue;
                     }
+                    let fa = check_finite_stmts(body, ea, violations);
+                    out_env = join_float_env(out_env, join_float_env(fa.normal, fa.breaks));
                 }
-                let mut ed = base;
-                check_finite_stmts(default_body, &mut ed, violations);
-                for (k, v) in ed {
-                    env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
-                }
+                let ed = join_float_env(Some(base), pending.take()).unwrap();
+                let fd = check_finite_stmts(default_body, ed, violations);
+                out_env = join_float_env(out_env, join_float_env(fd.normal, fd.breaks));
+                cur = out_env;
             }
-            Stmt::ExprStmt { expr, .. } | Stmt::Fail { code: expr, .. } => {
-                let _ = eval_finite_expr(expr, env, violations, false);
+            Stmt::ExprStmt { expr, .. } => {
+                let _ = eval_finite_expr(expr, &env, violations, false);
+                cur = Some(env);
+            }
+            Stmt::Fail { code: expr, .. } => {
+                let _ = eval_finite_expr(expr, &env, violations, false);
+                cur = None;
             }
             Stmt::Print { args, .. } => {
                 for a in args {
-                    let _ = eval_finite_expr(a, env, violations, false);
+                    let _ = eval_finite_expr(a, &env, violations, false);
                 }
+                cur = Some(env);
             }
             Stmt::Contract { cond, .. } => {
-                let _ = eval_finite_expr(cond, env, violations, false);
+                let _ = eval_finite_expr(cond, &env, violations, false);
+                cur = Some(env);
             }
         }
+    }
+    FiniteFlow {
+        normal: cur,
+        breaks,
     }
 }

@@ -746,7 +746,7 @@ declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand_
 declare function clamp<
   X extends number,
   L extends ClampReturn<X>,
-  H extends ClampReturn<X>,
+  H extends ClampReturn<X> & ClampReturn<L>,
 >(
   x: Unbranded<X>,
   lo: Unbranded<L>,

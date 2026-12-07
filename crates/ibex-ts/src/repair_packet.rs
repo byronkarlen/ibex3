@@ -1124,6 +1124,24 @@ impl<'a> FnVerifier<'a> {
                 !check_ensures_cond(ret_dbm, e_cond, *ret_lin, *ret_iv, self.vmap)
             });
             let all_proved = !all_exits.is_empty() && failing_exit.is_none();
+            let all_exits_refuted = !all_proved
+                && !all_exits.is_empty()
+                && !crate::verify_v010::expr_has_va_havoc(e_cond)
+                && all_exits.iter().all(|(d, rlin, riv)| {
+                    let mut bound = d.clone();
+                    if let Some(rv) = self.vmap.result_var {
+                        if let Some(lv) = *rlin {
+                            if lv.var == 0 {
+                                bound.assign_const(rv, lv.off);
+                            } else {
+                                bound.assign_var_plus_const(rv, lv.var, lv.off);
+                            }
+                        } else if let Some((lo, hi)) = *riv {
+                            bound.assign_interval(rv, Some(lo), Some(hi));
+                        }
+                    }
+                    !bound.is_bottom() && refine_cond(&bound, e_cond, true, self.vmap).is_bottom()
+                });
             let lbl = e_label.as_deref().unwrap_or("postcondition");
             self.push_obligation(
                 "ensures",
@@ -1131,37 +1149,28 @@ impl<'a> FnVerifier<'a> {
                 col,
                 if all_proved {
                     ObligationStatus::Proved
+                } else if all_exits_refuted {
+                    ObligationStatus::Refuted
                 } else {
                     ObligationStatus::Residual
                 },
                 lbl,
-                if all_proved { "dbm-ensures" } else { "" },
+                if all_proved {
+                    "dbm-ensures"
+                } else if all_exits_refuted {
+                    "dbm-refuted"
+                } else {
+                    ""
+                },
             );
             if !all_proved {
-                let all_exits_refuted = !all_exits.is_empty()
-                    && !crate::verify_v010::expr_has_va_havoc(e_cond)
-                    && all_exits.iter().all(|(d, rlin, riv)| {
-                        let mut bound = d.clone();
-                        if let Some(rv) = self.vmap.result_var {
-                            if let Some(lv) = *rlin {
-                                if lv.var == 0 {
-                                    bound.assign_const(rv, lv.off);
-                                } else {
-                                    bound.assign_var_plus_const(rv, lv.var, lv.off);
-                                }
-                            } else if let Some((lo, hi)) = *riv {
-                                bound.assign_interval(rv, Some(lo), Some(hi));
-                            }
-                        }
-                        !bound.is_bottom() && refine_cond(&bound, e_cond, true, self.vmap).is_bottom()
-                    });
                 if all_exits_refuted {
                     self.diags.error(
-                        "IBX3004",
+                        "IBX3005",
                         *e_span,
-                        format!("Refuted `ensures` postcondition in `{}` (violated on every reachable return)", self.fn_name),
+                        format!("[ENSURES_REFUTED] Refuted `ensures` postcondition in `{}` (violated on every reachable return)", self.fn_name),
                         "Tier 1 DBM proved that every reachable return path contradicts this `ensures(...)` clause.",
-                        "Fix the return value or update the postcondition so it matches the intended output.",
+                        "Fix the return value or update the postcondition (note: bare parameter names in `ensures` denote post-state values; use `old(param)` for entry-state values).",
                     );
                 }
                 let (sample, cdbm) = if let Some((d, rlin, riv)) = failing_exit {
@@ -1202,7 +1211,7 @@ impl<'a> FnVerifier<'a> {
                     Some(GoalCheck::Cond(e_cond)),
                     is_dl,
                     bridge.clone(),
-                    !is_dl,
+                    !is_dl && !all_exits_refuted,
                 );
             }
         }

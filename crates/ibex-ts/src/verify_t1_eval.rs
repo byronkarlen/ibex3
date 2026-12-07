@@ -41,6 +41,9 @@ pub(crate) fn prove_buf_index(state: &Dbm, buf: &Expr, index: &Expr, vmap: &FnVa
 
 /// Evaluate linear form `x_var + off` with sound wrap-elimination lifting (`LLP 0017.005` §3.2).
 pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<LinVal> {
+    if crate::verify_v010::expr_has_va_havoc(e) {
+        return None;
+    }
     match &e.kind {
         ExprKind::LitI32(v) => Some(LinVal {
             var: 0,
@@ -447,6 +450,8 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let (tlo, thi) = type_bounds(e.ty)?;
             // If `left - right` is a DBM difference `x_a - x_b`, use the tighter relational bound!
             if *op == BinOp::Sub
+                && !crate::verify_v010::expr_has_va_havoc(left)
+                && !crate::verify_v010::expr_has_va_havoc(right)
                 && let (Some(ll), Some(rl)) =
                     (eval_lin_expr(left, state, vmap), eval_lin_expr(right, state, vmap))
             {
@@ -459,8 +464,15 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                     return Some((lo, hi));
                 }
             }
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
             if let (Some((ll, lh)), Some((rl, rh))) =
-                (eval_interval(left, state, vmap), eval_interval(right, state, vmap))
+                (eval_interval(left, state, vmap), eval_interval(right, &r_state, vmap))
             {
                 let (lo, hi) = match op {
                     BinOp::Add => (ll + rl, lh + rh),
@@ -506,12 +518,16 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         ExprKind::Math { op, args } if e.ty.is_int() => match op {
             MathOp::Min if args.len() == 2 => {
                 let (al, ah) = eval_interval(&args[0], state, vmap)?;
-                let (bl, bh) = eval_interval(&args[1], state, vmap)?;
+                let mut rs = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut rs, &args[0], vmap);
+                let (bl, bh) = eval_interval(&args[1], &rs, vmap)?;
                 Some((al.min(bl), ah.min(bh)))
             }
             MathOp::Max if args.len() == 2 => {
                 let (al, ah) = eval_interval(&args[0], state, vmap)?;
-                let (bl, bh) = eval_interval(&args[1], state, vmap)?;
+                let mut rs = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut rs, &args[0], vmap);
+                let (bl, bh) = eval_interval(&args[1], &rs, vmap)?;
                 Some((al.max(bl), ah.max(bh)))
             }
             MathOp::Abs if args.len() == 1 => {
@@ -526,8 +542,15 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         ExprKind::IntDiv {
             op, left, right, ..
         } => {
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
             if let (Some((ll, lh)), Some((rl, rh))) =
-                (eval_interval(left, state, vmap), eval_interval(right, state, vmap))
+                (eval_interval(left, state, vmap), eval_interval(right, &r_state, vmap))
                 && (rl > 0 || rh < 0)
             {
                 let (tlo, thi) = type_bounds(e.ty)?;
@@ -594,6 +617,8 @@ pub(crate) fn eval_i53_bin_range(
 ) -> Option<(i128, i128)> {
     // Use relational DBM difference when `left - right` is a tracked difference `x - y`!
     if op == BinOp::Sub
+        && !crate::verify_v010::expr_has_va_havoc(left)
+        && !crate::verify_v010::expr_has_va_havoc(right)
         && let (Some(ll), Some(rl)) = (eval_lin_expr(left, state, vmap), eval_lin_expr(right, state, vmap))
     {
         let d_hi = state.diff_upper(ll.var, rl.var).map(|c| c + ll.off - rl.off);
@@ -603,7 +628,14 @@ pub(crate) fn eval_i53_bin_range(
         }
     }
     let (ll, lh) = eval_interval(left, state, vmap)?;
-    let (rl, rh) = eval_interval(right, state, vmap)?;
+    let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+        let mut h = state.clone();
+        crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+        std::borrow::Cow::Owned(h)
+    } else {
+        std::borrow::Cow::Borrowed(state)
+    };
+    let (rl, rh) = eval_interval(right, &r_state, vmap)?;
     match op {
         BinOp::Add => Some((ll + rl, lh + rh)),
         BinOp::Sub => Some((ll - rh, lh - rl)),
@@ -670,13 +702,15 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             .collect();
         match &rhs.kind {
             ExprKind::StructLit { fields, .. } => {
-                // Compute all RHS linear terms / intervals BEFORE mutating any field of `dst`.
+                // Compute all RHS linear terms / intervals in left-to-right order with rolling havoc.
+                let mut cur_s = state.clone();
                 let mut updates = Vec::with_capacity(field_vars.len());
                 for (fi, fv) in field_vars {
                     if let Some(fe) = fields.get(fi) {
-                        let lin = eval_lin_expr(fe, state, vmap);
-                        let iv = eval_interval(fe, state, vmap);
+                        let lin = eval_lin_expr(fe, &cur_s, vmap);
+                        let iv = eval_interval(fe, &cur_s, vmap);
                         updates.push((fv, lin, iv));
+                        crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);
                     }
                 }
                 crate::verify_t1_loops::apply_parallel_field_updates(state, &updates);
@@ -717,6 +751,7 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
     if let ExprKind::Math { op: MathOp::Min | MathOp::Max, args } = &rhs.kind
         && rhs.ty.is_int()
         && args.len() == 2
+        && !crate::verify_v010::expr_has_va_havoc(rhs)
     {
         let mut s_a = state.clone();
         let mut s_b = state.clone();
@@ -756,7 +791,9 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
         let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
         let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
         apply_assign(&mut s_t, dst, then_expr, vmap);
+        crate::verify_v010::havoc_push_effects(&mut s_t, then_expr, vmap);
         apply_assign(&mut s_f, dst, else_expr, vmap);
+        crate::verify_v010::havoc_push_effects(&mut s_f, else_expr, vmap);
         *state = s_t.join(&s_f);
         return;
     }
@@ -849,6 +886,9 @@ fn extract_var_plus_interval(
     state: &Dbm,
     vmap: &FnVarMap,
 ) -> Option<(usize, i128, i128)> {
+    if crate::verify_v010::expr_has_va_havoc(rhs) {
+        return None;
+    }
     let inner = match &rhs.kind {
         ExprKind::Bin {
             op: BinOp::BitOr,
@@ -900,6 +940,9 @@ fn extract_var_plus_interval(
 
 /// Recognize `lo + ((hi - lo) >> 1)` / `lo + ((hi - lo) >>> 1)` when `0 <= lo < hi <= I32_MAX`.
 fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize, usize)> {
+    if crate::verify_v010::expr_has_va_havoc(rhs) {
+        return None;
+    }
     let (left, right) = match &rhs.kind {
         ExprKind::Bin {
             op: BinOp::Add,

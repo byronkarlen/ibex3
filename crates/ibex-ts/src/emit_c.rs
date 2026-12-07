@@ -60,8 +60,13 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if uses_alloc {
         out.push_str(IBX_KERNEL_ALLOC_H);
     }
-    if opts.emit_main || module_uses_print(module) {
-        out.push_str("#include <stdio.h>\n");
+    let uses_print = module_uses_print(module);
+    let uses_print_f64 = module_uses_print_f64(module);
+    if opts.emit_main || uses_print {
+        out.push_str("#include <stdio.h>\n#include <stdlib.h>\n");
+    }
+    if uses_print_f64 {
+        out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }
     out.push('\n');
 
@@ -104,42 +109,52 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
 }
 
 fn module_uses_print(module: &Module) -> bool {
-    module.functions.iter().any(|f| stmts_use_print(&f.body))
+    module.functions.iter().any(|f| stmts_use_print(&f.body, false))
 }
 
-fn stmts_use_print(stmts: &[Stmt]) -> bool {
+fn module_uses_print_f64(module: &Module) -> bool {
+    module.functions.iter().any(|f| stmts_use_print(&f.body, true))
+}
+
+fn stmts_use_print(stmts: &[Stmt], f64_only: bool) -> bool {
     for s in stmts {
         match s {
-            Stmt::Print { .. } => return true,
+            Stmt::Print { args, .. } if !f64_only || args.iter().any(|a| a.ty == Ty::F64) => {
+                return true;
+            }
             Stmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                if stmts_use_print(then_body) || stmts_use_print(else_body) {
+                if stmts_use_print(then_body, f64_only) || stmts_use_print(else_body, f64_only) {
                     return true;
                 }
             }
             Stmt::While { body, .. } => {
-                if stmts_use_print(body) {
+                if stmts_use_print(body, f64_only) {
                     return true;
                 }
             }
             Stmt::ForCounted(cf) => {
-                if stmts_use_print(&cf.body) {
+                if stmts_use_print(&cf.body, f64_only) {
                     return true;
                 }
             }
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
-                if arms.iter().any(|a| stmts_use_print(&a.body)) || stmts_use_print(default_body) {
+                if arms.iter().any(|a| stmts_use_print(&a.body, f64_only))
+                    || stmts_use_print(default_body, f64_only)
+                {
                     return true;
                 }
             }
             Stmt::SwitchInt {
                 arms, default_body, ..
-            } if arms.iter().any(|(_, b)| stmts_use_print(b)) || stmts_use_print(default_body) => {
+            } if arms.iter().any(|(_, b)| stmts_use_print(b, f64_only))
+                || stmts_use_print(default_body, f64_only) =>
+            {
                 return true;
             }
             _ => {}
@@ -422,6 +437,9 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str(" {\n");
         self.out.push_str("    (void)ibx_budget;\n");
         self.out.push_str("    (void)ibx_msg;\n");
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
         if is_rec {
             let _ = writeln!(
                 self.out,
@@ -979,7 +997,7 @@ impl<'a> FnCEmitter<'a> {
                     }
                     match a.ty {
                         Ty::F64 => {
-                            let _ = write!(self.out, "printf(\"%.17g\", {v}); ");
+                            let _ = write!(self.out, "ibx_print_f64({v}); ");
                         }
                         Ty::I32 => {
                             let _ = write!(self.out, "printf(\"%d\", {v}); ");
@@ -1300,14 +1318,14 @@ impl<'a> FnCEmitter<'a> {
             if cf.step > 0 {
                 let _ = writeln!(
                     self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci});",
-                    cf.iv.0
+                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci}); (void)l_{};",
+                    cf.iv.0, cf.iv.0
                 );
             } else {
                 let _ = writeln!(
                     self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci});",
-                    cf.iv.0
+                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci}); (void)l_{};",
+                    cf.iv.0, cf.iv.0
                 );
             }
             self.emit_stmts(&cf.body);
@@ -1371,7 +1389,7 @@ impl<'a> FnCEmitter<'a> {
         }
         self.indent += 1;
         self.write_indent();
-        let _ = writeln!(self.out, "{iv_c} l_{} = ({iv_c}){iv64};", cf.iv.0);
+        let _ = writeln!(self.out, "{iv_c} l_{} = ({iv_c}){iv64}; (void)l_{};", cf.iv.0, cf.iv.0);
         if per_iter_tick {
             self.emit_loop_fuel_tick();
         }

@@ -639,15 +639,19 @@ impl<'a> JsEmitter<'a> {
             }
             Stmt::Print { args, .. } => {
                 self.write_indent();
-                self.out.push_str("(typeof print === \"function\" ? print : console.log)(");
+                self.out.push_str(
+                    "(typeof globalThis.window === \"undefined\" && typeof print === \"function\" ? print : console.log)(",
+                );
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
                     if matches!(a.ty, Ty::BytesView | Ty::StrSlice) {
-                        self.out.push_str("new TextDecoder().decode(");
+                        self.out.push_str("(typeof TextDecoder === \"function\" ? new TextDecoder().decode(");
                         self.emit_expr(a);
-                        self.out.push(')');
+                        self.out.push_str(") : String(");
+                        self.emit_expr(a);
+                        self.out.push_str("))");
                     } else {
                         self.emit_expr(a);
                     }

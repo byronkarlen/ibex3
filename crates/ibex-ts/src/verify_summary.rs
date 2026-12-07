@@ -1218,8 +1218,10 @@ where
 /// 1. Under `body_in`, `measure >= 0`,
 /// 2. After executing one body iteration from a symbolic snapshot `m0 = measure`, `measure' < m0`
 ///    on EVERY backedge (including `continue` edges without executing the loop suffix!).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_while_decreases(
     body_in: &Dbm,
+    cond: &Expr,
     measure: &Expr,
     body: &mut [Stmt],
     vmap: &FnVarMap,
@@ -1248,13 +1250,14 @@ pub(crate) fn prove_while_decreases(
             eval_lin_expr(right, body_in, vmap),
         )
     {
-        return prove_diff_measure_decreases(body_in, la, lb, body, vmap, diags, summaries);
+        return prove_diff_measure_decreases(body_in, cond, la, lb, body, vmap, diags, summaries);
     }
     if let Some(lx) = eval_lin_expr(measure, body_in, vmap)
         && lx.var != 0
     {
         return prove_diff_measure_decreases(
             body_in,
+            cond,
             lx,
             LinVal { var: 0, off: 0 },
             body,
@@ -1266,8 +1269,10 @@ pub(crate) fn prove_while_decreases(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_diff_measure_decreases(
     body_in: &Dbm,
+    cond: &Expr,
     a: LinVal,
     b: LinVal,
     body: &mut [Stmt],
@@ -1365,5 +1370,10 @@ fn prove_diff_measure_decreases(
         }
     }
     backedges.extend(path_states);
-    !backedges.is_empty() && backedges.iter().all(check_exit)
+    !backedges.is_empty()
+        && backedges.iter().all(|be| {
+            let mut after_cond = be.clone();
+            crate::verify_v010::havoc_push_effects(&mut after_cond, cond, &ext_vmap);
+            check_exit(&after_cond)
+        })
 }
