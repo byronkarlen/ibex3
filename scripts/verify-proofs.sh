@@ -184,7 +184,9 @@ if [ "$WRITE_JSON" -eq 1 ]; then
         "formal/IbexFormal/Gc.lean",
         "formal/IbexFormal/CapSec.lean",
         "formal/IbexFormal/ShapePic.lean",
-        "formal/IbexFormal/CoreIsa.lean"
+        "formal/IbexFormal/CoreIsa.lean",
+        "formal/IbexFormal/IbexTsSoundness.lean",
+        "formal/IbexFormal/FarkasChecker.lean"
       ]
     },
     "z3_qf_fpbv": {

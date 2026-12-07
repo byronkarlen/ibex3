@@ -12,4 +12,5 @@ path = "src/main.rs"
 ibex-aot = { path = "../ibex-aot" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-compile = { path = "../ibex-compile" }
+ibex-ts = { path = "../ibex-ts" }
 sha2 = "0.10"

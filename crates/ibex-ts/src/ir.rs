@@ -1,0 +1,736 @@
+//! Compact, flat, strongly-typed intermediate representation (`TypedIR`) for Ibex TS.
+//!
+//! Preserves counted loops and explicit buffer/slab indexing so `certify.rs` can prove
+//! `bounds-eliminated` and `disjoint-buffers` and `emit_c.rs` can directly emit hoisted
+//! raw-pointer `restrict` loops without guessing from flattened CFGs.
+//!
+//! @ref LLP 0020#4-architecture--implementation-plan-cratesibex-ts — TypedIR design
+
+use crate::types::{FnId, Interner, ParamMode, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct LocalId(pub u32);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct GlobalId(pub u32);
+
+/// Bitmask of inline `// @ibx:require(...)` certification assertions on a function or loop.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct CertReq {
+    pub no_alloc: bool,
+    pub bounds_eliminated: bool,
+    pub no_indirect_call: bool,
+    pub disjoint_buffers: bool,
+    pub no_vm_boundary: bool,
+    pub no_mutable_global: bool,
+    pub total: bool,
+    pub no_trap: bool,
+    pub pure: bool,
+    pub bit_exact: bool,
+    pub trap_atomic: bool,
+    pub finite: bool,
+}
+
+impl CertReq {
+    pub const fn any(self) -> bool {
+        self.no_alloc
+            || self.bounds_eliminated
+            || self.no_indirect_call
+            || self.disjoint_buffers
+            || self.no_vm_boundary
+            || self.no_mutable_global
+            || self.total
+            || self.no_trap
+            || self.pure
+            || self.bit_exact
+            || self.trap_atomic
+            || self.finite
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        self.no_alloc |= other.no_alloc;
+        self.bounds_eliminated |= other.bounds_eliminated;
+        self.no_indirect_call |= other.no_indirect_call;
+        self.disjoint_buffers |= other.disjoint_buffers;
+        self.no_vm_boundary |= other.no_vm_boundary;
+        self.no_mutable_global |= other.no_mutable_global;
+        self.total |= other.total;
+        self.no_trap |= other.no_trap;
+        self.pure |= other.pure;
+        self.bit_exact |= other.bit_exact;
+        self.trap_atomic |= other.trap_atomic;
+        self.finite |= other.finite;
+    }
+}
+
+/// How executable specification intrinsics (`requires`/`ensures`/`invariant`/`decreases`/`assert`) lower.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ContractMode {
+    /// Erase all contracts in release codegen (zero runtime overhead).
+    #[default]
+    Erase,
+    /// Retain `requires(...)` as entry traps on exported FFI boundaries; erase internal contracts.
+    Boundary,
+    /// Lower all contracts (including `old()` snapshots and bounded `forall`/`exists`) as live runtime checks.
+    Check,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+    Invariant,
+    Decreases,
+    Assert,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalDecl {
+    pub id: LocalId,
+    pub name: String,
+    pub sym: SymId,
+    pub ty: Ty,
+    pub is_const: bool,
+    pub is_param: bool,
+    pub is_readonly: bool,
+    pub param_mode: ParamMode,
+    /// Optional inclusive integer refinement bounds from `Ranged<Lo, Hi>` / `Ranged<T, Lo, Hi>`.
+    pub range: Option<(i128, i128)>,
+    /// Optional nominal brand tag (`Brand<T, "Tag">`).
+    pub brand: Option<SymId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalDecl {
+    pub id: GlobalId,
+    pub name: String,
+    pub sym: SymId,
+    pub ty: Ty,
+    pub is_const: bool,
+    pub is_readonly: bool,
+    pub range: Option<(i128, i128)>,
+    pub brand: Option<SymId>,
+    pub init: Expr,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub id: FnId,
+    pub name: String,
+    pub sym: SymId,
+    pub exported: bool,
+    pub params: Vec<LocalId>,
+    pub ret_ty: Ty,
+    /// Optional inclusive integer refinement bounds on the return value (`Ranged<Lo, Hi>`).
+    pub ret_range: Option<(i128, i128)>,
+    /// Optional nominal brand tag on the return value (`Brand<T, "Tag">`).
+    pub ret_brand: Option<SymId>,
+    /// Byte offset inside the function body immediately after `{` (or leading `certify`/`requires`) for `RepairPacket` anchors.
+    pub body_open_brace_end: u32,
+    pub locals: Vec<LocalDecl>,
+    pub body: Vec<Stmt>,
+    pub req: CertReq,
+    /// Entry-time `&mut` buffer exclusivity pairs `(mut_param, other_buf_param)` populated by `certify.rs`
+    /// and enforced identically at function entry in C11 and JS (LLP 0020.001 §2.2).
+    pub entry_exclusivity_pairs: Vec<(LocalId, LocalId)>,
+    /// Pairs of buffer params proven disjoint at entry (either via `entry_exclusivity_pairs` on exports
+    /// or propagated from all callers on internal helpers — LLP 0020.005 G6).
+    pub guaranteed_disjoint_pairs: Vec<(LocalId, LocalId)>,
+    /// Per-parameter transitive write flags populated by `certify.rs` (for `&mut [T]` vs `&[T]` Rust FFI).
+    pub written_params: Vec<bool>,
+    /// `true` when Tier 1 assumed unverified `requires(...)` preconditions on this function.
+    /// Under `ContractMode::Erase`, emitters MUST NOT trust `unchecked` flags when this is set!
+    pub unchecked_depends_on_requires: bool,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Module {
+    pub filename: String,
+    pub interner: Interner,
+    pub types: TypeArena,
+    pub globals: Vec<GlobalDecl>,
+    pub functions: Vec<Function>,
+}
+
+impl Module {
+    #[inline]
+    pub fn func(&self, id: FnId) -> &Function {
+        &self.functions[id.0 as usize]
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IntDivOp {
+    CheckedIdiv,
+    CheckedUdiv,
+    CheckedImod,
+    CheckedUmod,
+    CheckedI53Div,
+    CheckedI53Mod,
+}
+
+/// Scalar conversion policy: `Checked` traps on out-of-range/NaN (discharged by Tier 1 when proven),
+/// `Wrap` performs explicit JS-style modular conversion (`| 0`, `>>> 0`, or lossless widening).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum CastMode {
+    Wrap,
+    Checked { unchecked: bool },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BinaryKind {
+    U16,
+    I16,
+    I32,
+    U32,
+    F32,
+    F64,
+    U16BE,
+    I16BE,
+    I32BE,
+    U32BE,
+    F32BE,
+    F64BE,
+}
+
+impl BinaryKind {
+    pub const fn byte_width(self) -> u32 {
+        match self {
+            Self::U16 | Self::I16 | Self::U16BE | Self::I16BE => 2,
+            Self::I32 | Self::U32 | Self::F32 | Self::I32BE | Self::U32BE | Self::F32BE => 4,
+            Self::F64 | Self::F64BE => 8,
+        }
+    }
+
+    pub const fn val_ty(self) -> Ty {
+        match self {
+            Self::U32 | Self::U32BE => Ty::U32,
+            Self::U16 | Self::I16 | Self::I32 | Self::U16BE | Self::I16BE | Self::I32BE => Ty::I32,
+            Self::F32 | Self::F64 | Self::F32BE | Self::F64BE => Ty::F64,
+        }
+    }
+
+    pub const fn c_read_helper(self) -> &'static str {
+        match self {
+            Self::U16 => "ibx_read_u16_le",
+            Self::I16 => "ibx_read_i16_le",
+            Self::I32 => "ibx_read_i32_le",
+            Self::U32 => "ibx_read_u32_le",
+            Self::F32 => "ibx_read_f32_le",
+            Self::F64 => "ibx_read_f64_le",
+            Self::U16BE => "ibx_read_u16_be",
+            Self::I16BE => "ibx_read_i16_be",
+            Self::I32BE => "ibx_read_i32_be",
+            Self::U32BE => "ibx_read_u32_be",
+            Self::F32BE => "ibx_read_f32_be",
+            Self::F64BE => "ibx_read_f64_be",
+        }
+    }
+
+    pub const fn c_write_helper(self) -> &'static str {
+        match self {
+            Self::U16 => "ibx_write_u16_le",
+            Self::I16 => "ibx_write_i16_le",
+            Self::I32 => "ibx_write_i32_le",
+            Self::U32 => "ibx_write_u32_le",
+            Self::F32 => "ibx_write_f32_le",
+            Self::F64 => "ibx_write_f64_le",
+            Self::U16BE => "ibx_write_u16_be",
+            Self::I16BE => "ibx_write_i16_be",
+            Self::I32BE => "ibx_write_i32_be",
+            Self::U32BE => "ibx_write_u32_be",
+            Self::F32BE => "ibx_write_f32_be",
+            Self::F64BE => "ibx_write_f64_be",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StrOp {
+    Eq,
+    StartsWith,
+    Contains,
+    ContainsAsciiFold,
+    Compare,
+    Hash32,
+}
+
+impl StrOp {
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Hash32 => 1,
+            _ => 2,
+        }
+    }
+
+    pub const fn ret_ty(self) -> Ty {
+        match self {
+            Self::Eq | Self::StartsWith | Self::Contains | Self::ContainsAsciiFold => Ty::Bool,
+            Self::Compare => Ty::I32,
+            Self::Hash32 => Ty::U32,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConstTableData {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    U8(Vec<u8>),
+}
+
+impl ConstTableData {
+    pub const fn ta_kind(&self) -> TaKind {
+        match self {
+            Self::F64(_) => TaKind::F64,
+            Self::F32(_) => TaKind::F32,
+            Self::I32(_) => TaKind::I32,
+            Self::U32(_) => TaKind::U32,
+            Self::U8(_) => TaKind::U8,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MathOp {
+    Sqrt,
+    Abs,
+    Floor,
+    Ceil,
+    Trunc,
+    Min,
+    Max,
+    Imul,
+    Clz32,
+    Fround,
+    F64TotalCmp,
+    // 1-ULP approximate transcendentals (excluded from bit-exact differential gate):
+    Sin,
+    Cos,
+    Tan,
+    Exp,
+    Log,
+    Pow,
+}
+
+impl MathOp {
+    pub const fn is_bit_exact(self) -> bool {
+        !matches!(
+            self,
+            Self::Sin | Self::Cos | Self::Tan | Self::Exp | Self::Log | Self::Pow
+        )
+    }
+
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Min | Self::Max | Self::Imul | Self::Pow | Self::F64TotalCmp => 2,
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub ty: Ty,
+    pub span: u32,
+    /// First-class nominal brand tag (`Brand<T, "Tag">`), tracked directly on the expression node (LLP 0020.007 §2.1).
+    pub brand: Option<SymId>,
+    pub kind: ExprKind,
+}
+
+impl Expr {
+    #[inline]
+    pub fn unbranded(ty: Ty, span: u32, kind: ExprKind) -> Self {
+        Self {
+            ty,
+            span,
+            brand: None,
+            kind,
+        }
+    }
+
+    #[inline]
+    pub fn branded(ty: Ty, span: u32, kind: ExprKind, brand: Option<SymId>) -> Self {
+        Self {
+            ty,
+            span,
+            brand,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    LitF64(f64),
+    LitI32(i32),
+    LitU32(u32),
+    LitI53(i64),
+    LitBool(bool),
+    Local(LocalId),
+    Global(GlobalId),
+    Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// Exact-or-trap integer arithmetic (`+`, `-`, `*`) for `i32`, `u32`, `i53`.
+    /// Traps on overflow unless `unchecked` is proved by Tier 1/Farkas; `spec_exact` marks
+    /// mathematical integer arithmetic inside contracts (`requires`/`ensures`/`invariant`).
+    I53Bin {
+        op: BinOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        unchecked: bool,
+        spec_exact: bool,
+    },
+    Un {
+        op: UnOp,
+        arg: Box<Expr>,
+    },
+    Cast {
+        to: Ty,
+        arg: Box<Expr>,
+        mode: CastMode,
+    },
+    IntDiv {
+        op: IntDivOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+        unchecked: bool,
+    },
+    Math {
+        op: MathOp,
+        args: Vec<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Call {
+        callee: FnId,
+        args: Vec<Expr>,
+    },
+    StructLit {
+        struct_id: StructId,
+        /// Field values in struct declaration order.
+        fields: Vec<Expr>,
+    },
+    UnionLit {
+        union_id: UnionId,
+        arm_tag: i32,
+        struct_id: StructId,
+        /// Payload fields in arm struct declaration order.
+        fields: Vec<Expr>,
+    },
+    FieldGet {
+        base: Box<Expr>,
+        struct_id: StructId,
+        field_idx: usize,
+    },
+    UnionTag {
+        base: Box<Expr>,
+        union_id: UnionId,
+    },
+    UnionFieldGet {
+        base: Box<Expr>,
+        union_id: UnionId,
+        arm_tag: i32,
+        struct_id: StructId,
+        field_idx: usize,
+    },
+    IndexGet {
+        buf: Box<Expr>,
+        index: Box<Expr>,
+        /// Set to `true` by `certify.rs` when enclosed in a `bounds-eliminated` loop on `buf`.
+        unchecked: bool,
+    },
+    LengthGet {
+        buf: Box<Expr>,
+    },
+    /// Zero-copy `slab.at(index).field` (direct offset load on Native & JS).
+    /// When `range` is `Some((lo, hi))`, both C11 and JS enforce an O(1) trap on out-of-range external slab bytes.
+    SlabAtField {
+        slab: Box<Expr>,
+        struct_id: StructId,
+        index: Box<Expr>,
+        field_idx: usize,
+        unchecked: bool,
+        range: Option<(i128, i128)>,
+    },
+    /// Zero-copy `slab.rowRev(index)` (u32 low bits of row_rev).
+    SlabRowRev {
+        slab: Box<Expr>,
+        index: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Open an `IBSL` v1 `TypedSlab` from a `Uint8Array` / `BytesView` with O(1) header check.
+    OpenSlab {
+        struct_id: StructId,
+        bytes: Box<Expr>,
+    },
+    NewTypedArray {
+        kind: TaKind,
+        len: Box<Expr>,
+    },
+    NewValueArray {
+        elem: ValueElem,
+        initial_cap: Box<Expr>,
+    },
+    ValueArrayPush {
+        arr: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// Pop and return the last POD element from a `ValueArray<T>` (traps `IBX_TRAP_BOUNDS` when empty).
+    ValueArrayPop {
+        arr: Box<Expr>,
+    },
+    /// Reset a `ValueArray<T>` length to 0 without deallocating capacity (`no-trap`).
+    ValueArrayClear {
+        arr: Box<Expr>,
+    },
+    /// Pure numeric `clamp(val, lo, hi)` across `i32`/`u32`/`i53`/`f64` (LLP 0020.007 §2.3).
+    /// Traps `IBX_TRAP_CONTRACT` if `!(lo <= hi)` unless `unchecked` is discharged by Tier 1 DBM.
+    Clamp {
+        val: Box<Expr>,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Compile-time UTF-8 byte literal (`bytes("...")`).
+    BytesLit(Vec<u8>),
+    /// Zero-copy bounds-checked byte subslice `strSlice(base, start, end)`.
+    StrSlice {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    /// Zero-copy bounds-checked TypedArray subview `buf.subarray(start, end)` / `subview(buf, start, end)`.
+    Subarray {
+        base: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Zero-allocation byte-string intrinsic (`strEq`, `strContains`, `strContainsAsciiFold`, etc.).
+    StrOp {
+        op: StrOp,
+        args: Vec<Expr>,
+    },
+    /// Bounds-checked little-endian binary read (`readU32LE(buf, off)` etc.).
+    BinaryRead {
+        kind: BinaryKind,
+        buf: Box<Expr>,
+        offset: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
+    ConstTable(ConstTableData),
+    /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).
+    FnRef(FnId),
+    /// Call to a compile-time function parameter `cmp(a, b)` (monomorphized into `Call` before certify).
+    CallParam {
+        param: LocalId,
+        args: Vec<Expr>,
+    },
+    /// Entry-state value snapshot inside `ensures(...)` / `invariant(...)` (`old(expr)`).
+    Old(Box<Expr>),
+    /// Return-value reference inside `ensures(...)` (`result()`).
+    ResultVal,
+    /// Bounded decidable quantifier `forall(lo, hi, (i) => pred)` / `exists(lo, hi, (i) => pred)`.
+    Quantifier {
+        is_forall: bool,
+        var: LocalId,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
+    /// Refinement `Ranged<Lo, Hi>` check emitted by `brand<Target>(expr)` (static-only, `runtime_checked: false`)
+    /// or `checkedBrand<Target>(expr)` (runtime-checked unless statically discharged by the no-requires pass).
+    RangedCheck {
+        expr: Box<Expr>,
+        lo: i128,
+        hi: i128,
+        runtime_checked: bool,
+        unchecked: bool,
+    },
+}
+
+/// Identifies a local or global buffer variable for bounds-elimination & aliasing proofs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum BufRef {
+    Local(LocalId),
+    Global(GlobalId),
+}
+
+/// Certified optimization metadata attached to a counted `for` loop by `certify.rs`.
+#[derive(Clone, Debug, Default)]
+pub struct LoopCert {
+    pub bounds_eliminated: bool,
+    pub no_alloc: bool,
+    pub no_indirect_call: bool,
+    pub disjoint_buffers: bool,
+    pub no_vm_boundary: bool,
+    /// Buffers whose indexing `buf[iv + c]` is statically proven within `0..buf.length`
+    /// (guarded once before the loop if `limit` is not literally `buf.length` or `max_off > 0`).
+    pub hoisted_bufs: Vec<BufRef>,
+    /// Maximum constant non-negative stencil offset `c` in `buf[iv + c]` for each buffer in `hoisted_bufs`.
+    pub hoisted_max_off: Vec<u32>,
+    /// Parallel to `hoisted_bufs`: `true` when Tier 1 DBM proved the pre-loop guard is redundant (`0 <= lim/init + extra <= buf.len`).
+    pub hoisted_guard_proved: Vec<bool>,
+    /// Pairs of `(written_buf, other_buf)` that need a pre-loop runtime overlap check
+    /// to unlock the `restrict`-qualified vectorizable fast loop.
+    pub alias_guard_pairs: Vec<(BufRef, BufRef)>,
+    /// Writable buffers eligible for `restrict` qualification inside the fast loop.
+    pub restrict_bufs: Vec<BufRef>,
+}
+
+/// Canonical counted `for (let iv = 0; iv < limit; iv += step)` loop.
+#[derive(Clone, Debug)]
+pub struct CountedFor {
+    pub iv: LocalId,
+    pub iv_ty: Ty,
+    pub init: Expr,
+    pub limit: Expr,
+    /// If `limit` is literally `buf.length`, records `Some(buf_ref)`.
+    pub limit_buf: Option<BufRef>,
+    pub inclusive: bool,
+    pub step: i32,
+    pub body: Vec<Stmt>,
+    pub req: CertReq,
+    pub cert: LoopCert,
+    /// Byte offset immediately after `{` of the loop body when braced (`None` for brace-less single-stmt loops).
+    pub body_open_brace_end: Option<u32>,
+    pub span: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct UnionSwitchArm {
+    pub tag: i32,
+    pub struct_id: StructId,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let {
+        local: LocalId,
+        init: Expr,
+        span: u32,
+    },
+    Assign {
+        local: LocalId,
+        value: Expr,
+        span: u32,
+    },
+    IndexAssign {
+        buf: Expr,
+        index: Expr,
+        value: Expr,
+        unchecked: bool,
+        span: u32,
+    },
+    BinaryWrite {
+        kind: BinaryKind,
+        buf: Expr,
+        offset: Expr,
+        value: Expr,
+        unchecked: bool,
+        span: u32,
+    },
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        then_braced: bool,
+        else_braced: bool,
+        span: u32,
+    },
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        req: CertReq,
+        body_open_brace_end: Option<u32>,
+        span: u32,
+    },
+    ForCounted(CountedFor),
+    SwitchUnion {
+        scrutinee: LocalId,
+        union_id: UnionId,
+        arms: Vec<UnionSwitchArm>,
+        default_body: Vec<Stmt>,
+        span: u32,
+    },
+    SwitchInt {
+        scrutinee: Expr,
+        arms: Vec<(i32, Vec<Stmt>)>,
+        default_body: Vec<Stmt>,
+        span: u32,
+    },
+    Return {
+        value: Option<Expr>,
+        span: u32,
+    },
+    Break {
+        span: u32,
+    },
+    Continue {
+        span: u32,
+    },
+    ExprStmt {
+        expr: Expr,
+        span: u32,
+    },
+    Print {
+        args: Vec<Expr>,
+        span: u32,
+    },
+    /// Executable specification statement (`requires`, `ensures`, `invariant`, `decreases`, `assert`).
+    Contract {
+        kind: ContractKind,
+        cond: Expr,
+        label: Option<String>,
+        span: u32,
+    },
+    /// Deliberate user domain failure (`fail(code, msg?)`), routing through `IBX_TRAP_USER` / `RangeError`.
+    Fail {
+        code: Expr,
+        msg: Option<String>,
+        span: u32,
+    },
+}

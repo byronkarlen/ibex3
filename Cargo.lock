@@ -600,6 +600,7 @@ dependencies = [
  "ibex-aot",
  "ibex-bc",
  "ibex-compile",
+ "ibex-ts",
  "sha2",
 ]
 
@@ -729,6 +730,21 @@ version = "0.1.0"
 dependencies = [
  "ibex-standalone",
  "ibex-vm",
+]
+
+[[package]]
+name = "ibex-ts"
+version = "0.1.0"
+dependencies = [
+ "ibex-compile",
+ "ibex-seam",
+ "ibex-value",
+ "ibex-vm",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+ "rustc-hash",
 ]
 
 [[package]]

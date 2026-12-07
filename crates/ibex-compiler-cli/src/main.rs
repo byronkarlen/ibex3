@@ -2,6 +2,8 @@
 //!
 //! @ref LLP 0014.001#24-hardened-ibex3--ibex3c-clis — stdin/stdout piping, --diagnostics-json, --admit, limits
 
+mod ibx_cli;
+
 use std::{
     ffi::OsString,
     fmt::Write as _,
@@ -16,7 +18,9 @@ use ibex_compile::{
     compile_source_with_boundary_report, extract_module_dts_with_ts,
 };
 
-const USAGE: &str = "Usage: ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]";
+const USAGE: &str = "Usage:
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]
+  ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Arguments {
@@ -538,6 +542,9 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if ibx_cli::is_ibx_invocation(&raw_args) {
+        return ibx_cli::run_ibx_cli(&raw_args);
+    }
     let wants_json = raw_args.iter().any(|a| a == "--diagnostics-json");
     match arguments(raw_args) {
         Ok(Some(args)) => {
@@ -833,5 +840,95 @@ mod tests {
         for id in 0..module.header.num_functions {
             ibex_bc::verify_function(&module, id).unwrap();
         }
+    }
+
+    #[test]
+    fn ibx_cli_compiles_native_js_ibc_and_header() {
+        let dir = std::env::temp_dir().join(format!("ibex3c-test-{}-ibx", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let src_path = dir.join("dot.ibx.ts");
+        std::fs::write(
+            &src_path,
+            r#"
+// @ibx:require(no-alloc, bounds-eliminated, no-indirect-call)
+export function dot(a: Float64Array, b: Float64Array): f64 {
+    let s: f64 = 0.0;
+    for (let i = 0; i < a.length; i++) {
+        s += a[i] * b[i];
+    }
+    return s;
+}
+function main(): f64 {
+    const a = new Float64Array(4);
+    const b = new Float64Array(4);
+    for (let i = 0; i < 4; i++) {
+        a[i] = f64(i + 1);
+        b[i] = f64(10);
+    }
+    return dot(a, b);
+}
+"#,
+        )
+        .unwrap();
+
+        let js_out = dir.join("dot.mjs");
+        let ibc_out = dir.join("dot.ibc");
+        let bin_out = dir.join("dot_bin");
+        let hdr_out = dir.join("dot.h");
+
+        assert!(ibx_cli::is_ibx_invocation(&[OsString::from(&src_path)]));
+        assert_eq!(
+            ibx_cli::run_ibx_cli(&[
+                OsString::from(&src_path),
+                OsString::from("--certify-json"),
+                OsString::from("--target"),
+                OsString::from("js"),
+                OsString::from("--emit-h"),
+                OsString::from(&hdr_out),
+                OsString::from("-o"),
+                OsString::from(&js_out),
+            ]),
+            ExitCode::SUCCESS
+        );
+        assert!(std::fs::read_to_string(&js_out).unwrap().contains("export function dot"));
+        assert!(std::fs::read_to_string(&hdr_out).unwrap().contains("ibx_dot"));
+
+        assert_eq!(
+            ibx_cli::run_ibx_cli(&[
+                OsString::from(&src_path),
+                OsString::from("--target"),
+                OsString::from("ibc"),
+                OsString::from("--runner"),
+                OsString::from("-o"),
+                OsString::from(&ibc_out),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let ibc_bytes = std::fs::read(&ibc_out).unwrap();
+        ibex_bc::verify_module_header(&ibc_bytes).unwrap();
+
+        assert_eq!(
+            ibx_cli::run_ibx_cli(&[
+                OsString::from(&src_path),
+                OsString::from("--target"),
+                OsString::from("native"),
+                OsString::from("--fast"),
+                OsString::from("-o"),
+                OsString::from(&bin_out),
+            ]),
+            ExitCode::SUCCESS
+        );
+        let out = std::process::Command::new(&bin_out).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK 100");
     }
 }

@@ -8,6 +8,7 @@ members = [
     "crates/ibex-aot",
     "crates/ibex-aot-rt",
     "crates/ibex-compile",
+    "crates/ibex-ts",
     "crates/ibex-seam",
     "crates/ibex-inspect",
     "crates/ibex-intl",

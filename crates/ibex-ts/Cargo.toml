@@ -1,0 +1,18 @@
+[package]
+name = "ibex-ts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ibex-compile = { path = "../ibex-compile" }
+oxc_allocator = "0.158"
+oxc_ast = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
+rustc-hash = "2"
+
+[dev-dependencies]
+ibex-seam = { path = "../ibex-seam" }
+ibex-value = { path = "../ibex-value" }
+ibex-vm = { path = "../ibex-vm" }
