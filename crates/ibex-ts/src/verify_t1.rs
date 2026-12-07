@@ -134,6 +134,8 @@ pub(crate) struct FnVarMap {
     pub(crate) global_ranges: BTreeMap<GlobalId, (i128, i128)>,
     /// DBM length variables of global `ValueArray<T>` bindings (havoced on push/pop/clear & calls).
     pub(crate) global_va_len_vars: Vec<usize>,
+    /// DBM length variables of `ValueArray<T>` parameter bindings (may alias global `ValueArray`s).
+    pub(crate) param_va_len_vars: Vec<usize>,
     /// Struct type ID per `Ty::Struct` local (for re-seeding field ranges on assignment).
     pub(crate) local_struct_id: BTreeMap<LocalId, StructId>,
     /// Synthetic `result()` DBM variable for compound `ensures(...)` checks.
@@ -524,7 +526,7 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn kill_pushed_facts(&mut self, e: &Expr) {
+    pub(crate) fn kill_pushed_facts(&mut self, e: &Expr) {
         let mut pushed = BTreeSet::new();
         collect_pushed_locals_expr(e, &mut pushed);
         for l in pushed {
@@ -536,6 +538,9 @@ impl<'a> FnVerifier<'a> {
             for &glv in &self.vmap.global_va_len_vars {
                 self.facts.kill_var(glv);
             }
+            for &plv in &self.vmap.param_va_len_vars {
+                self.facts.kill_var(plv);
+            }
         }
     }
 
@@ -545,11 +550,19 @@ impl<'a> FnVerifier<'a> {
             ExprKind::Local(l) => {
                 if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
                     self.facts.kill_var(lv);
+                    if self.vmap.param_va_len_vars.contains(&lv) {
+                        for &glv in &self.vmap.global_va_len_vars {
+                            self.facts.kill_var(glv);
+                        }
+                    }
                 }
             }
             ExprKind::Global(g) => {
                 if let Some(&lv) = self.vmap.len_var.get(&BufRef::Global(g)) {
                     self.facts.kill_var(lv);
+                }
+                for &plv in &self.vmap.param_va_len_vars {
+                    self.facts.kill_var(plv);
                 }
             }
             _ => {}
@@ -1337,8 +1350,12 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 crate::verify_v010::havoc_all_global_va_lens(state, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(state, self.vmap);
                 for &glv in &self.vmap.global_va_len_vars {
                     self.facts.kill_var(glv);
+                }
+                for &plv in &self.vmap.param_va_len_vars {
+                    self.facts.kill_var(plv);
                 }
             }
             ExprKind::CallParam { args, .. } => {
@@ -1351,8 +1368,12 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 crate::verify_v010::havoc_all_global_va_lens(state, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(state, self.vmap);
                 for &glv in &self.vmap.global_va_len_vars {
                     self.facts.kill_var(glv);
+                }
+                for &plv in &self.vmap.param_va_len_vars {
+                    self.facts.kill_var(plv);
                 }
             }
             ExprKind::StructLit {

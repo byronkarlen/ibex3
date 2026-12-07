@@ -437,10 +437,11 @@ fn canonical_stmt_rec(
         Stmt::ForCounted(cf) => {
             let _ = write!(
                 out,
-                "for(l{}={};{};{}){{",
+                "for(l{}={};{};{};{}){{",
                 cf.iv.0,
                 canonical_expr_rec(&cf.init, func, module, visited),
                 canonical_expr_rec(&cf.limit, func, module, visited),
+                cf.inclusive,
                 cf.step
             );
             for st in &cf.body {
@@ -542,7 +543,12 @@ fn canonical_expr_rec(
                 format!("l{}", l.0)
             }
         }
-        ExprKind::Global(g) => format!("g:{}", module.globals[g.0 as usize].name),
+        ExprKind::Global(g) => {
+            let gd = &module.globals[g.0 as usize];
+            let init_enc = canonical_expr_rec(&gd.init, func, module, visited);
+            let h = sha256_hex(init_enc.as_bytes());
+            format!("g:{}#{}", gd.name, &h[..12])
+        }
         ExprKind::FnRef(fid) => format!("fn:{}", module.functions[fid.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
         ExprKind::Old(inner) => format!("old({})", canonical_expr_rec(inner, func, module, visited)),

@@ -1095,3 +1095,306 @@ export function caller(): i32 { return helper(0); }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// W1 closure tests for every remaining bug caught across all 5 seats on v0.10.3:
+/// - Seat 1: default `emit_main: true` native build with `print(1)` includes `<stdio.h>` at top.
+/// - Seat 3: `ValueArray` temps in leading `requires(...)` (`check` pass/trap & `boundary`) AND
+///   fresh-on-every-arm `Ternary` in `let`/`assign` all finish with `LIVE == 0` under ASan.
+/// - Seat 5: global-vs-parameter `ValueArray` aliasing `g(G)` traps `IBX_TRAP_BOUNDS`.
+/// - Seat 2: global `ValueArray` in `for` loop (`growGlobal()`), `Ternary` div-by-zero havoc,
+///   stale `Call` arg/return substitution (`f(a, a.length, wipe(a))`, `idAndWipe(a.length, a)`),
+///   cross-path `ensures` `Ranged` isolation, and transitive `certify("finite")` across helpers.
+/// - Seats 1, 2, 4, 5: `ModuleTheoremLock` global initializer hash, buffer-returning `fail(1, ...)`
+///   repair guard, zero duplicate JSON keys, honest `"ok":false` on failing `--certify-json --spec-lock`,
+///   and JSON output on `--fix-dry-run` / unknown options / duplicate inputs.
+#[test]
+fn v0104_w1_final_soundness_requires_temp_and_json_closure() {
+    let dir = temp_dir("v0104_w1");
+
+    // 1. Seat 1: default `emit_main: true` with `print(1)` must compile cleanly under `clang -std=c11 -Werror`!
+    let print_src = "export function main(): i32 { print(42); return 0; }\n";
+    let cm_pr = check_and_certify("print_main.ibx.ts", print_src, false).unwrap();
+    let c_pr = emit_c(&cm_pr.module, &CEmitOptions { emit_main: true, ..Default::default() });
+    let pr_c_path = dir.join("print_main.c");
+    std::fs::write(&pr_c_path, &c_pr).unwrap();
+    if has_tool("clang") {
+        let cc = Command::new("clang")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-variable",
+                "-Wno-unused-but-set-variable",
+                "-Wno-unused-function",
+                "-fsyntax-only",
+            ])
+            .arg(&pr_c_path)
+            .output()
+            .unwrap();
+        assert!(
+            cc.status.success(),
+            "default native print build must compile cleanly:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+    }
+
+    // 2. Seat 3: `ValueArray` temp in `requires(...)` (pass & trap) + fresh ternary in `let`/`assign` -> LIVE == 0!
+    let req_va_src = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function mk(n: i32): ValueArray<Pt> {
+  const a: ValueArray<Pt> = new ValueArray<Pt>(2);
+  a.push({ x: n });
+  return a;
+}
+function checkReq(k: i32): i32 {
+  requires(mk(k).length > 0 && k > 0);
+  let b: ValueArray<Pt> = k > 2 ? mk(10) : mk(20);
+  b = k > 5 ? mk(30) : mk(40);
+  return b.get(0).x;
+}
+"#;
+    let cm_rq = check_and_certify("req_va.ibx.ts", req_va_src, false).unwrap();
+    let c_rq = emit_c(
+        &cm_rq.module,
+        &CEmitOptions {
+            emit_main: false,
+            contracts: ContractMode::Check,
+            ..Default::default()
+        },
+    );
+    let c_rq_driver = format!(
+        r#"#include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
+static int64_t g_allocs = 0, g_frees = 0;
+static void *cnt_malloc(size_t n) {{ void *p = malloc(n); if (p) g_allocs++; return p; }}
+static void *cnt_realloc(void *p, size_t n) {{ void *q = realloc(p, n); if (!p && q) g_allocs++; return q; }}
+static void cnt_free(void *p) {{ if (p) {{ g_frees++; free(p); }} }}
+#define malloc(n) cnt_malloc(n)
+#define realloc(p, n) cnt_realloc(p, n)
+#define free(p) cnt_free(p)
+{c_rq}
+#undef malloc
+#undef realloc
+#undef free
+int main(void) {{
+  const char *trap = NULL;
+  int32_t out = 0;
+  uint32_t r1 = ibx_impl_1_checkReq(6, NULL, &out, &trap);
+  uint32_t r2 = ibx_impl_1_checkReq(0, NULL, &out, &trap);
+  int64_t live = g_allocs - g_frees;
+  printf("%u|%u|%d|%lld|%d\n", r1 == IBX_OK, r2 == IBX_TRAP_CONTRACT, out, (long long)live, g_allocs >= 4 ? 1 : 0);
+  return 0;
+}}
+"#
+    );
+    assert_eq!(
+        run_c_asan_or_ubsan(&dir, "req_va_live", &c_rq_driver),
+        "1|1|30|0|1",
+        "Seat 3: ValueArray temp in requires() (pass & trap) + fresh ternary let/assign MUST end with LIVE=0!"
+    );
+
+    // 3. Seat 5 + Seat 2: global-vs-param ValueArray aliasing `g(G)`, global ValueArray loop growth,
+    //    Ternary div-by-zero havoc, and stale Call arg/return substitution!
+    let sound_src = r#"
+type Pt = Value<{ readonly x: i32 }>;
+let G: ValueArray<Pt> = new ValueArray<Pt>(2);
+function aliasRead(a: ValueArray<Pt>): i32 {
+  if (a.length > 0) {
+    G.clear();
+    return a.get(0).x;
+  }
+  return 0;
+}
+function runAlias(): i32 {
+  G.push({ x: 7 });
+  return aliasRead(G);
+}
+function growGlobal(): void {
+  for (let k: i32 = 0; k < 8; k++) {
+    G.push({ x: k });
+  }
+}
+function loopGrow(): i32 {
+  G.clear();
+  G.push({ x: 1 });
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < 4; i++) {
+    growGlobal();
+    if (i < G.length) {
+      s = s + G.get(i).x;
+    }
+  }
+  return s;
+}
+function wipe(a: ValueArray<Pt>): i32 {
+  a.clear();
+  return 0;
+}
+function ternDiv(): i32 {
+  const a: ValueArray<Pt> = new ValueArray<Pt>(2);
+  a.push({ x: 5 });
+  const n: i32 = (a.length > 0 && wipe(a) === 0) ? a.length : 1;
+  return idiv(100, n);
+}
+function idAndWipe(n: i32, a: ValueArray<Pt>): i32 {
+  a.clear();
+  return n;
+}
+function staleRet(): i32 {
+  const a: ValueArray<Pt> = new ValueArray<Pt>(2);
+  a.push({ x: 9 });
+  const n: i32 = idAndWipe(a.length, a);
+  if (n > 0) {
+    return a.get(0).x;
+  }
+  return 0;
+}
+"#;
+    let cm_sn = check_and_certify("sound_v0104.ibx.ts", sound_src, false).unwrap();
+    let c_sn = emit_c(&cm_sn.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let c_sn_driver = format!(
+        r#"{c_sn}
+#include <stdio.h>
+int main(void) {{
+  const char *trap = NULL;
+  int32_t out = 0;
+  ibx_init_globals(&trap);
+  uint32_t r1 = ibx_impl_1_runAlias(NULL, &out, &trap);
+  uint32_t r2 = ibx_impl_3_loopGrow(NULL, &out, &trap);
+  uint32_t r3 = ibx_impl_5_ternDiv(NULL, &out, &trap);
+  uint32_t r4 = ibx_impl_7_staleRet(NULL, &out, &trap);
+  printf("%u|%u|%u|%u\n", r1 == IBX_TRAP_BOUNDS, r2 == IBX_OK, r3 == IBX_TRAP_ARITH, r4 == IBX_TRAP_BOUNDS);
+  return 0;
+}}
+"#
+    );
+    assert_eq!(
+        run_c_asan_or_ubsan(&dir, "sound_v0104", &c_sn_driver),
+        "1|1|1|1",
+        "Seat 2 & 5: g(G) alias, loopGrow no-UAF, ternDiv div-by-zero, and staleRet MUST all hold under ASan!"
+    );
+
+    // 4. Seat 2: cross-path `ensures` Ranged isolation + transitive `certify("finite")` across helpers!
+    let cross_ens = r#"
+function takesSmall(p: Ranged<i32, 0, 10>): i32 { return p; }
+export function f(c: boolean, a: i32, b: i32): i32 {
+  requires(a >= 0 && b >= 0);
+  ensures(takesSmall(a + b) >= 0);
+  if (c) {
+    return 0;
+  }
+  if (a + b > 10) {
+    fail(1, "too big");
+  }
+  return 1;
+}
+"#;
+    let err_ce = check_and_certify("cross_ens.ibx.ts", cross_ens, false).unwrap_err();
+    assert!(err_ce.iter().any(|d| d.code == "IBX2014"), "path-2 guard must not prove Ranged on early return");
+
+    let trans_fin = r#"
+function helper(x: f64): i32 {
+  if (x / 0.0 > 1.0) { return 1; }
+  return 0;
+}
+export function top(x: f64): i32 {
+  certify("finite");
+  return helper(x);
+}
+"#;
+    let err_tf = check_and_certify("trans_fin.ibx.ts", trans_fin, false).unwrap_err();
+    assert!(err_tf.iter().any(|d| d.code == "IBX2012"), "certify(\"finite\") must be transitive across callees");
+
+    // 5. Seat 2, 4, 5: `ModuleTheoremLock` hashes global constant initializers + buffer-returning repair guard!
+    let g_lock_1 = "const K: i32 = 10;\nexport function f(x: i32): i32 { ensures(result() <= K + 100); return 0; }\n";
+    let g_lock_2 = "const K: i32 = 1000000;\nexport function f(x: i32): i32 { ensures(result() <= K + 100); return 0; }\n";
+    let gl1 = check_and_certify("gl1.ibx.ts", g_lock_1, false).unwrap();
+    let gl2 = check_and_certify("gl2.ibx.ts", g_lock_2, false).unwrap();
+    assert!(
+        !check_theorem_lock(&ModuleTheoremLock::from_checked(&gl1), &ModuleTheoremLock::from_checked(&gl2)).ok,
+        "changing const global K used in ensures MUST fail ModuleTheoremLock"
+    );
+
+    let buf_ret_src = r#"
+function sliceTail(a: Int32Array, i: i32): Int32Array {
+  certify("no-trap");
+  return a.subarray(i, a.length);
+}
+"#;
+    let (_, rep_br) = crate::check_and_certify_with_report("buf_ret.ibx.ts", buf_ret_src, false).unwrap_err();
+    let pkt_br = rep_br.unwrap().repair_packets.into_iter().find(|p| p.fn_name == "sliceTail").unwrap();
+    for patch in &pkt_br.suggested_patches {
+        assert!(
+            !patch.patch.ends_with("return;"),
+            "buffer-returning helper add_guard must not emit bare `return;`: {}",
+            patch.patch
+        );
+    }
+
+    // 6. Seats 1, 4, 5: strict zero-duplicate-key JSON + honest `"ok":false` across CLI flag combos!
+    if let Some(ibex3c) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("ibex3c")))
+        .filter(|p| p.is_file())
+        && has_tool("node")
+    {
+        let base_f = dir.join("lock_base.ibx.ts");
+        let cur_f = dir.join("lock_cur.ibx.ts");
+        std::fs::write(&base_f, "export function f(x: i32): i32 { ensures(result() >= 0); return x >= 0 ? x : 0; }\n").unwrap();
+        std::fs::write(&cur_f, "export function f(x: i32): i32 { return x >= 0 ? x : 0; }\n").unwrap();
+
+        let out_lock = Command::new(&ibex3c)
+            .args(["--ibx", "--certify-json", "--diagnostics-json", "--spec-lock"])
+            .arg(&base_f)
+            .arg(&cur_f)
+            .output()
+            .unwrap();
+        assert_eq!(out_lock.status.code(), Some(1));
+        let s_lock = String::from_utf8_lossy(&out_lock.stdout);
+        // Check ZERO duplicate top-level `"ok"` or `"diagnostics"` keys AND `o.ok === false`!
+        let ok_count = s_lock.matches("\"ok\":").count();
+        assert_eq!(ok_count, 2, "expected 1 top-level ok + 1 nested specLock.ok, got {ok_count}:\n{s_lock}");
+        let chk = run_node(
+            &dir,
+            "check_v0104_json.mjs",
+            &format!(
+                "const raw = {:?}; const o = JSON.parse(raw); if (o.ok !== false || !o.specLock || o.specLock.ok !== false) throw new Error('dishonest ok: ' + raw); console.log('HONEST_OK');",
+                s_lock.trim()
+            ),
+        );
+        assert_eq!(chk, "HONEST_OK");
+
+        // Unknown flag with `--diagnostics-json` must emit valid JSON on stdout with ok:false!
+        let out_unk = Command::new(&ibex3c)
+            .args(["--ibx", "--bogus-flag", "--diagnostics-json"])
+            .arg(&base_f)
+            .output()
+            .unwrap();
+        assert_eq!(out_unk.status.code(), Some(2));
+        let s_unk = String::from_utf8_lossy(&out_unk.stdout);
+        assert!(s_unk.contains("\"ok\":false") && s_unk.contains("\"error\":"), "unknown flag must emit JSON: {s_unk}");
+
+        // `--fix-dry-run --diagnostics-json` must emit JSON, not raw source!
+        let out_dry = Command::new(&ibex3c)
+            .args(["--ibx", "--fix-dry-run", "--diagnostics-json"])
+            .arg(&base_f)
+            .output()
+            .unwrap();
+        assert!(out_dry.status.success());
+        let s_dry = String::from_utf8_lossy(&out_dry.stdout);
+        assert!(s_dry.contains("\"ok\":true") && s_dry.contains("\"fixedSource\":"), "fix-dry-run json: {s_dry}");
+
+        // Two positional input files must error with exit 2 (never silently drop first file!)
+        let out_dup = Command::new(&ibex3c)
+            .args(["--ibx", "--diagnostics-json"])
+            .arg(&base_f)
+            .arg(&cur_f)
+            .output()
+            .unwrap();
+        assert_eq!(out_dup.status.code(), Some(2));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

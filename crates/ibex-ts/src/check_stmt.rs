@@ -92,7 +92,7 @@ impl Checker {
                             let init = self.check_expr(init_ast, declared, ctx);
                             let ty = declared.unwrap_or(init.ty);
                             if matches!(ty, Ty::ValueArray(_))
-                                && !matches!(init.kind, ExprKind::NewValueArray { .. } | ExprKind::Call { .. })
+                                && !crate::check_v010::va_expr_is_fresh_owned(&init)
                             {
                                 self.diags.error(
                                     "IBX1044",
@@ -586,10 +586,12 @@ impl Checker {
         // Semantic correspondence: counted-`for` snapshots `limit` once at loop entry.
         // If the AST body mutates any identifier referenced by `limit` (or `iv`), fall back to `While`
         // BEFORE checking `f.body` (zero duplicate diagnostics) so compiled C11 and TypeScript agree 100%!
+        let limit_is_va = matches!(limit_buf, Some(BufRef::Local(l)) if matches!(ctx.locals[l.0 as usize].ty, Ty::ValueArray(_)))
+            || matches!(limit_buf, Some(BufRef::Global(g)) if matches!(self.globals[g.0 as usize].ty, Ty::ValueArray(_)));
         let mut lim_names: HashSet<String> = HashSet::default();
         collect_ast_expr_idents(&test_bin.right, &mut lim_names);
         lim_names.insert(iv_name.clone());
-        if ast_stmt_mutates_any(&f.body, &lim_names) {
+        if ast_stmt_mutates_any(&f.body, &lim_names, limit_is_va) {
             return None;
         }
         ctx.push_scope();
@@ -1284,71 +1286,78 @@ fn collect_ast_expr_idents(e: &Expression<'_>, out: &mut HashSet<String>) {
     }
 }
 
-fn ast_stmt_mutates_any(stmt: &Statement<'_>, names: &HashSet<String>) -> bool {
+fn ast_stmt_mutates_any(stmt: &Statement<'_>, names: &HashSet<String>, limit_is_va: bool) -> bool {
     match stmt {
-        Statement::BlockStatement(b) => b.body.iter().any(|s| ast_stmt_mutates_any(s, names)),
+        Statement::BlockStatement(b) => b.body.iter().any(|s| ast_stmt_mutates_any(s, names, limit_is_va)),
         Statement::IfStatement(i) => {
-            ast_stmt_mutates_any(&i.consequent, names)
+            ast_expr_mutates_any(&i.test, names, limit_is_va)
+                || ast_stmt_mutates_any(&i.consequent, names, limit_is_va)
                 || i.alternate
                     .as_ref()
-                    .is_some_and(|a| ast_stmt_mutates_any(a, names))
+                    .is_some_and(|a| ast_stmt_mutates_any(a, names, limit_is_va))
         }
-        Statement::WhileStatement(w) => ast_stmt_mutates_any(&w.body, names),
-        Statement::ForStatement(f) => ast_stmt_mutates_any(&f.body, names),
+        Statement::WhileStatement(w) => {
+            ast_expr_mutates_any(&w.test, names, limit_is_va)
+                || ast_stmt_mutates_any(&w.body, names, limit_is_va)
+        }
+        Statement::ForStatement(f) => ast_stmt_mutates_any(&f.body, names, limit_is_va),
         Statement::SwitchStatement(sw) => sw
             .cases
             .iter()
-            .any(|c| c.consequent.iter().any(|s| ast_stmt_mutates_any(s, names))),
-        Statement::ExpressionStatement(es) => ast_expr_mutates_any(&es.expression, names),
+            .any(|c| c.consequent.iter().any(|s| ast_stmt_mutates_any(s, names, limit_is_va))),
+        Statement::ExpressionStatement(es) => ast_expr_mutates_any(&es.expression, names, limit_is_va),
         Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
             d.init
                 .as_ref()
-                .is_some_and(|e| ast_expr_mutates_any(e, names))
+                .is_some_and(|e| ast_expr_mutates_any(e, names, limit_is_va))
         }),
         Statement::ReturnStatement(r) => r
             .argument
             .as_ref()
-            .is_some_and(|e| ast_expr_mutates_any(e, names)),
+            .is_some_and(|e| ast_expr_mutates_any(e, names, limit_is_va)),
         _ => false,
     }
 }
 
-fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>) -> bool {
+fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>, limit_is_va: bool) -> bool {
     match e {
         Expression::AssignmentExpression(a) => {
             let lhs_hit = matches!(
                 &a.left,
                 AssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
             );
-            lhs_hit || ast_expr_mutates_any(&a.right, names)
+            lhs_hit || ast_expr_mutates_any(&a.right, names, limit_is_va)
         }
         Expression::UpdateExpression(u) => matches!(
             &u.argument,
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
         ),
         Expression::CallExpression(c) => {
-            let push_hit = matches!(
+            let va_mut_hit = matches!(
                 &c.callee,
                 Expression::StaticMemberExpression(m)
-                    if m.property.name == "push"
+                    if matches!(m.property.name.as_str(), "push" | "pop" | "clear")
                         && matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str()))
             );
-            push_hit
+            let call_may_mut_va = limit_is_va
+                && matches!(&c.callee, Expression::Identifier(id) if !crate::check_v010::is_reserved_intrinsic_name(id.name.as_str()));
+            va_mut_hit
+                || call_may_mut_va
                 || c.arguments
                     .iter()
-                    .any(|a| a.as_expression().is_some_and(|ae| ast_expr_mutates_any(ae, names)))
+                    .any(|a| a.as_expression().is_some_and(|ae| ast_expr_mutates_any(ae, names, limit_is_va)))
         }
-        Expression::ParenthesizedExpression(p) => ast_expr_mutates_any(&p.expression, names),
+        Expression::ParenthesizedExpression(p) => ast_expr_mutates_any(&p.expression, names, limit_is_va),
         Expression::BinaryExpression(b) => {
-            ast_expr_mutates_any(&b.left, names) || ast_expr_mutates_any(&b.right, names)
+            ast_expr_mutates_any(&b.left, names, limit_is_va) || ast_expr_mutates_any(&b.right, names, limit_is_va)
         }
         Expression::LogicalExpression(l) => {
-            ast_expr_mutates_any(&l.left, names) || ast_expr_mutates_any(&l.right, names)
+            ast_expr_mutates_any(&l.left, names, limit_is_va) || ast_expr_mutates_any(&l.right, names, limit_is_va)
         }
         Expression::ConditionalExpression(c) => {
-            ast_expr_mutates_any(&c.test, names)
-                || ast_expr_mutates_any(&c.consequent, names)
-                || ast_expr_mutates_any(&c.alternate, names)
+            ast_expr_mutates_any(&c.test, names, limit_is_va)
+                || ast_expr_mutates_any(&c.consequent, names, limit_is_va)
+                || ast_expr_mutates_any(&c.alternate, names, limit_is_va)
         }
         _ => false,
     }

@@ -745,7 +745,7 @@ fn build_early_return(
         (Ty::I53, _) => "return i53(-1);".to_owned(),
         (Ty::F64, _) => "return -1.0;".to_owned(),
         (Ty::Struct(_) | Ty::Union(_), _) => "fail(1, \"precondition failed\");".to_owned(),
-        _ => "return;".to_owned(),
+        _ => "fail(1, \"precondition failed\");".to_owned(),
     }
 }
 
@@ -1097,6 +1097,7 @@ impl<'a> FnVerifier<'a> {
         let prev_in_block = self.cur_stmt_in_block;
         self.cur_stmt_in_block = false;
         for (e_cond, e_span, e_label) in ensures_list {
+            let saved_facts = std::mem::take(&mut self.facts);
             for (ret_dbm, ret_lin, ret_iv) in all_exits {
                 let mut bound = ret_dbm.clone();
                 if let Some(rv) = self.vmap.result_var {
@@ -1110,8 +1111,10 @@ impl<'a> FnVerifier<'a> {
                         bound.assign_interval(rv, Some(lo), Some(hi));
                     }
                 }
+                self.facts = LinFactStore::default();
                 crate::verify_ranged::check_ranged_in_contract(self, e_cond, &bound);
             }
+            self.facts = saved_facts;
             let (line, col) = self.diags.line_col(*e_span);
             let failing_exit = all_exits.iter().find(|(ret_dbm, ret_lin, ret_iv)| {
                 !check_ensures_cond(ret_dbm, e_cond, *ret_lin, *ret_iv, self.vmap)

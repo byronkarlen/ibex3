@@ -983,10 +983,7 @@ impl Checker {
             );
             return;
         }
-        if !matches!(
-            value.kind,
-            ExprKind::NewValueArray { .. } | ExprKind::Call { .. }
-        ) {
+        if !va_expr_is_fresh_owned(value) {
             self.diags.error(
                 "IBX1044",
                 span,
@@ -1010,5 +1007,18 @@ impl Checker {
                 "Use an `if`/`else` statement to pass each `ValueArray<T>` directly.",
             );
         }
+    }
+}
+
+/// True when `e` produces a freshly owned `ValueArray<T>` on every control-flow arm.
+pub(crate) fn va_expr_is_fresh_owned(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::NewValueArray { .. } | ExprKind::Call { .. } => true,
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => va_expr_is_fresh_owned(then_expr) && va_expr_is_fresh_owned(else_expr),
+        _ => false,
     }
 }

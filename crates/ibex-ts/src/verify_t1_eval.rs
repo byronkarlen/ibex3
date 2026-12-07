@@ -551,8 +551,8 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             then_expr,
             else_expr,
         } => {
-            let st = refine_cond(state, cond, true, vmap);
-            let sf = refine_cond(state, cond, false, vmap);
+            let st = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
+            let sf = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
             let a = if st.is_bottom() {
                 None
             } else {
@@ -748,8 +748,8 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
         else_expr,
     } = &rhs.kind
     {
-        let mut s_t = refine_cond(state, cond, true, vmap);
-        let mut s_f = refine_cond(state, cond, false, vmap);
+        let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
+        let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
         apply_assign(&mut s_t, dst, then_expr, vmap);
         apply_assign(&mut s_f, dst, else_expr, vmap);
         *state = s_t.join(&s_f);

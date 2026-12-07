@@ -60,7 +60,7 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if uses_alloc {
         out.push_str(IBX_KERNEL_ALLOC_H);
     }
-    if !opts.emit_main && module_uses_print(module) {
+    if module_uses_print(module) {
         out.push_str("#include <stdio.h>\n");
     }
     out.push('\n');
@@ -755,30 +755,20 @@ impl<'a> FnCEmitter<'a> {
         match s {
             Stmt::Let { local, init, .. } => {
                 let ty = self.func.locals[local.0 as usize].ty;
-                let rhs = self.eval_expr(init);
                 if self.owned_va_ptrs.contains(local) {
-                    self.write_indent();
-                    let _ = writeln!(self.out, "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}", local.0);
-                    self.write_indent();
-                    let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
+                    self.emit_assign_owned_va(*local, init);
                 } else {
+                    let rhs = self.eval_expr(init);
                     self.write_indent();
                     write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
                     let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
                 }
             }
             Stmt::Assign { local, value, .. } => {
-                let rhs = self.eval_expr(value);
                 if self.owned_va_ptrs.contains(local) {
-                    self.write_indent();
-                    let _ = writeln!(
-                        self.out,
-                        "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}",
-                        local.0
-                    );
-                    self.write_indent();
-                    let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
+                    self.emit_assign_owned_va(*local, value);
                 } else {
+                    let rhs = self.eval_expr(value);
                     self.write_indent();
                     let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
                 }

@@ -383,23 +383,84 @@ pub(crate) fn havoc_va_expr_direct(
     vmap: &FnVarMap,
     exact_zero: bool,
 ) {
-    let lv_opt = match arr.kind {
-        ExprKind::Local(l) => vmap.len_var.get(&BufRef::Local(l)).copied(),
-        ExprKind::Global(g) => vmap.len_var.get(&BufRef::Global(g)).copied(),
-        _ => None,
-    };
-    if let Some(lv) = lv_opt {
-        if exact_zero {
-            state.assign_const(lv, 0);
-        } else {
-            state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    match arr.kind {
+        ExprKind::Local(l) => {
+            if let Some(&lv) = vmap.len_var.get(&BufRef::Local(l)) {
+                if exact_zero {
+                    state.assign_const(lv, 0);
+                } else {
+                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+                if vmap.param_va_len_vars.contains(&lv) {
+                    havoc_all_global_va_lens(state, vmap);
+                }
+            }
         }
+        ExprKind::Global(g) => {
+            if let Some(&lv) = vmap.len_var.get(&BufRef::Global(g)) {
+                if exact_zero {
+                    state.assign_const(lv, 0);
+                } else {
+                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+            }
+            havoc_all_param_va_lens(state, vmap);
+        }
+        _ => {}
     }
 }
 
 pub(crate) fn havoc_all_global_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
     for &lv in &vmap.global_va_len_vars {
         state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+}
+
+pub(crate) fn havoc_all_param_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
+    for &lv in &vmap.param_va_len_vars {
+        state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+}
+
+pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. }
+        | ExprKind::CallParam { .. }
+        | ExprKind::ValueArrayPush { .. }
+        | ExprKind::ValueArrayPop { .. }
+        | ExprKind::ValueArrayClear { .. } => true,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_has_va_havoc(left) || expr_has_va_havoc(right)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::Old(arg) => expr_has_va_havoc(arg),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_va_havoc),
+        _ => false,
     }
 }
 
@@ -554,6 +615,7 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
                 havoc_push_effects(state, a, vmap);
             }
             havoc_all_global_va_lens(state, vmap);
+            havoc_all_param_va_lens(state, vmap);
         }
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }

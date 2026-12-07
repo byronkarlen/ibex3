@@ -390,6 +390,7 @@ impl<'a> FnVerifier<'a> {
             }
             if crate::verify_v010::stmts_touch_global_va(&cf.body) {
                 crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -436,6 +437,14 @@ impl<'a> FnVerifier<'a> {
         let mut loop_mod_vars = BTreeSet::new();
         for l in &loop_mod_locals {
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
+        }
+        if crate::verify_v010::stmts_touch_global_va(&cf.body) {
+            for &glv in &self.vmap.global_va_len_vars {
+                loop_mod_vars.insert(glv);
+            }
+            for &plv in &self.vmap.param_va_len_vars {
+                loop_mod_vars.insert(plv);
+            }
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
@@ -618,6 +627,7 @@ impl<'a> FnVerifier<'a> {
                 || crate::verify_v010::expr_touches_global_va(cond)
             {
                 crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -721,6 +731,9 @@ impl<'a> FnVerifier<'a> {
             for &glv in &self.vmap.global_va_len_vars {
                 loop_mod_vars.insert(glv);
             }
+            for &plv in &self.vmap.param_va_len_vars {
+                loop_mod_vars.insert(plv);
+            }
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
@@ -729,6 +742,7 @@ impl<'a> FnVerifier<'a> {
         self.check_expr(cond, &mut cond_post);
         let body_in = crate::verify_v010::refine_cond_after_havoc(&cond_post, cond, true, self.vmap);
         self.facts.refine_cond(cond, true, &body_in, self.vmap);
+        self.kill_pushed_facts(cond);
         let prev_in_loop = self.in_loop;
         let prev_in_block = self.cur_stmt_in_block;
         let prev_loop_brace = self.loop_body_open_brace_end;
@@ -780,6 +794,7 @@ impl FnVarMap {
             }
         }
 
+        let mut param_va_len_vars = Vec::new();
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
             if l.ty.is_int() {
@@ -792,8 +807,12 @@ impl FnVarMap {
                 if names.len() >= MAX_DBM_VARS {
                     return None;
                 }
-                len_var.insert(BufRef::Local(lid), names.len());
+                let lv = names.len();
+                len_var.insert(BufRef::Local(lid), lv);
                 names.push(format!("{}.length", l.name));
+                if l.is_param && matches!(l.ty, Ty::ValueArray(_)) {
+                    param_va_len_vars.push(lv);
+                }
             } else if let Ty::Struct(sid) = l.ty {
                 local_struct_id.insert(lid, sid);
                 let sdef = module.types.struct_def(sid);
@@ -888,6 +907,7 @@ impl FnVarMap {
             struct_field_ranges,
             global_ranges,
             global_va_len_vars,
+            param_va_len_vars,
             local_struct_id,
             result_var,
             names,
@@ -1024,8 +1044,8 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
             then_expr,
             else_expr,
         } => {
-            let mut s_t = refine_cond(state, cond, true, vmap);
-            let mut s_f = refine_cond(state, cond, false, vmap);
+            let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
+            let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
             apply_union_assign(&mut s_t, dst, then_expr, vmap);
             apply_union_assign(&mut s_f, dst, else_expr, vmap);
             *state = join_preserving_union_arms(&s_t, &s_f, vmap);

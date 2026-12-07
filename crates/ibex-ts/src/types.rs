@@ -841,6 +841,7 @@ declare function ensures<T>(pred: (result: T) => boolean, label?: string): void;
 declare function invariant(cond: boolean, label?: string): void;
 declare function decreases(measure: i32 | u32 | i53): void;
 declare function assert(cond: boolean, label?: string): void;
+declare function print(...args: readonly (i32 | u32 | i53 | f64 | boolean | Bytes)[]): void;
 declare function fail(code: i32, message?: string): never;
 declare function old<T>(expr: T): T;
 declare function result<T = i32>(): T;

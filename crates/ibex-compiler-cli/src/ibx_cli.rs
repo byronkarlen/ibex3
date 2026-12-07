@@ -35,6 +35,22 @@ pub fn is_ibx_invocation(args: &[OsString]) -> bool {
 }
 
 pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
+    let early_json = args.iter().any(|a| {
+        matches!(
+            a.to_string_lossy().as_ref(),
+            "--certify-json" | "--diagnostics-json" | "--explain"
+        )
+    });
+    let fail_early = |code: u8, msg: String| -> ExitCode {
+        eprintln!("ibex3c --ibx: {msg}");
+        if early_json {
+            println!(
+                "{{\"ok\":false,\"diagnostics\":[],\"error\":{}}}",
+                json_quote(&msg)
+            );
+        }
+        ExitCode::from(code)
+    };
     let mut input: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut emit_c_path: Option<PathBuf> = None;
@@ -91,23 +107,23 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--spec-lock" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --spec-lock requires a baseline .ibx.ts path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--spec-lock requires a baseline .ibx.ts path".into());
                 };
                 if v.to_string_lossy().starts_with('-') {
-                    eprintln!(
-                        "ibex3c --ibx: --spec-lock requires a baseline .ibx.ts path (got flag `{}`)",
-                        v.to_string_lossy()
+                    return fail_early(
+                        2,
+                        format!(
+                            "--spec-lock requires a baseline .ibx.ts path (got flag `{}`)",
+                            v.to_string_lossy()
+                        ),
                     );
-                    return ExitCode::from(2);
                 }
                 spec_lock_baseline = Some(PathBuf::from(v));
             }
             "--facts-at" => {
                 i += 1;
                 let Some(raw) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --facts-at requires `<line>` or `<file>:<line>`");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--facts-at requires `<line>` or `<file>:<line>`".into());
                 };
                 if let Ok(line) = raw.parse::<u32>() {
                     facts_at_spec = Some((None, line));
@@ -117,23 +133,23 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 {
                     facts_at_spec = Some((Some(file_part.to_owned()), line));
                 } else {
-                    eprintln!("ibex3c --ibx: --facts-at requires `<line>` or `<file>:<line>`");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--facts-at requires `<line>` or `<file>:<line>`".into());
                 }
             }
             "--contracts" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --contracts requires erase|boundary|check");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--contracts requires erase|boundary|check".into());
                 };
                 contracts_mode = match v {
                     "erase" => ContractMode::Erase,
                     "boundary" => ContractMode::Boundary,
                     "check" => ContractMode::Check,
                     other => {
-                        eprintln!("ibex3c --ibx: unknown --contracts mode `{other}` (expected erase|boundary|check)");
-                        return ExitCode::from(2);
+                        return fail_early(
+                            2,
+                            format!("unknown --contracts mode `{other}` (expected erase|boundary|check)"),
+                        );
                     }
                 };
             }
@@ -161,144 +177,129 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--target" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --target requires native|js|ibc");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--target requires native|js|ibc".into());
                 };
                 target = match v {
                     "native" | "c" => Some(Target::Native),
                     "js" | "mjs" => Some(Target::Js),
                     "ibc" => Some(Target::Ibc),
                     other => {
-                        eprintln!("ibex3c --ibx: unknown target `{other}` (expected native|js|ibc)");
-                        return ExitCode::from(2);
+                        return fail_early(
+                            2,
+                            format!("unknown target `{other}` (expected native|js|ibc)"),
+                        );
                     }
                 };
             }
             "-o" | "--output" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: -o requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "-o requires a path".into());
                 };
                 output = Some(PathBuf::from(v));
             }
             "--emit-c" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-c requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-c requires a path".into());
                 };
                 emit_c_path = Some(PathBuf::from(v));
             }
             "--emit-h" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-h requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-h requires a path".into());
                 };
                 emit_h_path = Some(PathBuf::from(v));
             }
             "--emit-rs" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-rs requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-rs requires a path".into());
                 };
                 emit_rs_path = Some(PathBuf::from(v));
             }
             "--emit-seam-rs" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-seam-rs requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-seam-rs requires a path".into());
                 };
                 emit_seam_rs_path = Some(PathBuf::from(v));
             }
             "--emit-dts" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-dts requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-dts requires a path".into());
                 };
                 emit_dts_path = Some(PathBuf::from(v));
             }
             "--emit-swift" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-swift requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-swift requires a path".into());
                 };
                 emit_swift_path = Some(PathBuf::from(v));
             }
             "--emit-modulemap" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-modulemap requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-modulemap requires a path".into());
                 };
                 emit_modulemap_path = Some(PathBuf::from(v));
             }
             "--emit-kt" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-kt requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-kt requires a path".into());
                 };
                 emit_kt_path = Some(PathBuf::from(v));
             }
             "--emit-jni-c" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-jni-c requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-jni-c requires a path".into());
                 };
                 emit_jni_c_path = Some(PathBuf::from(v));
             }
             "--emit-proguard" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --emit-proguard requires a path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--emit-proguard requires a path".into());
                 };
                 emit_proguard_path = Some(PathBuf::from(v));
             }
             "--module-name" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --module-name requires UTF-8 identifier");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--module-name requires UTF-8 identifier".into());
                 };
                 module_name = Some(v.to_owned());
             }
             "--symbol-prefix" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --symbol-prefix requires UTF-8 string");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--symbol-prefix requires UTF-8 string".into());
                 };
                 symbol_prefix = Some(v.to_owned());
             }
             "--jvm-package" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --jvm-package requires UTF-8 package name");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--jvm-package requires UTF-8 package name".into());
                 };
                 jvm_package = Some(v.to_owned());
             }
             "--bundle" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
-                    eprintln!("ibex3c --ibx: --bundle requires an output directory");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--bundle requires an output directory".into());
                 };
                 bundle_dir = Some(PathBuf::from(v));
             }
             "--filename" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    eprintln!("ibex3c --ibx: --filename requires UTF-8 path");
-                    return ExitCode::from(2);
+                    return fail_early(2, "--filename requires UTF-8 path".into());
                 };
                 filename = Some(v.to_owned());
             }
@@ -308,12 +309,31 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 );
                 return ExitCode::SUCCESS;
             }
-            "-" => input = Some(PathBuf::from("-")),
-            other if other.starts_with('-') => {
-                eprintln!("ibex3c --ibx: unknown option `{other}`");
-                return ExitCode::from(2);
+            "-" => {
+                if let Some(prev) = &input {
+                    return fail_early(
+                        2,
+                        format!("multiple input files specified (`{}` and `-`); pass one entry file", prev.display()),
+                    );
+                }
+                input = Some(PathBuf::from("-"));
             }
-            _ => input = Some(PathBuf::from(&args[i])),
+            other if other.starts_with('-') => {
+                return fail_early(2, format!("unknown option `{other}`"));
+            }
+            _ => {
+                if let Some(prev) = &input {
+                    return fail_early(
+                        2,
+                        format!(
+                            "multiple input files specified (`{}` and `{}`); pass one entry file",
+                            prev.display(),
+                            args[i].to_string_lossy()
+                        ),
+                    );
+                }
+                input = Some(PathBuf::from(&args[i]));
+            }
         }
         i += 1;
     }
@@ -324,14 +344,12 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     }
 
     let Some(input_path) = input else {
-        eprintln!("ibex3c --ibx: missing input file");
-        return ExitCode::from(2);
+        return fail_early(2, "missing input file".into());
     };
 
     if auto_fix && input_path != Path::new("-") {
         let Ok(orig_src) = std::fs::read_to_string(&input_path) else {
-            eprintln!("ibex3c --ibx: failed to read {}", input_path.display());
-            return ExitCode::from(2);
+            return fail_early(2, format!("failed to read {}", input_path.display()));
         };
         let mut src = orig_src.clone();
         let canon_in = std::fs::canonicalize(&input_path).unwrap_or_else(|_| input_path.clone());
@@ -361,14 +379,20 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     if !fix_dry_run
                         && let Err(e) = std::fs::write(&input_path, &src)
                     {
-                        eprintln!("ibex3c --ibx: failed to write {}: {e}", input_path.display());
-                        return ExitCode::from(2);
+                        return fail_early(2, format!("failed to write {}: {e}", input_path.display()));
                     }
                 }
             }
         }
         if fix_dry_run {
-            print!("{src}");
+            if early_json {
+                println!(
+                    "{{\"ok\":true,\"diagnostics\":[],\"editsApplied\":{total_edits},\"fixedSource\":{}}}",
+                    json_quote(&src)
+                );
+            } else {
+                print!("{src}");
+            }
             return ExitCode::SUCCESS;
         }
         eprintln!(
@@ -380,8 +404,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let checked = if input_path == Path::new("-") {
         let mut buf = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-            eprintln!("ibex3c --ibx: failed to read stdin: {e}");
-            return ExitCode::from(2);
+            return fail_early(2, format!("failed to read stdin: {e}"));
         }
         let vname = filename.unwrap_or_else(|| "<stdin>.ibx.ts".into());
         check_and_certify_with_report(&vname, &buf, certify_strict)
@@ -437,19 +460,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
 
     if certify {
         if json_stdout_active && (certify_json || diagnostics_json) {
-            let cj = checked.report.format_json();
-            if let Some(inner) = strip_json_braces_and_ok(&cj)
-                && !inner.is_empty()
-            {
-                json_parts.push(inner.to_owned());
-            }
+            // Emit certification fields WITHOUT nested `"ok"` or `"diagnostics"` so the unified
+            // envelope has exactly one honest top-level `"ok"` and at most one `"diagnostics"`.
+            json_parts.push(checked.report.format_json_fields(false, false));
         } else if !json_stdout_active {
             print!("{}", checked.report.format_human());
         } else {
             eprint!("{}", checked.report.format_human());
         }
     }
-    if diagnostics_json {
+    if diagnostics_json || (certify && certify_json) {
         json_parts.push("\"diagnostics\":[]".to_owned());
         has_diagnostics_field = true;
     }
@@ -612,84 +632,67 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if let Some(ref h_path) = emit_h_path {
-        let h_src = emit_h_named(&checked.module, &stem, &eff_prefix);
-        if let Err(e) = std::fs::write(h_path, h_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", h_path.display());
-            return ExitCode::from(2);
+    let mut write_emit = |path: &Path, content: String| -> Result<(), ExitCode> {
+        if let Err(e) = std::fs::write(path, content) {
+            let msg = format!("failed to write {}: {e}", path.display());
+            eprintln!("ibex3c --ibx: {msg}");
+            if json_stdout_active {
+                emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+            }
+            return Err(ExitCode::from(2));
         }
-    }
+        Ok(())
+    };
 
-    if let Some(ref c_path) = emit_c_path {
-        let c_src = emit_c(&checked.module, &c_opts);
-        if let Err(e) = std::fs::write(c_path, c_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", c_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref h_path) = emit_h_path
+        && let Err(code) = write_emit(h_path, emit_h_named(&checked.module, &stem, &eff_prefix))
+    {
+        return code;
     }
-
-    if let Some(ref rs_path) = emit_rs_path {
-        let rs_src = emit_rs(&checked.module, &eff_prefix, None);
-        if let Err(e) = std::fs::write(rs_path, rs_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", rs_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref c_path) = emit_c_path
+        && let Err(code) = write_emit(c_path, emit_c(&checked.module, &c_opts))
+    {
+        return code;
     }
-
-    if let Some(ref seam_path) = emit_seam_rs_path {
-        let seam_src = emit_seam_rs(&checked.module, &eff_prefix, None);
-        if let Err(e) = std::fs::write(seam_path, seam_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", seam_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref rs_path) = emit_rs_path
+        && let Err(code) = write_emit(rs_path, emit_rs(&checked.module, &eff_prefix, None))
+    {
+        return code;
     }
-
-    if let Some(ref swift_path) = emit_swift_path {
-        let swift_src = emit_swift(&checked.module, &stem, &eff_prefix);
-        if let Err(e) = std::fs::write(swift_path, swift_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", swift_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref seam_path) = emit_seam_rs_path
+        && let Err(code) = write_emit(seam_path, emit_seam_rs(&checked.module, &eff_prefix, None))
+    {
+        return code;
     }
-
-    if let Some(ref mm_path) = emit_modulemap_path {
-        let mm_src = emit_modulemap(&stem);
-        if let Err(e) = std::fs::write(mm_path, mm_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", mm_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref swift_path) = emit_swift_path
+        && let Err(code) = write_emit(swift_path, emit_swift(&checked.module, &stem, &eff_prefix))
+    {
+        return code;
     }
-
-    if let Some(ref kt_path) = emit_kt_path {
-        let kt_src = emit_kt(&checked.module, &stem, &eff_pkg);
-        if let Err(e) = std::fs::write(kt_path, kt_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", kt_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref mm_path) = emit_modulemap_path
+        && let Err(code) = write_emit(mm_path, emit_modulemap(&stem))
+    {
+        return code;
     }
-
-    if let Some(ref jni_path) = emit_jni_c_path {
-        let jni_src = emit_jni_c(&checked.module, &stem, &eff_prefix, &eff_pkg);
-        if let Err(e) = std::fs::write(jni_path, jni_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", jni_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref kt_path) = emit_kt_path
+        && let Err(code) = write_emit(kt_path, emit_kt(&checked.module, &stem, &eff_pkg))
+    {
+        return code;
     }
-
-    if let Some(ref pg_path) = emit_proguard_path {
-        let pg_src = emit_proguard(&stem, &eff_pkg);
-        if let Err(e) = std::fs::write(pg_path, pg_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", pg_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref jni_path) = emit_jni_c_path
+        && let Err(code) = write_emit(jni_path, emit_jni_c(&checked.module, &stem, &eff_prefix, &eff_pkg))
+    {
+        return code;
     }
-
-    if let Some(ref dts_path) = emit_dts_path {
-        let dts_src = emit_dts(&checked.module);
-        if let Err(e) = std::fs::write(dts_path, dts_src) {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", dts_path.display());
-            return ExitCode::from(2);
-        }
+    if let Some(ref pg_path) = emit_proguard_path
+        && let Err(code) = write_emit(pg_path, emit_proguard(&stem, &eff_pkg))
+    {
+        return code;
+    }
+    if let Some(ref dts_path) = emit_dts_path
+        && let Err(code) = write_emit(dts_path, emit_dts(&checked.module))
+    {
+        return code;
     }
 
     if let Some(ref dir) = bundle_dir

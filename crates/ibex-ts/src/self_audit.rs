@@ -519,9 +519,12 @@ for (const t of __auditTargets) {
     if (!rc.ok && ro.ok) {
       const isSafetyOrProved =
         rc.msg.indexOf("index out of bounds") !== -1 ||
+        rc.msg.indexOf("binary read") !== -1 ||
+        rc.msg.indexOf("binary write") !== -1 ||
         rc.msg.indexOf("division by zero") !== -1 ||
         rc.msg.indexOf("modulo by zero") !== -1 ||
-        rc.msg.indexOf("signed division/modulo overflow") !== -1 ||
+        rc.msg.indexOf("signed division overflow") !== -1 ||
+        rc.msg.indexOf("signed modulo overflow") !== -1 ||
         rc.msg.indexOf("i53 overflow") !== -1 ||
         rc.msg.indexOf("i32 overflow") !== -1 ||
         rc.msg.indexOf("u32 overflow") !== -1 ||

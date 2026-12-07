@@ -149,10 +149,20 @@ impl CertReport {
     }
 
     pub fn format_json(&self) -> String {
+        format!("{{{}}}", self.format_json_fields(true, true))
+    }
+
+    /// Format the interior fields of the certification JSON object with optional `"ok"` and
+    /// `"diagnostics"` keys so CLI wrappers can embed certification fields cleanly without
+    /// duplicate JSON keys.
+    pub fn format_json_fields(&self, include_ok: bool, include_diagnostics: bool) -> String {
         let mut out = String::with_capacity(self.functions.len() * 256 + 128);
-        out.push_str("{\"file\":");
+        out.push_str("\"file\":");
         push_json_str(&mut out, &self.filename);
-        let _ = write!(out, ",\"ok\":{},\"functions\":[", self.certified_ok);
+        if include_ok {
+            let _ = write!(out, ",\"ok\":{}", self.certified_ok);
+        }
+        out.push_str(",\"functions\":[");
         for (i, f) in self.functions.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -262,20 +272,23 @@ impl CertReport {
             push_json_str(&mut out, &fc.to_lean_check_expr());
             out.push('}');
         }
-        out.push_str("],\"diagnostics\":[");
-        for (i, d) in self.diagnostics.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        out.push(']');
+        if include_diagnostics {
+            out.push_str(",\"diagnostics\":[");
+            for (i, d) in self.diagnostics.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"code\":");
+                push_json_str(&mut out, d.code);
+                let _ = write!(out, ",\"line\":{},\"col\":{},\"message\":", d.line, d.col);
+                push_json_str(&mut out, &d.message);
+                out.push_str(",\"fix\":");
+                push_json_str(&mut out, &d.fix_hint);
+                out.push('}');
             }
-            out.push_str("{\"code\":");
-            push_json_str(&mut out, d.code);
-            let _ = write!(out, ",\"line\":{},\"col\":{},\"message\":", d.line, d.col);
-            push_json_str(&mut out, &d.message);
-            out.push_str(",\"fix\":");
-            push_json_str(&mut out, &d.fix_hint);
-            out.push('}');
+            out.push(']');
         }
-        out.push_str("]}");
         out
     }
 }
@@ -582,15 +595,37 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             );
         }
         if func.req.finite {
-            let violations = verify_fn_finite_f64(func);
-            for (vspan, why) in violations {
-                diags.error(
-                    "IBX2012",
-                    vspan,
-                    format!("Function `{}` failed `finite` certification ({why})", func.name),
-                    "Outward-rounded IEEE-754 interval analysis could not prove this `f64` operation stays finite (non-NaN, non-Inf).",
-                    "Bound input `f64` parameters via `requires(x >= -1000 && x <= 1000)` and guard divisors away from 0 / `Math.sqrt` inputs >= 0.",
-                );
+            // Check `func` AND every transitively called internal function so `void`/`i32` helpers
+            // cannot smuggle unguarded non-finite `f64` operations past `certify("finite")`.
+            let mut visited = BTreeSet::new();
+            let mut queue = vec![func.id.0 as usize];
+            visited.insert(func.id.0 as usize);
+            while let Some(cur_idx) = queue.pop() {
+                let target_fn = &module.functions[cur_idx];
+                let violations = verify_fn_finite_f64(target_fn);
+                for (vspan, why) in violations {
+                    let msg = if cur_idx == func.id.0 as usize {
+                        format!("Function `{}` failed `finite` certification ({why})", func.name)
+                    } else {
+                        format!(
+                            "Function `{}` failed `finite` certification via callee `{}` ({why})",
+                            func.name, target_fn.name
+                        )
+                    };
+                    diags.error(
+                        "IBX2012",
+                        if cur_idx == func.id.0 as usize { vspan } else { func.span },
+                        msg,
+                        "Outward-rounded IEEE-754 interval analysis could not prove this `f64` operation stays finite (non-NaN, non-Inf).",
+                        "Bound input `f64` parameters via `requires(x >= -1000 && x <= 1000)` and guard divisors away from 0 / `Math.sqrt` inputs >= 0.",
+                    );
+                }
+                for &callee in &direct_calls[cur_idx] {
+                    let ci = callee.0 as usize;
+                    if visited.insert(ci) {
+                        queue.push(ci);
+                    }
+                }
             }
         }
     }
@@ -959,10 +994,15 @@ fn certify_counted_for(
     }
 
     let has_early_exit = stmts_have_early_exit(&cf.body);
+    let body_touches_global_va = crate::verify_v010::stmts_touch_global_va(&cf.body);
     if direction_safe && iv_clean {
         for (&bref, &max_off) in &iv_indexed_bufs {
             let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));
-            let resized = pushed_bufs.contains(&bref);
+            let is_va_buf = match bref {
+                BufRef::Local(l) => matches!(local_tys.get(l.0 as usize), Some(Ty::ValueArray(_))),
+                BufRef::Global(g) => matches!(global_tys.get(g.0 as usize), Some(Ty::ValueArray(_))),
+            };
+            let resized = pushed_bufs.contains(&bref) || (is_va_buf && body_touches_global_va);
             // Soundness: if the loop can `return`/`break` early (e.g. `firstZero`), NEVER emit a
             // speculative pre-loop trap guard `lim > buf.len` that would trap before the early exit!
             // Only hoist unconditionally when no runtime pre-loop guard is needed (`limit == buf.length`,

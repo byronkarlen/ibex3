@@ -356,14 +356,17 @@ pub(crate) fn check_call_requires(
     args: &[Expr],
     caller_vmap: &FnVarMap,
 ) -> Vec<(bool, String)> {
+    let args_have_havoc = args.len() > 1
+        && args.iter().any(crate::verify_v010::expr_has_va_havoc);
     let mut out = Vec::with_capacity(summary.requires_clauses.len());
     for (req_expr, req_label) in &summary.requires_clauses {
-        let ok = crate::verify_v010::substitute_expr_args_checked(
-            req_expr,
-            &summary.formal_params,
-            args,
-        )
-        .is_some_and(|subst| is_cond_proved(caller_state, &subst, caller_vmap));
+        let ok = !args_have_havoc
+            && crate::verify_v010::substitute_expr_args_checked(
+                req_expr,
+                &summary.formal_params,
+                args,
+            )
+            .is_some_and(|subst| is_cond_proved(caller_state, &subst, caller_vmap));
         let lbl = req_label
             .clone()
             .unwrap_or_else(|| format!("callee `{}` requires", summary.fn_name));
@@ -392,17 +395,25 @@ pub(crate) fn apply_call_return_summary(
         return;
     }
     // Pre-compute argument linear terms BEFORE forgetting `dv` (in case `dst` appears in `args`!).
+    // Soundness: skip relational links to `ValueArray` lengths or across havoc-containing args so
+    // `idAndWipe(a.length, a)` cannot bind `result == post_clear(a.length)`!
+    let skip_va_rel = args.iter().any(|a| {
+        matches!(a.ty, Ty::ValueArray(_)) || crate::verify_v010::expr_has_va_havoc(a)
+    });
     let mut rel_constraints: Vec<(usize, i128, i128)> = Vec::new();
     for &(pi, lo_off, hi_off) in &summary.ret_rel_params {
-        if let Some(arg) = args.get(pi)
+        if !skip_va_rel
+            && let Some(arg) = args.get(pi)
             && let Some(lv) = eval_lin_expr(arg, state, vmap)
             && lv.var != dv
+            && !vmap.global_va_len_vars.contains(&lv.var)
+            && !vmap.param_va_len_vars.contains(&lv.var)
         {
             rel_constraints.push((lv.var, lo_off + lv.off, hi_off + lv.off));
         }
     }
     for &(pi, lo_off, hi_off) in &summary.ret_rel_lens {
-        if let Some(arg) = args.get(pi) {
+        if !skip_va_rel && let Some(arg) = args.get(pi) && !matches!(arg.ty, Ty::ValueArray(_)) {
             let bref = match arg.kind {
                 ExprKind::Local(l) => Some(BufRef::Local(l)),
                 ExprKind::Global(g) => Some(BufRef::Global(g)),
@@ -411,6 +422,8 @@ pub(crate) fn apply_call_return_summary(
             if let Some(br) = bref
                 && let Some(&lvar) = vmap.len_var.get(&br)
                 && lvar != dv
+                && !vmap.global_va_len_vars.contains(&lvar)
+                && !vmap.param_va_len_vars.contains(&lvar)
             {
                 rel_constraints.push((lvar, lo_off, hi_off));
             }
@@ -1291,6 +1304,7 @@ fn prove_diff_measure_decreases(
         struct_field_ranges: vmap.struct_field_ranges.clone(),
         global_ranges: vmap.global_ranges.clone(),
         global_va_len_vars: vmap.global_va_len_vars.clone(),
+        param_va_len_vars: vmap.param_va_len_vars.clone(),
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         names: ext_names,

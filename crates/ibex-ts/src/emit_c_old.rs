@@ -267,6 +267,63 @@ impl<'a> FnCEmitter<'a> {
         self.owned_va_ptrs.clear();
         self.va_temp_slots.clear();
 
+        let has_req_prefix = self.func.body[..req_prefix]
+            .iter()
+            .any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Requires, .. }));
+        let req_fn_name = format!("ibx_chkreq_{}", c_fn_symbol(self.func, pfx));
+        if has_req_prefix && !va_temps.is_empty() {
+            let _ = write!(self.out, "static uint32_t {req_fn_name}(");
+            let mut rfirst = true;
+            for &pid in &self.func.params {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                let p = &self.func.locals[pid.0 as usize];
+                if matches!(p.ty, Ty::ValueArray(_)) {
+                    let _ = write!(self.out, "{} *l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+                } else {
+                    let _ = write!(self.out, "{} l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+                }
+            }
+            if is_rec {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                self.out.push_str("uint32_t ibx_depth");
+            }
+            if !rfirst {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+            for (ti, (_, tty)) in va_temps.iter().enumerate() {
+                let _ = write!(
+                    self.out,
+                    ", {} *ibx_vatmp_{ti}",
+                    c_type(&self.module.types, *tty, pfx)
+                );
+            }
+            self.out.push_str(") {\n    (void)ibx_budget;\n    (void)ibx_msg;\n");
+            if is_rec {
+                self.out.push_str("    (void)ibx_depth;\n");
+            }
+            self.va_temp_slots = va_temps.to_vec();
+            for stmt in &self.func.body[..req_prefix] {
+                if let Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } = stmt
+                {
+                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                }
+            }
+            self.va_temp_slots.clear();
+            self.out.push_str("    return IBX_OK;\n}\n\n");
+        }
+
         // 2. Emit outer `ibx_impl_{name}` performing guards + leading `requires` + deep snapshots + cleanup.
         crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.out);
         self.out.push_str(" {\n");
@@ -280,15 +337,53 @@ impl<'a> FnCEmitter<'a> {
         for &(a, b) in &self.func.entry_exclusivity_pairs {
             self.emit_impl_disjoint_guard(a, b);
         }
-        for stmt in &self.func.body[..req_prefix] {
-            if let Stmt::Contract {
-                kind: ContractKind::Requires,
-                cond,
-                label,
-                ..
-            } = stmt
-            {
-                self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+        for (ti, (_, tty)) in va_temps.iter().enumerate() {
+            let _ = writeln!(
+                self.out,
+                "    {} ibx_vatmp_{ti} = {{ NULL, 0u, 0u }};",
+                c_type(&self.module.types, *tty, pfx)
+            );
+        }
+        if has_req_prefix && !va_temps.is_empty() {
+            let _ = write!(self.out, "    uint32_t ibx_req_rc = {req_fn_name}(");
+            let mut rfirst = true;
+            for &pid in &self.func.params {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                let _ = write!(self.out, "l_{}", pid.0);
+            }
+            if is_rec {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                self.out.push_str("ibx_depth");
+            }
+            if !rfirst {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("ibx_budget, ibx_msg");
+            for ti in 0..va_temps.len() {
+                let _ = write!(self.out, ", &ibx_vatmp_{ti}");
+            }
+            self.out.push_str(");\n    if (IBX_UNLIKELY(ibx_req_rc != IBX_OK)) {\n");
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "        if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
+            }
+            self.out.push_str("        return ibx_req_rc;\n    }\n");
+        } else {
+            for stmt in &self.func.body[..req_prefix] {
+                if let Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } = stmt
+                {
+                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                }
             }
         }
         let mut heap_vars: Vec<String> = Vec::with_capacity(targets.buf_params.len());
@@ -324,6 +419,9 @@ impl<'a> FnCEmitter<'a> {
             for prev in &heap_vars {
                 let _ = writeln!(self.out, "                if ({prev}) free({prev});");
             }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "                if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
+            }
             let _ = writeln!(self.out, "                IBX_RET_TRAP(IBX_TRAP_ALLOC, \"old() snapshot oom\");");
             let _ = writeln!(self.out, "            }}");
             let _ = writeln!(
@@ -333,6 +431,9 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "            if (!{heap}) {{");
             for prev in &heap_vars {
                 let _ = writeln!(self.out, "                if ({prev}) free({prev});");
+            }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "                if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
             }
             let _ = writeln!(self.out, "                IBX_RET_TRAP(IBX_TRAP_ALLOC, \"old() snapshot oom\");");
             let _ = writeln!(self.out, "            }}");
@@ -364,12 +465,7 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "    {} l_{} = {{ NULL, 0u, 0u }};", c_type(&self.module.types, v.ty, pfx), vid.0);
             snap_args.push(format!("&l_{}", vid.0));
         }
-        for (ti, (_, tty)) in va_temps.iter().enumerate() {
-            let _ = writeln!(
-                self.out,
-                "    {} ibx_vatmp_{ti} = {{ NULL, 0u, 0u }};",
-                c_type(&self.module.types, *tty, pfx)
-            );
+        for (ti, _) in va_temps.iter().enumerate() {
             snap_args.push(format!("&ibx_vatmp_{ti}"));
         }
 
@@ -414,6 +510,39 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "    if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
         }
         self.out.push_str("    return ibx_body_rc;\n}\n\n");
+    }
+
+    pub(crate) fn emit_assign_owned_va(&mut self, local: LocalId, expr: &Expr) {
+        if let ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } = &expr.kind
+        {
+            let c = self.eval_expr(cond);
+            self.write_indent();
+            let _ = writeln!(self.out, "if ({c}) {{");
+            self.indent += 1;
+            self.emit_assign_owned_va(local, then_expr);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("} else {\n");
+            self.indent += 1;
+            self.emit_assign_owned_va(local, else_expr);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+            return;
+        }
+        let rhs = self.eval_expr(expr);
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}",
+            local.0
+        );
+        self.write_indent();
+        let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
     }
 
     pub(crate) fn maybe_stash_va_temp(&mut self, e: &Expr, res: String) -> String {
@@ -810,8 +939,12 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             cond,
             then_expr,
             else_expr,
+        } => {
+            collect_va_temps_expr(cond, false, out);
+            collect_va_temps_expr(then_expr, owned_by_binding, out);
+            collect_va_temps_expr(else_expr, owned_by_binding, out);
         }
-        | ExprKind::Clamp {
+        ExprKind::Clamp {
             val: cond,
             lo: then_expr,
             hi: else_expr,

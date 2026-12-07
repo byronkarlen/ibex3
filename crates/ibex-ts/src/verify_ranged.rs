@@ -370,6 +370,7 @@ pub(crate) fn verify_globals_ranged(
         struct_field_ranges: sfr,
         global_ranges: Default::default(),
         global_va_len_vars: Vec::new(),
+        param_va_len_vars: Vec::new(),
         local_struct_id: Default::default(),
         result_var: None,
         names: vec!["0".to_owned()],
@@ -825,6 +826,7 @@ pub(crate) fn verify_ranged_without_requires(
         if !out.normal.is_bottom() {
             exits.push((out.normal, None, None));
         }
+        let saved_facts = std::mem::take(&mut verifier.facts);
         for e_cond in &ensures_list {
             for (ret_dbm, ret_lin, ret_iv) in &exits {
                 let mut bound = ret_dbm.clone();
@@ -839,9 +841,11 @@ pub(crate) fn verify_ranged_without_requires(
                         bound.assign_interval(rv, Some(lo), Some(hi));
                     }
                 }
+                verifier.facts = LinFactStore::default();
                 check_ranged_in_contract(&mut verifier, e_cond, &bound);
             }
         }
+        verifier.facts = saved_facts;
     }
     body_clone
 }
