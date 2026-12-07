@@ -8,8 +8,8 @@
 use crate::SUPPORTED_NODE_BUILTINS;
 use crate::bundler::{ALL_NODE_BARE, NODE_NAMED_EXPORTS, StubProfile};
 use ibex_compile::{
-    CompileOptions, ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest,
-    ResolvedModule, compile_with_resolver,
+    CompileDiagnostic, CompileOptions, ImportKind, ModuleFormat, ModuleResolver, ResolveError,
+    ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
 use oxc_resolver::{ModuleType, ResolveOptions, Resolver};
 use std::collections::BTreeSet;
@@ -77,8 +77,25 @@ fn build_resolvers() -> (Resolver, Resolver) {
     (esm, cjs)
 }
 
+/// Structured compilation/resolution error carrying compiler diagnostics when available.
+#[derive(Debug)]
+pub struct NativeCompileError {
+    pub message: String,
+    pub diagnostics: Vec<CompileDiagnostic>,
+}
+
+impl From<String> for NativeCompileError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
 struct StandaloneResolver {
     entry_canon: PathBuf,
+    inline_entry: Option<(String, String)>,
     esm_resolver: Resolver,
     cjs_resolver: Resolver,
     used_node: BTreeSet<String>,
@@ -96,6 +113,7 @@ impl StandaloneResolver {
         let (esm_resolver, cjs_resolver) = build_resolvers();
         Self {
             entry_canon,
+            inline_entry: None,
             esm_resolver,
             cjs_resolver,
             used_node: BTreeSet::new(),
@@ -259,6 +277,23 @@ impl ModuleResolver for StandaloneResolver {
 
         // 1. Entry module
         if req.importer_id.is_none() {
+            if let Some((id, src)) = self
+                .inline_entry
+                .as_ref()
+                .map(|(id, raw)| (id.clone(), preprocess_source(raw, &self.entry_canon, true)))
+            {
+                self.total_source_bytes += src.len();
+                self.local_modules += 1;
+                self.scan_source_features(&src);
+                return Ok(ResolvedModule {
+                    id,
+                    source: src,
+                    format: ModuleFormat::Esm,
+                    package_id: "app".into(),
+                    side_effects: true,
+                    inject_globals: Vec::new(),
+                });
+            }
             let raw = fs::read_to_string(&self.entry_canon)
                 .map_err(|e| ResolveError::new(format!("cannot read entry: {e}")))?;
             let fmt = classify_module_format(&self.entry_canon, None, ImportKind::Esm, &raw);
@@ -386,8 +421,16 @@ pub fn compile_entry_native(
     entry: &Path,
     return_module_namespace: bool,
 ) -> Result<NativeCompileResult, String> {
+    compile_entry_native_detailed(entry, return_module_namespace).map_err(|e| e.message)
+}
+
+/// Same as [`compile_entry_native`], preserving structured [`CompileDiagnostic`] spans on error.
+pub fn compile_entry_native_detailed(
+    entry: &Path,
+    return_module_namespace: bool,
+) -> Result<NativeCompileResult, NativeCompileError> {
     let entry_canon = fs::canonicalize(entry)
-        .map_err(|e| format!("cannot resolve entry {}: {e}", entry.display()))?;
+        .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?;
     let entry_id = entry_canon.to_string_lossy().into_owned();
     let mut resolver = StandaloneResolver::new(entry_canon);
     let opts = CompileOptions {
@@ -399,7 +442,9 @@ pub fn compile_entry_native(
     match compile_with_resolver(&entry_id, &mut resolver, &opts) {
         Ok(ibc_bytes) => {
             if !resolver.unsupported_node.is_empty() {
-                return Err(format_unsupported(&resolver.unsupported_node));
+                return Err(NativeCompileError::from(format_unsupported(
+                    &resolver.unsupported_node,
+                )));
             }
             let required_profile = resolver.required_profile();
             Ok(NativeCompileResult::Compiled(NativeCompileOutcome {
@@ -412,7 +457,9 @@ pub fn compile_entry_native(
         }
         Err(e) => {
             if !resolver.unsupported_node.is_empty() {
-                return Err(format_unsupported(&resolver.unsupported_node));
+                return Err(NativeCompileError::from(format_unsupported(
+                    &resolver.unsupported_node,
+                )));
             }
             let msg = e.to_string();
             if msg.contains("cyclic static imports")
@@ -424,14 +471,88 @@ pub fn compile_entry_native(
             if let Some(reason) = resolver.unresolved_reason {
                 return Ok(NativeCompileResult::NeedsBun(reason));
             }
-            Err(format!("ibex-build: compile error: {msg}"))
+            Err(NativeCompileError {
+                message: format!("ibex: compile error: {msg}"),
+                diagnostics: e.diagnostics,
+            })
+        }
+    }
+}
+
+/// Compile inline TypeScript/JS source (for `ibex run -`, `-e <code>`, and `-p <expr>`).
+///
+/// When `is_script == false`, resolves `node:*` built-ins and relative imports against the current
+/// working directory with zero temporary files.
+pub fn compile_inline_source(
+    source: &str,
+    virtual_name: &str,
+    is_script: bool,
+) -> Result<NativeCompileOutcome, NativeCompileError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let anchor = cwd.join(virtual_name);
+    if is_script {
+        let mut resolver = StandaloneResolver::new(anchor);
+        resolver.scan_source_features(source);
+        let opts = CompileOptions {
+            is_typescript: true,
+            is_script: true,
+            filename: virtual_name.to_owned(),
+            ..CompileOptions::default()
+        };
+        let ibc_bytes = compile_source(source, &opts).map_err(|e| NativeCompileError {
+            message: format!("ibex: compile error: {}", e.message),
+            diagnostics: e.diagnostics,
+        })?;
+        return Ok(NativeCompileOutcome {
+            ibc_bytes,
+            used_node: Vec::new(),
+            required_profile: resolver.required_profile(),
+            total_source_bytes: source.len(),
+            module_count: 1,
+        });
+    }
+
+    let mut resolver = StandaloneResolver::new(anchor);
+    resolver.inline_entry = Some((virtual_name.to_owned(), source.to_owned()));
+    let opts = CompileOptions {
+        is_typescript: true,
+        is_script: false,
+        filename: virtual_name.to_owned(),
+        ..CompileOptions::default()
+    };
+    match compile_with_resolver(virtual_name, &mut resolver, &opts) {
+        Ok(ibc_bytes) => {
+            if !resolver.unsupported_node.is_empty() {
+                return Err(NativeCompileError::from(format_unsupported(
+                    &resolver.unsupported_node,
+                )));
+            }
+            let required_profile = resolver.required_profile();
+            Ok(NativeCompileOutcome {
+                ibc_bytes,
+                used_node: resolver.used_node.into_iter().collect(),
+                required_profile,
+                total_source_bytes: resolver.total_source_bytes,
+                module_count: resolver.local_modules,
+            })
+        }
+        Err(e) => {
+            if !resolver.unsupported_node.is_empty() {
+                return Err(NativeCompileError::from(format_unsupported(
+                    &resolver.unsupported_node,
+                )));
+            }
+            Err(NativeCompileError {
+                message: format!("ibex: compile error: {}", e.message),
+                diagnostics: e.diagnostics,
+            })
         }
     }
 }
 
 fn format_unsupported(list: &[String]) -> String {
     let mut msg = String::from(
-        "ibex-build: unsupported Node built-in(s) imported (fail-closed per LLP 0019):\n",
+        "ibex: unsupported Node built-in(s) imported (fail-closed per LLP 0019):\n",
     );
     for u in list {
         msg.push_str(&format!("  - {u}\n"));

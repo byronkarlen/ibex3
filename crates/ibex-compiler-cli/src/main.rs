@@ -19,7 +19,7 @@ use ibex_compile::{
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> -o <output.ibc|bin|-> [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -38,13 +38,18 @@ struct Arguments {
     max_source_mb: Option<usize>,
     max_ast_depth: Option<usize>,
     aot: bool,
+    aot_size: bool,
+    target_cpu: Option<String>,
     aot_select: Option<PathBuf>,
     aot_text_budget_kb: Option<u64>,
     aot_text_report: bool,
+    aot_report: bool,
+    aot_report_json: bool,
     ubsan: bool,
     disasm: bool,
     typescript: bool,
     script: bool,
+    show_version: bool,
 }
 
 fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Arguments>, String> {
@@ -63,9 +68,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut max_source_mb = None;
     let mut max_ast_depth = None;
     let mut aot = false;
+    let mut aot_size = false;
+    let mut target_cpu = None;
     let mut aot_select = None;
     let mut aot_text_budget_kb = None;
     let mut aot_text_report = false;
+    let mut aot_report = false;
+    let mut aot_report_json = false;
     let mut ubsan = false;
     let mut disasm = false;
     let mut typescript = false;
@@ -73,6 +82,36 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => return Ok(None),
+            Some("-V" | "--version") => {
+                return Ok(Some(Arguments {
+                    input: PathBuf::new(),
+                    output: None,
+                    emit_c: None,
+                    emit_dts: None,
+                    filename: None,
+                    return_exports: false,
+                    admit: false,
+                    check_boundaries: false,
+                    check_all_casts: false,
+                    boundary_report_json: false,
+                    diagnostics_json: false,
+                    max_source_mb: None,
+                    max_ast_depth: None,
+                    aot: false,
+                    aot_size: false,
+                    target_cpu: None,
+                    aot_select: None,
+                    aot_text_budget_kb: None,
+                    aot_text_report: false,
+                    aot_report: false,
+                    aot_report_json: false,
+                    ubsan: false,
+                    disasm: false,
+                    typescript: false,
+                    script: false,
+                    show_version: true,
+                }));
+            }
             Some("-o" | "--output") => {
                 if output.is_some() {
                     return Err("output specified twice".into());
@@ -110,7 +149,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 check_boundaries = true;
                 boundary_report_json = true;
             }
-            Some("--diagnostics-json") => diagnostics_json = true,
+            Some("--diagnostics-json" | "--json") => diagnostics_json = true,
             Some("--max-source-mb") => {
                 let raw = args
                     .next()
@@ -143,7 +182,21 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     args.next().ok_or("--emit-c requires an output path")?,
                 ));
             }
-            Some("--aot") => aot = true,
+            Some("--aot" | "--aot=speed") => aot = true,
+            Some("--aot-size" | "--aot=size") => {
+                aot = true;
+                aot_size = true;
+            }
+            Some("--target-cpu") => {
+                let raw = args
+                    .next()
+                    .ok_or("--target-cpu requires a CPU name (e.g. native, apple-m1, x86-64-v3)")?;
+                target_cpu = Some(
+                    raw.to_str()
+                        .ok_or("--target-cpu must be valid UTF-8")?
+                        .to_owned(),
+                );
+            }
             Some("--aot-select") => {
                 if aot_select.is_some() {
                     return Err("--aot-select specified twice".into());
@@ -168,6 +221,8 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                 aot_text_budget_kb = Some(kb);
             }
             Some("--aot-text-report") => aot_text_report = true,
+            Some("--aot-report") => aot_report = true,
+            Some("--aot-report-json") => aot_report_json = true,
             Some("--ubsan") => ubsan = true,
             Some("--disasm") => disasm = true,
             Some("--typescript") => typescript = true,
@@ -208,6 +263,8 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         && emit_c.is_none()
         && emit_dts.is_none()
         && !aot_text_report
+        && !aot_report
+        && !aot_report_json
         && !disasm
         && !boundary_report_json
     {
@@ -233,13 +290,18 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         max_source_mb,
         max_ast_depth,
         aot,
+        aot_size,
+        target_cpu,
         aot_select,
         aot_text_budget_kb,
         aot_text_report,
+        aot_report,
+        aot_report_json,
         ubsan,
         disasm,
         typescript,
         script,
+        show_version: false,
     }))
 }
 
@@ -449,6 +511,15 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         args.aot_text_budget_kb
     };
 
+    if args.aot_report || args.aot_report_json {
+        let rep = ibex_aot::analyze_module_report(&bytes)?;
+        if args.aot_report_json {
+            println!("{}", rep.to_json());
+        } else {
+            print!("{}", rep.format_text());
+        }
+    }
+
     if args.aot {
         let out_bin = args
             .output
@@ -457,6 +528,8 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         let aot_opts = ibex_aot::CompileAotOptions {
             emit_c_path: args.emit_c.clone(),
             ubsan,
+            target_cpu: args.target_cpu.clone(),
+            optimize_size: args.aot_size,
             ..ibex_aot::CompileAotOptions::default()
         };
         if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
@@ -545,9 +618,15 @@ fn main() -> ExitCode {
     if ibx_cli::is_ibx_invocation(&raw_args) {
         return ibx_cli::run_ibx_cli(&raw_args);
     }
-    let wants_json = raw_args.iter().any(|a| a == "--diagnostics-json");
+    let wants_json = raw_args
+        .iter()
+        .any(|a| a == "--diagnostics-json" || a == "--json");
     match arguments(raw_args) {
         Ok(Some(args)) => {
+            if args.show_version {
+                println!("ibex3c {} (ibc v1)", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             let diag_json = args.diagnostics_json;
             match run(args) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -601,13 +680,18 @@ mod tests {
             max_source_mb: None,
             max_ast_depth: None,
             aot: false,
+            aot_size: false,
+            target_cpu: None,
             aot_select: None,
             aot_text_budget_kb: None,
             aot_text_report: false,
+            aot_report: false,
+            aot_report_json: false,
             ubsan: false,
             disasm: false,
             typescript: false,
             script: false,
+            show_version: false,
         }
     }
 

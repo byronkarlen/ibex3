@@ -35,7 +35,42 @@ const EXIT_OOM: i32 = 5;
 const EXIT_CAP_DENIED: i32 = 6;
 
 fn usage() -> &'static str {
-    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--web] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
+    "ibex3 — minimal zero-parser .ibc bytecode runtime\n\n\
+Usage:\n\
+  ibex3 [options] <file.ibc | ->\n\n\
+Options:\n\
+  --fuel <n>             Deterministic fuel budget (exit 3 on exhaustion)\n\
+  --timeout-ms <ms>      Wall-clock deadline in milliseconds (exit 4)\n\
+  --max-heap-mb <n>      Hard heap cap in MiB, 1..=2047 (exit 5)\n\
+  --now-ms <i64>         Deterministic clock timestamp\n\
+  --seed <u64>           Deterministic PRNG seed\n\
+  --tz <minutes>         Deterministic timezone offset in minutes\n\
+  --no-lockdown          Disable default CapSec intrinsic lockdown\n\
+  --allow-eval           Enable runtime eval (requires eval feature)\n\
+  --web-core / --web     Install Web Core / Web Fetch globals\n\
+  --call <globalFn>      Invoke global function after module init / snapshot restore\n\
+  --load-snapshot <ibs>  Restore realm snapshot (.ibs)\n\
+  --save-snapshot <ibs>  Save realm snapshot (.ibs)\n\
+  --json                 Emit structured JSON execution report to stdout\n\
+  --print-result         Print module/call return value\n\
+  --print-boot-ms        Print VM boot latency to stderr\n\
+  --print-fuel           Print fuel_spent to stderr\n\
+  --stats[--detail]      Print GC and slow-path statistics\n\
+  --describe             Describe realm capabilities\n\
+  --cpu-profile <file>   Write V8 .cpuprofile (inspect feature)\n\
+  --fuel-profile <file>  Write folded fuel flamegraph (inspect feature)\n\
+  --heap-snapshot <file> Write heap snapshot (inspect feature)\n\
+  -h, --help             Show this help\n\
+  -V, --version          Show version\n\n\
+Note: ibex3 executes precompiled .ibc bytecode only.\n\
+      To run TypeScript/JavaScript source directly, use `ibex <file.ts>` or `ibex3c <file.ts>`."
+}
+
+fn is_source_file_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -79,6 +114,7 @@ struct CliOptions {
 #[allow(clippy::large_enum_variant)]
 enum CliAction {
     Help,
+    Version,
     Run(CliOptions),
 }
 
@@ -141,6 +177,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         match arg {
             "--" => end_of_flags = true,
             "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
             "--print-result" => opts.print_result = true,
             "--print-boot-ms" => opts.print_boot_ms = true,
             "--print-fuel" => opts.print_fuel = true,
@@ -481,12 +518,31 @@ fn main() {
     let wants_json = args.iter().any(|a| a == "--json");
     let opts = match parse_cli_args(&args) {
         Ok(CliAction::Help) => {
-            eprintln!("{}", usage());
+            println!("{}", usage());
+            process::exit(EXIT_OK);
+        }
+        Ok(CliAction::Version) => {
+            println!("ibex3 {} (ibc v1)", env!("CARGO_PKG_VERSION"));
             process::exit(EXIT_OK);
         }
         Ok(CliAction::Run(opts)) => opts,
         Err(msg) => emit_simple_failure(wants_json, EXIT_USAGE_OR_IO, "cli", msg),
     };
+
+    // @ref LLP 0022#21-binary-topology--3-verb-grammar-ibex-ibex3-ibex3c — zero-parser source guardrail
+    if let Some(ref file_path) = opts.path
+        && file_path != "-"
+        && is_source_file_extension(file_path)
+    {
+        emit_simple_failure(
+            opts.json_output,
+            EXIT_USAGE_OR_IO,
+            "cli",
+            format!(
+                "{file_path} is JS/TS source; ibex3 runs .ibc bytecode only — run `ibex {file_path}` or compile with `ibex3c {file_path}`"
+            ),
+        );
+    }
 
     let CliOptions {
         path,
@@ -973,7 +1029,7 @@ mod tests {
                 assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
                 assert_eq!(opts.fuel_budget, None);
             }
-            CliAction::Help => panic!("expected Run"),
+            CliAction::Help | CliAction::Version => panic!("expected Run"),
         }
     }
 
@@ -1014,7 +1070,7 @@ mod tests {
                 assert_eq!(opts.tz_minutes, Some(-480));
                 assert_eq!(opts.path.as_deref(), Some("-"));
             }
-            CliAction::Help => panic!("expected Run"),
+            CliAction::Help | CliAction::Version => panic!("expected Run"),
         }
         // --describe alone (without a file) is valid!
         assert!(parse_cli_args(&s(&["--describe", "--json"])).is_ok());
@@ -1031,7 +1087,7 @@ mod tests {
             let action = parse_cli_args(&argv).unwrap();
             match action {
                 CliAction::Run(opts) => assert_eq!(opts.fuel_budget, Some(expected)),
-                CliAction::Help => panic!("expected Run"),
+                CliAction::Help | CliAction::Version => panic!("expected Run"),
             }
         }
     }
@@ -1075,7 +1131,7 @@ mod tests {
                 assert_eq!(opts.heap_snapshot.as_deref(), Some("out.heapsnapshot"));
                 assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
             }
-            CliAction::Help => panic!("expected Run"),
+            CliAction::Help | CliAction::Version => panic!("expected Run"),
         }
         assert!(parse_cli_args(&s(&["mod.ibc", "--cpu-profile"])).is_err());
         assert!(parse_cli_args(&s(&["mod.ibc", "--fuel-profile"])).is_err());
@@ -1106,7 +1162,7 @@ mod tests {
                 assert!(opts.web);
                 assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
             }
-            CliAction::Help => panic!("expected Run"),
+            CliAction::Help | CliAction::Version => panic!("expected Run"),
         }
     }
 
@@ -1125,7 +1181,7 @@ mod tests {
         ] {
             match parse_cli_args(&argv).unwrap() {
                 CliAction::Run(opts) => assert_eq!(opts.max_heap_mb, Some(expected)),
-                CliAction::Help => panic!("expected Run"),
+                CliAction::Help | CliAction::Version => panic!("expected Run"),
             }
         }
         for bad in [

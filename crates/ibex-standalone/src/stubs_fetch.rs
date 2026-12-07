@@ -1,4 +1,4 @@
-//! Prebuilt cross-target stub downloader & SHA-256 verifier for `ibex-build stubs pull|list`
+//! Prebuilt cross-target stub downloader & SHA-256 verifier for `ibex stubs pull|list`
 //! (`LLP 0019`).
 
 use crate::bundler::detect_stub_format;
@@ -97,14 +97,14 @@ pub fn default_stubs_root() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".ibex").join("stubs"))
 }
 
-/// Handle `ibex-build stubs <pull|list> [...]`.
+/// Handle `ibex stubs <pull|list> [...]`.
 pub fn run_stubs_command(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("pull") => run_stubs_pull(&args[1..]),
         Some("list") => run_stubs_list(&args[1..]),
         Some("-h" | "--help") | None => {
             println!(
-                "Usage:\n  ibex-build stubs pull <target|host> [--version <tag|latest>] [--repo <owner/repo>] [--dest <dir>]\n  ibex-build stubs list [--dest <dir>]\n\nTargets: macos-arm64, linux-x64, linux-arm64 (or `host` = {})",
+                "Usage:\n  ibex stubs pull <target|host> [--version <tag|latest>] [--repo <owner/repo>] [--dest <dir>]\n  ibex stubs list [--dest <dir>]\n\nTargets: macos-arm64, linux-x64, linux-arm64 (or `host` = {})",
                 host_target_name()
             );
             Ok(())
@@ -137,7 +137,7 @@ fn run_stubs_list(args: &[String]) -> Result<(), String> {
     if !root.is_dir() {
         println!("No stubs installed in {} yet.", root.display());
         println!(
-            "Run `ibex-build stubs pull {}` (or `linux-x64`, `linux-arm64`, `macos-arm64`).",
+            "Run `ibex stubs pull {}` (or `linux-x64`, `linux-arm64`, `macos-arm64`).",
             host_target_name()
         );
         return Ok(());
@@ -396,7 +396,7 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if name_str.starts_with("ibex-stub") || name_str == "ibex-build" {
+            if name_str.starts_with("ibex-stub") || name_str == "ibex" {
                 let _ = fs::set_permissions(&tmp_dst, fs::Permissions::from_mode(0o755));
             }
         }
@@ -423,7 +423,7 @@ fn run_stubs_pull(args: &[String]) -> Result<(), String> {
         );
     }
     println!(
-        "\nCross-package with:\n  ibex-build <entry.ts> --target {target} -o <out-bin>"
+        "\nCross-package with:\n  ibex build <entry.ts> --target {target} -o <out-bin>"
     );
     Ok(())
 }

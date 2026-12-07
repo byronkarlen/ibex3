@@ -1,4 +1,4 @@
-//! Opt-in standalone single-file TypeScript CLI runtime (`ibex-stub`) and packager (`ibex-build`).
+//! Opt-in standalone single-file TypeScript CLI runtime (`ibex-stub`) and unified developer CLI (`ibex`).
 //!
 //! Links **0 bytes** into `ibex-vm`, `ibex-cli`, `ibex-web-core`, or `ibex-aot-rt`.
 //!

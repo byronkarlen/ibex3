@@ -1,9 +1,11 @@
-//! Reusable TypeScript/JS bundler & profile auto-detector for `ibex-build` and embedders
+//! Reusable TypeScript/JS bundler & profile auto-detector for `ibex` and embedders
 //! such as `exact tui build` (`LLP 0019`, `LLP 0019.001`).
 
 use crate::SUPPORTED_NODE_BUILTINS;
-use crate::native_resolver::{NativeCompileResult, compile_entry_native};
-use ibex_compile::{CompileOptions, compile_source};
+use crate::native_resolver::{
+    NativeCompileError, NativeCompileResult, compile_entry_native_detailed,
+};
+use ibex_compile::{CompileDiagnostic, CompileOptions, compile_source};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -26,6 +28,31 @@ pub struct CompiledEntry {
     pub compile_ms: f64,
 }
 
+/// Structured error returned by [`compile_entry_detailed`], preserving compiler diagnostics.
+#[derive(Debug)]
+pub struct BundleError {
+    pub message: String,
+    pub diagnostics: Vec<CompileDiagnostic>,
+}
+
+impl From<String> for BundleError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+impl From<NativeCompileError> for BundleError {
+    fn from(e: NativeCompileError) -> Self {
+        Self {
+            message: e.message,
+            diagnostics: e.diagnostics,
+        }
+    }
+}
+
 /// Compile an entry module directly to `.ibc` bytecode using `mode`:
 /// - `Auto`: uses the zero-`bun` Oxc multi-file native resolver first, falling back to `Bun.build`
 ///   only for bare `node_modules` packages or cyclic ESM imports.
@@ -37,9 +64,19 @@ pub fn compile_entry(
     mode: BundlerMode,
     return_module_namespace: bool,
 ) -> Result<CompiledEntry, String> {
+    compile_entry_detailed(entry, minify, mode, return_module_namespace).map_err(|e| e.message)
+}
+
+/// Same as [`compile_entry`], preserving structured [`CompileDiagnostic`] spans on error.
+pub fn compile_entry_detailed(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    return_module_namespace: bool,
+) -> Result<CompiledEntry, BundleError> {
     if mode != BundlerMode::Bun {
         let t0 = Instant::now();
-        match compile_entry_native(entry, return_module_namespace)? {
+        match compile_entry_native_detailed(entry, return_module_namespace)? {
             NativeCompileResult::Compiled(out) => {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 return Ok(CompiledEntry {
@@ -55,10 +92,10 @@ pub fn compile_entry(
             }
             NativeCompileResult::NeedsBun(reason) => {
                 if mode == BundlerMode::Native {
-                    return Err(format!(
+                    return Err(BundleError::from(format!(
                         "native bundler cannot handle {} ({reason}); use `--bundler auto` or `--bundler bun`",
                         entry.display()
-                    ));
+                    )));
                 }
             }
         }
@@ -75,8 +112,10 @@ pub fn compile_entry(
         return_module_namespace,
         ..CompileOptions::default()
     };
-    let ibc_bytes = compile_source(&bundle_src, &compile_opts)
-        .map_err(|e| format!("ibex-build: compile error: {e}"))?;
+    let ibc_bytes = compile_source(&bundle_src, &compile_opts).map_err(|e| BundleError {
+        message: format!("ibex: compile error: {e}"),
+        diagnostics: e.diagnostics,
+    })?;
     let compile_ms = t_compile.elapsed().as_secs_f64() * 1000.0;
 
     Ok(CompiledEntry {

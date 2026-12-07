@@ -54,14 +54,15 @@ jobs:
           cargo clippy -p ibex-standalone-aot-rt --all-targets -- -D warnings
           cargo check -p ibex-standalone --no-default-features --bin ibex-stub
 
-      - name: Build stripped prebuilt stubs, AOT staticlib, and ibex-build
+      - name: Build stripped prebuilt stubs, AOT staticlib, and ibex
         run: ./scripts/build-standalone-stubs.sh
 
       - name: End-to-end zero-bun standalone & --aot smoke test
         run: |
-          ./target/release/ibex-build scripts/caps.mjs --bundler native -o /tmp/ibex-caps-smoke
+          ./target/release/ibex scripts/caps.mjs
+          ./target/release/ibex build scripts/caps.mjs --bundler native -o /tmp/ibex-caps-smoke
           /tmp/ibex-caps-smoke
-          ./target/release/ibex-build scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
+          ./target/release/ibex build scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
           /tmp/ibex-caps-aot-smoke
           rm -f /tmp/ibex-caps-smoke /tmp/ibex-caps-aot-smoke
 
@@ -74,7 +75,7 @@ jobs:
           cp target/release-size/ibex-stub-net "$STAGE/"
           cp target/release-size/ibex-stub-sqlite "$STAGE/"
           cp target/release-size/libibex_standalone_aot_rt.a "$STAGE/"
-          cp target/release/ibex-build "$STAGE/"
+          cp target/release/ibex "$STAGE/"
           (cd "$STAGE" && (shasum -a 256 * 2>/dev/null || sha256sum *) > SHA256SUMS.txt)
           ls -lh "$STAGE"
           tar -czf "dist/ibex-stubs-${{ matrix.target }}.tar.gz" -C dist "${{ matrix.target }}"

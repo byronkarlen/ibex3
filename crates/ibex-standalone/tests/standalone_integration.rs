@@ -947,11 +947,12 @@ console.log(JSON.stringify({
     )
     .unwrap();
 
-    let build_bin = env!("CARGO_BIN_EXE_ibex-build");
+    let build_bin = env!("CARGO_BIN_EXE_ibex");
     let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
     let app_bin = tmp.join("app_cli");
 
     let build_out = Command::new(build_bin)
+        .arg("build")
         .arg(&entry)
         .arg("-o")
         .arg(&app_bin)
@@ -964,10 +965,10 @@ console.log(JSON.stringify({
         .arg("--embed")
         .arg(&assets)
         .output()
-        .expect("failed to run ibex-build");
+        .expect("failed to run ibex build");
     assert!(
         build_out.status.success(),
-        "ibex-build failed: {}\n{}",
+        "ibex build failed: {}\n{}",
         String::from_utf8_lossy(&build_out.stdout),
         String::from_utf8_lossy(&build_out.stderr)
     );
@@ -1004,6 +1005,7 @@ console.log(JSON.stringify({
     .unwrap();
     let app_empty = tmp.join("app_empty_only");
     let build_empty = Command::new(build_bin)
+        .arg("build")
         .arg(&entry_empty)
         .arg("-o")
         .arg(&app_empty)
@@ -1019,7 +1021,7 @@ console.log(JSON.stringify({
         .expect("failed to build empty-only CLI");
     assert!(
         build_empty.status.success(),
-        "empty-only ibex-build failed: {}",
+        "empty-only ibex build failed: {}",
         String::from_utf8_lossy(&build_empty.stderr)
     );
     let run_empty = Command::new(&app_empty)

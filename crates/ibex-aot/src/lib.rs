@@ -886,6 +886,70 @@ pub fn compile_aot_binary_with_emit(
     Ok(())
 }
 
+/// Link emitted GNU C11 source with a staticlib AOT runtime (`libibex_aot_rt.a` or
+/// `libibex_standalone_aot_rt.a`) into `output` atomically (`LLP 0022`).
+///
+/// @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — shared AOT linker
+pub fn link_c_with_runtime(
+    c_src: &str,
+    hash: u64,
+    output: &Path,
+    rt_lib: &Path,
+    opts: &CompileAotOptions,
+) -> Result<(), String> {
+    let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
+        std::fs::write(p, c_src)
+            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        (p.clone(), TempFileGuard(None))
+    } else {
+        create_unique_temp_c(hash, c_src)?
+    };
+
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let tmp_out = output.with_extension(format!("aot.tmp.{}", std::process::id()));
+
+    let cc = opts.cc.as_deref().unwrap_or("clang");
+    let mut cmd = Command::new(cc);
+    configure_cc_common(&mut cmd, opts);
+    cmd.arg(&c_path).arg(rt_lib).arg("-o").arg(&tmp_out);
+    #[cfg(target_os = "linux")]
+    {
+        cmd.arg("-Wl,--gc-sections");
+        if !opts.ubsan {
+            cmd.arg("-s");
+        }
+        cmd.args(["-lm", "-ldl", "-lpthread"]);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cmd.arg("-Wl,-dead_strip");
+        cmd.args(["-lm", "-lpthread"]);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_out);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+    }
+    #[cfg(target_os = "macos")]
+    if opts.optimize_size && !opts.ubsan {
+        let _ = Command::new("strip").arg("-x").arg(&tmp_out).status();
+    }
+    std::fs::rename(&tmp_out, output).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_out);
+        format!("failed to rename AOT binary to {}: {e}", output.display())
+    })?;
+    Ok(())
+}
+
 /// Plan selective AOT (with optional manifest + absolute `__TEXT` KiB cap), compile the
 /// final standalone binary, and return the exact measured [`AotTextReport`].
 ///

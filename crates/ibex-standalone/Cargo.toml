@@ -3,7 +3,7 @@ name = "ibex-standalone"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-stub) and packager (ibex-build) — LLP 0019"
+description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-stub) and unified CLI (ibex) — LLP 0019, LLP 0021"
 
 [features]
 default = ["builder", "web-fetch", "zlib", "crypto"]
@@ -42,8 +42,8 @@ name = "ibex-stub"
 path = "src/bin/ibex-stub.rs"
 
 [[bin]]
-name = "ibex-build"
-path = "src/bin/ibex-build.rs"
+name = "ibex"
+path = "src/bin/ibex.rs"
 required-features = ["builder"]
 
 [dependencies]
