@@ -169,6 +169,7 @@ function _wrapBytes(u8) {
     compare: { value(other) { return strCompare(this, other); }, configurable: true },
     hash32: { value() { return strHash32(this); }, configurable: true },
     slice: { value(lo, hi) { return strSlice(this, lo, hi); }, configurable: true },
+    subarray: { value(lo, hi) { return strSlice(this, lo, hi === undefined ? this.length : hi); }, configurable: true },
   });
   return u8;
 }
@@ -251,13 +252,15 @@ export function openSlab(buf, fields = []) {
 export function subview(buf, start, end) {
   const e = end === undefined ? buf.length : end;
   if (start < 0 || e < start || e > buf.length) _trap("subarray out of bounds");
-  const sub = buf.subarray(start, e);
+  const sub = buf instanceof Uint8Array
+    ? Uint8Array.prototype.subarray.call(buf, start, e)
+    : buf.subarray(start, e);
   return buf instanceof Uint8Array ? _wrapBytes(sub) : sub;
 }
 
 export function strSlice(s, start, end) {
   if (start < 0 || end < start || end > s.length) _trap("strSlice out of bounds");
-  return _wrapBytes(s.subarray(start, end));
+  return _wrapBytes(Uint8Array.prototype.subarray.call(s, start, end));
 }
 
 export function strEq(a, b) {

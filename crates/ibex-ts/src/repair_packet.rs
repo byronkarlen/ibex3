@@ -73,6 +73,7 @@ pub struct LineFacts {
 pub(crate) fn build_repair_packet(
     fn_name: &str,
     ret_ty: Ty,
+    ret_range: Option<(i128, i128)>,
     kind: &'static str,
     line: u32,
     col: u32,
@@ -125,15 +126,18 @@ pub(crate) fn build_repair_packet(
         });
     }
     if !is_domain_limit && !missing_bridge.is_empty() {
-        let early_ret = match ret_ty {
-            Ty::Void => "return;",
-            Ty::Bool => "return false;",
-            Ty::I32 => "return -1;",
-            Ty::U32 => "return u32(0);",
-            Ty::I53 => "return i53(-1);",
-            Ty::F64 => "return -1.0;",
-            Ty::Struct(_) | Ty::Union(_) => "fail(1, \"precondition failed\");",
-            _ => "return;",
+        let early_ret: String = match (ret_ty, ret_range) {
+            (Ty::I32, Some((lo, _))) => format!("return {lo};"),
+            (Ty::U32, Some((lo, _))) => format!("return u32({lo});"),
+            (Ty::I53, Some((lo, _))) => format!("return i53({lo});"),
+            (Ty::Void, _) => "return;".to_owned(),
+            (Ty::Bool, _) => "return false;".to_owned(),
+            (Ty::I32, _) => "return -1;".to_owned(),
+            (Ty::U32, _) => "return u32(0);".to_owned(),
+            (Ty::I53, _) => "return i53(-1);".to_owned(),
+            (Ty::F64, _) => "return -1.0;".to_owned(),
+            (Ty::Struct(_) | Ty::Union(_), _) => "fail(1, \"precondition failed\");".to_owned(),
+            _ => "return;".to_owned(),
         };
         suggested_patches.push(RepairPatch {
             edit_class: "add_guard",

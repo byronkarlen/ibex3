@@ -600,7 +600,7 @@ fn dts_ty(module: &Module, ty: Ty) -> String {
         Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => "number".into(),
         Ty::TypedArray(k) => k.js_name().into(),
         Ty::BytesView | Ty::StrSlice => "Uint8Array".into(),
-        Ty::SlabView(sid) => format!("SlabView<{}>", module.types.struct_def(sid).name),
+        Ty::SlabView(sid) => format!("SlabView<{}> | Uint8Array", module.types.struct_def(sid).name),
         Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         Ty::Union(uid) => module.types.union_def(uid).name.clone(),
         _ => "never".into(),

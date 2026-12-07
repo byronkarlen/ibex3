@@ -524,20 +524,41 @@ fn scan_fn_lineage_and_calls(
             roots.insert(pid, RootSet::single(BufRoot::Param(pid), decl.is_readonly));
         }
     }
-    // Iterate root collection to fixed point over loops/reassignments so `let p = a; p = b;` captures `{a, b}`!
-    for _ in 0..4 {
+    // Iterate root collection to fixed point over loops/reassignments; fail closed to `unknown` if not converged!
+    let max_iters = func.locals.len() + 2;
+    let mut converged = false;
+    for _ in 0..max_iters {
         let before = roots.len();
         let before_count: usize = roots
             .values()
-            .map(|rs| rs.roots.len() + usize::from(rs.unknown) + usize::from(rs.readonly))
+            .map(|rs| {
+                rs.roots.len()
+                    + usize::from(rs.unknown)
+                    + usize::from(rs.readonly)
+                    + usize::from(rs.subview.is_some())
+            })
             .sum();
         collect_roots_stmts(module, func, &func.body, &mutated, &mut roots);
         let after_count: usize = roots
             .values()
-            .map(|rs| rs.roots.len() + usize::from(rs.unknown) + usize::from(rs.readonly))
+            .map(|rs| {
+                rs.roots.len()
+                    + usize::from(rs.unknown)
+                    + usize::from(rs.readonly)
+                    + usize::from(rs.subview.is_some())
+            })
             .sum();
         if roots.len() == before && after_count == before_count {
+            converged = true;
             break;
+        }
+    }
+    if !converged {
+        for (l, rs) in roots.iter_mut() {
+            if !func.locals[l.0 as usize].is_param {
+                rs.unknown = true;
+                rs.subview = None;
+            }
         }
     }
     let mut written_targets: Vec<(Option<LocalId>, RootSet, u32)> = Vec::new();
@@ -844,14 +865,18 @@ impl<'a> AliasScanCtx<'a> {
                     args: site_args,
                 });
             }
+            ExprKind::ValueArrayPush { arr, value } => {
+                self.check_write(arr, e.span);
+                self.scan_expr(arr);
+                self.scan_expr(value);
+            }
             ExprKind::Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
             | ExprKind::IndexGet { buf: left, index: right, .. }
             | ExprKind::SlabAtField { slab: left, index: right, .. }
             | ExprKind::SlabRowRev { slab: left, index: right, .. }
-            | ExprKind::BinaryRead { buf: left, offset: right, .. }
-            | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
                 self.scan_expr(left);
                 self.scan_expr(right);
             }
@@ -1352,14 +1377,19 @@ fn check_out_stmts(
 ) {
     for s in stmts {
         match s {
-            Stmt::Contract { .. } => {}
+            Stmt::Contract { cond, .. } => {
+                check_out_expr(module, cond, out_params, roots, diags, func);
+            }
             Stmt::Let { init, .. }
             | Stmt::Assign { value: init, .. }
             | Stmt::ExprStmt { expr: init, .. } => {
                 check_out_expr(module, init, out_params, roots, diags, func);
             }
-            Stmt::IndexAssign { index, value, .. }
-            | Stmt::BinaryWrite { offset: index, value, .. } => {
+            Stmt::IndexAssign { buf, index, value, .. }
+            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+                if !matches!(buf.kind, ExprKind::Local(_)) {
+                    check_out_expr(module, buf, out_params, roots, diags, func);
+                }
                 check_out_expr(module, index, out_params, roots, diags, func);
                 check_out_expr(module, value, out_params, roots, diags, func);
             }

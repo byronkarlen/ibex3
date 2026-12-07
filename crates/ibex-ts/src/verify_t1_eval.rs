@@ -658,21 +658,7 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                         updates.push((fv, lin, iv));
                     }
                 }
-                for (fv, lin, iv) in updates {
-                    if let Some(lv) = lin {
-                        if lv.var == 0 {
-                            state.assign_const(fv, lv.off);
-                        } else if lv.var != fv {
-                            state.assign_var_plus_const(fv, lv.var, lv.off);
-                        } else if lv.off != 0 {
-                            state.assign_var_plus_const(fv, fv, lv.off);
-                        }
-                    } else if let Some((lo, hi)) = iv {
-                        state.assign_interval(fv, Some(lo), Some(hi));
-                    } else {
-                        state.forget(fv);
-                    }
-                }
+                crate::verify_t1_loops::apply_parallel_field_updates(state, &updates);
             }
             ExprKind::Local(src) if *src != dst => {
                 for (fi, fv) in field_vars {

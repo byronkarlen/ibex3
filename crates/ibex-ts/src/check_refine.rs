@@ -213,7 +213,7 @@ impl Checker {
                         let tag = extract_str_lit(args.params.get(1)?)?;
                         Some(self.interner.intern(&tag))
                     }
-                    "Readonly" | "In" | "Out" | "InOut" | "Value" => {
+                    "Ranged" | "Readonly" | "In" | "Out" | "InOut" | "Value" => {
                         let first = r.type_arguments.as_ref()?.params.first()?;
                         self.extract_type_brand(first)
                     }
@@ -282,10 +282,21 @@ impl Checker {
                 {
                     return self.infer_expr_brand(right, ctx);
                 }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                if matches!(op, BinOp::Add | BinOp::Sub) {
                     let lb = self.infer_expr_brand(left, ctx);
                     let rb = self.infer_expr_brand(right, ctx);
                     if lb == rb { lb } else { None }
+                } else {
+                    None
+                }
+            }
+            ExprKind::Math {
+                op: MathOp::Min | MathOp::Max | MathOp::Abs,
+                args,
+            } => {
+                let first = args.first().and_then(|a| self.infer_expr_brand(a, ctx));
+                if args.iter().all(|a| self.infer_expr_brand(a, ctx) == first) {
+                    first
                 } else {
                     None
                 }

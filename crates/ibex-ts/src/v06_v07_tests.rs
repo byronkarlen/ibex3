@@ -1327,3 +1327,154 @@ export function retStruct(a: Float64Array, k: i32): OutPt { return { x: a[k], y:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v081_red_team_soundness_closure() {
+    use std::process::Command;
+    use crate::{JsEmitOptions, compile_c_to_binary, emit_dts, emit_js, emit_swift};
+
+    // 1. Fail-closed MAX_DBM_VARS (>72 locals) on Ranged return MUST emit IBX2014 (never trust unverified ret_range)!
+    let mut big_locals = String::new();
+    for i in 0..74 {
+        big_locals.push_str(&format!("  let x{i}: i32 = {i};\n"));
+    }
+    let forge_src = format!(
+        "function forge(): Ranged<0, 3> {{\n{big_locals}  return 999999;\n}}\nexport function caller(a: Int32Array): i32 {{ requires(a.length >= 4); return a[forge()]; }}\n"
+    );
+    let err_forge = check_and_certify("forge_ranged.ibx.ts", &forge_src, false).unwrap_err();
+    assert!(err_forge.iter().any(|d| d.code == "IBX2014"), "74-local ranged fn must fail closed with IBX2014: {err_forge:?}");
+
+    // 2. Stale union narrowing after branch reassignment MUST be rejected (never C11 OOB)!
+    let stale_union = r#"
+type A = { readonly kind: 0; readonly idx: i32 };
+type B = { readonly kind: 1; readonly big: i32 };
+type U = A | B;
+export function badUnion(a: Int32Array, c: boolean): void {
+  requires(a.length >= 1);
+  let u: U = { kind: 0, idx: 0 };
+  if (u.kind === 0) {
+    if (c) { u = { kind: 1, big: 999999 }; }
+    a[u.idx] = 1;
+  }
+}
+"#;
+    assert!(check_and_certify("stale_union.ibx.ts", stale_union, false).is_err(), "stale union narrowing after reassignment must fail");
+
+    // 3. Parallel SROA struct swap `p = { x: p.y, y: p.x }` must NOT corrupt p.y!
+    let sroa_swap = r#"
+type Pair = { readonly x: i32; readonly y: i32 };
+export function testSwap(): i32 {
+  certify("no-alloc", "terminates", "no-trap");
+  ensures((r) => r === 1);
+  let p: Pair = { x: 1, y: 10 };
+  p = { x: p.y, y: p.x };
+  return p.y;
+}
+"#;
+    let cm_sw = check_and_certify("sroa_swap.ibx.ts", sroa_swap, true).expect("sroa swap");
+    assert!(cm_sw.report.obligations.iter().any(|o| o.kind == "ensures" && o.status == crate::ObligationStatus::Proved));
+
+    // 4. Brand span collision, false positive, Mul algebra, wrapping, Math.min, idiv, array store, for-IV!
+    let brand_ok = r#"
+type RowId = Brand<i32, "RowId">;
+type Cents = Brand<i32, "Cents">;
+type BoundedCents = Ranged<Cents, 0, 100>;
+export function brandCmpOk(id: RowId, bc: BoundedCents): boolean {
+  const b: boolean = brand<RowId>(1) === id;
+  const c: Cents = bc + brand<Cents>(0);
+  return b && c === bc;
+}
+"#;
+    check_and_certify("brand_ok.ibx.ts", brand_ok, false).expect("brand<RowId>(1) === id must NOT false-positive");
+
+    let brand_forge = r#"
+type RowId = Brand<i32, "RowId">;
+type ColId = Brand<i32, "ColId">;
+type Meters = Brand<i32, "Meters">;
+export function badBrands(id: RowId, col: ColId, m: Meters, a: Int32Array): i32 {
+  requires(a.length >= 2);
+  const r: RowId = brand<RowId>(0) === brand<RowId>(0) ? col : col;
+  const area: Meters = m * m;
+  const w: i32 = (id + col) | 0;
+  const mn = Math.min(id, col);
+  const q: i32 = idiv(id, 1);
+  a[0] = id;
+  for (let i: i32 = id; i < 2; i++) { a[1] = i; }
+  return unbrand(r) + unbrand(area) + w + unbrand(mn) + q;
+}
+"#;
+    let err_bf = check_and_certify("brand_forge.ibx.ts", brand_forge, false).unwrap_err();
+    let n_b = err_bf.iter().filter(|d| d.code == "IBX1045").count();
+    assert!(n_b >= 7, "expected >=7 IBX1045 rejections on red-team brand attacks, got {n_b}: {err_bf:?}");
+
+    // 5. 5-var shift register alias chain on `In<Int32Array>` (IBX1040) & Out<T> inside `requires` (IBX1044)!
+    let shift5 = r#"
+export function shiftAlias(inBuf: In<Int32Array>, scratch: Int32Array): void {
+  requires(inBuf.length >= 1 && scratch.length >= 1);
+  let b1 = scratch; let b2 = scratch; let b3 = scratch; let b4 = scratch; let b5 = scratch;
+  for (let i = 0; i < 6; i++) { b5 = b4; b4 = b3; b3 = b2; b2 = b1; b1 = inBuf; }
+  b5[0] = 99;
+}
+"#;
+    let err_s5 = check_and_certify("shift5.ibx.ts", shift5, true).unwrap_err();
+    assert!(err_s5.iter().any(|d| d.code == "IBX1040"), "5-var shift register into In<T> must fail IBX1040: {err_s5:?}");
+
+    let out_req = r#"
+export function badOutContract(out: Out<Int32Array>): void {
+  requires(out.length >= 1 && out[0] === 0);
+  out[0] = 1;
+}
+"#;
+    let err_or = check_and_certify("out_req.ibx.ts", out_req, true).unwrap_err();
+    assert!(err_or.iter().any(|d| d.code == "IBX1044"), "Out<T> read in requires must fail IBX1044: {err_or:?}");
+
+    // 6. Compound `spec_exact` (`old(a+b)`, ternary `BigInt`/`IbxI128`, `Math.min`, `idiv`, `&`) + `asBytes` + Swift POD + `.d.ts` + ranged repair!
+    let spec_comp = r#"
+type Pt = { readonly x: f64; readonly active: boolean };
+type Row = { readonly v: i32 };
+export function specCompose(a: i53, b: i53, flag: boolean): i53 {
+  requires((flag ? a * b : a + b) >= 0 && Math.min(a + b, i53(100)) >= 0 && idiv(a + b, i53(2)) >= 0);
+  ensures(old(a + b) === result());
+  return a + b;
+}
+export function useAsBytes(u: Uint8Array, s: SlabView<Row>, p: Pt): Pt {
+  const bv = asBytes(u);
+  return { x: p.x + f64(bv.length + s.length), active: p.active };
+}
+export function rangedRepair(a: Int32Array, k: i32): Ranged<10, 20> {
+  const x = a[k];
+  return x >= 10 && x <= 20 ? x : 10;
+}
+function benchMain(): i32 {
+  return specCompose(i53(5000000000), i53(6000000000), true) === i53(11000000000) ? 1 : 0;
+}
+"#;
+    let cm_sc = check_and_certify("spec_comp.ibx.ts", spec_comp, false).expect("spec_comp");
+    let sw_src = emit_swift(&cm_sc.module, "spec_comp", "sc_");
+    assert!(sw_src.contains("nonisolated public struct Pt: Sendable, Equatable"), "Swift must emit public POD wrapper:\n{sw_src}");
+    assert!(!sw_src.contains("-> IbxS_Pt"), "Swift public func must NOT leak internal IbxS_Pt");
+    let dts_sc = emit_dts(&cm_sc.module);
+    assert!(dts_sc.contains("SlabView<Row> | Uint8Array"), ".d.ts must accept Uint8Array for SlabView:\n{dts_sc}");
+    let rp_guard = cm_sc.report.repair_packets.iter()
+        .find(|p| p.fn_name == "rangedRepair")
+        .and_then(|p| p.suggested_patches.iter().find(|sp| sp.edit_class == "add_guard"))
+        .map(|sp| sp.patch.clone())
+        .unwrap_or_default();
+    assert!(rp_guard.ends_with("return 10;"), "ranged repair must use lo bound: {rp_guard}");
+
+    let dir = std::env::temp_dir().join(format!("ibx_v081_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let c_sc = emit_c(&cm_sc.module, &CEmitOptions { emit_main: true, contracts: ContractMode::Check, ubsan: true, ..Default::default() });
+    let bin_sc = dir.join("sc_bin");
+    compile_c_to_binary(&c_sc, &bin_sc, &CEmitOptions { emit_main: true, contracts: ContractMode::Check, ubsan: true, ..Default::default() })
+        .unwrap_or_else(|e| panic!("specCompose C11 failed:\n{e}\n{c_sc}"));
+    let out_c = String::from_utf8_lossy(&Command::new(&bin_sc).output().unwrap().stdout).trim().to_owned();
+    let js_sc = emit_js(&cm_sc.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Check, force_checked_bounds: false });
+    let jsp = dir.join("sc.mjs");
+    std::fs::write(&jsp, &js_sc).unwrap();
+    let out_js = String::from_utf8_lossy(&Command::new("node").arg(&jsp).output().unwrap().stdout).trim().to_owned();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out_c, "OK 1");
+    assert_eq!(out_js, "OK 1");
+}

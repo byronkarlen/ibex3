@@ -25,7 +25,11 @@ impl<'a> FnCEmitter<'a> {
             }
             let val = self.eval_expr(inner);
             let snap = self.fresh("old");
-            let ty = c_type(&self.module.types, inner.ty);
+            let ty = if crate::emit_c_expr::is_spec_i128(inner) {
+                "IbxI128".to_owned()
+            } else {
+                c_type(&self.module.types, inner.ty)
+            };
             self.write_indent();
             let _ = writeln!(self.out, "const {ty} {snap} = {val};");
             self.old_snapshots.push((key, snap));

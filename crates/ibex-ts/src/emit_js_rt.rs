@@ -168,7 +168,7 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
         out.push_str("function __ibxF64TotalCmp(a, b) { const na = Number.isNaN(a), nb = Number.isNaN(b); if (na && nb) return 0; if (na) return 1; if (nb) return -1; if (a < b) return -1; if (a > b) return 1; if (a === 0 && b === 0) { const sa = Object.is(a, -0), sb = Object.is(b, -0); return sa === sb ? 0 : (sa ? -1 : 1); } return 0; }\n");
     }
     if u.slab_idx {
-        out.push_str("function __ibxSlabIdx(len, i) { if (i < 0 || i >= len) __ibxTrap(\"slab index out of bounds\"); return i; }\n");
+        out.push_str("function __ibxSlabIdx(len, i) { if (!(i >= 0 && i < len)) __ibxTrap(\"slab index out of bounds\"); return i; }\n");
     }
     if u.open_slab {
         out.push_str(
@@ -894,7 +894,16 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
 }
 
 pub(crate) fn is_spec_bigint(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. })
+    match &e.kind {
+        ExprKind::I53Bin { spec_exact: true, .. } => true,
+        ExprKind::Old(inner) => is_spec_bigint(inner),
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_spec_bigint(then_expr) || is_spec_bigint(else_expr),
+        _ => false,
+    }
 }
 
 impl<'a> JsEmitter<'a> {
@@ -1042,9 +1051,18 @@ impl<'a> JsEmitter<'a> {
             BinOp::Or => "||",
         };
         self.out.push('(');
-        self.emit_expr(left);
-        let _ = write!(self.out, " {sym} ");
-        self.emit_expr(right);
+        if matches!(
+            op,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
+        ) {
+            self.emit_expr_num(left);
+            let _ = write!(self.out, " {sym} ");
+            self.emit_expr_num(right);
+        } else {
+            self.emit_expr(left);
+            let _ = write!(self.out, " {sym} ");
+            self.emit_expr(right);
+        }
         self.out.push(')');
     }
 

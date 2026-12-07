@@ -263,9 +263,9 @@ impl<'a> JsEmitter<'a> {
                     self.write_indent();
                     self.out.push_str("{ const __i = ");
                     self.emit_expr(index);
-                    self.out.push_str("; if (__i < 0 || __i >= ");
+                    self.out.push_str("; if (!(__i >= 0 && __i < ");
                     self.emit_expr(buf);
-                    self.out.push_str(".length) __ibxTrap(\"index out of bounds\"); ");
+                    self.out.push_str(".length)) __ibxTrap(\"index out of bounds\"); ");
                     self.emit_expr(buf);
                     self.out.push_str("[__i] = ");
                     self.emit_expr(value);
@@ -794,26 +794,26 @@ impl<'a> JsEmitter<'a> {
                         IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
                             let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
                             self.out.push_str("((");
-                            self.emit_expr(left);
+                            self.emit_expr_num(left);
                             let _ = write!(self.out, " {sym} ");
-                            self.emit_expr(right);
+                            self.emit_expr_num(right);
                             self.out.push_str(") | 0)");
                             return;
                         }
                         IntDivOp::CheckedUdiv | IntDivOp::CheckedUmod => {
                             let sym = if *op == IntDivOp::CheckedUdiv { "/" } else { "%" };
                             self.out.push_str("((");
-                            self.emit_expr(left);
+                            self.emit_expr_num(left);
                             let _ = write!(self.out, " {sym} ");
-                            self.emit_expr(right);
+                            self.emit_expr_num(right);
                             self.out.push_str(") >>> 0)");
                             return;
                         }
                         IntDivOp::CheckedI53Mod => {
                             self.out.push_str("((");
-                            self.emit_expr(left);
+                            self.emit_expr_num(left);
                             self.out.push_str(" % ");
-                            self.emit_expr(right);
+                            self.emit_expr_num(right);
                             self.out.push_str(") + 0)");
                             return;
                         }
@@ -847,9 +847,9 @@ impl<'a> JsEmitter<'a> {
                     }
                 };
                 let _ = write!(self.out, "{helper}(");
-                self.emit_expr(left);
+                self.emit_expr_num(left);
                 self.out.push_str(", ");
-                self.emit_expr(right);
+                self.emit_expr_num(right);
                 self.out.push(')');
             }
             ExprKind::Cast { to, arg, mode } => {
@@ -868,16 +868,16 @@ impl<'a> JsEmitter<'a> {
                             (Ty::I32, _) => {
                                 self.used.i32_check = true;
                                 self.out.push_str("__ibxI32Check(");
-                                self.emit_expr(arg);
+                                self.emit_expr_num(arg);
                                 self.out.push(')');
                             }
                             (Ty::U32, _) => {
                                 self.used.u32_check = true;
                                 self.out.push_str("__ibxU32Check(");
-                                self.emit_expr(arg);
+                                self.emit_expr_num(arg);
                                 self.out.push(')');
                             }
-                            (Ty::I53, Ty::I32 | Ty::U32) => self.emit_expr(arg),
+                            (Ty::I53, Ty::I32 | Ty::U32) => self.emit_expr_num(arg),
                             (Ty::I53, Ty::Bool) => {
                                 self.out.push('(');
                                 self.emit_expr(arg);
@@ -886,10 +886,10 @@ impl<'a> JsEmitter<'a> {
                             (Ty::I53, _) => {
                                 self.used.i53_check = true;
                                 self.out.push_str("__ibxI53Check(");
-                                self.emit_expr(arg);
+                                self.emit_expr_num(arg);
                                 self.out.push(')');
                             }
-                            _ => self.emit_expr(arg),
+                            _ => self.emit_expr_num(arg),
                         }
                     }
                 } else {
@@ -935,7 +935,7 @@ impl<'a> JsEmitter<'a> {
                 if *op == MathOp::Abs && e.ty == Ty::I32 {
                     self.used.i32_check = true;
                     self.out.push_str("__ibxI32Check(Math.abs(");
-                    self.emit_expr(&args[0]);
+                    self.emit_expr_num(&args[0]);
                     self.out.push_str("))");
                     return;
                 }
@@ -963,7 +963,7 @@ impl<'a> JsEmitter<'a> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.emit_expr(a);
+                    self.emit_expr_num(a);
                 }
                 self.out.push(')');
             }
@@ -972,12 +972,21 @@ impl<'a> JsEmitter<'a> {
                 then_expr,
                 else_expr,
             } => {
+                let use_bi = is_spec_bigint(then_expr) || is_spec_bigint(else_expr);
                 self.out.push('(');
                 self.emit_expr(cond);
                 self.out.push_str(" ? ");
-                self.emit_expr(then_expr);
+                if use_bi {
+                    self.emit_expr_bigint(then_expr);
+                } else {
+                    self.emit_expr(then_expr);
+                }
                 self.out.push_str(" : ");
-                self.emit_expr(else_expr);
+                if use_bi {
+                    self.emit_expr_bigint(else_expr);
+                } else {
+                    self.emit_expr(else_expr);
+                }
                 self.out.push(')');
             }
             ExprKind::Call { callee, args } => {

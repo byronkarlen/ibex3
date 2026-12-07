@@ -131,6 +131,107 @@ pub(crate) fn check_ranged_call_args(
     }
 }
 
+/// Fail-closed check when `FnVarMap::build` exceeds `MAX_DBM_VARS`:
+/// clear callee `ret_range` so no caller trusts an unverified range, and emit `IBX2014`
+/// if this function declares any `Ranged` local/return or calls any `Ranged` parameter.
+pub(crate) fn fail_closed_ranged_on_vmap_overflow(
+    func: &Function,
+    fn_summaries: &mut [FnSummary],
+    fi: usize,
+    diags: &mut DiagBag,
+) {
+    fn_summaries[fi].ret_range = None;
+    let has_local_range = func
+        .locals
+        .iter()
+        .any(|l| !l.is_param && l.range.is_some());
+    let has_ranged_call = stmts_call_ranged(&func.body, fn_summaries);
+    if func.ret_range.is_some() || has_local_range || has_ranged_call {
+        diags.error(
+            "IBX2014",
+            func.span,
+            format!(
+                "Function `{}` exceeds Tier 1 DBM variable budget and cannot statically verify `Ranged` bounds",
+                func.name
+            ),
+            "Refinement `Ranged<Lo, Hi>` verification fails closed when a function exceeds the 72-variable DBM cap.",
+            "Split the function into smaller helper kernels so Tier 1 DBM can verify every `Ranged` obligation.",
+        );
+    }
+}
+
+fn stmts_call_ranged(stmts: &[Stmt], summaries: &[FnSummary]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::ExprStmt { expr: init, .. } => {
+            expr_calls_ranged(init, summaries)
+        }
+        Stmt::IndexAssign { buf, index, value, .. } => {
+            expr_calls_ranged(buf, summaries)
+                || expr_calls_ranged(index, summaries)
+                || expr_calls_ranged(value, summaries)
+        }
+        Stmt::BinaryWrite { buf, offset, value, .. } => {
+            expr_calls_ranged(buf, summaries)
+                || expr_calls_ranged(offset, summaries)
+                || expr_calls_ranged(value, summaries)
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_calls_ranged(cond, summaries)
+                || stmts_call_ranged(then_body, summaries)
+                || stmts_call_ranged(else_body, summaries)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_calls_ranged(cond, summaries) || stmts_call_ranged(body, summaries)
+        }
+        Stmt::ForCounted(cf) => {
+            expr_calls_ranged(&cf.init, summaries)
+                || expr_calls_ranged(&cf.limit, summaries)
+                || stmts_call_ranged(&cf.body, summaries)
+        }
+        Stmt::SwitchUnion { arms, default_body, .. } => {
+            arms.iter().any(|a| stmts_call_ranged(&a.body, summaries))
+                || stmts_call_ranged(default_body, summaries)
+        }
+        Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            expr_calls_ranged(scrutinee, summaries)
+                || arms.iter().any(|(_, b)| stmts_call_ranged(b, summaries))
+                || stmts_call_ranged(default_body, summaries)
+        }
+        Stmt::Return { value: Some(v), .. } => expr_calls_ranged(v, summaries),
+        _ => false,
+    })
+}
+
+fn expr_calls_ranged(e: &Expr, summaries: &[FnSummary]) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args } => {
+            summaries
+                .get(callee.0 as usize)
+                .is_some_and(|s| s.param_ranges.iter().any(Option::is_some))
+                || args.iter().any(|a| expr_calls_ranged(a, summaries))
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_calls_ranged(left, summaries) || expr_calls_ranged(right, summaries)
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::FieldGet { base: arg, .. } => {
+            expr_calls_ranged(arg, summaries)
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            expr_calls_ranged(cond, summaries)
+                || expr_calls_ranged(then_expr, summaries)
+                || expr_calls_ranged(else_expr, summaries)
+        }
+        ExprKind::StructLit { fields, .. } | ExprKind::UnionLit { fields, .. } | ExprKind::Math { args: fields, .. } => {
+            fields.iter().any(|a| expr_calls_ranged(a, summaries))
+        }
+        _ => false,
+    }
+}
+
 /// Prove `lo <= dv <= hi` using DBM bounds and Farkas linear facts for a ranged local.
 pub(crate) fn check_ranged_local(
     v: &mut FnVerifier<'_>,
@@ -170,6 +271,7 @@ pub(crate) fn check_ranged_local(
             v.repair_packets,
             v.fn_name,
             v.ret_ty,
+            v.ret_range,
             "ranged",
             span,
             &format!("Cannot prove `{local_name}` satisfies `Ranged<{lo}, {hi}>`"),
@@ -261,6 +363,7 @@ pub(crate) fn check_ranged_expr(
             v.repair_packets,
             v.fn_name,
             v.ret_ty,
+            v.ret_range,
             kind,
             span,
             &format!("Cannot prove {what} satisfies `Ranged<{lo}, {hi}>`"),
@@ -278,6 +381,7 @@ fn emit_ranged_error(
     repair_packets: &mut Vec<RepairPacket>,
     fn_name: &str,
     ret_ty: Ty,
+    ret_range: Option<(i128, i128)>,
     kind: &'static str,
     span: u32,
     msg: &str,
@@ -297,6 +401,7 @@ fn emit_ranged_error(
     repair_packets.push(build_repair_packet(
         fn_name,
         ret_ty,
+        ret_range,
         kind,
         line,
         col,

@@ -157,6 +157,7 @@ impl Checker {
                     self.expect_type(lhs_ty, rhs.ty, a.span.start, "assignment");
                     rhs
                 };
+                ctx.narrowed.remove(&lid);
                 out.push(Stmt::Assign {
                     local: lid,
                     value,
@@ -212,9 +213,23 @@ impl Checker {
                             unchecked: false,
                         },
                     };
+                    self.expect_brand(
+                        None,
+                        self.infer_expr_brand(&rhs, ctx),
+                        elem_ty,
+                        a.span.start,
+                        "element assignment",
+                    );
                     self.check_bin_op(op, cur, rhs, a.span.start, ctx.in_spec)
                 } else {
                     self.expect_type(elem_ty, rhs.ty, a.span.start, "element assignment");
+                    self.expect_brand(
+                        None,
+                        self.infer_expr_brand(&rhs, ctx),
+                        elem_ty,
+                        a.span.start,
+                        "element assignment",
+                    );
                     rhs
                 };
                 out.push(Stmt::IndexAssign {
@@ -532,6 +547,7 @@ impl Checker {
                 let right = self.check_expr(&l.right, Some(Ty::Bool), ctx);
                 self.expect_type(Ty::Bool, left.ty, left.span, "logical operand");
                 self.expect_type(Ty::Bool, right.ty, right.span, "logical operand");
+                ctx.explicit_brand_spans.insert(span, None);
                 Expr {
                     ty: Ty::Bool,
                     span,
@@ -548,13 +564,10 @@ impl Checker {
                 let then_e = self.check_expr(&c.consequent, expected, ctx);
                 let else_e = self.check_expr(&c.alternate, expected.or(Some(then_e.ty)), ctx);
                 self.expect_type(then_e.ty, else_e.ty, c.alternate.span().start, "ternary branches");
-                self.expect_brand(
-                    self.infer_expr_brand(&then_e, ctx),
-                    self.infer_expr_brand(&else_e, ctx),
-                    then_e.ty,
-                    c.alternate.span().start,
-                    "ternary branches",
-                );
+                let tb = self.infer_expr_brand(&then_e, ctx);
+                let eb = self.infer_expr_brand(&else_e, ctx);
+                self.expect_brand(tb, eb, then_e.ty, c.alternate.span().start, "ternary branches");
+                ctx.explicit_brand_spans.insert(span, if tb == eb { tb } else { None });
                 Expr {
                     ty: then_e.ty,
                     span,
@@ -849,13 +862,16 @@ impl Checker {
         // `x | 0` / `x >>> 0` -> explicit modular conversion (`CastMode::Wrap`)!
         if b.operator == BinaryOperator::BitwiseOR && extract_const_i32_expr(&b.right) == Some(0) {
             if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::I32, span, ctx) {
+                ctx.explicit_brand_spans.insert(span, None);
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::I32), ctx);
             if lhs.ty == Ty::I32 {
-                return lhs;
+                ctx.explicit_brand_spans.insert(span, None);
+                return Expr { ty: lhs.ty, span, kind: lhs.kind };
             }
             if lhs.ty.is_numeric() {
+                ctx.explicit_brand_spans.insert(span, None);
                 return Expr {
                     ty: Ty::I32,
                     span,
@@ -871,6 +887,7 @@ impl Checker {
             && extract_const_i32_expr(&b.right) == Some(0)
         {
             if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::U32, span, ctx) {
+                ctx.explicit_brand_spans.insert(span, None);
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::U32), ctx);
@@ -1061,13 +1078,17 @@ impl Checker {
             }
         }
 
+        let mut res_brand = None;
         if left.ty != Ty::Error && right.ty != Ty::Error {
             let lb = self.infer_expr_brand(&left, ctx);
             let rb = self.infer_expr_brand(&right, ctx);
             if lb != rb {
                 self.expect_brand(lb, rb, left.ty, span, "binary operation");
+            } else if matches!(op, BinOp::Add | BinOp::Sub) {
+                res_brand = lb;
             }
         }
+        ctx.explicit_brand_spans.insert(span, res_brand);
         self.check_bin_op(op, left, right, span, ctx.in_spec)
     }
 
@@ -1197,6 +1218,13 @@ impl Checker {
             };
             (l, r)
         };
+        if left.ty != Ty::Error && right.ty != Ty::Error {
+            let lb = self.infer_expr_brand(&left, ctx);
+            let rb = self.infer_expr_brand(&right, ctx);
+            if lb != rb {
+                self.expect_brand(lb, rb, left.ty, b.span.start, "wrapping arithmetic");
+            }
+        }
         if !matches!(left.ty, Ty::I32 | Ty::U32) || left.ty != right.ty {
             return self.check_bin_op(op, left, right, b.span.start, ctx.in_spec);
         }

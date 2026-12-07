@@ -180,6 +180,8 @@ impl Checker {
                         ctx.narrowed.insert(lid, (uid, otag, osid));
                     }
                 }
+                invalidate_reassigned_narrowed(&then_body, &mut ctx.narrowed);
+                invalidate_reassigned_narrowed(&else_body, &mut ctx.narrowed);
                 out.push(Stmt::If {
                     cond,
                     then_body,
@@ -197,6 +199,7 @@ impl Checker {
                 ctx.push_scope();
                 self.check_stmt(&w.body, ctx, &mut body);
                 ctx.pop_scope();
+                invalidate_reassigned_narrowed(&body, &mut ctx.narrowed);
                 if let Some(lreq) = ctx.loop_req_stack.pop() {
                     req.merge_from(lreq);
                 }
@@ -209,10 +212,14 @@ impl Checker {
                 });
             }
             Statement::ForStatement(for_s) => {
+                let start_len = out.len();
                 self.check_for_stmt(for_s, ctx, out);
+                invalidate_reassigned_narrowed(&out[start_len..], &mut ctx.narrowed);
             }
             Statement::SwitchStatement(sw) => {
+                let start_len = out.len();
                 self.check_switch_stmt(sw, ctx, out);
+                invalidate_reassigned_narrowed(&out[start_len..], &mut ctx.narrowed);
             }
             Statement::ReturnStatement(ret) => {
                 let value = if let Some(arg) = &ret.argument {
@@ -307,13 +314,28 @@ impl Checker {
                                 .type_annotation
                                 .as_ref()
                                 .map(|a| self.resolve_type(&a.type_annotation));
+                            let decl_range = d
+                                .type_annotation
+                                .as_ref()
+                                .and_then(|a| self.extract_type_range(&a.type_annotation));
+                            let decl_brand = d
+                                .type_annotation
+                                .as_ref()
+                                .and_then(|a| self.extract_type_brand(&a.type_annotation));
                             let hint = declared.or_else(|| is_integer_literal(init_ast).then_some(Ty::I32));
                             let init_e = self.check_expr(init_ast, hint, ctx);
                             let ty = declared.unwrap_or(init_e.ty);
+                            let init_brand = self.infer_expr_brand(&init_e, ctx);
                             if let Some(dt) = declared {
                                 self.expect_type(dt, init_e.ty, d.span.start, "`for` initializer");
+                                self.expect_brand(decl_brand, init_brand, dt, d.span.start, "`for` initializer");
                             }
+                            let eff_brand = if declared.is_some() { decl_brand } else { init_brand };
                             let lid = ctx.add_local(name, sym, ty, false, false);
+                            ctx.locals[lid.0 as usize].range = decl_range;
+                            if let Some(b) = eff_brand {
+                                ctx.local_brands.insert(lid, b);
+                            }
                             out.push(Stmt::Let {
                                 local: lid,
                                 init: init_e,
@@ -463,6 +485,14 @@ impl Checker {
             }
         };
 
+        // If the IV has a `Ranged` or `Brand` annotation, fall back to the general `for` checker
+        // so refinement and brand rules are enforced uniformly!
+        if decl.type_annotation.as_ref().is_some_and(|a| {
+            self.extract_type_range(&a.type_annotation).is_some()
+                || self.extract_type_brand(&a.type_annotation).is_some()
+        }) {
+            return None;
+        }
         // Determine iv type: downward loops require signed `i32` (never unsigned underflow).
         let declared_ty = decl
             .type_annotation
@@ -482,6 +512,9 @@ impl Checker {
         };
 
         let init = self.check_expr(init_ast, Some(iv_ty), ctx);
+        if self.infer_expr_brand(&init, ctx).is_some() {
+            return None;
+        }
         self.expect_type(iv_ty, init.ty, init_ast.span().start, "counted `for` init");
 
         // Evaluate limit expression (`.length` is now `i32` everywhere — no special-case cast!).
@@ -909,11 +942,11 @@ impl Checker {
                     continue;
                 };
                 let fsym = self.interner.intern(&fname);
-                let Some((fidx, fty, fbrand)) = self
+                let Some((fidx, fty, fbrand, frange)) = self
                     .types
                     .struct_def(cursor.struct_id)
                     .find_field(fsym)
-                    .map(|(i, f)| (i, f.ty, f.brand))
+                    .map(|(i, f)| (i, f.ty, f.brand, f.range))
                 else {
                     self.diags.error(
                         "IBX1009",
@@ -929,6 +962,7 @@ impl Checker {
                 };
                 let bsym = self.interner.intern(&bind_name);
                 let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
+                ctx.locals[lid.0 as usize].range = frange;
                 if let Some(b) = fbrand {
                     ctx.local_brands.insert(lid, b);
                 }
@@ -1022,11 +1056,11 @@ impl Checker {
                 continue;
             };
             let fsym = self.interner.intern(&fname);
-            let Some((fidx, fty, fbrand)) = self
+            let Some((fidx, fty, fbrand, frange)) = self
                 .types
                 .struct_def(sid)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty, f.brand))
+                .map(|(i, f)| (i, f.ty, f.brand, f.range))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1039,6 +1073,7 @@ impl Checker {
             };
             let bsym = self.interner.intern(&bind_name);
             let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
+            ctx.locals[lid.0 as usize].range = frange;
             if let Some(b) = fbrand {
                 ctx.local_brands.insert(lid, b);
             }
@@ -1259,5 +1294,50 @@ fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>) -> bool {
                 || ast_expr_mutates_any(&c.alternate, names)
         }
         _ => false,
+    }
+}
+
+/// Remove any local reassigned inside `stmts` from `narrowed` so union reassignments in
+/// branches or loops can never leave a stale variant narrowing active downstream.
+fn invalidate_reassigned_narrowed(
+    stmts: &[Stmt],
+    narrowed: &mut rustc_hash::FxHashMap<LocalId, (UnionId, i32, StructId)>,
+) {
+    if narrowed.is_empty() {
+        return;
+    }
+    for s in stmts {
+        match s {
+            Stmt::Assign { local, .. } => {
+                narrowed.remove(local);
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                invalidate_reassigned_narrowed(then_body, narrowed);
+                invalidate_reassigned_narrowed(else_body, narrowed);
+            }
+            Stmt::While { body, .. } => invalidate_reassigned_narrowed(body, narrowed),
+            Stmt::ForCounted(cf) => invalidate_reassigned_narrowed(&cf.body, narrowed),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    invalidate_reassigned_narrowed(&a.body, narrowed);
+                }
+                invalidate_reassigned_narrowed(default_body, narrowed);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    invalidate_reassigned_narrowed(b, narrowed);
+                }
+                invalidate_reassigned_narrowed(default_body, narrowed);
+            }
+            _ => {}
+        }
     }
 }

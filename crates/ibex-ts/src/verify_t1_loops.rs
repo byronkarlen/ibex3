@@ -768,21 +768,7 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
                     state.forget(fv);
                 }
             }
-            for (fv, lin, iv) in updates {
-                if let Some(lv) = lin {
-                    if lv.var == 0 {
-                        state.assign_const(fv, lv.off);
-                    } else if lv.var != fv {
-                        state.assign_var_plus_const(fv, lv.var, lv.off);
-                    } else if lv.off != 0 {
-                        state.assign_var_plus_const(fv, fv, lv.off);
-                    }
-                } else if let Some((lo, hi)) = iv {
-                    state.assign_interval(fv, Some(lo), Some(hi));
-                } else {
-                    state.forget(fv);
-                }
-            }
+            apply_parallel_field_updates(state, &updates);
         }
         ExprKind::Ternary {
             cond,
@@ -821,6 +807,68 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
                     state.forget(fv);
                 }
             }
+        }
+    }
+}
+
+pub(crate) type FieldUpdate = (usize, Option<LinVal>, Option<(i128, i128)>);
+
+/// Apply parallel field updates (`p = { x: p.y, y: p.x }`) soundly without sequential overwrite.
+pub(crate) fn apply_parallel_field_updates(state: &mut Dbm, updates: &[FieldUpdate]) {
+    let targets: BTreeSet<usize> = updates.iter().map(|&(fv, _, _)| fv).collect();
+    let has_conflict = updates
+        .iter()
+        .any(|&(fv, lin, _)| lin.is_some_and(|lv| lv.var != 0 && lv.var != fv && targets.contains(&lv.var)));
+    if !has_conflict {
+        for &(fv, lin, iv) in updates {
+            if let Some(lv) = lin {
+                if lv.var == 0 {
+                    state.assign_const(fv, lv.off);
+                } else if lv.var != fv {
+                    state.assign_var_plus_const(fv, lv.var, lv.off);
+                } else if lv.off != 0 {
+                    state.assign_var_plus_const(fv, fv, lv.off);
+                }
+            } else if let Some((lo, hi)) = iv {
+                state.assign_interval(fv, Some(lo), Some(hi));
+            } else {
+                state.forget(fv);
+            }
+        }
+        return;
+    }
+    let old = state.clone();
+    let n = state.len();
+    for &fv in &targets {
+        state.forget(fv);
+    }
+    for &(fv, lin, iv) in updates {
+        if let Some(lv) = lin {
+            if lv.var == 0 {
+                state.assign_const(fv, lv.off);
+            } else if !targets.contains(&lv.var) {
+                state.assign_var_plus_const(fv, lv.var, lv.off);
+            } else {
+                let (lo, hi) = old.bounds(lv.var);
+                state.assign_interval(
+                    fv,
+                    lo.map(|l| l + lv.off),
+                    hi.map(|h| h + lv.off),
+                );
+                for k in 0..n {
+                    if k == 0 || targets.contains(&k) {
+                        continue;
+                    }
+                    if let Some(c) = old.diff_upper(lv.var, k) {
+                        state.add_diff(fv, k, c + lv.off);
+                    }
+                    if let Some(c) = old.diff_upper(k, lv.var) {
+                        state.add_diff(k, fv, c - lv.off);
+                    }
+                }
+            }
+        } else if let Some((lo, hi)) = iv {
+            state.assign_interval(fv, Some(lo), Some(hi));
         }
     }
 }

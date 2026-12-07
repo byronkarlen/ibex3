@@ -237,6 +237,51 @@ impl Checker {
         if let Some(brand_e) = self.try_check_brand_call(c, cname, ctx) {
             return brand_e;
         }
+        if cname == "asBytes" {
+            if c.arguments.len() != 1 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`asBytes(buf)` expects exactly 1 `Uint8Array` or `Bytes` argument",
+                    "Zero-copy view conversion from `Uint8Array` to `Bytes`.",
+                    "Call `asBytes(buf)`.",
+                );
+                return err_expr(span);
+            }
+            let arg = self.check_arg(&c.arguments[0], None, ctx);
+            if !arg.ty.is_byte_source() && arg.ty != Ty::Error {
+                self.expect_type(Ty::BytesView, arg.ty, arg.span, "`asBytes`");
+                return err_expr(span);
+            }
+            ctx.explicit_brand_spans.insert(span, None);
+            if matches!(arg.ty, Ty::BytesView | Ty::StrSlice) {
+                return Expr {
+                    ty: Ty::BytesView,
+                    span,
+                    kind: arg.kind,
+                };
+            }
+            let len_e = Expr {
+                ty: Ty::I32,
+                span,
+                kind: ExprKind::LengthGet {
+                    buf: Box::new(arg.clone()),
+                },
+            };
+            return Expr {
+                ty: Ty::BytesView,
+                span,
+                kind: ExprKind::StrSlice {
+                    base: Box::new(arg),
+                    start: Box::new(Expr {
+                        ty: Ty::I32,
+                        span,
+                        kind: ExprKind::LitI32(0),
+                    }),
+                    end: Box::new(len_e),
+                },
+            };
+        }
 
         // Scalar conversions: `i32(x)`, `u32(x)`, `i53(x)`, `f64(x)`
         if matches!(cname, "i32" | "u32" | "i53" | "f64") {
@@ -343,6 +388,9 @@ impl Checker {
             let right = self.check_arg(&c.arguments[1], Some(operand_ty), ctx);
             self.expect_type(operand_ty, left.ty, left.span, cname);
             self.expect_type(operand_ty, right.ty, right.span, cname);
+            self.expect_brand(None, self.infer_expr_brand(&left, ctx), operand_ty, left.span, cname);
+            self.expect_brand(None, self.infer_expr_brand(&right, ctx), operand_ty, right.span, cname);
+            ctx.explicit_brand_spans.insert(span, None);
             let div_op = match (cname, operand_ty) {
                 ("idiv" | "checkedDiv", Ty::I53) => IntDivOp::CheckedI53Div,
                 ("imod" | "checkedMod", Ty::I53) => IntDivOp::CheckedI53Mod,
@@ -559,6 +607,7 @@ impl Checker {
             );
             args.push(expr);
         }
+        ctx.explicit_brand_spans.insert(span, sig.ret_brand);
         Expr {
             ty: sig.ret_ty,
             span,
@@ -619,6 +668,7 @@ impl Checker {
                 return err_expr(span);
             }
             let first = self.check_arg(&arguments[0], None, ctx);
+            let first_brand = self.infer_expr_brand(&first, ctx);
             let elem_ty = if first.ty.is_numeric() { first.ty } else { Ty::F64 };
             if !first.ty.is_numeric() && first.ty != Ty::Error {
                 self.expect_type(Ty::F64, first.ty, first.span, &format!("`Math.{name}`"));
@@ -627,6 +677,13 @@ impl Checker {
             for a in &arguments[1..] {
                 let next = self.check_arg(a, Some(elem_ty), ctx);
                 self.expect_type(elem_ty, next.ty, next.span, &format!("`Math.{name}`"));
+                self.expect_brand(
+                    first_brand,
+                    self.infer_expr_brand(&next, ctx),
+                    elem_ty,
+                    next.span,
+                    &format!("`Math.{name}`"),
+                );
                 acc = Expr {
                     ty: elem_ty,
                     span,
@@ -636,6 +693,7 @@ impl Checker {
                     },
                 };
             }
+            ctx.explicit_brand_spans.insert(span, first_brand);
             return acc;
         }
         if arguments.len() != op.arity() {

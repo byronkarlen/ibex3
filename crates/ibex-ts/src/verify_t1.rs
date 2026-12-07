@@ -20,7 +20,7 @@ use crate::verify_farkas::{
 };
 use crate::verify_ranged::{
     build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_local,
-    check_ranged_struct_fields,
+    check_ranged_struct_fields, fail_closed_ranged_on_vmap_overflow,
 };
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
@@ -220,6 +220,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
     for fi in order {
         let Some(vmap) = FnVarMap::build(module, &module.functions[fi]) else {
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
+            fail_closed_ranged_on_vmap_overflow(&module.functions[fi], &mut fn_summaries, fi, diags);
             continue;
         };
         let fn_name = module.functions[fi].name.clone();
@@ -374,6 +375,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
                     let pkt = build_repair_packet(
                         &fn_name,
                         fn_ret_ty,
+                        fn_ret_range,
                         "ensures",
                         line,
                         col,
@@ -677,6 +679,7 @@ impl<'a> FnVerifier<'a> {
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
                             self.ret_ty,
+                            self.ret_range,
                             "bounds",
                             line,
                             col,
@@ -766,6 +769,7 @@ impl<'a> FnVerifier<'a> {
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
                             self.ret_ty,
+                            self.ret_range,
                             "binary-bounds",
                             line,
                             col,
@@ -1120,6 +1124,7 @@ impl<'a> FnVerifier<'a> {
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
                             self.ret_ty,
+                            self.ret_range,
                             "bounds",
                             line,
                             col,
@@ -1324,6 +1329,7 @@ impl<'a> FnVerifier<'a> {
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
                             self.ret_ty,
+                            self.ret_range,
                             "binary-bounds",
                             line,
                             col,
@@ -1388,6 +1394,7 @@ impl<'a> FnVerifier<'a> {
                                     self.repair_packets.push(build_repair_packet(
                                         self.fn_name,
                                         self.ret_ty,
+                                        self.ret_range,
                                         "call-requires",
                                         line,
                                         col,

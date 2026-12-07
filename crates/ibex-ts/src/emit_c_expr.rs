@@ -202,8 +202,8 @@ impl<'a> FnCEmitter<'a> {
                 unchecked,
                 spec_exact,
             } => {
-                let l = self.eval_expr_for_lhs(left, &[right]);
-                let r = self.eval_expr(right);
+                let l_raw = self.eval_expr_for_lhs(left, &[right]);
+                let r_raw = self.eval_expr(right);
                 if *spec_exact {
                     let helper = match op {
                         BinOp::Add => "ibx_i128_add",
@@ -211,10 +211,12 @@ impl<'a> FnCEmitter<'a> {
                         BinOp::Mul => "ibx_i128_mul",
                         _ => "ibx_i128_add",
                     };
-                    let l128 = i128_spec_str(left, &l);
-                    let r128 = i128_spec_str(right, &r);
+                    let l128 = i128_spec_str(left, &l_raw);
+                    let r128 = i128_spec_str(right, &r_raw);
                     format!("{helper}({l128}, {r128})")
                 } else if *unchecked && self.allow_unchecked() {
+                    let l = narrow_spec_i128(left, &l_raw);
+                    let r = narrow_spec_i128(right, &r_raw);
                     let sym = match op {
                         BinOp::Add => "+",
                         BinOp::Sub => "-",
@@ -223,6 +225,8 @@ impl<'a> FnCEmitter<'a> {
                     };
                     format!("(({l}) {sym} ({r}))")
                 } else {
+                    let l = narrow_spec_i128(left, &l_raw);
+                    let r = narrow_spec_i128(right, &r_raw);
                     let (cty, helper) = match (e.ty, op) {
                         (Ty::I32, BinOp::Add) => ("int32_t", "ibx_checked_i32_add"),
                         (Ty::I32, BinOp::Sub) => ("int32_t", "ibx_checked_i32_sub"),
@@ -255,8 +259,10 @@ impl<'a> FnCEmitter<'a> {
                 right,
                 unchecked,
             } => {
-                let l = self.eval_expr_for_lhs(left, &[right]);
-                let r = self.eval_expr(right);
+                let l_raw = self.eval_expr_for_lhs(left, &[right]);
+                let r_raw = self.eval_expr(right);
+                let l = narrow_spec_i128(left, &l_raw);
+                let r = narrow_spec_i128(right, &r_raw);
                 let is_div = matches!(
                     op,
                     IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div
@@ -343,23 +349,30 @@ impl<'a> FnCEmitter<'a> {
                 then_expr,
                 else_expr,
             } => {
+                let use_i128 = is_spec_i128(then_expr) || is_spec_i128(else_expr);
                 if expr_may_trap_or_call(then_expr) || expr_may_trap_or_call(else_expr) {
                     let c = self.eval_expr(cond);
                     let res = self.fresh("tern");
-                    let rty = c_type(&self.module.types, e.ty);
+                    let rty = if use_i128 {
+                        "IbxI128".to_owned()
+                    } else {
+                        c_type(&self.module.types, e.ty)
+                    };
                     self.write_indent();
                     let _ = writeln!(self.out, "{rty} {res};");
                     self.write_indent();
                     let _ = writeln!(self.out, "if (({c}) != 0) {{");
                     self.indent += 1;
-                    let tv = self.eval_expr(then_expr);
+                    let tv_raw = self.eval_expr(then_expr);
+                    let tv = if use_i128 { i128_spec_str(then_expr, &tv_raw) } else { tv_raw };
                     self.write_indent();
                     let _ = writeln!(self.out, "{res} = {tv};");
                     self.indent -= 1;
                     self.write_indent();
                     self.out.push_str("} else {\n");
                     self.indent += 1;
-                    let ev = self.eval_expr(else_expr);
+                    let ev_raw = self.eval_expr(else_expr);
+                    let ev = if use_i128 { i128_spec_str(else_expr, &ev_raw) } else { ev_raw };
                     self.write_indent();
                     let _ = writeln!(self.out, "{res} = {ev};");
                     self.indent -= 1;
@@ -368,8 +381,10 @@ impl<'a> FnCEmitter<'a> {
                     res
                 } else {
                     let c = self.eval_expr(cond);
-                    let t = self.eval_expr(then_expr);
-                    let f = self.eval_expr(else_expr);
+                    let t_raw = self.eval_expr(then_expr);
+                    let f_raw = self.eval_expr(else_expr);
+                    let t = if use_i128 { i128_spec_str(then_expr, &t_raw) } else { t_raw };
+                    let f = if use_i128 { i128_spec_str(else_expr, &f_raw) } else { f_raw };
                     format!("(({c}) ? ({t}) : ({f}))")
                 }
             }
@@ -1089,25 +1104,27 @@ impl<'a> FnCEmitter<'a> {
             return format!("(ibx_i128_cmp({l128}, {r128}) {cmp_op} 0)");
         }
         if matches!(left.ty, Ty::I32 | Ty::U32) {
+            let ln = narrow_spec_i128(left, &l);
+            let rn = narrow_spec_i128(right, &r);
             match op {
                 BinOp::Shl => {
                     return format!(
-                        "ibx_i32_shl(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
+                        "ibx_i32_shl(ibx_u32_to_i32((uint32_t)({ln})), ibx_u32_to_i32((uint32_t)({rn})))"
                     );
                 }
                 BinOp::Shr => {
                     return format!(
-                        "ibx_i32_shr(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
+                        "ibx_i32_shr(ibx_u32_to_i32((uint32_t)({ln})), ibx_u32_to_i32((uint32_t)({rn})))"
                     );
                 }
-                BinOp::UShr => return format!("ibx_u32_shr((uint32_t)({l}), (uint32_t)({r}))"),
+                BinOp::UShr => return format!("ibx_u32_shr((uint32_t)({ln}), (uint32_t)({rn}))"),
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                     let sym = match op {
                         BinOp::BitAnd => "&",
                         BinOp::BitOr => "|",
                         _ => "^",
                     };
-                    return format!("ibx_u32_to_i32((uint32_t)({l}) {sym} (uint32_t)({r}))");
+                    return format!("ibx_u32_to_i32((uint32_t)({ln}) {sym} (uint32_t)({rn}))");
                 }
                 _ => {}
             }
@@ -1166,7 +1183,8 @@ impl<'a> FnCEmitter<'a> {
         let mut vals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let later: Vec<&Expr> = args[i + 1..].iter().collect();
-            vals.push(self.eval_expr_for_lhs(a, &later));
+            let raw = self.eval_expr_for_lhs(a, &later);
+            vals.push(narrow_spec_i128(a, &raw));
         }
         match op {
             MathOp::Sqrt => format!("sqrt({})", vals[0]),
@@ -1228,7 +1246,27 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
 }
 
 pub(crate) fn is_spec_i128(e: &Expr) -> bool {
-    matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. })
+    match &e.kind {
+        ExprKind::I53Bin { spec_exact: true, .. } => true,
+        ExprKind::Old(inner) => is_spec_i128(inner),
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => is_spec_i128(then_expr) || is_spec_i128(else_expr),
+        _ => false,
+    }
+}
+
+fn narrow_spec_i128(e: &Expr, val: &str) -> String {
+    if !is_spec_i128(e) {
+        return val.to_owned();
+    }
+    match e.ty {
+        Ty::I32 => format!("(int32_t)ibx_i128_to_i64({val})"),
+        Ty::U32 => format!("(uint32_t)ibx_i128_to_i64({val})"),
+        _ => format!("ibx_i128_to_i64({val})"),
+    }
 }
 
 pub(crate) fn i128_spec_str(e: &Expr, val: &str) -> String {

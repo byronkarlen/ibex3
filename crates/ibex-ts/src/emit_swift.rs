@@ -84,6 +84,48 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
             );
         }
     }
+    // Emit public Sendable Swift structs for flat POD export params/returns (avoids SE-0409 C leakage).
+    let mut emitted_pod = Vec::new();
+    for f in &module.functions {
+        if !f.exported {
+            continue;
+        }
+        let mut sids = Vec::new();
+        for &pid in &f.params {
+            if let Ty::Struct(sid) = f.locals[pid.0 as usize].ty {
+                sids.push(sid);
+            }
+        }
+        if let Ty::Struct(sid) = f.ret_ty {
+            sids.push(sid);
+        }
+        for sid in sids {
+            if emitted_pod.contains(&sid) {
+                continue;
+            }
+            emitted_pod.push(sid);
+            let s = module.types.struct_def(sid);
+            let _ = writeln!(out, "\n    nonisolated public struct {}: Sendable, Equatable {{", s.name);
+            for fld in &s.fields {
+                let fnm = escape_swift_ident(&fld.name);
+                let _ = writeln!(out, "        public var {fnm}: {}", swift_ret_ty(module, fld.ty));
+            }
+            let _ = write!(out, "        public init(");
+            for (i, fld) in s.fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let fnm = escape_swift_ident(&fld.name);
+                let _ = write!(out, "{fnm}: {}", swift_ret_ty(module, fld.ty));
+            }
+            out.push_str(") {\n");
+            for fld in &s.fields {
+                let fnm = escape_swift_ident(&fld.name);
+                let _ = writeln!(out, "            self.{fnm} = {fnm}");
+            }
+            out.push_str("        }\n    }\n");
+        }
+    }
     out.push('\n');
 
     for f in &module.functions {
@@ -202,7 +244,20 @@ fn emit_swift_fn(
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
         match p.ty {
             Ty::Bool => call_args.push(format!("{pname} ? 1 : 0")),
-            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 | Ty::Struct(_) => call_args.push(pname),
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
+            Ty::Struct(sid) => {
+                let s = module.types.struct_def(sid);
+                let mut inits = Vec::with_capacity(s.fields.len());
+                for fld in &s.fields {
+                    let fnm = escape_swift_ident(&fld.name);
+                    if fld.ty == Ty::Bool {
+                        inits.push(format!("f_{}: {pname}.{fnm} ? 1 : 0", fld.name));
+                    } else {
+                        inits.push(format!("f_{}: {pname}.{fnm}", fld.name));
+                    }
+                }
+                call_args.push(format!("IbxS_{}({})", s.name, inits.join(", ")));
+            }
             Ty::TypedArray(_) if raw_buffers => {
                 call_args.push(format!("{pname}.baseAddress"));
                 call_args.push(format!("len_{idx}"));
@@ -274,6 +329,18 @@ fn emit_swift_fn(
     if has_ret {
         if f.ret_ty == Ty::Bool {
             out.push_str("        return outVal != 0\n");
+        } else if let Ty::Struct(sid) = f.ret_ty {
+            let s = module.types.struct_def(sid);
+            let mut args = Vec::with_capacity(s.fields.len());
+            for fld in &s.fields {
+                let fnm = escape_swift_ident(&fld.name);
+                if fld.ty == Ty::Bool {
+                    args.push(format!("{fnm}: outVal.f_{} != 0", fld.name));
+                } else {
+                    args.push(format!("{fnm}: outVal.f_{}", fld.name));
+                }
+            }
+            let _ = writeln!(out, "        return {}({})", s.name, args.join(", "));
         } else {
             out.push_str("        return outVal\n");
         }
@@ -301,7 +368,7 @@ fn swift_param_ty(module: &Module, ty: Ty, is_written: bool, raw_buffers: bool) 
         Ty::U32 => "UInt32".to_owned(),
         Ty::I53 => "Int64".to_owned(),
         Ty::F64 => "Double".to_owned(),
-        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
+        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         Ty::TypedArray(k) => {
             let elem = swift_ta_elem(k);
             if raw_buffers {
@@ -336,7 +403,7 @@ fn swift_ret_ty(module: &Module, ty: Ty) -> String {
         Ty::U32 => "UInt32".to_owned(),
         Ty::I53 => "Int64".to_owned(),
         Ty::F64 => "Double".to_owned(),
-        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
+        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         _ => "Int32".to_owned(),
     }
 }
