@@ -175,7 +175,14 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
         ExprKind::Un { op: UnOp::BitNot, arg } => eval_expr_tnum_dbm(arg, state, vmap).bitnot(),
         ExprKind::Bin { op, left, right } => {
             let l = eval_expr_tnum_dbm(left, state, vmap);
-            let r = eval_expr_tnum_dbm(right, state, vmap);
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
+            let r = eval_expr_tnum_dbm(right, &r_state, vmap);
             match op {
                 BinOp::BitAnd => l.bitand(r),
                 BinOp::BitOr => l.bitor(r),

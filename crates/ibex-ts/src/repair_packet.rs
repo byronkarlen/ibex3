@@ -1187,7 +1187,10 @@ impl<'a> FnVerifier<'a> {
                         }
                     }
                     let neg = refine_cond(&bound, e_cond, false, self.vmap);
-                    (bound.clone(), (!neg.is_bottom() && !bound.le(&neg)).then_some(neg))
+                    (
+                        bound.clone(),
+                        (!neg.is_bottom() && (all_exits_refuted || !bound.le(&neg))).then_some(neg),
+                    )
                 } else {
                     (Dbm::top(self.vmap.n()), None)
                 };

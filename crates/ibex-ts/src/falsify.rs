@@ -16,7 +16,7 @@ static FALSIFY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 use crate::CheckedModule;
 use crate::diag::{Diagnostic, Severity, push_json_str};
 use crate::emit_js::{JsEmitOptions, emit_js};
-use crate::ir::{ContractKind, ContractMode, Expr, ExprKind, Function, Stmt};
+use crate::ir::{BinOp, ContractKind, ContractMode, Expr, ExprKind, Function, Module, Stmt};
 use crate::types::{TaKind, Ty};
 use crate::verify_t1::ObligationStatus;
 
@@ -220,7 +220,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     js.push_str("const __ibxTargets = [\n");
     for &fi in &targets {
         let f = &module.functions[fi];
-        let (ex_i32, ex_u32, ex_i53) = extract_requires_seeds(f);
+        let (ex_i32, ex_u32, ex_i53, ex_f64) = extract_requires_seeds(module, f);
         let _ = write!(js, "  {{ name: {:?}, fn: {}, params: [", f.name, f.name);
         for (pi, &pid) in f.params.iter().enumerate() {
             if pi > 0 {
@@ -232,7 +232,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
         }
         let _ = writeln!(
             js,
-            "], extraI32: {ex_i32:?}, extraU32: {ex_u32:?}, extraI53: {ex_i53:?} }},"
+            "], extraI32: {ex_i32:?}, extraU32: {ex_u32:?}, extraI53: {ex_i53:?}, extraF64: {ex_f64:?} }},"
         );
     }
     js.push_str("];\n");
@@ -294,6 +294,9 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
 
     for res in parsed {
         let fn_entry = checked.report.functions.iter().find(|f| f.name == res.name);
+        let fn_file = fn_entry
+            .map_or(module.filename.as_str(), |f| f.file.as_str())
+            .to_owned();
         let line = fn_entry.map_or(1, |f| f.line);
         let col = fn_entry.map_or(1, |f| f.col);
 
@@ -310,7 +313,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                 diagnostics.push(Diagnostic {
                     code: "IBX3004",
                     severity: Severity::Error,
-                    file: module.filename.clone(),
+                    file: fn_file.clone(),
                     line,
                     col,
                     message: format!(
@@ -335,7 +338,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                 diagnostics.push(Diagnostic {
                     code: "IBX3001",
                     severity: Severity::Error,
-                    file: module.filename.clone(),
+                    file: fn_file.clone(),
                     line,
                     col,
                     message: format!(
@@ -378,7 +381,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                 diagnostics.push(Diagnostic {
                     code: "IBX3002",
                     severity: Severity::Warning,
-                    file: module.filename.clone(),
+                    file: first.file.clone(),
                     line: first.line,
                     col: first.col,
                     message: format!("[NO_COUNTEREXAMPLE_FOUND] `{}`: {summary}", res.name),
@@ -407,70 +410,157 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     })
 }
 
-fn extract_requires_seeds(f: &Function) -> (Vec<i32>, Vec<u32>, Vec<i64>) {
-    let mut s_i32 = std::collections::BTreeSet::new();
-    let mut s_u32 = std::collections::BTreeSet::new();
-    let mut s_i53 = std::collections::BTreeSet::new();
-    fn walk(
-        e: &Expr,
-        si: &mut std::collections::BTreeSet<i32>,
-        su: &mut std::collections::BTreeSet<u32>,
-        s5: &mut std::collections::BTreeSet<i64>,
-    ) {
+fn extract_requires_seeds(
+    module: &Module,
+    f: &Function,
+) -> (Vec<i32>, Vec<u32>, Vec<i64>, Vec<f64>) {
+    #[derive(Default)]
+    struct SeedAcc {
+        i32s: Vec<i32>,
+        u32s: Vec<u32>,
+        i53s: Vec<i64>,
+        f64s: Vec<f64>,
+        seen_i32: std::collections::BTreeSet<i32>,
+        seen_u32: std::collections::BTreeSet<u32>,
+        seen_i53: std::collections::BTreeSet<i64>,
+        seen_f64: std::collections::BTreeSet<u64>,
+    }
+    impl SeedAcc {
+        fn push_i32(&mut self, v: i32) {
+            if self.i32s.len() < 32 && self.seen_i32.insert(v) {
+                self.i32s.push(v);
+            }
+        }
+        fn push_u32(&mut self, v: u32) {
+            if self.u32s.len() < 32 && self.seen_u32.insert(v) {
+                self.u32s.push(v);
+            }
+        }
+        fn push_i53(&mut self, v: i64) {
+            if self.i53s.len() < 32 && self.seen_i53.insert(v) {
+                self.i53s.push(v);
+            }
+        }
+        fn push_f64(&mut self, v: f64) {
+            if v.is_finite() && self.f64s.len() < 32 && self.seen_f64.insert(v.to_bits()) {
+                self.f64s.push(v);
+            }
+        }
+    }
+    fn walk_expr(module: &Module, e: &Expr, acc: &mut SeedAcc, depth: u8) {
+        if depth >= 8 {
+            return;
+        }
         match &e.kind {
             ExprKind::LitI32(v) => {
-                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
-                    si.insert(c);
+                for c in [*v, v.saturating_sub(1), v.saturating_add(1), *v / 2] {
+                    acc.push_i32(c);
                 }
             }
             ExprKind::LitU32(v) => {
-                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
-                    su.insert(c);
+                for c in [*v, v.saturating_sub(1), v.saturating_add(1), *v / 2] {
+                    acc.push_u32(c);
                 }
             }
             ExprKind::LitI53(v) => {
-                for c in [v.saturating_sub(1), *v, v.saturating_add(1), *v / 2] {
-                    s5.insert(c);
+                for c in [*v, v.saturating_sub(1), v.saturating_add(1), *v / 2] {
+                    acc.push_i53(c);
+                }
+            }
+            ExprKind::LitF64(v) => {
+                for c in [*v, *v - 1.0, *v + 1.0, *v * 0.5] {
+                    acc.push_f64(c);
+                }
+            }
+            ExprKind::Global(g) => {
+                if let Some(gd) = module.globals.get(g.0 as usize)
+                    && gd.is_const
+                {
+                    walk_expr(module, &gd.init, acc, depth + 1);
                 }
             }
             ExprKind::Bin { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
             | ExprKind::IndexGet { buf: left, index: right, .. } => {
-                walk(left, si, su, s5);
-                walk(right, si, su, s5);
+                walk_expr(module, left, acc, depth + 1);
+                walk_expr(module, right, acc, depth + 1);
             }
             ExprKind::Un { arg, .. }
             | ExprKind::Cast { arg, .. }
-            | ExprKind::RangedCheck { expr: arg, .. } => walk(arg, si, su, s5),
+            | ExprKind::RangedCheck { expr: arg, .. } => {
+                walk_expr(module, arg, acc, depth + 1);
+            }
             ExprKind::Ternary { cond, then_expr, else_expr }
             | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
-                walk(cond, si, su, s5);
-                walk(then_expr, si, su, s5);
-                walk(else_expr, si, su, s5);
+                walk_expr(module, cond, acc, depth + 1);
+                walk_expr(module, then_expr, acc, depth + 1);
+                walk_expr(module, else_expr, acc, depth + 1);
             }
             ExprKind::Call { args, .. } | ExprKind::Math { args, .. } => {
                 for a in args {
-                    walk(a, si, su, s5);
+                    walk_expr(module, a, acc, depth + 1);
                 }
             }
             _ => {}
         }
     }
+    fn walk_eq_expr(module: &Module, e: &Expr, acc: &mut SeedAcc) {
+        match &e.kind {
+            ExprKind::Bin { op: BinOp::Eq | BinOp::Neq, left, right } => {
+                walk_expr(module, left, acc, 0);
+                walk_expr(module, right, acc, 0);
+            }
+            ExprKind::Bin { op: BinOp::And | BinOp::Or, left, right } => {
+                walk_eq_expr(module, left, acc);
+                walk_eq_expr(module, right, acc);
+            }
+            ExprKind::Un { arg, .. } => walk_eq_expr(module, arg, acc),
+            _ => {}
+        }
+    }
+    fn walk_body_eq(module: &Module, stmts: &[Stmt], acc: &mut SeedAcc) {
+        for s in stmts {
+            match s {
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    walk_eq_expr(module, cond, acc);
+                    walk_body_eq(module, then_body, acc);
+                    walk_body_eq(module, else_body, acc);
+                }
+                Stmt::SwitchInt { arms, default_body, .. } => {
+                    for (val, body) in arms {
+                        acc.push_i32(*val);
+                        if *val >= 0 {
+                            acc.push_u32(*val as u32);
+                        }
+                        walk_body_eq(module, body, acc);
+                    }
+                    walk_body_eq(module, default_body, acc);
+                }
+                Stmt::SwitchUnion { arms, default_body, .. } => {
+                    for arm in arms {
+                        walk_body_eq(module, &arm.body, acc);
+                    }
+                    walk_body_eq(module, default_body, acc);
+                }
+                Stmt::ForCounted(cf) => walk_body_eq(module, &cf.body, acc),
+                Stmt::While { body, .. } => walk_body_eq(module, body, acc),
+                _ => {}
+            }
+        }
+    }
+    let mut acc = SeedAcc::default();
     for s in &f.body {
         match s {
             Stmt::Contract { kind: ContractKind::Requires, cond, .. } => {
-                walk(cond, &mut s_i32, &mut s_u32, &mut s_i53);
+                walk_expr(module, cond, &mut acc, 0);
             }
             Stmt::Contract { kind: ContractKind::Ensures, .. } => {}
             _ => break,
         }
     }
-    (
-        s_i32.into_iter().take(24).collect(),
-        s_u32.into_iter().take(24).collect(),
-        s_i53.into_iter().take(24).collect(),
-    )
+    walk_body_eq(module, &f.body, &mut acc);
+    (acc.i32s, acc.u32s, acc.i53s, acc.f64s)
 }
 
 fn js_param_kind(ty: Ty) -> &'static str {
@@ -647,10 +737,11 @@ function __ibxFmtArg(v, kind) {
   if (v === -Infinity) return "-Infinity";
   return String(v);
 }
-function __ibxMakeVec(params, round, exI32, exU32, exI53) {
+function __ibxMakeVec(params, round, exI32, exU32, exI53, exF64) {
   const i32Seeds = exI32 && exI32.length ? exI32.concat(__IBX_I32_SEEDS) : __IBX_I32_SEEDS;
   const u32Seeds = exU32 && exU32.length ? exU32.concat(__IBX_U32_SEEDS) : __IBX_U32_SEEDS;
   const i53Seeds = exI53 && exI53.length ? exI53.concat(__IBX_I53_SEEDS) : __IBX_I53_SEEDS;
+  const f64Seeds = exF64 && exF64.length ? exF64.concat(__IBX_F64_SEEDS) : __IBX_F64_SEEDS;
   const args = new Array(params.length);
   const arrLens = [];
   for (let i = 0; i < params.length; i++) {
@@ -696,7 +787,9 @@ function __ibxMakeVec(params, round, exI32, exU32, exI53) {
         ? i53Seeds[(round + i) % i53Seeds.length]
         : __ibxPick([__ibxPick(i53Seeds), (__ibxNextU32() % 1000) - 500]);
     } else if (k === "f64") {
-      args[i] = __ibxPick(__IBX_F64_SEEDS);
+      args[i] = round < f64Seeds.length
+        ? f64Seeds[(round + i) % f64Seeds.length]
+        : __ibxPick(f64Seeds);
     } else {
       args[i] = 0;
     }
@@ -777,7 +870,7 @@ function __ibxRunFalsify(targets) {
     // Deterministic execution-count budget (independent of machine wall clock).
     const maxVec = t.params.length === 0 ? 1 : __ibxFalsifyMaxVec;
     for (let r = 0; r < maxVec; r++) {
-      const args = __ibxMakeVec(t.params, r, t.extraI32, t.extraU32, t.extraI53);
+      const args = __ibxMakeVec(t.params, r, t.extraI32, t.extraU32, t.extraI53, t.extraF64);
       tested++;
       const res = __ibxTestOnce(t.name, t.fn, args, t.params);
       if (res === "REQUIRES") { skippedRequires++; continue; }

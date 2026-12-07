@@ -199,6 +199,9 @@ pub(crate) fn eval_lin_form(
     state: &Dbm,
     vmap: &FnVarMap,
 ) -> Option<LinForm> {
+    if crate::verify_v010::expr_has_va_havoc(e) {
+        return None;
+    }
     match &e.kind {
         ExprKind::LitI32(v) => Some(LinForm {
             coeffs: BTreeMap::new(),

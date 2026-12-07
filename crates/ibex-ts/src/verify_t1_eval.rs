@@ -409,7 +409,14 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 };
                 best = (best.0.max(a), best.1.min(b));
             }
-            if let Some((sh, sh2)) = eval_interval(right, state, vmap)
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
+            if let Some((sh, sh2)) = eval_interval(right, &r_state, vmap)
                 && sh == sh2
                 && (0..=31).contains(&sh)
                 && let Some((lo, hi)) = eval_interval(left, state, vmap)
@@ -433,7 +440,14 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let (tlo, thi) = type_bounds(e.ty)?;
             // Soundness: signed right shift reinterprets its LHS as signed 32-bit `i32` FIRST!
             // Only apply monotonic shift bounds when `left` fits losslessly in `[I32_MIN, I32_MAX]`.
-            if let Some((sh, sh2)) = eval_interval(right, state, vmap)
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
+            if let Some((sh, sh2)) = eval_interval(right, &r_state, vmap)
                 && sh == sh2
                 && (0..=31).contains(&sh)
                 && let Some((lo, hi)) = eval_interval(left, state, vmap)
@@ -702,16 +716,21 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             .collect();
         match &rhs.kind {
             ExprKind::StructLit { fields, .. } => {
-                // Compute all RHS linear terms / intervals in left-to-right order with rolling havoc.
+                // Evaluate fields left-to-right with rolling havoc; if ANY field has VA havoc,
+                // never bind stale relational `LinVal` edges across field effects and persist post-havoc state.
+                let any_havoc = fields.iter().any(crate::verify_v010::expr_has_va_havoc);
                 let mut cur_s = state.clone();
                 let mut updates = Vec::with_capacity(field_vars.len());
-                for (fi, fv) in field_vars {
-                    if let Some(fe) = fields.get(fi) {
-                        let lin = eval_lin_expr(fe, &cur_s, vmap);
+                for (fi, fe) in fields.iter().enumerate() {
+                    if let Some(&(_, fv)) = field_vars.iter().find(|&&(f, _)| f == fi) {
+                        let lin = if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) };
                         let iv = eval_interval(fe, &cur_s, vmap);
                         updates.push((fv, lin, iv));
-                        crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);
                     }
+                    crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);
+                }
+                if any_havoc {
+                    *state = cur_s;
                 }
                 crate::verify_t1_loops::apply_parallel_field_updates(state, &updates);
             }

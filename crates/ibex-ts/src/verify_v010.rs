@@ -282,7 +282,7 @@ pub(crate) fn prove_clamp_bounds_ordered(
     false
 }
 
-/// Sound interval evaluation of `clamp(val, lo, hi)` assuming execution only continues when `lo <= hi`.
+/// Sound interval evaluation of `clamp(val, lo, hi)` with left-to-right havoc propagation.
 pub(crate) fn eval_clamp_interval(
     val: &Expr,
     lo: &Expr,
@@ -290,12 +290,27 @@ pub(crate) fn eval_clamp_interval(
     state: &Dbm,
     vmap: &FnVarMap,
 ) -> Option<(i128, i128)> {
-    let (l0, l1) = eval_interval(lo, state, vmap)?;
-    let (h0, h1) = eval_interval(hi, state, vmap)?;
+    let val_iv = eval_interval(val, state, vmap);
+    let s_lo = if expr_has_va_havoc(val) {
+        let mut h = state.clone();
+        havoc_push_effects(&mut h, val, vmap);
+        std::borrow::Cow::Owned(h)
+    } else {
+        std::borrow::Cow::Borrowed(state)
+    };
+    let (l0, l1) = eval_interval(lo, &s_lo, vmap)?;
+    let s_hi = if expr_has_va_havoc(lo) {
+        let mut h = s_lo.into_owned();
+        havoc_push_effects(&mut h, lo, vmap);
+        std::borrow::Cow::Owned(h)
+    } else {
+        s_lo
+    };
+    let (h0, h1) = eval_interval(hi, &s_hi, vmap)?;
     if l0 > h1 {
         return None;
     }
-    if let Some((x0, x1)) = eval_interval(val, state, vmap) {
+    if let Some((x0, x1)) = val_iv {
         let rlo = l0.max(x0.min(h0));
         let rhi = h1.min(x1.max(l1));
         if rlo <= rhi {
@@ -314,9 +329,23 @@ pub(crate) fn apply_clamp_assign(
     hi: &Expr,
     vmap: &FnVarMap,
 ) {
+    let any_havoc = expr_has_va_havoc(val) || expr_has_va_havoc(lo) || expr_has_va_havoc(hi);
     let iv = eval_clamp_interval(val, lo, hi, state, vmap);
-    let lo_lin = eval_lin_expr(lo, state, vmap).filter(|l| l.var != dv);
-    let hi_lin = eval_lin_expr(hi, state, vmap).filter(|l| l.var != dv);
+    let lo_lin = if any_havoc {
+        None
+    } else {
+        eval_lin_expr(lo, state, vmap).filter(|l| l.var != dv)
+    };
+    let hi_lin = if any_havoc {
+        None
+    } else {
+        eval_lin_expr(hi, state, vmap).filter(|l| l.var != dv)
+    };
+    if any_havoc {
+        havoc_push_effects(state, val, vmap);
+        havoc_push_effects(state, lo, vmap);
+        havoc_push_effects(state, hi, vmap);
+    }
     state.forget(dv);
     if let Some((rlo, rhi)) = iv {
         state.add_range(dv, rlo, rhi);

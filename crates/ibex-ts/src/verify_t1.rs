@@ -53,6 +53,7 @@ impl ObligationStatus {
 #[derive(Clone, Debug)]
 pub struct ObligationRecord {
     pub id: String,
+    pub file: String,
     pub fn_name: String,
     pub kind: &'static str,
     pub line: u32,
@@ -317,6 +318,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
                         );
                         summary.obligations.push(ObligationRecord {
                             id: stable_obligation_id(&fn_name, "vacuity", "requires", &format!("{req_idx}")),
+                            file: diags.file().to_owned(),
                             fn_name: fn_name.clone(),
                             kind: "vacuity",
                             line,
@@ -628,6 +630,7 @@ impl<'a> FnVerifier<'a> {
         let stable = stable_obligation_id(self.fn_name, kind, label, &format!("{}", self.ob_seq));
         self.obligations.push(ObligationRecord {
             id: stable,
+            file: self.diags.file().to_owned(),
             fn_name: self.fn_name.to_owned(),
             kind,
             line,

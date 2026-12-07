@@ -654,6 +654,7 @@ impl Checker {
             );
         }
         let mut arms = Vec::new();
+        let mut seen_cases = HashSet::default();
         let mut default_body = Vec::new();
         let n_cases = sw.cases.len();
         for (idx, case) in sw.cases.iter().enumerate() {
@@ -684,7 +685,25 @@ impl Checker {
                     }
                 });
                 if let Some(v) = const_val {
-                    arms.push((v, body));
+                    if disc.ty == Ty::U32 && v < 0 {
+                        self.diags.error(
+                            "IBX1005",
+                            test.span().start,
+                            format!("Negative `switch` case label `{v}` is out of range for `u32` discriminant"),
+                            "C converts negative case labels to large unsigned values while JavaScript never matches them.",
+                            "Use non-negative `u32` case labels (`0..2147483647`) or switch on an `i32`.",
+                        );
+                    } else if !seen_cases.insert(v) {
+                        self.diags.error(
+                            "IBX1005",
+                            test.span().start,
+                            format!("Duplicate `switch` case label `{v}`"),
+                            "Duplicate case labels are a compile error in C11 and dead code in JavaScript.",
+                            "Remove or merge the duplicate `case` branch.",
+                        );
+                    } else {
+                        arms.push((v, body));
+                    }
                 } else {
                     self.diags.error(
                         "IBX1005",
@@ -768,7 +787,16 @@ impl Checker {
                     );
                     continue;
                 };
-                covered.insert(tag);
+                if !covered.insert(tag) {
+                    self.diags.error(
+                        "IBX1005",
+                        test.span().start,
+                        format!("Duplicate union `switch` case for tag `{tag}`"),
+                        "Duplicate case labels are a compile error in C11 and unreachable in JavaScript.",
+                        "Remove or merge the duplicate `case` branch.",
+                    );
+                    continue;
+                }
                 ctx.push_scope();
                 let prev = ctx.narrowed.insert(lid, (uid, tag, arm_sid));
                 let mut body = Vec::new();

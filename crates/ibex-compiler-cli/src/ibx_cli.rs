@@ -80,6 +80,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut runner = false;
     let mut show_prelude = false;
     let mut auto_fix = false;
+    let mut explicit_fix = false;
     let mut fix_dry_run = false;
     let mut contracts_mode = ContractMode::Erase;
     let mut run_verify = false;
@@ -173,7 +174,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--ubsan" => ubsan = true,
             "--no-main" => no_main = true,
             "--runner" => runner = true,
-            "--fix" => auto_fix = true,
+            "--fix" => {
+                auto_fix = true;
+                explicit_fix = true;
+            }
             "--fix-dry-run" => {
                 auto_fix = true;
                 fix_dry_run = true;
@@ -343,15 +347,45 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     }
 
     if show_prelude {
+        if early_json {
+            return fail_early(2, "cannot combine `--ibx-prelude` with JSON output flags".into());
+        }
         print!("{}", ibex_ts_prelude());
         return ExitCode::SUCCESS;
+    }
+    if explicit_fix && fix_dry_run {
+        return fail_early(2, "cannot combine `--fix` with `--fix-dry-run`".into());
     }
 
     let Some(input_path) = input else {
         return fail_early(2, "missing input file".into());
     };
-    if output.as_deref() == Some(Path::new("-")) && early_json {
-        return fail_early(2, "cannot combine `-o -` (stdout) with JSON output flags".into());
+    let eff_target_opt = output.as_deref().map(|out_path| {
+        target.unwrap_or_else(|| match out_path.extension().and_then(|e| e.to_str()) {
+            Some("js" | "mjs") => Target::Js,
+            Some("ibc") => Target::Ibc,
+            _ => Target::Native,
+        })
+    });
+    if output.as_deref() == Some(Path::new("-")) {
+        if early_json {
+            return fail_early(2, "cannot combine `-o -` (stdout) with JSON output flags".into());
+        }
+        if eff_target_opt != Some(Target::Js) {
+            return fail_early(2, "`-o -` (stdout) is only supported with `--target js`".into());
+        }
+        if certify || facts_at_spec.is_some() || run_self_audit || run_spec_strength || run_falsify || run_verify {
+            return fail_early(
+                2,
+                "cannot combine `-o -` (stdout) with stdout report flags (`--certify`/`--verify`/`--falsify`/`--facts-at`/`--self-audit`/`--spec-strength`)".into(),
+            );
+        }
+    }
+    if no_main && eff_target_opt == Some(Target::Native) {
+        return fail_early(
+            2,
+            "cannot combine `--no-main` with native binary output (`-o`); use `--emit-c <path>` for library C11".into(),
+        );
     }
 
     if auto_fix {
@@ -424,10 +458,12 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             return if dry_ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
         }
-        eprintln!(
-            "ibex3c --ibx --fix: applied {total_edits} edit(s) to {}",
-            input_path.display()
-        );
+        if !early_json {
+            eprintln!(
+                "ibex3c --ibx --fix: applied {total_edits} edit(s) to {}",
+                input_path.display()
+            );
+        }
     }
 
     let checked = if input_path == Path::new("-") {
@@ -453,6 +489,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     }
                 } else {
                     eprintln!("{}", format_diagnostics_human(&diags));
+                }
+                if certify_json && let Some(ref rep) = maybe_report {
+                    parts.push(rep.format_json_obligations());
                 }
                 if run_explain {
                     let pj = match &maybe_report {
@@ -523,16 +562,18 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 if !ar.ok {
                     overall_ok = false;
                     for v in &ar.violations {
-                        let (line, col) = checked
+                        let (fn_file, line, col) = checked
                             .report
                             .functions
                             .iter()
                             .find(|f| f.name == v.fn_name)
-                            .map_or((1, 1), |f| (f.line, f.col));
+                            .map_or((checked.module.filename.clone(), 1, 1), |f| {
+                                (f.file.clone(), f.line, f.col)
+                            });
                         top_diags.push(Diagnostic {
                             code: "IBX4002",
                             severity: Severity::Error,
-                            file: checked.module.filename.clone(),
+                            file: fn_file,
                             line,
                             col,
                             message: format!("[SELF_AUDIT] `{}` ({}): {}", v.fn_name, v.kind, v.message),
@@ -549,9 +590,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("ibex3c --ibx --self-audit: {e}");
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx --self-audit: {e}");
                 }
                 return ExitCode::from(2);
             }
@@ -607,9 +649,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("ibex3c --ibx --spec-strength: {e}");
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx --spec-strength: {e}");
                 }
                 return ExitCode::from(2);
             }
@@ -632,9 +675,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 }
             }
             Err(e) => {
-                eprintln!("ibex3c --ibx --falsify: {e}");
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx --falsify: {e}");
                 }
                 return ExitCode::from(1);
             }
@@ -676,9 +720,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         || emit_rs_path.is_some()
         || emit_seam_rs_path.is_some();
     if wants_embed && let Err(e) = check_embeddable_module(&checked.module, &checked.report) {
-        eprintln!("ibex3c --ibx: {e}");
         if json_stdout_active {
             emit_cli_json_error(&mut json_parts, &top_diags, &e);
+        } else {
+            eprintln!("ibex3c --ibx: {e}");
         }
         return ExitCode::from(1);
     }
@@ -686,9 +731,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut write_emit = |path: &Path, content: String| -> Result<(), ExitCode> {
         if let Err(e) = std::fs::write(path, content) {
             let msg = format!("failed to write {}: {e}", path.display());
-            eprintln!("ibex3c --ibx: {msg}");
             if json_stdout_active {
                 emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+            } else {
+                eprintln!("ibex3c --ibx: {msg}");
             }
             return Err(ExitCode::from(2));
         }
@@ -749,9 +795,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     if let Some(ref dir) = bundle_dir
         && let Err(e) = emit_bundle_with_package(&checked, &stem, &eff_pkg, dir, &c_opts)
     {
-        eprintln!("ibex3c --ibx: bundle failed: {e}");
         if json_stdout_active {
             emit_cli_json_error(&mut json_parts, &top_diags, &format!("bundle failed: {e}"));
+        } else {
+            eprintln!("ibex3c --ibx: bundle failed: {e}");
         }
         return ExitCode::from(1);
     }
@@ -763,28 +810,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    if out_path == Path::new("-") && json_stdout_active {
-        let msg = "cannot combine `-o -` (stdout) with JSON output flags".to_owned();
-        eprintln!("ibex3c --ibx: {msg}");
-        emit_cli_json_error(&mut json_parts, &top_diags, &msg);
-        return ExitCode::from(2);
-    }
-
-    let eff_target = target.unwrap_or_else(|| {
-        match out_path.extension().and_then(|e| e.to_str()) {
-            Some("js" | "mjs") => Target::Js,
-            Some("ibc") => Target::Ibc,
-            _ => Target::Native,
-        }
-    });
+    let eff_target = eff_target_opt.unwrap_or(Target::Native);
 
     match eff_target {
         Target::Native => {
             let c_src = emit_c(&checked.module, &c_opts);
             if let Err(e) = compile_c_to_binary(&c_src, &out_path, &c_opts) {
-                eprintln!("ibex3c --ibx: {e}");
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx: {e}");
                 }
                 return ExitCode::from(1);
             }
@@ -804,9 +839,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 return ExitCode::SUCCESS;
             } else if let Err(e) = std::fs::write(&out_path, js) {
                 let msg = format!("failed to write {}: {e}", out_path.display());
-                eprintln!("ibex3c --ibx: {msg}");
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                } else {
+                    eprintln!("ibex3c --ibx: {msg}");
                 }
                 return ExitCode::from(2);
             }
@@ -816,18 +852,20 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 Ok(ibc) => {
                     if let Err(e) = std::fs::write(&out_path, ibc) {
                         let msg = format!("failed to write {}: {e}", out_path.display());
-                        eprintln!("ibex3c --ibx: {msg}");
                         if json_stdout_active {
                             emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                        } else {
+                            eprintln!("ibex3c --ibx: {msg}");
                         }
                         return ExitCode::from(2);
                     }
                 }
                 Err(e) => {
                     let msg = format!(".ibc compile failed: {e}");
-                    eprintln!("ibex3c --ibx: {msg}");
                     if json_stdout_active {
                         emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                    } else {
+                        eprintln!("ibex3c --ibx: {msg}");
                     }
                     return ExitCode::from(1);
                 }

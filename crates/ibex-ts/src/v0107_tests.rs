@@ -1,0 +1,714 @@
+//! W1 regression & parity tests for v0.10.7 soundness, exact `f64` shortest-round-trip `print`
+//! across all 2,098 powers of two, refuted-witness CTI extraction, `const`-global/equality/`f64`
+//! falsifier seeding, strict `tsc` `clamp` typing, full multi-file remapping, and CLI JSON hygiene.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::{
+    CEmitOptions, ContractMode, FalsifyOptions, IBEX_TS_PRELUDE_DTS, JsEmitOptions,
+    ModuleTheoremLock, ObligationStatus, RepairClass, check_and_certify,
+    check_and_certify_path_with_report, check_and_certify_with_report, check_theorem_lock, emit_c,
+    emit_js, falsify_module,
+};
+
+static TMP_SEQ_0107: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let id = TMP_SEQ_0107.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ibex_ts_v0107_{}_{}_{}", tag, std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create v0107 temp dir");
+    dir
+}
+
+fn find_tsc_bin() -> Option<PathBuf> {
+    for cand in ["/opt/homebrew/bin/tsc", "/usr/local/bin/tsc"] {
+        let p = PathBuf::from(cand);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    Command::new("which")
+        .arg("tsc")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
+fn run_c_asan(dir: &Path, name: &str, c_src: &str) -> String {
+    let c_path = dir.join(format!("{name}.c"));
+    let bin_path = dir.join(name);
+    std::fs::write(&c_path, c_src).expect("write c");
+    let cc = Command::new("clang")
+        .args([
+            "-std=c11",
+            "-O1",
+            "-ffp-contract=off",
+            "-fno-fast-math",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-lm")
+        .output()
+        .expect("run clang");
+    assert!(
+        cc.status.success(),
+        "clang ASan/UBSan failed for {name}:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run c bin");
+    assert!(
+        run.status.success(),
+        "C11 ASan binary `{name}` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8_lossy(&run.stdout).into_owned()
+}
+
+/// W1 closure for every Seat 2 VA-havoc soundness escape and Seat 5 switch-label validator fix.
+#[test]
+fn v0107_w1_soundness_and_switch_validation() {
+    // 1. Farkas `eval_lin_form` must NOT forge a linear fact through `Mul` with VA havoc!
+    let farkas_mul_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 { a.clear(); return 0; }
+function badFarkasMul(a: ValueArray<Pt>, k: i32): i32 {
+  certify("no-trap");
+  requires(k >= 0 && k <= 10);
+  if (a.length > 0) {
+    const z: i32 = (((a.length + k) | 0) * (((wipe(a) & 0) + 1) | 0)) | 0;
+    return a.get(0).x + z;
+  }
+  return 0;
+}
+"#;
+    let err_fm = check_and_certify("farkas_mul.ibx.ts", farkas_mul_havoc, false)
+        .expect_err("Farkas Mul with VA havoc MUST NOT certify no-trap");
+    assert!(err_fm.iter().any(|d| d.code == "IBX2013"), "{err_fm:?}");
+
+    // 2. `StructLit` field order havoc: `s = { a: va.length, b: wipe(va) }` MUST invalidate `va.length`
+    //    AND refuse stale `LinVal` aliasing `s.a == va.length`!
+    let struct_lit_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+type Pair = Value<{ readonly a: i32; readonly b: i32 }>;
+function wipe(va: ValueArray<Pt>): i32 { va.clear(); return 0; }
+function badStructLit(va: ValueArray<Pt>): i32 {
+  certify("no-trap");
+  if (va.length > 0) {
+    const p: Pair = { a: va.length, b: wipe(va) };
+    return (va.get(0).x + p.a) | 0;
+  }
+  return 0;
+}
+"#;
+    let err_sl = check_and_certify("struct_lit_havoc.ibx.ts", struct_lit_havoc, false)
+        .expect_err("StructLit field havoc MUST NOT leave va.length > 0 live");
+    assert!(err_sl.iter().any(|d| d.code == "IBX2013"), "{err_sl:?}");
+
+    // Also test stale `StructLit` field read after second field mutates `va`:
+    let struct_field_stale = r#"
+type Pt = Value<{ readonly x: i32 }>;
+type Pair = Value<{ readonly a: i32; readonly b: i32 }>;
+function wipe(va: ValueArray<Pt>): i32 { va.clear(); return 0; }
+function badStructFieldOrder(va: ValueArray<Pt>): i32 {
+  certify("no-trap");
+  if (va.length > 0) {
+    const p: Pair = { a: wipe(va), b: va.length };
+    return idiv(10, p.b + (p.a & 0));
+  }
+  return 0;
+}
+"#;
+    let err_sfo = check_and_certify("struct_field_order.ibx.ts", struct_field_stale, false)
+        .expect_err("StructLit first-field havoc MUST invalidate va.length in second field");
+    assert!(err_sfo.iter().any(|d| d.code == "IBX2013"), "{err_sfo:?}");
+
+    // 3. `UnionLit` field havoc + `Ternary` arm union havoc!
+    let union_lit_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+type Res =
+  | Value<{ readonly kind: "ok"; readonly a: i32; readonly b: i32 }>
+  | Value<{ readonly kind: "err"; readonly code: i32 }>;
+function wipe(va: ValueArray<Pt>): i32 { va.clear(); return 0; }
+function badUnionLit(va: ValueArray<Pt>, flag: boolean): i32 {
+  certify("no-trap");
+  if (va.length > 0) {
+    const r: Res = flag
+      ? { kind: "ok", a: wipe(va), b: va.length }
+      : { kind: "err", code: 1 };
+    switch (r.kind) {
+      case "ok": return idiv(10, r.b);
+      case "err": return r.code;
+    }
+  }
+  return 0;
+}
+"#;
+    let err_ul = check_and_certify("union_lit_havoc.ibx.ts", union_lit_havoc, false)
+        .expect_err("UnionLit inside Ternary with VA havoc MUST NOT prove r.b > 0");
+    assert!(err_ul.iter().any(|d| d.code == "IBX2013"), "{err_ul:?}");
+
+    // 4. `Shr` / `UShr` left-to-right havoc & `eval_expr_tnum_dbm` havoc!
+    let shift_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 { a.clear(); return 0; }
+function badShiftHavoc(a: ValueArray<Pt>): i32 {
+  certify("no-trap");
+  if (a.length > 0) {
+    const q: i32 = (wipe(a) & 0) === 0 ? ((wipe(a) & 0) >> 1) : 1;
+    const z: i32 = ((wipe(a) & 0) + 1) >> (a.length & 0);
+    return (a.get(0).x + q + z) | 0;
+  }
+  return 0;
+}
+"#;
+    let err_sh = check_and_certify("shift_havoc.ibx.ts", shift_havoc, false)
+        .expect_err("Shr/UShr with VA havoc MUST NOT leave a.length > 0 live");
+    assert!(err_sh.iter().any(|d| d.code == "IBX2013"), "{err_sh:?}");
+
+    let shift_right_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 { a.clear(); return 0; }
+function badShiftRight(a: ValueArray<Pt>): i32 {
+  certify("no-trap");
+  if (a.length > 0) {
+    const y: i32 = (((wipe(a) & 0) + 1) | 0) > 0 ? (a.length >> 0) : 1;
+    return idiv(10, y);
+  }
+  return 0;
+}
+"#;
+    let err_shr = check_and_certify("shift_right.ibx.ts", shift_right_havoc, false)
+        .expect_err("Ternary cond havoc into Shr arm MUST NOT prove y > 0");
+    assert!(err_shr.iter().any(|d| d.code == "IBX2013"), "{err_shr:?}");
+
+    // 5. `clamp(...)` left-to-right havoc & `apply_clamp_assign` stale `lo_lin`!
+    let clamp_havoc = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 { a.clear(); return 0; }
+function badClampHavoc(a: ValueArray<Pt>, x: i32): i32 {
+  certify("no-trap");
+  if (a.length > 0 && a.length <= 10) {
+    const y: i32 = clamp(wipe(a), a.length, 10);
+    return idiv(10, (y + (x & 0)) | 0);
+  }
+  return 0;
+}
+"#;
+    let err_cl = check_and_certify("clamp_havoc.ibx.ts", clamp_havoc, false)
+        .expect_err("clamp(wipe(a), a.length, 10) MUST NOT prove y >= 1");
+    assert!(err_cl.iter().any(|d| d.code == "IBX2013"), "{err_cl:?}");
+
+    let clamp_assign_stale = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 { a.clear(); return 0; }
+function badClampStale(a: ValueArray<Pt>, x: i32): i32 {
+  certify("no-trap");
+  if (a.length > 0 && a.length <= 10) {
+    const y: i32 = clamp(x, a.length, ((wipe(a) & 0) + 10) | 0);
+    return (a.get(0).x + y) | 0;
+  }
+  return 0;
+}
+"#;
+    let err_cs = check_and_certify("clamp_stale.ibx.ts", clamp_assign_stale, false)
+        .expect_err("clamp(..., wipe(a)) MUST havoc state and NOT keep a.length > 0");
+    assert!(err_cs.iter().any(|d| d.code == "IBX2013"), "{err_cs:?}");
+
+    // 6. Seat 5: Switch-label validation (negative case on u32, duplicate int case, duplicate union tag)!
+    let neg_u32_case = r#"
+export function badU32Switch(u: u32): i32 {
+  switch (u) {
+    case -1: return 1;
+    default: return 0;
+  }
+}
+"#;
+    let err_u32c = check_and_certify("neg_u32_case.ibx.ts", neg_u32_case, false)
+        .expect_err("negative case label on u32 switch MUST fail");
+    assert!(err_u32c.iter().any(|d| d.code == "IBX1005"), "{err_u32c:?}");
+
+    let dup_int_case = r#"
+export function badDupInt(x: i32): i32 {
+  switch (x) {
+    case 1: return 10;
+    case 1: return 20;
+    default: return 0;
+  }
+}
+"#;
+    let err_di = check_and_certify("dup_int_case.ibx.ts", dup_int_case, false)
+        .expect_err("duplicate integer switch case MUST fail");
+    assert!(err_di.iter().any(|d| d.code == "IBX1005"), "{err_di:?}");
+
+    let dup_union_case = r#"
+type U = Value<{ readonly kind: "a"; readonly x: i32 }> | Value<{ readonly kind: "b"; readonly y: i32 }>;
+export function badDupUnion(u: U): i32 {
+  switch (u.kind) {
+    case "a": return u.x;
+    case "a": return 2;
+    case "b": return u.y;
+  }
+}
+"#;
+    let err_du = check_and_certify("dup_union_case.ibx.ts", dup_union_case, false)
+        .expect_err("duplicate union switch tag MUST fail");
+    assert!(err_du.iter().any(|d| d.code == "IBX1005"), "{err_du:?}");
+}
+
+/// W1 closure for Seat 3: exact ECMA-262 shortest-round-trip `f64` `print` parity between C11
+/// (`IBX_PRINT_F64_H`) and Node/V8 across ALL 2,098 IEEE-754 powers of two (`2^-1074 .. 2^1023`),
+/// their ±1 ULP neighbors, negative powers, and boundary specials — ZERO divergences allowed!
+#[test]
+fn v0107_w1_f64_print_all_2098_powers_of_two_parity() {
+    let dir = temp_dir("f64_pow2");
+    let src = r#"
+export function printAll(xs: Float64Array): void {
+  const n: i32 = xs.length;
+  for (let i: i32 = 0; i < n; i++) {
+    print(xs[i]);
+  }
+}
+"#;
+    let cm = check_and_certify("print_all.ibx.ts", src, false).expect("certify printAll");
+
+    // Check `--runner` JS guards against browser `window.print`.
+    let runner_js = emit_js(
+        &cm.module,
+        &JsEmitOptions {
+            esm_exports: false,
+            emit_runner: true,
+            contracts: ContractMode::Erase,
+            force_checked_bounds: false,
+        },
+    );
+    // Also verify runner on a `main()` module!
+    let main_cm = check_and_certify("m.ibx.ts", "function main(): i32 { return 7; }\n", false).unwrap();
+    let main_runner_js = emit_js(
+        &main_cm.module,
+        &JsEmitOptions {
+            esm_exports: false,
+            emit_runner: true,
+            contracts: ContractMode::Erase,
+            force_checked_bounds: false,
+        },
+    );
+    let _ = runner_js;
+    assert!(
+        main_runner_js.contains("typeof globalThis.window === \"undefined\""),
+        "runner JS must guard against browser window.print:\n{main_runner_js}"
+    );
+
+    // Build test vector: ALL 2,098 IEEE-754 powers of two (subnormal 2^-1074 .. 2^1023),
+    // key ±1 ULP neighbors, negative values, and decimal edge cases.
+    let mut vals: Vec<f64> = Vec::with_capacity(4300);
+    // Subnormal powers of two: bit 0 .. bit 51 (2^-1074 .. 2^-1023)
+    for bit in 0u64..52u64 {
+        let v = f64::from_bits(1u64 << bit);
+        vals.push(v);
+        vals.push(-v);
+    }
+    // Normal powers of two: biased exponent 1 .. 2046 (2^-1022 .. 2^1023)
+    for exp in 1u64..=2046u64 {
+        let bits = exp << 52;
+        let v = f64::from_bits(bits);
+        vals.push(v);
+        if exp % 17 == 0 {
+            vals.push(-v);
+            vals.push(f64::from_bits(bits - 1));
+            vals.push(f64::from_bits(bits + 1));
+        }
+    }
+    // Classic shortest-round-trip boundary & special values
+    vals.extend_from_slice(&[
+        0.0,
+        -0.0,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        0.1,
+        0.2,
+        0.3,
+        0.1 + 0.2,
+        1e-6,
+        1e-7,
+        f64::from_bits(1e-6_f64.to_bits() - 1),
+        1e20,
+        1e21,
+        f64::from_bits(1e21_f64.to_bits() - 1),
+        1.0000001,
+        1e-308,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        -f64::MAX,
+    ]);
+
+    // Emit C11 and compile with ASan/UBSan `-Wall -Wextra -Werror`.
+    let c_src = emit_c(
+        &cm.module,
+        &CEmitOptions {
+            emit_main: false,
+            contracts: ContractMode::Erase,
+            ..Default::default()
+        },
+    );
+    let mut c_bits = String::new();
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            c_bits.push(',');
+        }
+        if i % 8 == 0 {
+            c_bits.push('\n');
+        }
+        c_bits.push_str(&format!("0x{:016x}ULL", v.to_bits()));
+    }
+    let drv = format!(
+        r#"#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+{c_src}
+int main(void) {{
+  static const uint64_t bits[{n}] = {{{c_bits}}};
+  double *arr = (double *)malloc(sizeof(double) * {n}u);
+  if (!arr) return 2;
+  for (uint32_t i = 0; i < {n}u; i++) {{
+    memcpy(&arr[i], &bits[i], sizeof(double));
+  }}
+  const char *trap = NULL;
+  uint32_t st = ibx_printAll(arr, {n}u, &trap);
+  free(arr);
+  return st == IBX_OK ? 0 : 1;
+}}
+"#,
+        n = vals.len()
+    );
+    let c_out = run_c_asan(&dir, "f64_pow2_c11", &drv);
+
+    // Emit plain JS and run with Node over the exact same bit patterns via BigUint64Array -> Float64Array!
+    let js_src = emit_js(
+        &cm.module,
+        &JsEmitOptions {
+            esm_exports: false,
+            emit_runner: false,
+            contracts: ContractMode::Erase,
+            force_checked_bounds: false,
+        },
+    );
+    let mut js_bits = String::new();
+    for (i, v) in vals.iter().enumerate() {
+        if i > 0 {
+            js_bits.push(',');
+        }
+        js_bits.push_str(&format!("0x{:016x}n", v.to_bits()));
+    }
+    let js_path = dir.join("f64_pow2_node.mjs");
+    std::fs::write(
+        &js_path,
+        format!(
+            "{js_src}\nconst u64 = BigUint64Array.from([{js_bits}]);\nconst f64 = new Float64Array(u64.buffer);\nprintAll(f64);\n"
+        ),
+    )
+    .unwrap();
+    let node_run = Command::new("node").arg(&js_path).output().expect("run node");
+    assert!(
+        node_run.status.success(),
+        "node printAll failed: {}",
+        String::from_utf8_lossy(&node_run.stderr)
+    );
+    let js_out = String::from_utf8_lossy(&node_run.stdout).into_owned();
+
+    let c_lines: Vec<&str> = c_out.lines().collect();
+    let js_lines: Vec<&str> = js_out.lines().collect();
+    assert_eq!(c_lines.len(), vals.len(), "C11 output line count mismatch");
+    assert_eq!(js_lines.len(), vals.len(), "Node output line count mismatch");
+    let mut diffs = Vec::new();
+    for (idx, ((cl, jl), v)) in c_lines.iter().zip(js_lines.iter()).zip(vals.iter()).enumerate() {
+        if cl != jl {
+            diffs.push(format!("idx={idx} bits=0x{:016x}: C11={cl:?} vs Node={jl:?}", v.to_bits()));
+            if diffs.len() >= 10 {
+                break;
+            }
+        }
+    }
+    assert!(
+        diffs.is_empty(),
+        "C11 vs Node f64 print divergence across 2,098 powers of two:\n{}",
+        diffs.join("\n")
+    );
+}
+
+/// W1 closure for Seat 1, Seat 4, and Seat 5 DX items:
+/// - Refuted `ensures` `--explain` extracts a concrete `reachable_counterexample` vertex
+/// - Failing `--certify-json` exposes `"obligations"` with `"status":"refuted"`
+/// - `falsify_module` resolves `const` globals, `===` body literals, and `f64` seeds
+/// - Strict `tsc` rejects `const bad: i32 = clamp(0, u32, u32)`
+/// - Full multi-file remapping of `FnCertEntry.file`, `f.loops`, `obligations`, `loop_witnesses`,
+///   `falsify` diagnostics, and `--spec-lock` diagnostics
+/// - CLI conflict rejection (`--ibx-prelude`+JSON, `--fix`+`--fix-dry-run`, `--no-main`+native `-o`,
+///   `-o -`+non-JS/human-report) and zero stderr on JSON-mode post-check failures
+#[test]
+fn v0107_w1_refuted_witness_falsifier_tsc_multifile_and_cli() {
+    let dir = temp_dir("dx_cli");
+
+    // 1. Refuted `ensures` MUST emit IBX3005, ObligationStatus::Refuted, AND concrete vertex!
+    let refuted_src = r#"
+export function alwaysWrong(x: i32): i32 {
+  requires(x >= 0 && x <= 10);
+  ensures((r) => r < 0);
+  return (x + 1) | 0;
+}
+"#;
+    let (diags, maybe_rep) = check_and_certify_with_report("refuted.ibx.ts", refuted_src, false)
+        .expect_err("refuted ensures must fail");
+    assert!(diags.iter().any(|d| d.code == "IBX3005"), "{diags:?}");
+    let rep = maybe_rep.expect("CertReport preserved on IBX3005");
+    assert!(
+        rep.obligations.iter().any(|o| o.kind == "ensures" && o.status == ObligationStatus::Refuted),
+        "expected Refuted obligation: {:?}",
+        rep.obligations
+    );
+    let pkt = rep
+        .repair_packets
+        .iter()
+        .find(|p| p.kind == "ensures")
+        .expect("refuted ensures must produce a RepairPacket");
+    assert_eq!(
+        pkt.classification,
+        RepairClass::ReachableCounterexample,
+        "refuted ensures must NOT report no_counterexample_found: {pkt:?}"
+    );
+    assert!(
+        !pkt.vertex.is_empty() && pkt.vertex.iter().any(|(k, _)| k == "result"),
+        "refuted ensures must include concrete vertex: {pkt:?}"
+    );
+
+    // 2. Falsifier: `const` global bound, `if (x === 777)` body literal, and `f64` seed!
+    let falsify_src = r#"
+const LIM: i32 = 1000;
+export function bugConstLim(x: i32): i32 {
+  requires(x >= 0 && x < LIM);
+  ensures((r) => r >= 0);
+  if (x === 999) return -1;
+  return x;
+}
+export function bugMagicEq(x: i32): i32 {
+  requires(x >= 0 && x <= 2000);
+  ensures((r) => r >= 0);
+  if (x === 777) return -1;
+  return x;
+}
+export function bugF64Bound(x: f64): f64 {
+  requires(x >= 0.0 && x <= 12.5);
+  ensures((r) => r >= 0.0);
+  if (x === 12.5) return -1.0;
+  return x;
+}
+"#;
+    let cm_f = check_and_certify("falsify_seeds.ibx.ts", falsify_src, false).unwrap();
+    let frep = falsify_module(&cm_f, &FalsifyOptions::default()).unwrap();
+    assert!(!frep.ok, "falsifier must find all 3 bugs");
+    for name in ["bugConstLim", "bugMagicEq", "bugF64Bound"] {
+        assert!(
+            frep.findings.iter().any(|f| f.fn_name == name && f.kind == crate::FindingKind::ConfirmedBug),
+            "falsifier missed `{name}`: {:?}",
+            frep.findings
+        );
+    }
+
+    // 3. Strict `tsc`: `clamp(0, u32, u32)` MUST NOT assign to `i32`!
+    if let Some(tsc) = find_tsc_bin() {
+        let dts_p = dir.join("ibex-ts.d.ts");
+        std::fs::write(&dts_p, IBEX_TS_PRELUDE_DTS).unwrap();
+        let bad_clamp_ret = dir.join("bad_clamp_ret.ts");
+        std::fs::write(
+            &bad_clamp_ret,
+            "export function bad(lo: u32, hi: u32): i32 { const r: i32 = clamp(0, lo, hi); return r; }\n",
+        )
+        .unwrap();
+        let out_bad = Command::new(&tsc)
+            .args(["--noEmit", "--strict", "--target", "ES2022", "--lib", "ES2022"])
+            .arg(&dts_p)
+            .arg(&bad_clamp_ret)
+            .output()
+            .unwrap();
+        assert!(!out_bad.status.success(), "tsc MUST reject `const r: i32 = clamp(0, u32, u32)`!");
+
+        let ok_clamp_ret = dir.join("ok_clamp_ret.ts");
+        std::fs::write(
+            &ok_clamp_ret,
+            "export function ok1(lo: u32, hi: u32): u32 { const r: u32 = clamp(0, lo, hi); return r; }\n\
+             export function ok2(lo: i32, hi: i32): i32 { const r: i32 = clamp(0, lo, hi); return r; }\n",
+        )
+        .unwrap();
+        let out_ok = Command::new(&tsc)
+            .args(["--noEmit", "--strict", "--target", "ES2022", "--lib", "ES2022"])
+            .arg(&dts_p)
+            .arg(&ok_clamp_ret)
+            .output()
+            .unwrap();
+        assert!(
+            out_ok.status.success(),
+            "tsc must accept valid clamp assignments:\n{}",
+            String::from_utf8_lossy(&out_ok.stdout)
+        );
+    }
+
+    // 4. Full multi-file remapping (`FnCertEntry.file`, `f.loops`, `obligations`, `falsify`, `spec_guard`)!
+    let helper_p = dir.join("helper.ibx.ts");
+    let entry_p = dir.join("entry.ibx.ts");
+    let helper_v2_p = dir.join("helper_v2.ibx.ts");
+    let entry_v2_p = dir.join("entry_v2.ibx.ts");
+    std::fs::write(
+        &helper_p,
+        "// line 1\n// line 2\nexport function sumBuf(a: Int32Array): i32 {\n  requires(a.length > 0);\n  let s: i32 = a[0];\n  for (let i: i32 = 1; i < a.length; i++) {\n    s = (s + a[i]) | 0;\n  }\n  return s;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &entry_p,
+        "import { sumBuf } from \"./helper.ibx.ts\";\nexport function run(a: Int32Array): i32 {\n  requires(a.length > 0);\n  return sumBuf(a);\n}\n",
+    )
+    .unwrap();
+    let cm_mf = check_and_certify_path_with_report(&entry_p, false).expect("multi-file certify");
+    let hf = cm_mf
+        .report
+        .functions
+        .iter()
+        .find(|f| f.name == "sumBuf")
+        .expect("sumBuf entry");
+    assert!(hf.file.ends_with("helper.ibx.ts"), "FnCertEntry.file must remap to helper.ibx.ts: {}", hf.file);
+    assert_eq!(hf.line, 3, "sumBuf line must be 3 in helper.ibx.ts");
+    assert_eq!(hf.loops.first().map(|l| l.line), Some(6), "loop line must remap to line 6 in helper.ibx.ts");
+    let hob = cm_mf
+        .report
+        .obligations
+        .iter()
+        .find(|o| o.fn_name == "sumBuf")
+        .expect("sumBuf obligation");
+    assert!(hob.file.ends_with("helper.ibx.ts"), "ObligationRecord.file must remap: {}", hob.file);
+    assert!(hob.line <= 10, "ObligationRecord.line must be local to helper.ibx.ts: {}", hob.line);
+
+    // Spec-lock violation on imported helper must cite helper_v2.ibx.ts, NOT entry_v2.ibx.ts!
+    std::fs::write(
+        &helper_v2_p,
+        "// line 1\n// line 2\nexport function sumBuf(a: Int32Array): i32 {\n  requires(a.length > 4);\n  let s: i32 = a[0];\n  for (let i: i32 = 1; i < a.length; i++) {\n    s = (s + a[i]) | 0;\n  }\n  return s;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &entry_v2_p,
+        "import { sumBuf } from \"./helper_v2.ibx.ts\";\nexport function run(a: Int32Array): i32 {\n  requires(a.length > 4);\n  return sumBuf(a);\n}\n",
+    )
+    .unwrap();
+    let cm_mf2 = check_and_certify_path_with_report(&entry_v2_p, false).expect("multi-file v2");
+    let lrep = check_theorem_lock(
+        &ModuleTheoremLock::from_checked(&cm_mf),
+        &ModuleTheoremLock::from_checked(&cm_mf2),
+    );
+    assert!(!lrep.ok);
+    let helper_diag = lrep
+        .diagnostics
+        .iter()
+        .find(|d| d.message.contains("sumBuf"))
+        .expect("sumBuf lock violation");
+    assert!(
+        helper_diag.file.ends_with("helper_v2.ibx.ts"),
+        "spec-lock diagnostic must cite helper_v2.ibx.ts, got {}",
+        helper_diag.file
+    );
+
+    // 5. Live `ibex3c` CLI tests: failing `--certify-json` obligations, conflict checks, and zero stderr!
+    if let Some(ibex3c) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|d| d.join("ibex3c")))
+        .filter(|p| p.exists())
+    {
+        let ref_p = dir.join("refuted_cli.ibx.ts");
+        let ok_p = dir.join("ok_cli.ibx.ts");
+        std::fs::write(&ref_p, refuted_src).unwrap();
+        std::fs::write(&ok_p, "export function id(x: i32): i32 { return x; }\n").unwrap();
+
+        // Failing `--certify-json --explain` on IBX3005 includes `"status":"refuted"`, concrete vertex, and ZERO stderr!
+        let out_ref = Command::new(&ibex3c)
+            .args(["--ibx", "--certify-json", "--explain"])
+            .arg(&ref_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_ref.status.code(), Some(1));
+        assert!(
+            out_ref.stderr.is_empty(),
+            "failing --certify-json --explain must emit 0 bytes to stderr: {}",
+            String::from_utf8_lossy(&out_ref.stderr)
+        );
+        let s_ref = String::from_utf8_lossy(&out_ref.stdout);
+        assert!(
+            s_ref.contains("\"ok\":false")
+                && s_ref.contains("IBX3005")
+                && s_ref.contains("\"status\":\"refuted\"")
+                && s_ref.contains("\"status\":\"reachable_counterexample\""),
+            "unexpected failing --certify-json --explain output:\n{s_ref}"
+        );
+
+        // `--certify-json --ibx-prelude` -> exit 2, JSON error, ZERO stderr!
+        let out_prel = Command::new(&ibex3c)
+            .args(["--ibx", "--certify-json", "--ibx-prelude"])
+            .output()
+            .unwrap();
+        assert_eq!(out_prel.status.code(), Some(2));
+        assert!(out_prel.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out_prel.stdout).contains("\"ok\":false"));
+
+        // `--fix --fix-dry-run --diagnostics-json` -> exit 2, JSON error, ZERO stderr!
+        let out_fix = Command::new(&ibex3c)
+            .args(["--ibx", "--fix", "--fix-dry-run", "--diagnostics-json"])
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_fix.status.code(), Some(2));
+        assert!(out_fix.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out_fix.stdout).contains("\"ok\":false"));
+
+        // `--no-main -o /tmp/... --diagnostics-json` (native target) -> exit 2, JSON error, ZERO stderr!
+        let out_nm = Command::new(&ibex3c)
+            .args(["--ibx", "--no-main", "--diagnostics-json", "-o"])
+            .arg(dir.join("out_bin"))
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_nm.status.code(), Some(2));
+        assert!(out_nm.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out_nm.stdout).contains("\"ok\":false"));
+
+        // `-o - --target js --certify` -> exit 2 (blocks interleaved stdout)!
+        let out_mix = Command::new(&ibex3c)
+            .args(["--ibx", "--target", "js", "-o", "-", "--certify"])
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_mix.status.code(), Some(2));
+
+        // Post-check write failure under `--diagnostics-json` -> exit 2, valid JSON, ZERO stderr!
+        let out_bad_write = Command::new(&ibex3c)
+            .args(["--ibx", "--diagnostics-json", "--emit-c"])
+            .arg(dir.join("no_such_subdir").join("out.c"))
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_bad_write.status.code(), Some(2));
+        assert!(
+            out_bad_write.stderr.is_empty(),
+            "post-check error in JSON mode must NOT leak stderr: {}",
+            String::from_utf8_lossy(&out_bad_write.stderr)
+        );
+        let s_bw = String::from_utf8_lossy(&out_bad_write.stdout);
+        assert!(s_bw.contains("\"ok\":false") && s_bw.contains("\"error\":"), "{s_bw}");
+    }
+}

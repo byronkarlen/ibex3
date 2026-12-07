@@ -169,7 +169,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         if let Some(f) = entry {
             let _ = writeln!(
                 out,
-                "const __ibxPrint = typeof print === \"function\" ? print : console.log;"
+                "const __ibxPrint = typeof globalThis.window === \"undefined\" && typeof print === \"function\" ? print : console.log;"
             );
             if f.ret_ty == Ty::Void {
                 let _ = writeln!(out, "{}();", f.name);

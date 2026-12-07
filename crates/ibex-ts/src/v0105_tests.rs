@@ -836,17 +836,42 @@ export function f{idx}(n: i32): i32 {{
                 );
                 node_checks.push_str(&format!("{{ const mod = {wrapper}; {call} }}\n"));
 
-                // Also compile a representative certified export per family with C11 ASan/UBSan `-Werror`!
-                if c_asan_checked < 6 && matches!(family, 0 | 1 | 4 | 5) && cm.module.functions.iter().any(|f| f.exported) {
+                // Also compile AND execute a representative certified export per family under C11 ASan/UBSan `-Werror`!
+                if c_asan_checked < 8 && matches!(family, 0 | 1 | 4 | 5) && cm.module.functions.iter().any(|f| f.exported) {
                     let c_src = emit_c(
                         &cm.module,
                         &CEmitOptions {
                             emit_main: false,
-                            contracts: ContractMode::Erase,
+                            contracts: ContractMode::Check,
                             ..Default::default()
                         },
                     );
-                    let drv = format!("{c_src}\nint main(void) {{ return 0; }}\n");
+                    let c_body = match family {
+                        0 => format!(
+                            "int32_t b[3]={{1,2,3}}, out=0; const char *t=NULL; \
+                             uint32_t s1=ibx_{fname}(b,3u,0,5,5,&out,&t); \
+                             uint32_t s2=ibx_{fname}(b,3u,1,1,1,&out,&t); \
+                             if (s1!=IBX_OK || s2!=IBX_OK) return 1;"
+                        ),
+                        1 => format!(
+                            "int32_t out=0; const char *t=NULL; uint32_t vals[4]={{0u,1000u,2147483646u,2147483647u}}; \
+                             int ok_cnt=0; \
+                             for (int k=0;k<4;k++) {{ t=NULL; uint32_t s=ibx_{fname}(vals[k],1u,&out,&t); \
+                               if (s==IBX_OK) ok_cnt++; \
+                               else if (!(s==IBX_TRAP_CONTRACT && t && strstr(t,\"requires\"))) return 2; }} \
+                             if (ok_cnt==0) return 3;"
+                        ),
+                        4 => format!(
+                            "double r1=0.0, r2=0.0; const char *t=NULL; \
+                             if (ibx_{fname}(0,0.0,&r1,&t)!=IBX_OK || !isfinite(r1)) return 1; \
+                             if (ibx_{fname}(0,-1.0,&r2,&t)!=IBX_OK || !isfinite(r2)) return 2;"
+                        ),
+                        _ => format!(
+                            "int32_t out=-1; const char *t=NULL; \
+                             if (ibx_{fname}(8,&out,&t)!=IBX_OK || out!=0) return 1;"
+                        ),
+                    };
+                    let drv = format!("#include <string.h>\n{c_src}\nint main(void) {{ {c_body} return 0; }}\n");
                     let _ = run_c_asan(&dir, &format!("fuzz_c_{fname}"), &drv);
                     c_asan_checked += 1;
                 }

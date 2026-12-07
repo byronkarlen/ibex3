@@ -145,8 +145,46 @@ impl LinkedSource {
                 if f.line >= seg.start_line && f.line < end_line {
                     let local_line = f.line - seg.start_line + 1;
                     let (ol, oc) = seg.remap_line_col(local_line, f.col);
+                    f.file = seg.display_path.clone();
                     f.line = ol;
                     f.col = oc;
+                    break;
+                }
+            }
+            for l in &mut f.loops {
+                for seg in &self.segments {
+                    let end_line = seg.start_line + seg.line_count;
+                    if l.line >= seg.start_line && l.line < end_line {
+                        let local_line = l.line - seg.start_line + 1;
+                        let (ol, oc) = seg.remap_line_col(local_line, l.col);
+                        l.line = ol;
+                        l.col = oc;
+                        break;
+                    }
+                }
+            }
+        }
+        for o in &mut report.obligations {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if o.line >= seg.start_line && o.line < end_line {
+                    let local_line = o.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, o.col);
+                    o.file = seg.display_path.clone();
+                    o.line = ol;
+                    o.col = oc;
+                    break;
+                }
+            }
+        }
+        for w in &mut report.loop_witnesses {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if w.line >= seg.start_line && w.line < end_line {
+                    let local_line = w.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, w.col);
+                    w.line = ol;
+                    w.col = oc;
                     break;
                 }
             }

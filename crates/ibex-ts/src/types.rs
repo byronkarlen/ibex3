@@ -751,7 +751,7 @@ declare function clamp<
   x: Unbranded<X>,
   lo: Unbranded<L>,
   hi: Unbranded<H>,
-): ClampReturn<X>;
+): ClampReturn<X> & ClampReturn<L> & ClampReturn<H>;
 declare function asBytes(u8: Uint8Array | Bytes): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */

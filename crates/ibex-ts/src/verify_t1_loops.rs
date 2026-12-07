@@ -1109,15 +1109,21 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
                 .iter()
                 .filter_map(|(&(l, t, fi), &v)| (l == dst && t == *arm_tag).then_some((fi, v)))
                 .collect();
+            let any_havoc = fields.iter().any(crate::verify_v010::expr_has_va_havoc);
+            let mut cur_s = state.clone();
             let mut updates = Vec::with_capacity(active_vars.len());
-            for (fi, fv) in active_vars {
-                if let Some(fe) = fields.get(fi) {
+            for (fi, fe) in fields.iter().enumerate() {
+                if let Some(&(_, fv)) = active_vars.iter().find(|&&(f, _)| f == fi) {
                     updates.push((
                         fv,
-                        eval_lin_expr(fe, state, vmap),
-                        eval_interval(fe, state, vmap),
+                        if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) },
+                        eval_interval(fe, &cur_s, vmap),
                     ));
                 }
+                crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);
+            }
+            if any_havoc {
+                *state = cur_s;
             }
             state.assign_const(tag_v, *arm_tag as i128);
             for (&(l, t, _), &fv) in &vmap.union_field_var {
@@ -1135,7 +1141,9 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
             let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
             let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
             apply_union_assign(&mut s_t, dst, then_expr, vmap);
+            crate::verify_v010::havoc_push_effects(&mut s_t, then_expr, vmap);
             apply_union_assign(&mut s_f, dst, else_expr, vmap);
+            crate::verify_v010::havoc_push_effects(&mut s_f, else_expr, vmap);
             *state = join_preserving_union_arms(&s_t, &s_f, vmap);
         }
         ExprKind::Local(src) if *src != dst => {

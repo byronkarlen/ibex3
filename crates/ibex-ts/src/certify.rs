@@ -41,6 +41,7 @@ pub struct LoopCertEntry {
 #[derive(Clone, Debug)]
 pub struct FnCertEntry {
     pub name: String,
+    pub file: String,
     pub line: u32,
     pub col: u32,
     pub exported: bool,
@@ -169,6 +170,8 @@ impl CertReport {
             }
             out.push_str("{\"name\":");
             push_json_str(&mut out, &f.name);
+            out.push_str(",\"file\":");
+            push_json_str(&mut out, &f.file);
             let _ = write!(
                 out,
                 ",\"line\":{},\"col\":{},\"exported\":{},\"exportSafe\":{},\"tier\":\"{}\",\"noAlloc\":{},\"boundsEliminated\":{},\"noIndirectCall\":{},\"disjointBuffers\":{},\"noVmBoundary\":{},\"entryExclusivityChecks\":{},\"loops\":[",
@@ -219,31 +222,9 @@ impl CertReport {
             out.push_str("]}");
         }
         out.push_str("],\"certVersion\":2,\"vacuityChecked\":");
-        let _ = write!(out, "{},\"obligations\":[", self.vacuity_checked);
-        for (i, o) in self.obligations.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"id\":");
-            push_json_str(&mut out, &o.id);
-            out.push_str(",\"fn\":");
-            push_json_str(&mut out, &o.fn_name);
-            out.push_str(",\"kind\":");
-            push_json_str(&mut out, o.kind);
-            let _ = write!(
-                out,
-                ",\"line\":{},\"col\":{},\"status\":\"{}\",\"tier\":\"{}\",\"witnessHash\":",
-                o.line,
-                o.col,
-                o.status.as_str(),
-                o.tier
-            );
-            push_json_str(&mut out, &o.witness_hash);
-            out.push_str(",\"label\":");
-            push_json_str(&mut out, &o.label);
-            out.push('}');
-        }
-        out.push_str("],\"loopWitnesses\":[");
+        let _ = write!(out, "{},", self.vacuity_checked);
+        out.push_str(&self.format_json_obligations());
+        out.push_str(",\"loopWitnesses\":[");
         for (i, w) in self.loop_witnesses.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -289,6 +270,38 @@ impl CertReport {
             }
             out.push(']');
         }
+        out
+    }
+
+    /// Format the `"obligations":[...]` JSON field (used by both passing and failing `--certify-json`).
+    pub fn format_json_obligations(&self) -> String {
+        let mut out = String::from("\"obligations\":[");
+        for (i, o) in self.obligations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            push_json_str(&mut out, &o.id);
+            out.push_str(",\"file\":");
+            push_json_str(&mut out, &o.file);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &o.fn_name);
+            out.push_str(",\"kind\":");
+            push_json_str(&mut out, o.kind);
+            let _ = write!(
+                out,
+                ",\"line\":{},\"col\":{},\"status\":\"{}\",\"tier\":\"{}\",\"witnessHash\":",
+                o.line,
+                o.col,
+                o.status.as_str(),
+                o.tier
+            );
+            push_json_str(&mut out, &o.witness_hash);
+            out.push_str(",\"label\":");
+            push_json_str(&mut out, &o.label);
+            out.push('}');
+        }
+        out.push(']');
         out
     }
 }
@@ -468,6 +481,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
 
         fn_entries.push(FnCertEntry {
             name: func.name.clone(),
+            file: module.filename.clone(),
             line,
             col,
             exported: func.exported,

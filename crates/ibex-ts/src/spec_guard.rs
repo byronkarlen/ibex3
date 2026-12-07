@@ -32,6 +32,7 @@ static SPEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FnTheoremSurface {
     pub fn_name: String,
+    pub file: String,
     pub line: u32,
     pub col: u32,
     pub exported: bool,
@@ -71,6 +72,7 @@ impl ModuleTheoremLock {
         for (i, f) in checked.module.functions.iter().enumerate() {
             let entry = checked.report.functions.get(i);
             let tier = entry.map_or("T1", |e| e.tier).to_owned();
+            let fn_file = entry.map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             let line = entry.map_or(1, |e| e.line);
             let col = entry.map_or(1, |e| e.col);
             let mut sig = String::new();
@@ -134,6 +136,7 @@ impl ModuleTheoremLock {
             let hint_raw = hints.join(";");
             functions.push(FnTheoremSurface {
                 fn_name: f.name.clone(),
+                file: fn_file,
                 line,
                 col,
                 exported: f.exported,
@@ -220,7 +223,7 @@ pub fn check_theorem_lock(
         let Some(cf) = current.functions.iter().find(|f| f.fn_name == bf.fn_name) else {
             if bf.exported {
                 push_lock_viol(
-                    &baseline.file,
+                    &bf.file,
                     (bf.line, bf.col),
                     &bf.fn_name,
                     "export-removed",
@@ -233,7 +236,7 @@ pub fn check_theorem_lock(
         };
         if bf.exported && !cf.exported {
             push_lock_viol(
-                &current.file,
+                &cf.file,
                 (cf.line, cf.col),
                 &bf.fn_name,
                 "export-removed",
@@ -244,7 +247,7 @@ pub fn check_theorem_lock(
         }
         if bf.signature != cf.signature {
             push_lock_viol(
-                &current.file,
+                &cf.file,
                 (cf.line, cf.col),
                 &bf.fn_name,
                 "signature-changed",
@@ -258,7 +261,7 @@ pub fn check_theorem_lock(
         }
         if tier_rank(&cf.tier) > tier_rank(&bf.tier) {
             push_lock_viol(
-                &current.file,
+                &cf.file,
                 (cf.line, cf.col),
                 &bf.fn_name,
                 "tier-regression",
@@ -270,7 +273,7 @@ pub fn check_theorem_lock(
         for fac in &bf.facets {
             if !cf.facets.contains(fac) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
                     (cf.line, cf.col),
                     &bf.fn_name,
                     "facet-dropped",
@@ -284,7 +287,7 @@ pub fn check_theorem_lock(
         for req in &cf.requires {
             if !bf.requires.contains(req) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
                     (cf.line, cf.col),
                     &bf.fn_name,
                     "requires-strengthened",
@@ -301,7 +304,7 @@ pub fn check_theorem_lock(
         for ens in &bf.ensures {
             if !cf.ensures.contains(ens) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
                     (cf.line, cf.col),
                     &bf.fn_name,
                     "ensures-weakened",
