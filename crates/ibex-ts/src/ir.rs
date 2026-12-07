@@ -694,6 +694,7 @@ pub enum Stmt {
         union_id: UnionId,
         arms: Vec<UnionSwitchArm>,
         default_body: Vec<Stmt>,
+        has_default: bool,
         span: u32,
     },
     SwitchInt {

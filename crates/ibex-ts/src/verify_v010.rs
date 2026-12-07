@@ -423,6 +423,11 @@ pub(crate) fn havoc_va_expr_direct(
                 }
                 if vmap.param_va_len_vars.contains(&lv) {
                     havoc_all_global_va_lens(state, vmap);
+                    for &plv in &vmap.param_va_len_vars {
+                        if plv != lv {
+                            state.assign_interval(plv, Some(0), Some(I32_MAX_128));
+                        }
+                    }
                 }
             }
         }

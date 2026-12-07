@@ -53,6 +53,7 @@ pub mod verify_t1;
 pub mod verify_t15;
 mod verify_t1_eval;
 mod verify_t1_loops;
+mod verify_trap;
 mod verify_v010;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};

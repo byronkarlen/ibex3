@@ -220,7 +220,9 @@ pub(crate) struct JsEmitter<'a> {
 impl<'a> JsEmitter<'a> {
     pub(crate) fn allow_unchecked(&self) -> bool {
         !self.opts.force_checked_bounds
-            && (!self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase)
+            && (!self.func.unchecked_depends_on_requires
+                || self.opts.contracts == ContractMode::Check
+                || (self.opts.contracts == ContractMode::Boundary && self.func.exported))
     }
 
     pub(crate) fn write_indent(&mut self) {

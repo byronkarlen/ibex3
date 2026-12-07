@@ -751,13 +751,17 @@ impl Checker {
         for (idx, case) in sw.cases.iter().enumerate() {
             let is_last = idx + 1 == n_cases;
             if let Some(test) = &case.test {
-                let tag_opt = if let Expression::StringLiteral(sl) = test {
-                    self.types
-                        .union_def(uid)
-                        .find_arm_by_str(sl.value.as_str().unwrap_or(""))
-                        .map(|a| a.tag)
+                let (tag_opt, tag_disp) = if let Expression::StringLiteral(sl) = test {
+                    let s = sl.value.as_str().unwrap_or("");
+                    (
+                        self.types
+                            .union_def(uid)
+                            .find_arm_by_str(s)
+                            .map(|a| a.tag),
+                        format!("\"{s}\""),
+                    )
                 } else {
-                    extract_const_i32_expr(test).or_else(|| {
+                    let v = extract_const_i32_expr(test).or_else(|| {
                         if let Expression::Identifier(id) = test
                             && let Some(sym) = self.interner.get(id.name.as_str())
                         {
@@ -765,7 +769,8 @@ impl Checker {
                         } else {
                             None
                         }
-                    })
+                    });
+                    (v, v.map_or_else(|| "?".to_owned(), |n| n.to_string()))
                 };
                 let Some(tag) = tag_opt else {
                     self.diags.error(
@@ -791,7 +796,7 @@ impl Checker {
                     self.diags.error(
                         "IBX1005",
                         test.span().start,
-                        format!("Duplicate union `switch` case for tag `{tag}`"),
+                        format!("Duplicate union `switch` case for tag `{tag_disp}`"),
                         "Duplicate case labels are a compile error in C11 and unreachable in JavaScript.",
                         "Remove or merge the duplicate `case` branch.",
                     );
@@ -873,6 +878,7 @@ impl Checker {
             union_id: uid,
             arms,
             default_body,
+            has_default,
             span: sw.span.start,
         });
     }

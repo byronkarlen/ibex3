@@ -183,6 +183,7 @@ impl LinkedSource {
                 if w.line >= seg.start_line && w.line < end_line {
                     let local_line = w.line - seg.start_line + 1;
                     let (ol, oc) = seg.remap_line_col(local_line, w.col);
+                    w.file = seg.display_path.clone();
                     w.line = ol;
                     w.col = oc;
                     break;

@@ -110,11 +110,40 @@ pub(crate) fn sim_step_stmt(
 }
 
 impl<'a> FnVerifier<'a> {
+    pub(crate) fn havoc_va_target(&mut self, state: &mut Dbm, arr: &Expr, exact_zero: bool) {
+        crate::verify_v010::havoc_va_expr_direct(state, arr, self.vmap, exact_zero);
+        match arr.kind {
+            ExprKind::Local(l) => {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    self.facts.kill_var(lv);
+                    if self.vmap.param_va_len_vars.contains(&lv) {
+                        for &glv in &self.vmap.global_va_len_vars {
+                            self.facts.kill_var(glv);
+                        }
+                        for &plv in &self.vmap.param_va_len_vars {
+                            self.facts.kill_var(plv);
+                        }
+                    }
+                }
+            }
+            ExprKind::Global(g) => {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Global(g)) {
+                    self.facts.kill_var(lv);
+                }
+                for &plv in &self.vmap.param_va_len_vars {
+                    self.facts.kill_var(plv);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn exec_switch_union(
         &mut self,
         scrutinee: LocalId,
         arms: &mut [UnionSwitchArm],
         default_body: &mut [Stmt],
+        has_default: bool,
         state: Dbm,
     ) -> FlowOut {
         let n = self.vmap.n();
@@ -160,7 +189,7 @@ impl<'a> FnVerifier<'a> {
             continues = continues.join(&o.continues);
             returns.extend(o.returns);
         }
-        if !default_body.is_empty() || pending_fallthrough.is_some() {
+        if has_default || !default_body.is_empty() || pending_fallthrough.is_some() {
             let mut def_s = state;
             let mut def_facts = base_facts.clone();
             if let Some(ft) = pending_fallthrough.take() {
@@ -542,6 +571,7 @@ impl<'a> FnVerifier<'a> {
             let (line, col) = self.diags.line_col(cf.span);
             let inv_strs = safe_inv.format_invariants(&self.vmap.names);
             self.loop_witnesses.push(LoopWitness {
+                file: self.diags.file().to_owned(),
                 fn_name: self.fn_name.to_owned(),
                 line,
                 col,
@@ -783,6 +813,7 @@ impl<'a> FnVerifier<'a> {
             }
             let (line, col) = self.diags.line_col(span);
             self.loop_witnesses.push(LoopWitness {
+                file: self.diags.file().to_owned(),
                 fn_name: self.fn_name.to_owned(),
                 line,
                 col,
@@ -1252,6 +1283,22 @@ pub(crate) fn collect_old_local_ids(stmts: &[Stmt], out: &mut BTreeSet<LocalId>)
             }
             Stmt::While { body, .. } => collect_old_local_ids(body, out),
             Stmt::ForCounted(cf) => collect_old_local_ids(&cf.body, out),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    collect_old_local_ids(&a.body, out);
+                }
+                collect_old_local_ids(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    collect_old_local_ids(b, out);
+                }
+                collect_old_local_ids(default_body, out);
+            }
             _ => {}
         }
     }

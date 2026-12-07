@@ -737,7 +737,9 @@ impl<'a> FnCEmitter<'a> {
     }
 
     pub(crate) fn allow_unchecked(&self) -> bool {
-        !self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase
+        !self.func.unchecked_depends_on_requires
+            || self.opts.contracts == ContractMode::Check
+            || (self.opts.contracts == ContractMode::Boundary && self.func.exported)
     }
 
     pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {

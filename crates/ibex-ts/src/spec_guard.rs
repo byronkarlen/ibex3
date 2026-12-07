@@ -872,6 +872,7 @@ pub struct PerturbationSurvivor {
 
 #[derive(Clone, Debug)]
 pub struct MutantSurvivor {
+    pub file: String,
     pub fn_name: String,
     pub line: u32,
     pub description: String,
@@ -916,8 +917,8 @@ impl SpecStrengthReport {
         for m in &self.mutant_survivors {
             let _ = writeln!(
                 out,
-                "  SURVIVED_MUTANT `{}` L{}: {} (not caught by any contract)",
-                m.fn_name, m.line, m.description
+                "  SURVIVED_MUTANT `{}` ({}:L{}): {} (not caught by any contract)",
+                m.fn_name, m.file, m.line, m.description
             );
         }
         for d in &self.degenerate_warnings {
@@ -954,7 +955,9 @@ impl SpecStrengthReport {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"fn\":");
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &m.file);
+            out.push_str(",\"fn\":");
             push_json_str(&mut out, &m.fn_name);
             let _ = write!(out, ",\"line\":{},\"description\":", m.line);
             push_json_str(&mut out, &m.description);
@@ -1118,7 +1121,11 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
                 );
                 let vname = format!("__mut_{}", mut_specs.len());
                 let _ = writeln!(script, "const {vname} = (() => {{\n{js_m}\nreturn {};\n}})();", f.name);
-                let line = span_to_line(&checked.source, span);
+                let fn_entry = checked.report.functions.iter().find(|e| e.name == f.name);
+                let raw_line = span_to_line(&checked.source, span);
+                let fn_raw_line = span_to_line(&checked.source, f.span);
+                let line = fn_entry
+                    .map_or(raw_line, |e| e.line + raw_line.saturating_sub(fn_raw_line));
                 mut_specs.push(MutSpec {
                     fn_name: f.name.clone(),
                     line,
@@ -1201,8 +1208,16 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
             mutants_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MUT_SURV ") {
             let mut p = rest.splitn(3, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             mutant_survivors.push(MutantSurvivor {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 line: p.next().unwrap_or("1").parse().unwrap_or(1),
                 description: p.next().unwrap_or("").to_owned(),
             });

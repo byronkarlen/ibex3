@@ -161,6 +161,19 @@ impl RootSet {
         {
             return false;
         }
+        let has_param_a = self.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
+        let has_param_b = other.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
+        let has_glob_a = self
+            .roots
+            .iter()
+            .any(|r| matches!(r, BufRoot::MutGlobal(_) | BufRoot::ConstGlobal(_)));
+        let has_glob_b = other
+            .roots
+            .iter()
+            .any(|r| matches!(r, BufRoot::MutGlobal(_) | BufRoot::ConstGlobal(_)));
+        if (has_param_a && has_glob_b) || (has_param_b && has_glob_a) {
+            return true;
+        }
         self.roots.iter().any(|r| other.roots.contains(r))
     }
 }

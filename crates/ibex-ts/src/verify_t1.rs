@@ -66,6 +66,7 @@ pub struct ObligationRecord {
 
 #[derive(Clone, Debug)]
 pub struct LoopWitness {
+    pub file: String,
     pub fn_name: String,
     pub line: u32,
     pub col: u32,
@@ -564,31 +565,6 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn havoc_va_target(&mut self, state: &mut Dbm, arr: &Expr, exact_zero: bool) {
-        crate::verify_v010::havoc_va_expr_direct(state, arr, self.vmap, exact_zero);
-        match arr.kind {
-            ExprKind::Local(l) => {
-                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
-                    self.facts.kill_var(lv);
-                    if self.vmap.param_va_len_vars.contains(&lv) {
-                        for &glv in &self.vmap.global_va_len_vars {
-                            self.facts.kill_var(glv);
-                        }
-                    }
-                }
-            }
-            ExprKind::Global(g) => {
-                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Global(g)) {
-                    self.facts.kill_var(lv);
-                }
-                for &plv in &self.vmap.param_va_len_vars {
-                    self.facts.kill_var(plv);
-                }
-            }
-            _ => {}
-        }
-    }
-
     fn record_line_facts(&mut self, span: u32, state: &Dbm) {
         if !self.discharge || state.is_bottom() {
             return;
@@ -925,8 +901,9 @@ impl<'a> FnVerifier<'a> {
                 scrutinee,
                 arms,
                 default_body,
+                has_default,
                 ..
-            } => self.exec_switch_union(*scrutinee, arms, default_body, state),
+            } => self.exec_switch_union(*scrutinee, arms, default_body, *has_default, state),
             Stmt::SwitchInt {
                 scrutinee,
                 arms,
@@ -999,8 +976,10 @@ impl<'a> FnVerifier<'a> {
                         if proved {
                             state = refine_cond(&state, cond, true, self.vmap);
                         } else if self.discharge {
+                            let is_refuted = status == ObligationStatus::Refuted;
                             let neg = refine_cond(&state, cond, false, self.vmap);
-                            let cdbm = (!neg.is_bottom() && !state.le(&neg)).then_some(neg);
+                            let cdbm =
+                                (!neg.is_bottom() && (is_refuted || !state.le(&neg))).then_some(neg);
                             let is_dl = expr_is_domain_limit(cond);
                             let bridge = if is_dl { String::new() } else { self.pretty_expr(cond, false) };
                             let lbl = label.as_deref().unwrap_or(kind_s);
@@ -1016,7 +995,7 @@ impl<'a> FnVerifier<'a> {
                                 Some(crate::repair_cti::GoalCheck::Cond(cond)),
                                 is_dl,
                                 bridge.clone(),
-                                !is_dl,
+                                !is_dl && !is_refuted,
                             );
                         }
                     }

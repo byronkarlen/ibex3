@@ -22,18 +22,21 @@ use crate::types::{TaKind, Ty, TypeArena};
 
 /// ECMA-262 shortest-round-trip `f64` printer matching JS `console.log` / `String(x)` bit-for-bit
 /// (including asymmetric power-of-two half-intervals via ±1-digit candidate checking).
-pub(crate) const IBX_PRINT_F64_H: &str = r#"static inline int ibx_fmt_sci_u64(char *out, size_t cap, uint64_t m, int p, int exp) {
+pub(crate) const IBX_PRINT_F64_H: &str = r#"#include <locale.h>
+static inline int ibx_fmt_sci_u64(char *out, size_t cap, uint64_t m, int p, int exp, char dp) {
     char d[24];
     for (int i = p - 1; i >= 0; i--) { d[i] = (char)('0' + (m % 10u)); m /= 10u; }
     if (p == 1) return snprintf(out, cap, "%ce%+03d", d[0], exp);
     d[p] = '\0';
-    return snprintf(out, cap, "%c.%se%+03d", d[0], d + 1, exp);
+    return snprintf(out, cap, "%c%c%se%+03d", d[0], dp, d + 1, exp);
 }
 static inline void ibx_print_f64(double v) {
     if (isnan(v)) { fputs("NaN", stdout); return; }
     if (isinf(v)) { fputs(v < 0.0 ? "-Infinity" : "Infinity", stdout); return; }
     if (v == 0.0) { fputs(signbit(v) ? "-0" : "0", stdout); return; }
     if (v < 0.0) { putchar('-'); v = -v; }
+    const struct lconv *lc = localeconv();
+    const char dp = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
     char buf[48], cand[48];
     uint64_t pow10 = 1u;
     for (int p = 1; p <= 17; p++) {
@@ -48,11 +51,11 @@ static inline void ibx_print_f64(double v) {
             int e0 = atoi(ep + 1);
             int hit = 0;
             if (m + 1u < pow10 * 10u) {
-                ibx_fmt_sci_u64(cand, sizeof(cand), m + 1u, p, e0);
+                ibx_fmt_sci_u64(cand, sizeof(cand), m + 1u, p, e0, dp);
                 if (strtod(cand, NULL) == v) { memcpy(buf, cand, sizeof(buf)); hit = 1; }
             }
             if (!hit && m > pow10) {
-                ibx_fmt_sci_u64(cand, sizeof(cand), m - 1u, p, e0);
+                ibx_fmt_sci_u64(cand, sizeof(cand), m - 1u, p, e0, dp);
                 if (strtod(cand, NULL) == v) { memcpy(buf, cand, sizeof(buf)); hit = 1; }
             }
             if (hit) break;
@@ -428,12 +431,12 @@ IBX_INLINE int32_t ibx_f64_to_i32(double x) {
 }
 
 IBX_INLINE double ibx_f64_min(double a, double b) {
-    if (isnan(a) || isnan(b)) return NAN;
+    if (isnan(a) || isnan(b)) return (double)NAN;
     if (a == 0.0 && b == 0.0) return signbit(a) ? a : b;
     return a < b ? a : b;
 }
 IBX_INLINE double ibx_f64_max(double a, double b) {
-    if (isnan(a) || isnan(b)) return NAN;
+    if (isnan(a) || isnan(b)) return (double)NAN;
     if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;
     return a > b ? a : b;
 }

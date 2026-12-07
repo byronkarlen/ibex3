@@ -221,7 +221,16 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
             right,
             ..
         } if matches!(e.ty, Ty::I32 | Ty::U32) => {
-            eval_expr_tnum_dbm(left, state, vmap).add(eval_expr_tnum_dbm(right, state, vmap))
+            let l = eval_expr_tnum_dbm(left, state, vmap);
+            let mut right_state;
+            let r_s = if crate::verify_v010::expr_has_va_havoc(left) {
+                right_state = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut right_state, left, vmap);
+                &right_state
+            } else {
+                state
+            };
+            l.add(eval_expr_tnum_dbm(right, r_s, vmap))
         }
         ExprKind::Cast {
             to: Ty::I32 | Ty::U32,

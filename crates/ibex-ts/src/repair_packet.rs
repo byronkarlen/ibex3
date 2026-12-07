@@ -151,6 +151,7 @@ pub(crate) struct PacketBuildCtx<'a> {
     pub inv_anchor: Option<PatchAnchor>,
     pub req_allowed_idents: Option<&'a BTreeSet<String>>,
     pub requires_exprs: &'a [Expr],
+    pub override_obligation_id: Option<&'a str>,
     pub override_vertex: Option<&'a [i128]>,
     pub goal_check: Option<GoalCheck<'a>>,
     pub allow_code_patches: bool,
@@ -562,7 +563,10 @@ pub(crate) fn build_repair_packet(
     missing_bridge: String,
     houdini_invs: Vec<String>,
 ) -> RepairPacket {
-    let obligation_id = stable_obligation_id(ctx.fn_name, kind, label, goal);
+    let obligation_id = ctx
+        .override_obligation_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| stable_obligation_id(ctx.fn_name, kind, label, goal));
     let known_facts = state
         .format_invariants(&vmap.names)
         .into_iter()
@@ -602,7 +606,7 @@ pub(crate) fn build_repair_packet(
                 vertex.clear();
             }
             RepairClass::InvariantTooWeak
-        } else if !vertex_satisfies_lin_facts(vals, ctx.facts) {
+        } else if kind != "ensures" && !vertex_satisfies_lin_facts(vals, ctx.facts) {
             RepairClass::AbstractCounterexample
         } else {
             let mut req_falsified = false;
@@ -796,6 +800,10 @@ impl<'a> FnVerifier<'a> {
             .packet_meta
             .map(|m| self.make_anchor(m.fn_body_open_brace_end));
         let inv_anchor = self.loop_body_open_brace_end.map(|off| self.make_anchor(off));
+        let override_obligation_id = self.obligations.last().and_then(|o| {
+            (o.fn_name == self.fn_name && o.kind == kind && o.line == line && o.col == col)
+                .then_some(o.id.as_str())
+        });
         let ctx = PacketBuildCtx {
             file: self.diags.file(),
             fn_name: self.fn_name,
@@ -811,6 +819,7 @@ impl<'a> FnVerifier<'a> {
             inv_anchor,
             req_allowed_idents: self.packet_meta.map(|m| m.req_allowed_idents),
             requires_exprs: self.packet_meta.map_or(&[], |m| m.requires_exprs),
+            override_obligation_id,
             override_vertex,
             goal_check,
             allow_code_patches,
@@ -1173,7 +1182,7 @@ impl<'a> FnVerifier<'a> {
                         "Fix the return value or update the postcondition (note: bare parameter names in `ensures` denote post-state values; use `old(param)` for entry-state values).",
                     );
                 }
-                let (sample, cdbm) = if let Some((d, rlin, riv)) = failing_exit {
+                let (sample, cdbm, exit_refuted) = if let Some((d, rlin, riv)) = failing_exit {
                     let mut bound = d.clone();
                     if let Some(rv) = self.vmap.result_var {
                         if let Some(lv) = *rlin {
@@ -1186,13 +1195,15 @@ impl<'a> FnVerifier<'a> {
                             bound.assign_interval(rv, Some(lo), Some(hi));
                         }
                     }
+                    let exit_ref = refine_cond(&bound, e_cond, true, self.vmap).is_bottom();
                     let neg = refine_cond(&bound, e_cond, false, self.vmap);
                     (
                         bound.clone(),
-                        (!neg.is_bottom() && (all_exits_refuted || !bound.le(&neg))).then_some(neg),
+                        (!neg.is_bottom() && (exit_ref || !bound.le(&neg))).then_some(neg),
+                        exit_ref,
                     )
                 } else {
-                    (Dbm::top(self.vmap.n()), None)
+                    (Dbm::top(self.vmap.n()), None, false)
                 };
                 let is_dl = expr_is_domain_limit(e_cond)
                     || (e_cond_mentions_result(e_cond)
@@ -1214,7 +1225,7 @@ impl<'a> FnVerifier<'a> {
                     Some(GoalCheck::Cond(e_cond)),
                     is_dl,
                     bridge.clone(),
-                    !is_dl && !all_exits_refuted,
+                    !is_dl && !all_exits_refuted && !exit_refuted,
                 );
             }
         }

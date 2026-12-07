@@ -82,12 +82,15 @@ impl CertReport {
             if self.certified_ok { "PASS" } else { "FAIL" }
         );
         for f in &self.functions {
+            let loc = if f.file != self.filename {
+                format!("{}:{}:{}", f.file, f.line, f.col)
+            } else {
+                format!("{}:{}", f.line, f.col)
+            };
             let _ = writeln!(
                 out,
-                "  fn {} ({}:{}) [{}|safe={}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={} excl={}",
+                "  fn {} ({loc}) [{}|safe={}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={} excl={}",
                 f.name,
-                f.line,
-                f.col,
                 f.tier,
                 yes_no(f.export_safe),
                 yes_no(f.no_alloc),
@@ -229,7 +232,9 @@ impl CertReport {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"fn\":");
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &w.file);
+            out.push_str(",\"fn\":");
             push_json_str(&mut out, &w.fn_name);
             let _ = write!(
                 out,
@@ -578,7 +583,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     }
 
     // Step 5: Verify `@ibx:require(trap-atomic)` (zero trap sites reachable after first `Out`/`InOut` write).
-    let fn_may_trap = compute_fn_may_trap(module);
+    let fn_may_trap = compute_fn_may_trap(module, &t1.obligations);
     let fn_writes_any: Vec<bool> = written_params
         .iter()
         .map(|wp| wp.iter().any(|&w| w))

@@ -387,6 +387,35 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "cannot combine `--no-main` with native binary output (`-o`); use `--emit-c <path>` for library C11".into(),
         );
     }
+    let emit_paths: [(&str, &Option<PathBuf>); 12] = [
+        ("--emit-c", &emit_c_path),
+        ("--emit-h", &emit_h_path),
+        ("--emit-rs", &emit_rs_path),
+        ("--emit-seam-rs", &emit_seam_rs_path),
+        ("--emit-dts", &emit_dts_path),
+        ("--emit-swift", &emit_swift_path),
+        ("--emit-modulemap", &emit_modulemap_path),
+        ("--emit-kt", &emit_kt_path),
+        ("--emit-jni-c", &emit_jni_c_path),
+        ("--emit-proguard", &emit_proguard_path),
+        ("--bundle", &bundle_dir),
+        ("-o", &None),
+    ];
+    for (flag, opt_p) in emit_paths {
+        if opt_p.as_deref() == Some(Path::new("-")) {
+            return fail_early(
+                2,
+                format!("`{flag}` cannot write to `-` (stdout); pass an explicit file path"),
+            );
+        }
+    }
+    let any_emit_path = output.is_some() || emit_paths.iter().any(|(_, p)| p.is_some());
+    if fix_dry_run && any_emit_path {
+        return fail_early(
+            2,
+            "cannot combine `--fix-dry-run` with `-o`, `--emit-*`, or `--bundle`".into(),
+        );
+    }
 
     if auto_fix {
         if input_path == Path::new("-") {
@@ -528,14 +557,12 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let want_diagnostics_field = diagnostics_json || (certify && certify_json);
 
     if certify {
-        if json_stdout_active && (certify_json || diagnostics_json) {
+        if json_stdout_active {
             // Emit certification fields WITHOUT nested `"ok"` or `"diagnostics"` so the unified
             // envelope has exactly one honest top-level `"ok"` and at most one `"diagnostics"`.
             json_parts.push(checked.report.format_json_fields(false, false));
-        } else if !json_stdout_active {
-            print!("{}", checked.report.format_human());
         } else {
-            eprint!("{}", checked.report.format_human());
+            print!("{}", checked.report.format_human());
         }
     }
     if run_explain {

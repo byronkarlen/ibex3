@@ -378,7 +378,22 @@ impl Checker {
             );
             return err_expr(span);
         }
-        let hint = expected.filter(|t| t.is_numeric());
+        let mut hint = expected.filter(|t| t.is_numeric());
+        let arg0_is_lit = matches!(
+            c.arguments[0].as_expression(),
+            Some(Expression::NumericLiteral(_))
+        ) || matches!(
+            c.arguments[0].as_expression(),
+            Some(Expression::UnaryExpression(u)) if matches!(u.argument, Expression::NumericLiteral(_))
+        );
+        let mut pre_lo: Option<Expr> = None;
+        if hint.is_none() && arg0_is_lit {
+            let cand_lo = self.check_arg(&c.arguments[1], None, ctx);
+            if cand_lo.ty.is_numeric() {
+                hint = Some(cand_lo.ty);
+            }
+            pre_lo = Some(cand_lo);
+        }
         let val = self.check_arg(&c.arguments[0], hint, ctx);
         let ty = if val.ty.is_numeric() {
             val.ty
@@ -388,7 +403,7 @@ impl Checker {
         if !val.ty.is_numeric() && val.ty != Ty::Error {
             self.expect_type(ty, val.ty, val.span, "`clamp` value");
         }
-        let lo = self.check_arg(&c.arguments[1], Some(ty), ctx);
+        let lo = pre_lo.unwrap_or_else(|| self.check_arg(&c.arguments[1], Some(ty), ctx));
         let hi = self.check_arg(&c.arguments[2], Some(ty), ctx);
         self.expect_type(ty, lo.ty, lo.span, "`clamp` lower bound");
         self.expect_type(ty, hi.ty, hi.span, "`clamp` upper bound");
