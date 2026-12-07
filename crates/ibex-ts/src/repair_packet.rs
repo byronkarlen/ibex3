@@ -155,6 +155,8 @@ pub(crate) struct PacketBuildCtx<'a> {
     pub override_vertex: Option<&'a [i128]>,
     pub goal_check: Option<GoalCheck<'a>>,
     pub allow_code_patches: bool,
+    pub is_refuted: bool,
+    pub path_is_opaque: bool,
 }
 
 /// Pretty-print a `TypedIR` expression as valid `.ibx.ts` source syntax.
@@ -605,8 +607,12 @@ pub(crate) fn build_repair_packet(
             if ctx.goal_check.and_then(|gc| gc.is_violated(vals, vmap)) == Some(false) {
                 vertex.clear();
             }
-            RepairClass::InvariantTooWeak
-        } else if kind != "ensures" && !vertex_satisfies_lin_facts(vals, ctx.facts) {
+            if ctx.is_refuted && kind == "invariant" {
+                RepairClass::InvariantTooStrong
+            } else {
+                RepairClass::InvariantTooWeak
+            }
+        } else if ctx.path_is_opaque || (kind != "ensures" && !vertex_satisfies_lin_facts(vals, ctx.facts)) {
             RepairClass::AbstractCounterexample
         } else {
             let mut req_falsified = false;
@@ -800,10 +806,15 @@ impl<'a> FnVerifier<'a> {
             .packet_meta
             .map(|m| self.make_anchor(m.fn_body_open_brace_end));
         let inv_anchor = self.loop_body_open_brace_end.map(|off| self.make_anchor(off));
-        let override_obligation_id = self.obligations.last().and_then(|o| {
-            (o.fn_name == self.fn_name && o.kind == kind && o.line == line && o.col == col)
-                .then_some(o.id.as_str())
-        });
+        let (override_obligation_id, is_refuted) = self
+            .obligations
+            .last()
+            .filter(|o| o.fn_name == self.fn_name && o.kind == kind && o.line == line && o.col == col)
+            .map_or((None, false), |o| {
+                (Some(o.id.as_str()), o.status == crate::verify_t1::ObligationStatus::Refuted)
+            });
+        let path_is_opaque =
+            kind == "ensures" && !is_refuted && self.has_opaque_branch;
         let ctx = PacketBuildCtx {
             file: self.diags.file(),
             fn_name: self.fn_name,
@@ -823,6 +834,8 @@ impl<'a> FnVerifier<'a> {
             override_vertex,
             goal_check,
             allow_code_patches,
+            is_refuted,
+            path_is_opaque,
         };
         let pkt = build_repair_packet(
             &ctx,

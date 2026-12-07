@@ -190,12 +190,12 @@ impl<'a> FnCEmitter<'a> {
         match &e.kind {
             ExprKind::LitF64(v) => {
                 if v.is_nan() {
-                    "NAN".to_owned()
+                    "((double)NAN)".to_owned()
                 } else if v.is_infinite() {
                     if *v < 0.0 {
-                        "(-INFINITY)".to_owned()
+                        "(-((double)INFINITY))".to_owned()
                     } else {
-                        "INFINITY".to_owned()
+                        "((double)INFINITY)".to_owned()
                     }
                 } else if *v == 0.0 && v.is_sign_negative() {
                     "(-0.0)".to_owned()
@@ -1356,7 +1356,7 @@ impl<'a> FnCEmitter<'a> {
             MathOp::Tan => format!("tan({})", vals[0]),
             MathOp::Exp => format!("exp({})", vals[0]),
             MathOp::Log => format!("log({})", vals[0]),
-            MathOp::Pow => format!("pow({}, {})", vals[0], vals[1]),
+            MathOp::Pow => format!("ibx_f64_pow({}, {})", vals[0], vals[1]),
             MathOp::F64TotalCmp => format!("ibx_f64_total_cmp({}, {})", vals[0], vals[1]),
         }
     }

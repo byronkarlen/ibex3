@@ -2,36 +2,124 @@
 //!
 //! Split from `verify_summary.rs` to keep every file well under the 1,500-line cap.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::certify_alias::BufRoot;
+use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::types::{ParamMode, Ty};
 use crate::verify_summary::{collect_direct_callees_expr, collect_direct_callees_stmts};
 use crate::verify_t1::{ObligationRecord, ObligationStatus};
 
+struct AtomicCtx<'a> {
+    func: &'a Function,
+    fn_roots: &'a BTreeMap<LocalId, BufRoot>,
+    fn_may_trap: &'a [bool],
+    fn_writes_any: &'a [bool],
+    fn_violates_atomic: &'a [bool],
+    unproved_contract_lines: &'a BTreeSet<u32>,
+    diags: &'a DiagBag,
+}
+
+/// Bottom-up fixed point computing which functions violate `trap-atomic` (either directly or by
+/// calling a helper that mutates outputs and may trap before returning).
+pub(crate) fn compute_fn_violates_trap_atomic(
+    module: &Module,
+    fn_roots: &[BTreeMap<LocalId, BufRoot>],
+    fn_may_trap: &[bool],
+    fn_writes_any: &[bool],
+    obligations: &[ObligationRecord],
+    diags: &DiagBag,
+) -> Vec<bool> {
+    let nf = module.functions.len();
+    let unproved_by_fn: Vec<BTreeSet<u32>> = module
+        .functions
+        .iter()
+        .map(|f| {
+            obligations
+                .iter()
+                .filter(|o| {
+                    o.fn_name == f.name
+                        && matches!(o.kind, "assert" | "invariant")
+                        && o.status != ObligationStatus::Proved
+                })
+                .map(|o| o.line)
+                .collect()
+        })
+        .collect();
+    let mut violates = vec![false; nf];
+    loop {
+        let mut changed = false;
+        for (i, func) in module.functions.iter().enumerate() {
+            if violates[i] {
+                continue;
+            }
+            let ctx = AtomicCtx {
+                func,
+                fn_roots: &fn_roots[i],
+                fn_may_trap,
+                fn_writes_any,
+                fn_violates_atomic: &violates,
+                unproved_contract_lines: &unproved_by_fn[i],
+                diags,
+            };
+            let mut v = Vec::new();
+            let _ = scan_atomic_stmts(&func.body, &ctx, false, &mut v);
+            if !v.is_empty() {
+                violates[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    violates
+}
+
 /// Check `@ibx:require(trap-atomic)`: verify ZERO trap sites are reachable AFTER the first
 /// write to any `Out`/`InOut` parameter (guarantees outputs are never left half-written on a trap!).
 /// Returns spans of any post-write trap sites found.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_trap_atomic_fn(
     func: &Function,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
     fn_may_trap: &[bool],
     fn_writes_any: &[bool],
+    fn_violates_atomic: &[bool],
+    obligations: &[ObligationRecord],
+    diags: &DiagBag,
 ) -> Vec<(u32, &'static str)> {
-    let mut violations = Vec::new();
-    let _ = scan_atomic_stmts(
-        &func.body,
+    let unproved_contract_lines: BTreeSet<u32> = obligations
+        .iter()
+        .filter(|o| {
+            o.fn_name == func.name
+                && matches!(o.kind, "assert" | "invariant")
+                && o.status != ObligationStatus::Proved
+        })
+        .map(|o| o.line)
+        .collect();
+    let ctx = AtomicCtx {
         func,
-        false,
+        fn_roots,
         fn_may_trap,
         fn_writes_any,
-        &mut violations,
-    );
+        fn_violates_atomic,
+        unproved_contract_lines: &unproved_contract_lines,
+        diags,
+    };
+    let mut violations = Vec::new();
+    let _ = scan_atomic_stmts(&func.body, &ctx, false, &mut violations);
     violations
 }
 
-/// True if `func` has any remaining checked trap site (after Tier 1 discharge) or unproved
-/// `call-requires` / `assert` obligation.
-pub(crate) fn compute_fn_may_trap(module: &Module, obligations: &[ObligationRecord]) -> Vec<bool> {
+/// True if `func` has any remaining checked trap site (after Tier 1 discharge), unproved
+/// `call-requires` / `assert` obligation, or belongs to a recursive cycle (`IBX_TRAP_STACK`).
+pub(crate) fn compute_fn_may_trap(
+    module: &Module,
+    obligations: &[ObligationRecord],
+    recursive_fns: &[bool],
+) -> Vec<bool> {
     let nf = module.functions.len();
     let mut may_trap = vec![false; nf];
     for (i, f) in module.functions.iter().enumerate() {
@@ -40,7 +128,9 @@ pub(crate) fn compute_fn_may_trap(module: &Module, obligations: &[ObligationReco
                 && matches!(o.kind, "call-requires" | "assert")
                 && o.status != ObligationStatus::Proved
         });
-        may_trap[i] = has_unproved_call_or_assert || stmts_have_direct_trap(&f.body);
+        may_trap[i] = recursive_fns.get(i).copied().unwrap_or(false)
+            || has_unproved_call_or_assert
+            || stmts_have_direct_trap(&f.body);
     }
     let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nf];
     for (i, f) in module.functions.iter().enumerate() {
@@ -311,13 +401,9 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
 }
 
 /// Left-to-right intra-expression atomicity check: returns `true` if any trap occurs after
-/// `*written` becomes `true` (updating `*written` when a buffer-writing helper is called).
-fn scan_expr_atomic(
-    e: &Expr,
-    written: &mut bool,
-    fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
-) -> bool {
+/// `*written` becomes `true` (updating `*written` when a buffer-writing helper or `ValueArray`
+/// mutator executes), or if a callee itself violates `trap-atomic`.
+fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
     match &e.kind {
         ExprKind::LitBool(_)
         | ExprKind::LitI32(_)
@@ -335,25 +421,46 @@ fn scan_expr_atomic(
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
-        | ExprKind::ValueArrayClear { arr: arg }
-        | ExprKind::Old(arg) => scan_expr_atomic(arg, written, fn_may_trap, fn_writes_any),
+        | ExprKind::Old(arg) => scan_expr_atomic(arg, ctx, written),
+        ExprKind::ValueArrayClear { arr } => {
+            if scan_expr_atomic(arr, ctx, written) {
+                return true;
+            }
+            if is_param_buf(arr, ctx.func, ctx.fn_roots) {
+                *written = true;
+            }
+            false
+        }
+        ExprKind::ValueArrayPop { arr } => {
+            if scan_expr_atomic(arr, ctx, written) || *written {
+                return true;
+            }
+            if is_param_buf(arr, ctx.func, ctx.fn_roots) {
+                *written = true;
+            }
+            false
+        }
+        ExprKind::ValueArrayPush { arr, value } => {
+            if scan_expr_atomic(arr, ctx, written)
+                || scan_expr_atomic(value, ctx, written)
+                || *written
+            {
+                return true;
+            }
+            if is_param_buf(arr, ctx.func, ctx.fn_roots) {
+                *written = true;
+            }
+            false
+        }
         ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        }
-        | ExprKind::ValueArrayPop { arr: arg } => {
-            scan_expr_atomic(arg, written, fn_may_trap, fn_writes_any) || *written
-        }
-        ExprKind::ValueArrayPush { arr, value } => {
-            scan_expr_atomic(arr, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(value, written, fn_may_trap, fn_writes_any)
-                || *written
-        }
+        } => scan_expr_atomic(arg, ctx, written) || *written,
         ExprKind::StrSlice { base, start, end } => {
-            scan_expr_atomic(base, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(start, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(end, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(base, ctx, written)
+                || scan_expr_atomic(start, ctx, written)
+                || scan_expr_atomic(end, ctx, written)
                 || *written
         }
         ExprKind::Clamp {
@@ -362,9 +469,9 @@ fn scan_expr_atomic(
             hi,
             unchecked,
         } => {
-            scan_expr_atomic(val, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(lo, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(hi, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(val, ctx, written)
+                || scan_expr_atomic(lo, ctx, written)
+                || scan_expr_atomic(hi, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::Subarray {
@@ -373,9 +480,9 @@ fn scan_expr_atomic(
             end,
             unchecked,
         } => {
-            scan_expr_atomic(base, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(start, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(end, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(base, ctx, written)
+                || scan_expr_atomic(start, ctx, written)
+                || scan_expr_atomic(end, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::IndexGet {
@@ -383,8 +490,8 @@ fn scan_expr_atomic(
             index,
             unchecked,
         } => {
-            scan_expr_atomic(buf, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(index, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(buf, ctx, written)
+                || scan_expr_atomic(index, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::BinaryRead {
@@ -393,8 +500,8 @@ fn scan_expr_atomic(
             unchecked,
             ..
         } => {
-            scan_expr_atomic(buf, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(offset, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(buf, ctx, written)
+                || scan_expr_atomic(offset, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::SlabAtField {
@@ -406,8 +513,8 @@ fn scan_expr_atomic(
         } => {
             let direct =
                 !*unchecked || range.is_some() || matches!(e.ty, Ty::StrSlice | Ty::BytesView);
-            scan_expr_atomic(slab, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(index, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(slab, ctx, written)
+                || scan_expr_atomic(index, ctx, written)
                 || (direct && *written)
         }
         ExprKind::SlabRowRev {
@@ -415,21 +522,21 @@ fn scan_expr_atomic(
             index,
             unchecked,
         } => {
-            scan_expr_atomic(slab, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(index, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(slab, ctx, written)
+                || scan_expr_atomic(index, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::Bin { op, left, right } => {
-            if scan_expr_atomic(left, written, fn_may_trap, fn_writes_any) {
+            if scan_expr_atomic(left, ctx, written) {
                 return true;
             }
             if matches!(op, BinOp::And | BinOp::Or) {
                 let mut rw = *written;
-                let bad = scan_expr_atomic(right, &mut rw, fn_may_trap, fn_writes_any);
+                let bad = scan_expr_atomic(right, ctx, &mut rw);
                 *written |= rw;
                 bad
             } else {
-                scan_expr_atomic(right, written, fn_may_trap, fn_writes_any)
+                scan_expr_atomic(right, ctx, written)
             }
         }
         ExprKind::I53Bin {
@@ -439,8 +546,8 @@ fn scan_expr_atomic(
             spec_exact,
             ..
         } => {
-            scan_expr_atomic(left, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(right, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(left, ctx, written)
+                || scan_expr_atomic(right, ctx, written)
                 || (!*spec_exact && !*unchecked && *written)
         }
         ExprKind::IntDiv {
@@ -449,12 +556,12 @@ fn scan_expr_atomic(
             unchecked,
             ..
         } => {
-            scan_expr_atomic(left, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(right, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(left, ctx, written)
+                || scan_expr_atomic(right, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::Cast { arg, mode, .. } => {
-            scan_expr_atomic(arg, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(arg, ctx, written)
                 || (matches!(mode, CastMode::Checked { unchecked: false }) && *written)
         }
         ExprKind::RangedCheck {
@@ -463,7 +570,7 @@ fn scan_expr_atomic(
             unchecked,
             ..
         } => {
-            scan_expr_atomic(arg, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(arg, ctx, written)
                 || (*runtime_checked && !*unchecked && *written)
         }
         ExprKind::Ternary {
@@ -471,34 +578,37 @@ fn scan_expr_atomic(
             then_expr,
             else_expr,
         } => {
-            if scan_expr_atomic(cond, written, fn_may_trap, fn_writes_any) {
+            if scan_expr_atomic(cond, ctx, written) {
                 return true;
             }
             let mut wt = *written;
             let mut we = *written;
-            let bt = scan_expr_atomic(then_expr, &mut wt, fn_may_trap, fn_writes_any);
-            let be = scan_expr_atomic(else_expr, &mut we, fn_may_trap, fn_writes_any);
+            let bt = scan_expr_atomic(then_expr, ctx, &mut wt);
+            let be = scan_expr_atomic(else_expr, ctx, &mut we);
             *written = wt || we;
             bt || be
         }
         ExprKind::Call { callee, args } => {
             for a in args {
-                if scan_expr_atomic(a, written, fn_may_trap, fn_writes_any) {
+                if scan_expr_atomic(a, ctx, written) {
                     return true;
                 }
             }
             let ci = callee.0 as usize;
-            if *written && fn_may_trap.get(ci).copied().unwrap_or(false) {
+            if ctx.fn_violates_atomic.get(ci).copied().unwrap_or(false) {
                 return true;
             }
-            if fn_writes_any.get(ci).copied().unwrap_or(false) {
+            if *written && ctx.fn_may_trap.get(ci).copied().unwrap_or(false) {
+                return true;
+            }
+            if ctx.fn_writes_any.get(ci).copied().unwrap_or(false) {
                 *written = true;
             }
             false
         }
         ExprKind::Math { op, args } => {
             for a in args {
-                if scan_expr_atomic(a, written, fn_may_trap, fn_writes_any) {
+                if scan_expr_atomic(a, ctx, written) {
                     return true;
                 }
             }
@@ -508,23 +618,35 @@ fn scan_expr_atomic(
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
-            args.iter()
-                .any(|a| scan_expr_atomic(a, written, fn_may_trap, fn_writes_any))
+            args.iter().any(|a| scan_expr_atomic(a, ctx, written))
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
-            scan_expr_atomic(lo, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(hi, written, fn_may_trap, fn_writes_any)
-                || scan_expr_atomic(body, written, fn_may_trap, fn_writes_any)
+            scan_expr_atomic(lo, ctx, written)
+                || scan_expr_atomic(hi, ctx, written)
+                || scan_expr_atomic(body, ctx, written)
         }
     }
 }
 
+fn for_has_unproved_hoisted_guard(cf: &CountedFor) -> bool {
+    cf.cert.hoisted_bufs.iter().enumerate().any(|(bi, &bref)| {
+        let proved = cf.cert.hoisted_guard_proved.get(bi).copied().unwrap_or(false);
+        if proved {
+            return false;
+        }
+        if cf.step > 0 {
+            let max_off = cf.cert.hoisted_max_off.get(bi).copied().unwrap_or(0);
+            cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0
+        } else {
+            true
+        }
+    })
+}
+
 fn scan_atomic_stmts(
     stmts: &[Stmt],
-    func: &Function,
+    ctx: &AtomicCtx<'_>,
     mut written_so_far: bool,
-    fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
     violations: &mut Vec<(u32, &'static str)>,
 ) -> bool {
     for s in stmts {
@@ -536,14 +658,14 @@ fn scan_atomic_stmts(
                 unchecked,
                 span,
             } => {
-                if scan_expr_atomic(buf, &mut written_so_far, fn_may_trap, fn_writes_any)
-                    || scan_expr_atomic(index, &mut written_so_far, fn_may_trap, fn_writes_any)
-                    || scan_expr_atomic(value, &mut written_so_far, fn_may_trap, fn_writes_any)
+                if scan_expr_atomic(buf, ctx, &mut written_so_far)
+                    || scan_expr_atomic(index, ctx, &mut written_so_far)
+                    || scan_expr_atomic(value, ctx, &mut written_so_far)
                     || (written_so_far && !*unchecked)
                 {
                     violations.push((*span, "checked index write after earlier output mutation"));
                 }
-                if is_param_buf(buf, func) {
+                if is_param_buf(buf, ctx.func, ctx.fn_roots) {
                     written_so_far = true;
                 }
             }
@@ -555,28 +677,28 @@ fn scan_atomic_stmts(
                 span,
                 ..
             } => {
-                if scan_expr_atomic(buf, &mut written_so_far, fn_may_trap, fn_writes_any)
-                    || scan_expr_atomic(offset, &mut written_so_far, fn_may_trap, fn_writes_any)
-                    || scan_expr_atomic(value, &mut written_so_far, fn_may_trap, fn_writes_any)
+                if scan_expr_atomic(buf, ctx, &mut written_so_far)
+                    || scan_expr_atomic(offset, ctx, &mut written_so_far)
+                    || scan_expr_atomic(value, ctx, &mut written_so_far)
                     || (written_so_far && !*unchecked)
                 {
                     violations.push((*span, "checked binary write after earlier output mutation"));
                 }
-                if is_param_buf(buf, func) {
+                if is_param_buf(buf, ctx.func, ctx.fn_roots) {
                     written_so_far = true;
                 }
             }
             Stmt::Let { init, span, .. }
             | Stmt::Assign { value: init, span, .. }
             | Stmt::ExprStmt { expr: init, span, .. } => {
-                if scan_expr_atomic(init, &mut written_so_far, fn_may_trap, fn_writes_any) {
-                    violations.push((*span, "trapping expression after earlier output mutation"));
+                if scan_expr_atomic(init, ctx, &mut written_so_far) {
+                    violations.push((*span, "trapping expression or non-atomic helper after output mutation"));
                 }
             }
             Stmt::Print { args, span } => {
                 if args
                     .iter()
-                    .any(|a| scan_expr_atomic(a, &mut written_so_far, fn_may_trap, fn_writes_any))
+                    .any(|a| scan_expr_atomic(a, ctx, &mut written_so_far))
                 {
                     violations.push((*span, "trapping `print` argument after earlier output mutation"));
                 }
@@ -588,77 +710,74 @@ fn scan_atomic_stmts(
                 span,
                 ..
             } => {
-                if scan_expr_atomic(cond, &mut written_so_far, fn_may_trap, fn_writes_any) {
+                if scan_expr_atomic(cond, ctx, &mut written_so_far) {
                     violations.push((*span, "trapping branch condition after output mutation"));
                 }
-                let wt = scan_atomic_stmts(then_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                let we = scan_atomic_stmts(else_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
+                let wt = scan_atomic_stmts(then_body, ctx, written_so_far, violations);
+                let we = scan_atomic_stmts(else_body, ctx, written_so_far, violations);
                 written_so_far = wt || we;
             }
             Stmt::While { cond, body, span, .. } => {
-                let body_writes = stmts_write_param(body, func, fn_writes_any);
+                let body_writes = stmts_write_param(body, ctx.func, ctx.fn_roots, ctx.fn_writes_any);
                 let mut cond_w = written_so_far || body_writes;
-                if scan_expr_atomic(cond, &mut cond_w, fn_may_trap, fn_writes_any) {
+                if scan_expr_atomic(cond, ctx, &mut cond_w) {
                     violations.push((*span, "trapping loop condition reachable after output write"));
                 }
-                let w = scan_atomic_stmts(
-                    body,
-                    func,
-                    cond_w,
-                    fn_may_trap,
-                    fn_writes_any,
-                    violations,
-                );
+                let w = scan_atomic_stmts(body, ctx, cond_w, violations);
                 written_so_far |= w || cond_w;
             }
             Stmt::ForCounted(cf) => {
-                let body_writes = stmts_write_param(&cf.body, func, fn_writes_any);
-                if scan_expr_atomic(&cf.init, &mut written_so_far, fn_may_trap, fn_writes_any)
-                    || scan_expr_atomic(&cf.limit, &mut written_so_far, fn_may_trap, fn_writes_any)
+                let body_writes = stmts_write_param(&cf.body, ctx.func, ctx.fn_roots, ctx.fn_writes_any);
+                if scan_expr_atomic(&cf.init, ctx, &mut written_so_far)
+                    || scan_expr_atomic(&cf.limit, ctx, &mut written_so_far)
+                    || (written_so_far && for_has_unproved_hoisted_guard(cf))
                 {
-                    violations.push((cf.span, "trapping loop header after output write"));
+                    violations.push((cf.span, "trapping loop header or pre-loop bounds guard after output write"));
                 }
-                let w = scan_atomic_stmts(
-                    &cf.body,
-                    func,
-                    written_so_far || body_writes,
-                    fn_may_trap,
-                    fn_writes_any,
-                    violations,
-                );
+                let w = scan_atomic_stmts(&cf.body, ctx, written_so_far || body_writes, violations);
                 written_so_far |= w;
             }
             Stmt::SwitchUnion { arms, default_body, .. } => {
                 let mut any_w = written_so_far;
                 for a in arms {
-                    any_w |= scan_atomic_stmts(&a.body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
+                    any_w |= scan_atomic_stmts(&a.body, ctx, written_so_far, violations);
                 }
-                any_w |= scan_atomic_stmts(default_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
+                any_w |= scan_atomic_stmts(default_body, ctx, written_so_far, violations);
                 written_so_far = any_w;
             }
             Stmt::SwitchInt { scrutinee, arms, default_body, span } => {
-                if scan_expr_atomic(scrutinee, &mut written_so_far, fn_may_trap, fn_writes_any) {
+                if scan_expr_atomic(scrutinee, ctx, &mut written_so_far) {
                     violations.push((*span, "trapping switch scrutinee after output write"));
                 }
                 let mut any_w = written_so_far;
                 for (_, b) in arms {
-                    any_w |= scan_atomic_stmts(b, func, written_so_far, fn_may_trap, fn_writes_any, violations);
+                    any_w |= scan_atomic_stmts(b, ctx, written_so_far, violations);
                 }
-                any_w |= scan_atomic_stmts(default_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
+                any_w |= scan_atomic_stmts(default_body, ctx, written_so_far, violations);
                 written_so_far = any_w;
             }
             Stmt::Return { value: Some(v), span } => {
-                if scan_expr_atomic(v, &mut written_so_far, fn_may_trap, fn_writes_any) {
-                    violations.push((*span, "trapping return expression after output write"));
+                if scan_expr_atomic(v, ctx, &mut written_so_far) {
+                    violations.push((*span, "trapping return expression or non-atomic helper after output write"));
                 }
                 return written_so_far;
             }
             Stmt::Fail { code, span, .. } => {
-                let _ = scan_expr_atomic(code, &mut written_so_far, fn_may_trap, fn_writes_any);
+                let _ = scan_expr_atomic(code, ctx, &mut written_so_far);
                 if written_so_far {
                     violations.push((*span, "`fail(...)` trap after output write"));
                 }
                 return written_so_far;
+            }
+            Stmt::Contract {
+                kind: ContractKind::Assert | ContractKind::Invariant,
+                span,
+                ..
+            } => {
+                let line = ctx.diags.line_col(*span).0;
+                if written_so_far && ctx.unproved_contract_lines.contains(&line) {
+                    violations.push((*span, "unproved `assert`/`invariant` after output write"));
+                }
             }
             Stmt::Return { value: None, .. } => return written_so_far,
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Contract { .. } => {}
@@ -667,12 +786,73 @@ fn scan_atomic_stmts(
     written_so_far
 }
 
-fn is_param_buf(e: &Expr, func: &Function) -> bool {
-    if let ExprKind::Local(l) = e.kind {
-        let d = &func.locals[l.0 as usize];
-        d.is_param && d.ty.is_buffer() && d.param_mode != ParamMode::In
-    } else {
-        false
+fn is_param_buf(e: &Expr, func: &Function, fn_roots: &BTreeMap<LocalId, BufRoot>) -> bool {
+    match e.kind {
+        ExprKind::Global(_) => true,
+        ExprKind::Local(l) => {
+            let d = &func.locals[l.0 as usize];
+            if !d.ty.is_buffer() {
+                return false;
+            }
+            if d.is_param {
+                return d.param_mode != ParamMode::In;
+            }
+            match fn_roots.get(&l) {
+                Some(BufRoot::Fresh(_) | BufRoot::ConstTable | BufRoot::ConstGlobal(_)) => false,
+                Some(BufRoot::Param(p)) => func.locals[p.0 as usize].param_mode != ParamMode::In,
+                Some(BufRoot::MutGlobal(_)) | None => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expr_writes_buf(
+    e: &Expr,
+    func: &Function,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
+    fn_writes_any: &[bool],
+) -> bool {
+    if expr_calls_writer(e, fn_writes_any) {
+        return true;
+    }
+    match &e.kind {
+        ExprKind::ValueArrayClear { arr } | ExprKind::ValueArrayPop { arr } => {
+            is_param_buf(arr, func, fn_roots) || expr_writes_buf(arr, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::ValueArrayPush { arr, value } => {
+            is_param_buf(arr, func, fn_roots)
+                || expr_writes_buf(arr, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_writes_buf(left, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(right, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+            expr_writes_buf(cond, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(then_expr, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(else_expr, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
+            expr_writes_buf(arg, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            args.iter().any(|a| expr_writes_buf(a, func, fn_roots, fn_writes_any))
+        }
+        _ => false,
     }
 }
 
@@ -684,16 +864,21 @@ fn expr_calls_writer(e: &Expr, fn_writes_any: &[bool]) -> bool {
         .any(|ci| fn_writes_any.get(ci).copied().unwrap_or(false))
 }
 
-fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) -> bool {
+fn stmts_write_param(
+    stmts: &[Stmt],
+    func: &Function,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
+    fn_writes_any: &[bool],
+) -> bool {
     for s in stmts {
         match s {
             Stmt::IndexAssign {
                 buf, index, value, ..
             } => {
-                if is_param_buf(buf, func)
-                    || expr_calls_writer(buf, fn_writes_any)
-                    || expr_calls_writer(index, fn_writes_any)
-                    || expr_calls_writer(value, fn_writes_any)
+                if is_param_buf(buf, func, fn_roots)
+                    || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
+                    || expr_writes_buf(index, func, fn_roots, fn_writes_any)
+                    || expr_writes_buf(value, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
@@ -701,10 +886,10 @@ fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) ->
             Stmt::BinaryWrite {
                 buf, offset, value, ..
             } => {
-                if is_param_buf(buf, func)
-                    || expr_calls_writer(buf, fn_writes_any)
-                    || expr_calls_writer(offset, fn_writes_any)
-                    || expr_calls_writer(value, fn_writes_any)
+                if is_param_buf(buf, func, fn_roots)
+                    || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
+                    || expr_writes_buf(offset, func, fn_roots, fn_writes_any)
+                    || expr_writes_buf(value, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
@@ -712,12 +897,12 @@ fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) ->
             Stmt::Let { init, .. }
             | Stmt::Assign { value: init, .. }
             | Stmt::ExprStmt { expr: init, .. } => {
-                if expr_calls_writer(init, fn_writes_any) {
+                if expr_writes_buf(init, func, fn_roots, fn_writes_any) {
                     return true;
                 }
             }
             Stmt::Print { args, .. } => {
-                if args.iter().any(|a| expr_calls_writer(a, fn_writes_any)) {
+                if args.iter().any(|a| expr_writes_buf(a, func, fn_roots, fn_writes_any)) {
                     return true;
                 }
             }
@@ -727,24 +912,24 @@ fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) ->
                 else_body,
                 ..
             } => {
-                if expr_calls_writer(cond, fn_writes_any)
-                    || stmts_write_param(then_body, func, fn_writes_any)
-                    || stmts_write_param(else_body, func, fn_writes_any)
+                if expr_writes_buf(cond, func, fn_roots, fn_writes_any)
+                    || stmts_write_param(then_body, func, fn_roots, fn_writes_any)
+                    || stmts_write_param(else_body, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
             }
             Stmt::While { cond, body, .. } => {
-                if expr_calls_writer(cond, fn_writes_any)
-                    || stmts_write_param(body, func, fn_writes_any)
+                if expr_writes_buf(cond, func, fn_roots, fn_writes_any)
+                    || stmts_write_param(body, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
             }
             Stmt::ForCounted(cf) => {
-                if expr_calls_writer(&cf.init, fn_writes_any)
-                    || expr_calls_writer(&cf.limit, fn_writes_any)
-                    || stmts_write_param(&cf.body, func, fn_writes_any)
+                if expr_writes_buf(&cf.init, func, fn_roots, fn_writes_any)
+                    || expr_writes_buf(&cf.limit, func, fn_roots, fn_writes_any)
+                    || stmts_write_param(&cf.body, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
@@ -752,8 +937,10 @@ fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) ->
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
-                if arms.iter().any(|a| stmts_write_param(&a.body, func, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_writes_any)
+                if arms
+                    .iter()
+                    .any(|a| stmts_write_param(&a.body, func, fn_roots, fn_writes_any))
+                    || stmts_write_param(default_body, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
@@ -764,15 +951,17 @@ fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) ->
                 default_body,
                 ..
             } => {
-                if expr_calls_writer(scrutinee, fn_writes_any)
-                    || arms.iter().any(|(_, b)| stmts_write_param(b, func, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_writes_any)
+                if expr_writes_buf(scrutinee, func, fn_roots, fn_writes_any)
+                    || arms
+                        .iter()
+                        .any(|(_, b)| stmts_write_param(b, func, fn_roots, fn_writes_any))
+                    || stmts_write_param(default_body, func, fn_roots, fn_writes_any)
                 {
                     return true;
                 }
             }
             Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
-                if expr_calls_writer(v, fn_writes_any) {
+                if expr_writes_buf(v, func, fn_roots, fn_writes_any) {
                     return true;
                 }
             }

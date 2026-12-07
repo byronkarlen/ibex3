@@ -680,7 +680,9 @@ fn collect_small_lits_expr(e: &Expr, out: &mut BTreeSet<i128>) {
     }
 }
 
-pub(crate) use crate::verify_trap::{check_trap_atomic_fn, compute_fn_may_trap};
+pub(crate) use crate::verify_trap::{
+    check_trap_atomic_fn, compute_fn_may_trap, compute_fn_violates_trap_atomic,
+};
 
 /// Extract leading `invariant(...)` predicates at the top of a loop body.
 pub(crate) fn leading_loop_invariants(body: &[Stmt]) -> Vec<Expr> {

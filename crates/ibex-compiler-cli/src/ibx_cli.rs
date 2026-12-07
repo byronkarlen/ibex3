@@ -416,6 +416,71 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "cannot combine `--fix-dry-run` with `-o`, `--emit-*`, or `--bundle`".into(),
         );
     }
+    if fix_dry_run
+        && (certify
+            || run_verify
+            || run_explain
+            || run_falsify
+            || run_self_audit
+            || run_spec_strength
+            || facts_at_spec.is_some())
+    {
+        return fail_early(
+            2,
+            "cannot combine `--fix-dry-run` with `--certify`/`--verify`/`--explain`/`--falsify`/`--self-audit`/`--spec-strength`/`--facts-at`".into(),
+        );
+    }
+    let norm_out = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        let parent = p.parent().filter(|par| !par.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        match p.file_name() {
+            Some(name) => base.join(name),
+            None => base,
+        }
+    };
+    let canon_input = if input_path != Path::new("-") {
+        Some(norm_out(&input_path))
+    } else {
+        None
+    };
+    let mut seen_outputs: Vec<(&str, PathBuf)> = Vec::new();
+    let all_file_outputs: [(&str, Option<&Path>); 12] = [
+        ("-o", output.as_deref().filter(|p| *p != Path::new("-"))),
+        ("--emit-c", emit_c_path.as_deref()),
+        ("--emit-h", emit_h_path.as_deref()),
+        ("--emit-rs", emit_rs_path.as_deref()),
+        ("--emit-seam-rs", emit_seam_rs_path.as_deref()),
+        ("--emit-dts", emit_dts_path.as_deref()),
+        ("--emit-swift", emit_swift_path.as_deref()),
+        ("--emit-modulemap", emit_modulemap_path.as_deref()),
+        ("--emit-kt", emit_kt_path.as_deref()),
+        ("--emit-jni-c", emit_jni_c_path.as_deref()),
+        ("--emit-proguard", emit_proguard_path.as_deref()),
+        ("--bundle", bundle_dir.as_deref()),
+    ];
+    for (flag, opt_p) in all_file_outputs {
+        let Some(p) = opt_p else { continue };
+        let np = norm_out(p);
+        if canon_input.as_ref() == Some(&np) {
+            return fail_early(
+                2,
+                format!("`{flag}` output `{}` would overwrite the input file", p.display()),
+            );
+        }
+        if let Some((prev_flag, _)) = seen_outputs.iter().find(|(_, prev)| *prev == np) {
+            return fail_early(
+                2,
+                format!(
+                    "`{flag}` and `{prev_flag}` resolve to the same output path `{}`",
+                    p.display()
+                ),
+            );
+        }
+        seen_outputs.push((flag, np));
+    }
 
     if auto_fix {
         if input_path == Path::new("-") {
@@ -511,7 +576,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         Err((diags, maybe_report)) => {
             if json_stdout_active {
                 let mut parts: Vec<String> = Vec::new();
-                if diagnostics_json || certify_json {
+                if diagnostics_json || certify_json || certify {
                     let dj = format_diagnostics_json(&diags);
                     if let Some(inner) = strip_json_braces_and_ok(&dj) {
                         parts.push(inner.to_owned());
@@ -519,7 +584,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 } else {
                     eprintln!("{}", format_diagnostics_human(&diags));
                 }
-                if certify_json && let Some(ref rep) = maybe_report {
+                if certify && let Some(ref rep) = maybe_report {
                     parts.push(rep.format_json_obligations());
                 }
                 if run_explain {

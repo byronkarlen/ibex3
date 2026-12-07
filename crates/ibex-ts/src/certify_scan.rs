@@ -419,7 +419,9 @@ pub(crate) fn scan_loop_body(
                     non_iv_indexed,
                 );
             }
-            Stmt::Return { value: Some(e), .. } | Stmt::ExprStmt { expr: e, .. } => {
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::ExprStmt { expr: e, .. }
+            | Stmt::Fail { code: e, .. } => {
                 scan_loop_expr(e, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             }
             Stmt::Print { args, .. } => {
@@ -427,7 +429,10 @@ pub(crate) fn scan_loop_body(
                     scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
                 }
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
 }
@@ -614,13 +619,18 @@ pub(crate) fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: 
                 }
                 mark_unchecked_in_stmts(default_body, iv, hoisted);
             }
-            Stmt::Return { value: Some(v), .. } => mark_unchecked_in_expr(v, iv, hoisted),
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
+                mark_unchecked_in_expr(v, iv, hoisted)
+            }
             Stmt::Print { args, .. } => {
                 for a in args {
                     mark_unchecked_in_expr(a, iv, hoisted);
                 }
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
 }
@@ -801,13 +811,20 @@ pub(crate) fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Return { value: Some(v), .. } if has_any_checked_indexing_expr(v) => {
-                return true;
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
+                if has_any_checked_indexing_expr(v) {
+                    return true;
+                }
             }
-            Stmt::Print { args, .. } if args.iter().any(has_any_checked_indexing_expr) => {
-                return true;
+            Stmt::Print { args, .. } => {
+                if args.iter().any(has_any_checked_indexing_expr) {
+                    return true;
+                }
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
     false
@@ -977,7 +994,7 @@ pub(crate) fn scan_stmts_written_params(
                 }
                 scan_stmts_written_params(default_body, params, written, forwards);
             }
-            Stmt::Return { value: Some(v), .. } => {
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
                 scan_expr_written_params(v, params, forwards);
             }
             Stmt::Print { args, .. } => {
@@ -985,9 +1002,123 @@ pub(crate) fn scan_stmts_written_params(
                     scan_expr_written_params(a, params, forwards);
                 }
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
+}
+
+/// True if `target` is accessed inside `stmts` via any non-hoisted path (`BinaryRead`/`BinaryWrite`,
+/// `Subarray`/`StrSlice`/`StrOp`/`OpenSlab`, or passed directly to a callee) so C11 `restrict`
+/// must NOT be emitted on `target` (preventing C11 §6.7.3.1p4 mixed-access UB).
+pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) -> bool {
+    fn is_ref(e: &Expr, target: BufRef) -> bool {
+        match (&e.kind, target) {
+            (ExprKind::Local(l), BufRef::Local(tl)) => *l == tl,
+            (ExprKind::Global(g), BufRef::Global(tg)) => *g == tg,
+            _ => false,
+        }
+    }
+    fn expr_uses(e: &Expr, target: BufRef) -> bool {
+        match &e.kind {
+            ExprKind::BinaryRead { buf, offset, .. } => is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target),
+            ExprKind::Subarray { base, start, end, .. } | ExprKind::StrSlice { base, start, end } => {
+                is_ref(base, target) || expr_uses(base, target) || expr_uses(start, target) || expr_uses(end, target)
+            }
+            ExprKind::OpenSlab { bytes, .. } => is_ref(bytes, target) || expr_uses(bytes, target),
+            ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } | ExprKind::StrOp { args, .. } => {
+                args.iter().any(|a| is_ref(a, target) || expr_uses(a, target))
+            }
+            ExprKind::Bin { left, right, .. }
+            | ExprKind::I53Bin { left, right, .. }
+            | ExprKind::IntDiv { left, right, .. }
+            | ExprKind::IndexGet { buf: left, index: right, .. }
+            | ExprKind::SlabAtField { slab: left, index: right, .. }
+            | ExprKind::SlabRowRev { slab: left, index: right, .. }
+            | ExprKind::ValueArrayPush { arr: left, value: right } => {
+                expr_uses(left, target) || expr_uses(right, target)
+            }
+            ExprKind::Un { arg, .. }
+            | ExprKind::Cast { arg, .. }
+            | ExprKind::FieldGet { base: arg, .. }
+            | ExprKind::UnionTag { base: arg, .. }
+            | ExprKind::UnionFieldGet { base: arg, .. }
+            | ExprKind::LengthGet { buf: arg }
+            | ExprKind::NewTypedArray { len: arg, .. }
+            | ExprKind::NewValueArray { initial_cap: arg, .. }
+            | ExprKind::ValueArrayPop { arr: arg }
+            | ExprKind::ValueArrayClear { arr: arg }
+            | ExprKind::RangedCheck { expr: arg, .. }
+            | ExprKind::Old(arg) => expr_uses(arg, target),
+            ExprKind::Ternary { cond, then_expr, else_expr }
+            | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+                expr_uses(cond, target) || expr_uses(then_expr, target) || expr_uses(else_expr, target)
+            }
+            ExprKind::Math { args, .. }
+            | ExprKind::StructLit { fields: args, .. }
+            | ExprKind::UnionLit { fields: args, .. } => args.iter().any(|a| expr_uses(a, target)),
+            ExprKind::Quantifier { lo, hi, body, .. } => {
+                expr_uses(lo, target) || expr_uses(hi, target) || expr_uses(body, target)
+            }
+            ExprKind::LitBool(_)
+            | ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::LitF64(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::BytesLit(_)
+            | ExprKind::ConstTable(_)
+            | ExprKind::FnRef(_)
+            | ExprKind::ResultVal => false,
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::BinaryWrite { buf, offset, value, .. } => {
+                is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target) || expr_uses(value, target)
+            }
+            Stmt::IndexAssign { buf, index, value, .. } => {
+                expr_uses(buf, target) || expr_uses(index, target) || expr_uses(value, target)
+            }
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. }
+            | Stmt::Fail { code: init, .. }
+            | Stmt::Contract { cond: init, .. } => expr_uses(init, target),
+            Stmt::Return { value: Some(v), .. } => expr_uses(v, target),
+            Stmt::Print { args, .. } => args.iter().any(|a| is_ref(a, target) || expr_uses(a, target)),
+            Stmt::If { cond, then_body, else_body, .. } => {
+                expr_uses(cond, target)
+                    || loop_body_has_non_hoisted_buf_use(then_body, target)
+                    || loop_body_has_non_hoisted_buf_use(else_body, target)
+            }
+            Stmt::While { cond, body, .. } => {
+                expr_uses(cond, target) || loop_body_has_non_hoisted_buf_use(body, target)
+            }
+            Stmt::ForCounted(cf) => {
+                expr_uses(&cf.init, target)
+                    || expr_uses(&cf.limit, target)
+                    || loop_body_has_non_hoisted_buf_use(&cf.body, target)
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                arms.iter().any(|a| loop_body_has_non_hoisted_buf_use(&a.body, target))
+                    || loop_body_has_non_hoisted_buf_use(default_body, target)
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                expr_uses(scrutinee, target)
+                    || arms.iter().any(|(_, b)| loop_body_has_non_hoisted_buf_use(b, target))
+                    || loop_body_has_non_hoisted_buf_use(default_body, target)
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn scan_expr_written_params(

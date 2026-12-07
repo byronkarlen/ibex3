@@ -20,7 +20,9 @@ use crate::repair_packet::{LineFacts, RepairPacket};
 use crate::trap::compute_recursive_fns;
 use crate::types::{FnId, Ty};
 use crate::verify_farkas::FarkasCert;
-use crate::verify_summary::{FnSummary, check_trap_atomic_fn, compute_fn_may_trap};
+use crate::verify_summary::{
+    FnSummary, check_trap_atomic_fn, compute_fn_may_trap, compute_fn_violates_trap_atomic,
+};
 use crate::verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, verify_module_t1};
 use crate::verify_t15::verify_fn_finite_f64;
 
@@ -582,15 +584,32 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         }
     }
 
-    // Step 5: Verify `@ibx:require(trap-atomic)` (zero trap sites reachable after first `Out`/`InOut` write).
-    let fn_may_trap = compute_fn_may_trap(module, &t1.obligations);
+    // Step 5: Verify `@ibx:require(trap-atomic)` (compositional: zero trap sites reachable after
+    // first `Out`/`InOut`/view/VA/global mutation, directly or via any non-atomic callee).
+    let fn_may_trap = compute_fn_may_trap(module, &t1.obligations, &recursive_fns);
     let fn_writes_any: Vec<bool> = written_params
         .iter()
         .map(|wp| wp.iter().any(|&w| w))
         .collect();
-    for func in &module.functions {
+    let fn_violates_atomic = compute_fn_violates_trap_atomic(
+        module,
+        &alias_effects.fn_roots,
+        &fn_may_trap,
+        &fn_writes_any,
+        &t1.obligations,
+        &diags,
+    );
+    for (fi, func) in module.functions.iter().enumerate() {
         if func.req.trap_atomic {
-            let violations = check_trap_atomic_fn(func, &fn_may_trap, &fn_writes_any);
+            let violations = check_trap_atomic_fn(
+                func,
+                &alias_effects.fn_roots[fi],
+                &fn_may_trap,
+                &fn_writes_any,
+                &fn_violates_atomic,
+                &t1.obligations,
+                &diags,
+            );
             for (vspan, why) in violations {
                 diags.error(
                     "IBX2011",
@@ -1091,7 +1110,9 @@ fn certify_counted_for(
     } else if all_loop_invariant && calls_all_pure {
         for &w in &written_bufs {
             let w_ty = buf_ty(w, local_tys, global_tys);
-            if matches!(w_ty, Ty::TypedArray(_)) {
+            if matches!(w_ty, Ty::TypedArray(_))
+                && !loop_body_has_non_hoisted_buf_use(&cf.body, w)
+            {
                 restrict_bufs.push(w);
             }
             for &other in &all_bufs {
@@ -1122,7 +1143,10 @@ fn certify_counted_for(
             }
         }
         for &r in &read_bufs {
-            if !restrict_bufs.contains(&r) && matches!(buf_ty(r, local_tys, global_tys), Ty::TypedArray(_) | Ty::BytesView) {
+            if !restrict_bufs.contains(&r)
+                && matches!(buf_ty(r, local_tys, global_tys), Ty::TypedArray(_) | Ty::BytesView)
+                && !loop_body_has_non_hoisted_buf_use(&cf.body, r)
+            {
                 restrict_bufs.push(r);
             }
         }

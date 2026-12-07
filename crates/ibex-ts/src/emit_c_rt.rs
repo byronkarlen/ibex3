@@ -23,12 +23,12 @@ use crate::types::{TaKind, Ty, TypeArena};
 /// ECMA-262 shortest-round-trip `f64` printer matching JS `console.log` / `String(x)` bit-for-bit
 /// (including asymmetric power-of-two half-intervals via ±1-digit candidate checking).
 pub(crate) const IBX_PRINT_F64_H: &str = r#"#include <locale.h>
-static inline int ibx_fmt_sci_u64(char *out, size_t cap, uint64_t m, int p, int exp, char dp) {
+static inline int ibx_fmt_sci_u64(char *out, size_t cap, uint64_t m, int p, int exp, const char *dp) {
     char d[24];
     for (int i = p - 1; i >= 0; i--) { d[i] = (char)('0' + (m % 10u)); m /= 10u; }
     if (p == 1) return snprintf(out, cap, "%ce%+03d", d[0], exp);
     d[p] = '\0';
-    return snprintf(out, cap, "%c%c%se%+03d", d[0], dp, d + 1, exp);
+    return snprintf(out, cap, "%c%s%se%+03d", d[0], dp, d + 1, exp);
 }
 static inline void ibx_print_f64(double v) {
     if (isnan(v)) { fputs("NaN", stdout); return; }
@@ -36,7 +36,7 @@ static inline void ibx_print_f64(double v) {
     if (v == 0.0) { fputs(signbit(v) ? "-0" : "0", stdout); return; }
     if (v < 0.0) { putchar('-'); v = -v; }
     const struct lconv *lc = localeconv();
-    const char dp = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point[0] : '.';
+    const char *dp = (lc && lc->decimal_point && lc->decimal_point[0]) ? lc->decimal_point : ".";
     char buf[48], cand[48];
     uint64_t pow10 = 1u;
     for (int p = 1; p <= 17; p++) {
@@ -439,6 +439,11 @@ IBX_INLINE double ibx_f64_max(double a, double b) {
     if (isnan(a) || isnan(b)) return (double)NAN;
     if (a == 0.0 && b == 0.0) return signbit(a) ? b : a;
     return a > b ? a : b;
+}
+IBX_INLINE double ibx_f64_pow(double a, double b) {
+    if (isnan(b)) return (double)NAN;
+    if (isinf(b) && (a == 1.0 || a == -1.0)) return (double)NAN;
+    return pow(a, b);
 }
 
 typedef struct { double *ptr; uint32_t len; } IbxF64Arr;

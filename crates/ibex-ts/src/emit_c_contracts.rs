@@ -723,9 +723,9 @@ pub(crate) fn write_const_table_elems(data: &ConstTableData, out: &mut String) {
                     out.push_str(", ");
                 }
                 if v.is_nan() {
-                    out.push_str("NAN");
+                    out.push_str("((double)NAN)");
                 } else if v.is_infinite() {
-                    out.push_str(if *v < 0.0 { "(-INFINITY)" } else { "INFINITY" });
+                    out.push_str(if *v < 0.0 { "(-((double)INFINITY))" } else { "((double)INFINITY)" });
                 } else {
                     let s = format!("{v:?}");
                     if s.contains('.') || s.contains('e') || s.contains('E') {

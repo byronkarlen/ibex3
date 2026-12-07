@@ -856,7 +856,11 @@ impl Checker {
                 .arms
                 .iter()
                 .filter(|a| !covered.contains(&a.tag))
-                .map(|a| a.tag.to_string())
+                .map(|a| {
+                    a.tag_str
+                        .as_ref()
+                        .map_or_else(|| a.tag.to_string(), |s| format!("\"{s}\""))
+                })
                 .collect();
             if !missing.is_empty() {
                 self.diags.error(

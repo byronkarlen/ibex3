@@ -59,6 +59,7 @@ pub(crate) fn sim_step_stmts(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
     let o = sim.exec_stmts(stmts, state);
     (o.normal, o.continues)
@@ -104,6 +105,7 @@ pub(crate) fn sim_step_stmt(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
     let o = sim.exec_stmt(stmt, state);
     (o.normal, o.continues)
@@ -422,6 +424,7 @@ impl<'a> FnVerifier<'a> {
                     in_loop: false,
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
+        has_opaque_branch: false,
                 };
                 let b_in = assume_for_cond(st, true);
                 let mut out = sim.exec_stmts(body, b_in);
@@ -675,6 +678,7 @@ impl<'a> FnVerifier<'a> {
                     in_loop: false,
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
+        has_opaque_branch: false,
                 };
                 let mut cond_st = st.clone();
                 havoc_push_effects(&mut cond_st, cond, vmap);
@@ -1336,6 +1340,80 @@ fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
         }
         _ => {}
     }
+}
+
+pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
+    fn is_dbm_atom(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::Local(_)
+            | ExprKind::LengthGet { .. } => true,
+            ExprKind::Bin { op: BinOp::Add | BinOp::Sub, left, right }
+            | ExprKind::I53Bin { op: BinOp::Add | BinOp::Sub, left, right, .. } => {
+                is_dbm_atom(left) && is_dbm_atom(right)
+            }
+            ExprKind::Bin { op: BinOp::BitOr, left, right }
+                if matches!(right.kind, ExprKind::LitI32(0)) =>
+            {
+                is_dbm_atom(left)
+            }
+            ExprKind::Cast { arg, .. } | ExprKind::RangedCheck { expr: arg, .. } => is_dbm_atom(arg),
+            _ => false,
+        }
+    }
+    fn is_dbm_exact_cond(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::LitBool(_) => true,
+            ExprKind::Bin { op: BinOp::And | BinOp::Or, left, right } => {
+                is_dbm_exact_cond(left) && is_dbm_exact_cond(right)
+            }
+            ExprKind::Un { op: UnOp::Not, arg } => is_dbm_exact_cond(arg),
+            ExprKind::Bin {
+                op: BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                left,
+                right,
+            } => is_dbm_atom(left) && is_dbm_atom(right),
+            _ => false,
+        }
+    }
+    fn expr_is_opaque_assign(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Ternary { .. } | ExprKind::Global(_) => true,
+            ExprKind::Bin { op, left, right } => match op {
+                BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr | BinOp::Mul | BinOp::Div | BinOp::Mod => true,
+                BinOp::BitOr if !matches!(right.kind, ExprKind::LitI32(0)) => true,
+                _ => expr_is_opaque_assign(left) || expr_is_opaque_assign(right),
+            },
+            _ => false,
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                !is_dbm_exact_cond(cond)
+                    || body_has_opaque_branch(then_body)
+                    || body_has_opaque_branch(else_body)
+            }
+            Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } => expr_is_opaque_assign(init),
+            Stmt::While { body, .. } => body_has_opaque_branch(body),
+            Stmt::ForCounted(cf) => body_has_opaque_branch(&cf.body),
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                arms.iter().any(|a| body_has_opaque_branch(&a.body))
+                    || body_has_opaque_branch(default_body)
+            }
+            Stmt::SwitchInt { arms, default_body, .. } => {
+                arms.iter().any(|(_, b)| body_has_opaque_branch(b))
+                    || body_has_opaque_branch(default_body)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn has_any_while(stmts: &[Stmt]) -> bool {

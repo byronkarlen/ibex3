@@ -798,6 +798,7 @@ pub(crate) fn verify_ranged_without_requires(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
     let out = verifier.exec_stmts(&mut body_clone, entry_no_req);
     let ensures_list: Vec<Expr> = func

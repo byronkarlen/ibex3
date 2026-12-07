@@ -87,13 +87,31 @@ fn collect_mutated_and_subview_locals(
     }
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub(crate) enum SubviewState {
+    #[default]
+    Whole,
+    Known(Option<SlicePt>, Option<SlicePt>),
+    Unknown,
+}
+
+impl SubviewState {
+    fn rank(self) -> usize {
+        match self {
+            Self::Whole => 0,
+            Self::Known(..) => 1,
+            Self::Unknown => 2,
+        }
+    }
+}
+
 /// Sound provenance set for a buffer expression across assignments, ternaries, and views.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RootSet {
     pub roots: BTreeSet<BufRoot>,
     pub unknown: bool,
     pub readonly: bool,
-    pub subview: Option<(Option<SlicePt>, Option<SlicePt>)>,
+    pub subview: SubviewState,
 }
 
 impl RootSet {
@@ -104,7 +122,7 @@ impl RootSet {
             roots,
             unknown: false,
             readonly,
-            subview: None,
+            subview: SubviewState::Whole,
         }
     }
 
@@ -113,7 +131,7 @@ impl RootSet {
             roots: BTreeSet::new(),
             unknown: true,
             readonly,
-            subview: None,
+            subview: SubviewState::Unknown,
         }
     }
 
@@ -125,7 +143,7 @@ impl RootSet {
         if was_empty {
             self.subview = other.subview;
         } else if self.subview != other.subview {
-            self.subview = None;
+            self.subview = SubviewState::Unknown;
         }
     }
 
@@ -138,7 +156,9 @@ impl RootSet {
     }
 
     fn subviews_disjoint(&self, other: &Self) -> bool {
-        let (Some((lo1, hi1)), Some((lo2, hi2))) = (self.subview, other.subview) else {
+        let (SubviewState::Known(lo1, hi1), SubviewState::Known(lo2, hi2)) =
+            (self.subview, other.subview)
+        else {
             return false;
         };
         if hi1.is_some() && hi1 == lo2 {
@@ -161,17 +181,13 @@ impl RootSet {
         {
             return false;
         }
+        // A mutable global `let G` may be passed into an internal function's parameter `p`,
+        // whereas a readonly `const T` cannot be passed to a written parameter (rejected by IBX1040).
         let has_param_a = self.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
         let has_param_b = other.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
-        let has_glob_a = self
-            .roots
-            .iter()
-            .any(|r| matches!(r, BufRoot::MutGlobal(_) | BufRoot::ConstGlobal(_)));
-        let has_glob_b = other
-            .roots
-            .iter()
-            .any(|r| matches!(r, BufRoot::MutGlobal(_) | BufRoot::ConstGlobal(_)));
-        if (has_param_a && has_glob_b) || (has_param_b && has_glob_a) {
+        let has_mglob_a = self.roots.iter().any(|r| matches!(r, BufRoot::MutGlobal(_)));
+        let has_mglob_b = other.roots.iter().any(|r| matches!(r, BufRoot::MutGlobal(_)));
+        if (has_param_a && has_mglob_b) || (has_param_b && has_mglob_a) {
             return true;
         }
         self.roots.iter().any(|r| other.roots.contains(r))
@@ -346,7 +362,13 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                             continue;
                         }
                         let wb = written_params[ci].get(b).copied().unwrap_or(false);
-                        if (wa || wb) && ra.may_alias(rb) {
+                        let ty_a = module.functions[ci].params.get(a).map(|p| module.functions[ci].locals[p.0 as usize].ty);
+                        let ty_b = module.functions[ci].params.get(b).map(|p| module.functions[ci].locals[p.0 as usize].ty);
+                        let types_compat = match (ty_a, ty_b) {
+                            (Some(ta), Some(tb)) => crate::certify_scan::buffers_may_alias(ta, tb),
+                            _ => true,
+                        };
+                        if (wa || wb) && types_compat && ra.may_alias(rb) {
                             diags.error(
                                 "IBX2010",
                                 site.span,
@@ -540,28 +562,15 @@ fn scan_fn_lineage_and_calls(
     // Iterate root collection to fixed point over loops/reassignments; fail closed to `unknown` if not converged!
     let max_iters = func.locals.len() + 2;
     let mut converged = false;
+    let root_score = |m: &BTreeMap<LocalId, RootSet>| -> usize {
+        m.values()
+            .map(|rs| rs.roots.len() + usize::from(rs.unknown) + usize::from(rs.readonly) + rs.subview.rank())
+            .sum()
+    };
     for _ in 0..max_iters {
-        let before = roots.len();
-        let before_count: usize = roots
-            .values()
-            .map(|rs| {
-                rs.roots.len()
-                    + usize::from(rs.unknown)
-                    + usize::from(rs.readonly)
-                    + usize::from(rs.subview.is_some())
-            })
-            .sum();
+        let before = (roots.len(), root_score(&roots));
         collect_roots_stmts(module, func, &func.body, &mutated, &mut roots);
-        let after_count: usize = roots
-            .values()
-            .map(|rs| {
-                rs.roots.len()
-                    + usize::from(rs.unknown)
-                    + usize::from(rs.readonly)
-                    + usize::from(rs.subview.is_some())
-            })
-            .sum();
-        if roots.len() == before && after_count == before_count {
+        if (roots.len(), root_score(&roots)) == before {
             converged = true;
             break;
         }
@@ -570,7 +579,7 @@ fn scan_fn_lineage_and_calls(
         for (l, rs) in roots.iter_mut() {
             if !func.locals[l.0 as usize].is_param {
                 rs.unknown = true;
-                rs.subview = None;
+                rs.subview = SubviewState::Unknown;
             }
         }
     }
@@ -640,10 +649,10 @@ fn expr_buf_roots(
             base, start, end, ..
         } => {
             let mut rs = expr_buf_roots(base, func, roots, mutated, module);
-            if rs.unique_root().is_some() && rs.subview.is_none() {
-                rs.subview = Some((slice_pt_of(start, mutated), slice_pt_of(end, mutated)));
+            if rs.unique_root().is_some() && rs.subview == SubviewState::Whole {
+                rs.subview = SubviewState::Known(slice_pt_of(start, mutated), slice_pt_of(end, mutated));
             } else {
-                rs.subview = Some((None, None));
+                rs.subview = SubviewState::Unknown;
             }
             rs
         }
@@ -794,13 +803,16 @@ impl<'a> AliasScanCtx<'a> {
                     }
                     self.scan_stmts(default_body);
                 }
-                Stmt::Return { value: Some(v), .. } => self.scan_expr(v),
+                Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => self.scan_expr(v),
                 Stmt::Print { args, .. } => {
                     for a in args {
                         self.scan_expr(a);
                     }
                 }
-                _ => {}
+                Stmt::Return { value: None, .. }
+                | Stmt::Break { .. }
+                | Stmt::Continue { .. }
+                | Stmt::Contract { .. } => {}
             }
         }
     }
@@ -818,7 +830,7 @@ impl<'a> AliasScanCtx<'a> {
         if rs.unknown {
             *self.wrote_global_or_unknown = true;
         }
-        let is_single_subview = rs.subview.is_some()
+        let is_single_subview = matches!(rs.subview, SubviewState::Known(..))
             && !rs.unknown
             && rs.roots.len() == 1
             && direct_local.is_some_and(|l| self.subview_defs.contains(&l));
@@ -1129,10 +1141,13 @@ fn scan_fn_direct_effects(
                 }
                 scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
             }
-            Stmt::Return { value: Some(v), .. } => {
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
                 scan_expr_effects(module, v, has_non_bit_exact, has_impure_io_or_global);
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
 }
@@ -1462,7 +1477,7 @@ fn check_out_stmts(
                 }
                 check_out_stmts(module, default_body, out_params, roots, diags, func);
             }
-            Stmt::Return { value: Some(v), .. } => {
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
                 check_out_expr(module, v, out_params, roots, diags, func);
             }
             Stmt::Print { args, .. } => {
@@ -1470,7 +1485,7 @@ fn check_out_stmts(
                     check_out_expr(module, a, out_params, roots, diags, func);
                 }
             }
-            _ => {}
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
 }

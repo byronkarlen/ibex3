@@ -573,7 +573,13 @@ fn extract_requires_seeds(
             match s {
                 Stmt::Let { init, .. }
                 | Stmt::Assign { value: init, .. }
-                | Stmt::ExprStmt { expr: init, .. } => walk_cmp_expr(module, init, acc),
+                | Stmt::ExprStmt { expr: init, .. }
+                | Stmt::Contract { cond: init, .. } => walk_cmp_expr(module, init, acc),
+                Stmt::IndexAssign { index, value, .. }
+                | Stmt::BinaryWrite { offset: index, value, .. } => {
+                    walk_cmp_expr(module, index, acc);
+                    walk_cmp_expr(module, value, acc);
+                }
                 Stmt::Return { value: Some(v), .. } => walk_cmp_expr(module, v, acc),
                 Stmt::If { cond, then_body, else_body, .. } => {
                     walk_cmp_expr(module, cond, acc);
@@ -596,7 +602,11 @@ fn extract_requires_seeds(
                     }
                     walk_body_eq(module, default_body, acc);
                 }
-                Stmt::ForCounted(cf) => walk_body_eq(module, &cf.body, acc),
+                Stmt::ForCounted(cf) => {
+                    walk_cmp_expr(module, &cf.init, acc);
+                    walk_cmp_expr(module, &cf.limit, acc);
+                    walk_body_eq(module, &cf.body, acc);
+                }
                 Stmt::While { cond, body, .. } => {
                     walk_cmp_expr(module, cond, acc);
                     walk_body_eq(module, body, acc);

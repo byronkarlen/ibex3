@@ -180,7 +180,7 @@ impl Checker {
                 self.diags.error(
                     "IBX1042",
                     arrow.span.start,
-                    "`ensures((r) => ...)` cannot bind a return value on a `void`-returning function",
+                    "`ensures` arrow predicate cannot be used on a `void`-returning function",
                     "Functions returning `void` have no return value.",
                     "Use `ensures(cond)` over `Out`/`InOut` buffers instead.",
                 );

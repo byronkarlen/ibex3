@@ -1123,7 +1123,8 @@ impl<'a> FnCEmitter<'a> {
             }
             self.out.push_str(") {\n");
             self.indent += 1;
-            self.emit_counted_for_inner(cf, &init_var, &lim_var, true);
+            let use_restrict = cf.cert.bounds_eliminated && self.allow_unchecked();
+            self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
             self.indent -= 1;
             self.write_indent();
             self.out.push_str("} else {\n");

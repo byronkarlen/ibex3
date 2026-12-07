@@ -15,7 +15,7 @@ use crate::verify_ranged::{
     fn_has_ranged_or_checked, prove_expr_in_range, verify_ranged_without_requires,
 };
 use crate::verify_summary::FnSummary;
-use crate::verify_t1::{FnVarMap, FnVerifier, ObligationStatus};
+use crate::verify_t1::{FnVarMap, FnVerifier, ObligationRecord, ObligationStatus};
 use crate::verify_t1_eval::{eval_interval, eval_lin_expr};
 
 /// Run modular soundness closure + no-erasable-`requires` Ranged re-check + `checkedBrand` discharge sync.
@@ -31,6 +31,7 @@ pub(crate) fn run_no_requires_ranged_closure(
     immut_globals: &[String],
     fn_names: &[String],
     fn_ret_brands: &[Option<SymId>],
+    obligations: &mut Vec<ObligationRecord>,
     repair_packets: &mut Vec<RepairPacket>,
     diags: &mut DiagBag,
 ) {
@@ -85,7 +86,32 @@ pub(crate) fn run_no_requires_ranged_closure(
                 &mut tmp_pkts,
                 diags,
             );
-            for pkt in tmp_pkts {
+            for mut pkt in tmp_pkts {
+                if let Some(ob) = obligations.iter_mut().find(|o| {
+                    o.fn_name == pkt.fn_name
+                        && o.kind == pkt.kind
+                        && o.line == pkt.line
+                        && o.col == pkt.col
+                }) {
+                    if ob.status == ObligationStatus::Proved {
+                        ob.status = ObligationStatus::Residual;
+                        ob.witness_hash.clear();
+                    }
+                    pkt.obligation_id = ob.id.clone();
+                } else {
+                    obligations.push(ObligationRecord {
+                        id: pkt.obligation_id.clone(),
+                        file: pkt.file.clone(),
+                        fn_name: pkt.fn_name.clone(),
+                        kind: pkt.kind,
+                        line: pkt.line,
+                        col: pkt.col,
+                        status: ObligationStatus::Residual,
+                        tier: "T1",
+                        witness_hash: String::new(),
+                        label: pkt.goal.clone(),
+                    });
+                }
                 if !repair_packets.iter().any(|existing| {
                     existing.fn_name == pkt.fn_name
                         && existing.kind == pkt.kind

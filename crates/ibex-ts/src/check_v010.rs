@@ -378,23 +378,60 @@ impl Checker {
             );
             return err_expr(span);
         }
-        let mut hint = expected.filter(|t| t.is_numeric());
-        let arg0_is_lit = matches!(
-            c.arguments[0].as_expression(),
-            Some(Expression::NumericLiteral(_))
-        ) || matches!(
-            c.arguments[0].as_expression(),
-            Some(Expression::UnaryExpression(u)) if matches!(u.argument, Expression::NumericLiteral(_))
-        );
-        let mut pre_lo: Option<Expr> = None;
-        if hint.is_none() && arg0_is_lit {
-            let cand_lo = self.check_arg(&c.arguments[1], None, ctx);
-            if cand_lo.ty.is_numeric() {
-                hint = Some(cand_lo.ty);
+        fn unwrap_parens<'b>(mut e: &'b Expression<'b>) -> &'b Expression<'b> {
+            while let Expression::ParenthesizedExpression(p) = e {
+                e = &p.expression;
             }
-            pre_lo = Some(cand_lo);
+            e
         }
-        let val = self.check_arg(&c.arguments[0], hint, ctx);
+        fn is_bare_num_lit(arg: &Argument<'_>) -> bool {
+            let Some(e) = arg.as_expression().map(unwrap_parens) else {
+                return false;
+            };
+            matches!(e, Expression::NumericLiteral(_))
+                || matches!(e, Expression::UnaryExpression(u) if matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_)))
+        }
+        fn is_neg_num_lit(arg: &Argument<'_>) -> bool {
+            let Some(e) = arg.as_expression().map(unwrap_parens) else {
+                return false;
+            };
+            matches!(
+                e,
+                Expression::UnaryExpression(u)
+                    if u.operator == UnaryOperator::UnaryNegation
+                        && matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_))
+            )
+        }
+        let mut hint = expected.filter(|t| t.is_numeric());
+        let mut pre_lo: Option<Expr> = None;
+        let mut pre_hi: Option<Expr> = None;
+        if hint.is_none() && is_bare_num_lit(&c.arguments[0]) {
+            if !is_bare_num_lit(&c.arguments[1]) {
+                let cand_lo = self.check_arg(&c.arguments[1], None, ctx);
+                if cand_lo.ty.is_numeric() {
+                    hint = Some(cand_lo.ty);
+                }
+                pre_lo = Some(cand_lo);
+            } else {
+                let cand_hi = self.check_arg(&c.arguments[2], None, ctx);
+                if cand_hi.ty.is_numeric() {
+                    hint = Some(cand_hi.ty);
+                }
+                pre_hi = Some(cand_hi);
+            }
+        }
+        let val = if hint == Some(Ty::U32) && is_neg_num_lit(&c.arguments[0]) {
+            self.diags.error(
+                "IBX1003",
+                c.arguments[0].span().start,
+                "Type mismatch in `clamp` value: expected `u32`, found negative literal",
+                "Unsigned `u32` values cannot hold negative numbers.",
+                "Use a non-negative `u32` value (e.g. `u32(0)`) or `i32` bounds.",
+            );
+            Expr::unbranded(Ty::U32, c.arguments[0].span().start, ExprKind::LitU32(0))
+        } else {
+            self.check_arg(&c.arguments[0], hint, ctx)
+        };
         let ty = if val.ty.is_numeric() {
             val.ty
         } else {
@@ -404,7 +441,7 @@ impl Checker {
             self.expect_type(ty, val.ty, val.span, "`clamp` value");
         }
         let lo = pre_lo.unwrap_or_else(|| self.check_arg(&c.arguments[1], Some(ty), ctx));
-        let hi = self.check_arg(&c.arguments[2], Some(ty), ctx);
+        let hi = pre_hi.unwrap_or_else(|| self.check_arg(&c.arguments[2], Some(ty), ctx));
         self.expect_type(ty, lo.ty, lo.span, "`clamp` lower bound");
         self.expect_type(ty, hi.ty, hi.span, "`clamp` upper bound");
         for (arg, label) in [(&val, "`clamp` value"), (&lo, "`clamp` lower bound"), (&hi, "`clamp` upper bound")] {

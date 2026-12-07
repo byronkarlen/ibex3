@@ -1134,3 +1134,349 @@ export function bugRelWindow(x: i32): i32 {
         assert!(s_ve.contains("\"ok\":true") && s_ve.contains("\"functions\":[") && s_ve.contains("\"repairPackets\":["), "{s_ve}");
     }
 }
+
+/// W1 closure for every v0.10.9 finding: 3-state SubviewState, exhaustive Stmt::Fail scanning,
+/// ForCounted restrict safety, compositional trap-atomic & recursion IBX_TRAP_STACK, multi-byte
+/// locale f64 print, user-code `-Wdouble-promotion`, ECMA-262 Math.pow, InvariantTooStrong,
+/// opaque-branch witness honesty, no-requires obligation downgrade, clamp lo/hi inference, and CLI.
+#[test]
+fn v0109_w1_alias_fail_restrict_atomic_locale_and_cli() {
+    let dir = temp_dir("v0109_w1");
+
+    // 1. Seat 2 #1 (CRITICAL): 3-state SubviewState rejects identical-pointer `subarray` join!
+    let subview_join_ub = r#"
+function badMut(x: InOut<Int32Array>, y: InOut<Int32Array>): i32 {
+  certify("disjoint-buffers", "bounds-eliminated");
+  requires(x.length >= 4 && y.length >= 4);
+  for (let i: i32 = 0; i < 4; i++) { x[i] = (y[i] + 1) | 0; }
+  return x[0];
+}
+export function entry(a: InOut<Int32Array>, flag: boolean): i32 {
+  if (a.length < 8) return 0;
+  const p = flag ? a : a.subarray(4, 8);
+  const s1 = a.subarray(4, 8);
+  const s2 = p.subarray(0, 4);
+  return badMut(s1, s2);
+}
+"#;
+    let err_sv = check_and_certify("subview_join.ibx.ts", subview_join_ub, false)
+        .expect_err("subarray on ternary-joined view MUST trigger IBX2010");
+    assert!(err_sv.iter().any(|d| d.code == "IBX2010"), "{err_sv:?}");
+
+    // Seat 1 N3: reading a readonly `const` global table while writing an `Out` param MUST PASS!
+    let const_lut_ok = r#"
+const T = new Int32Array(4);
+function rd(a: In<Int32Array>, out: Out<Int32Array>): i32 {
+  if (a.length > 0 && out.length > 0) { out[0] = a[0]; return a[0]; }
+  return 0;
+}
+export function top(out: Out<Int32Array>): i32 { return rd(T, out); }
+"#;
+    check_and_certify("const_lut.ibx.ts", const_lut_ok, false)
+        .expect("readonly const global LUT + Out param must NOT falsely trigger IBX2010");
+
+    // 2. Seat 2 #2 (CRITICAL): `Stmt::Fail` scanned across all 7 certifier/alias passes!
+    let fail_rodata = r#"
+const T = i32Table([1, 2, 3, 4]);
+function clobber(a: InOut<Int32Array>, b: InOut<Int32Array>): i32 {
+  if (a.length > 0 && b.length > 0) { a[0] = 99; return b[0]; }
+  return 0;
+}
+export function rodataWriteViaFail(): i32 { fail(clobber(T, T), "err"); }
+"#;
+    let err_fr = check_and_certify("fail_rodata.ibx.ts", fail_rodata, false)
+        .expect_err("rodata mutation via fail(...) MUST fail");
+    assert!(err_fr.iter().any(|d| matches!(d.code, "IBX1040" | "IBX2010")), "{err_fr:?}");
+
+    let fail_out_read = "export function f(out: Out<Int32Array>): i32 { if (out.length > 0) { fail(out[0], \"e\"); } return 0; }\n";
+    let err_fo = check_and_certify("fail_out.ibx.ts", fail_out_read, false).unwrap_err();
+    assert!(err_fo.iter().any(|d| d.code == "IBX1044"), "{err_fo:?}");
+
+    let fail_t0_forge = r#"
+let M: i32 = 1;
+export function badT0(a: Int32Array, idx: i32, x: f64): i32 {
+  certify("bounds-eliminated", "pure", "bit-exact");
+  fail((i32(Math.sin(x)) + M + a[idx]) | 0, "err");
+}
+"#;
+    let err_ft = check_and_certify("fail_t0.ibx.ts", fail_t0_forge, false).unwrap_err();
+    assert!(err_ft.iter().any(|d| d.code == "IBX2002") && err_ft.iter().any(|d| d.code == "IBX2006") && err_ft.iter().any(|d| d.code == "IBX2008"), "{err_ft:?}");
+
+    // 3. Seat 2 #3 (HIGH): `ForCounted` with BinaryRead or pure helper call on `dst` suppresses `restrict` on `dst`!
+    let restrict_mixed = r#"
+function peek0(a: In<Int32Array>): i32 { return a.length > 0 ? a[0] : 0; }
+export function mixedLoop(dst: InOut<Int32Array>, src: In<Int32Array>): i32 {
+  requires(dst.length >= 4 && src.length >= 4);
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < 4; i++) {
+    dst[i] = src[i];
+    s = (s + peek0(dst)) | 0;
+  }
+  return s;
+}
+"#;
+    let cm_rm = check_and_certify("restrict_mixed.ibx.ts", restrict_mixed, false).unwrap();
+    let c_rm = emit_c(&cm_rm.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    assert!(
+        !c_rm.contains("int32_t * restrict ibx_t_p_"),
+        "dst passed to peek0(dst) inside loop must NOT get restrict:\n{c_rm}"
+    );
+
+    // 4. Seat 2 #4 & Seat 5 #1, #2, #3: compositional trap-atomic, subview, VA, unproved loop/assert, recursion!
+    let atomic_cases = [
+        ("helper_wt", r#"
+function both(out: Out<Int32Array>, x: i32): i32 { requires(out.length >= 1); out[0] = 1; return idiv(10, x); }
+export function k(out: Out<Int32Array>, x: i32): i32 { certify("trap-atomic"); requires(out.length >= 1); return both(out, x); }
+"#),
+        ("deep_wt", r#"
+function both(out: Out<Int32Array>, x: i32): i32 { requires(out.length >= 1); out[0] = 1; return idiv(10, x); }
+function mid(out: Out<Int32Array>, x: i32): i32 { requires(out.length >= 1); return both(out, x); }
+export function k(out: Out<Int32Array>, x: i32): i32 { certify("trap-atomic"); requires(out.length >= 1); return mid(out, x); }
+"#),
+        ("subview_wt", r#"
+export function k(out: Out<Int32Array>, x: i32): i32 {
+  certify("trap-atomic"); requires(out.length >= 2);
+  const s: Out<Int32Array> = out.subarray(0, 1);
+  s[0] = 5;
+  return idiv(10, x);
+}
+"#),
+        ("hoisted_guard_wt", r#"
+export function k(out: Out<Int32Array>, a: In<Int32Array>, n: i32): i32 {
+  certify("trap-atomic"); requires(out.length >= 1);
+  out[0] = 42;
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) { s = (s + a[i]) | 0; }
+  return s;
+}
+"#),
+        ("va_clear_wt", r#"
+type Pt = Value<{ readonly x: i32 }>;
+function k(arr: ValueArray<Pt>, x: i32): i32 {
+  certify("trap-atomic");
+  arr.clear();
+  return idiv(10, x);
+}
+"#),
+        ("assert_after_wt", r#"
+export function k(out: Out<Int32Array>, x: i32): i32 {
+  certify("trap-atomic"); requires(out.length >= 1);
+  out[0] = 42;
+  assert(x > 0);
+  return 0;
+}
+"#),
+    ];
+    for (tag, src) in atomic_cases {
+        let errs = check_and_certify(&format!("{tag}.ibx.ts"), src, false)
+            .expect_err(&format!("trap-atomic case `{tag}` MUST fail"));
+        assert!(errs.iter().any(|d| d.code == "IBX2011"), "`{tag}` expected IBX2011: {errs:?}");
+    }
+
+    let rec_notrap = r#"
+function r(n: i32): i32 { if (n <= 0) return 0; return r((n - 1) | 0); }
+export function k(n: i32): i32 { certify("no-trap"); requires(n >= 0 && n <= 1000); return r(n); }
+"#;
+    let err_rec = check_and_certify("rec_nt.ibx.ts", rec_notrap, false)
+        .expect_err("recursive function MUST fail certify(no-trap) due to IBX_TRAP_STACK");
+    assert!(err_rec.iter().any(|d| d.code == "IBX2013"), "{err_rec:?}");
+
+    // 5. Seat 3 #1, #2 & Seat 5 #4: `-Wdouble-promotion` with NaN/Infinity/f64Table, ECMA-262 Math.pow,
+    //    and multi-byte decimal-point locale (`fa_IR.UTF-8` / `ar_SA.UTF-8`) `f64` print!
+    let math_nan_src = r#"
+export function runMath(v: f64): void {
+  const n: f64 = NaN;
+  const inf: f64 = Infinity;
+  const ninf: f64 = -Infinity;
+  print(Math.pow(1.0, n));
+  print(Math.pow(-1.0, inf));
+  print(Math.pow(1.0, ninf));
+  print(n);
+  print(v);
+}
+"#;
+    let cm_mn = check_and_certify("math_nan.ibx.ts", math_nan_src, false).unwrap();
+    let c_mn = emit_c(&cm_mn.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let drv_mn = format!(
+        r#"#include <locale.h>
+#include <stdint.h>
+#include <string.h>
+{c_mn}
+int main(void) {{
+  if (!setlocale(LC_NUMERIC, "fa_IR.UTF-8")) {{
+    if (!setlocale(LC_NUMERIC, "ar_SA.UTF-8")) {{
+      setlocale(LC_NUMERIC, "de_DE.UTF-8");
+    }}
+  }}
+  uint64_t b = 6ULL << 52;
+  double v = 0.0;
+  memcpy(&v, &b, sizeof(double));
+  const char *trap = NULL;
+  return ibx_runMath(v, &trap) == IBX_OK ? 0 : 1;
+}}
+"#
+    );
+    let c_mn_out = run_c_asan(&dir, "math_nan_mblocale", &drv_mn);
+    assert_eq!(c_mn_out, "NaN\nNaN\nNaN\nNaN\n7.120236347223045e-307\n");
+
+    // 6. Seat 1 N1, Seat 2 #5, Seat 4 #2/#4/#5, Seat 5 #6:
+    let opaque_ens = r#"
+export function opaqueGuard(x: i32): i32 {
+  requires(x >= 0 && x <= 100);
+  ensures((r) => r >= 0);
+  if ((x & 7) === 3) return -1;
+  return x;
+}
+"#;
+    let cm_oe = check_and_certify("opaque_ens.ibx.ts", opaque_ens, false).unwrap();
+    let pkt_oe = cm_oe.report.repair_packets.iter().find(|p| p.kind == "ensures").unwrap();
+    assert_eq!(
+        pkt_oe.classification,
+        RepairClass::AbstractCounterexample,
+        "opaque bitwise guard must NOT falsely claim ReachableCounterexample: {pkt_oe:?}"
+    );
+
+    let inv_strong = r#"
+export function badInv(n: i32): i32 {
+  requires(n >= 1 && n <= 10);
+  let i: i32 = 0;
+  while (i < n) {
+    invariant(i < 0);
+    decreases(n - i);
+    i = (i + 1) | 0;
+  }
+  return i;
+}
+"#;
+    let cm_is = check_and_certify("inv_strong.ibx.ts", inv_strong, false).unwrap();
+    let pkt_is = cm_is.report.repair_packets.iter().find(|p| p.kind == "invariant").unwrap();
+    assert_eq!(pkt_is.classification, RepairClass::InvariantTooStrong, "{pkt_is:?}");
+
+    let ranged_req = "export function f(x: i32): Ranged<1, 10> { requires(x >= 1 && x <= 10); return x; }\n";
+    let (_, rep_rr) = check_and_certify_with_report("ranged_req.ibx.ts", ranged_req, false).unwrap_err();
+    let rep_rr = rep_rr.unwrap();
+    assert!(
+        !rep_rr.obligations.iter().any(|o| o.kind == "ranged" && o.status == ObligationStatus::Proved),
+        "failed no-requires ranged obligation MUST NOT remain Proved: {:?}",
+        rep_rr.obligations
+    );
+
+    // Bidirectional `clamp` inference (`hi` peek + parenthesized literal) & negative-literal diagnostic!
+    let clamp_hi = r#"
+export function c1(hi: u32): u32 { const r = clamp(0, 1, hi); return r; }
+export function c2(lo: u32, hi: u32): u32 { const r = clamp((0), lo, hi); return r; }
+"#;
+    check_and_certify("clamp_hi.ibx.ts", clamp_hi, false).unwrap();
+    let err_cn = check_and_certify(
+        "clamp_neg.ibx.ts",
+        "export function c(lo: u32, hi: u32): u32 { return clamp(-1, lo, hi); }\n",
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err_cn.iter().any(|d| d.message.contains("negative literal")),
+        "clamp(-1, u32, u32) must blame negative literal: {err_cn:?}"
+    );
+
+    // Non-exhaustive union switch cites `"b"`, void `ensures(() => ...)` omits `(r) =>`!
+    let err_nex = check_and_certify(
+        "nex.ibx.ts",
+        "type U = Value<{ readonly kind: \"a\"; readonly x: i32 }> | Value<{ readonly kind: \"b\"; readonly y: i32 }>;\nexport function f(u: U): i32 { switch (u.kind) { case \"a\": return u.x; } }\n",
+        false,
+    )
+    .unwrap_err();
+    assert!(err_nex.iter().any(|d| d.code == "IBX1011" && d.message.contains("\"b\"")), "{err_nex:?}");
+
+    let err_ve = check_and_certify(
+        "void_ens.ibx.ts",
+        "export function v(out: Out<Int32Array>): void { ensures(() => out.length >= 0); }\n",
+        false,
+    )
+    .unwrap_err();
+    assert!(err_ve.iter().any(|d| d.code == "IBX1042" && !d.message.contains("(r) =>")), "{err_ve:?}");
+
+    // Falsifier catches `assert(x !== 777)` and `out[0] = x === 777 ? -1 : 1`!
+    let f_stmt = r#"
+export function bugAssert777(x: i32): i32 {
+  requires(x >= 0 && x <= 2000);
+  assert(x !== 777);
+  return x;
+}
+export function bugIdx777(out: InOut<Int32Array>, x: i32): void {
+  requires(out.length >= 1 && x >= 0 && x <= 2000);
+  ensures(out[0] >= 0);
+  out[0] = x === 777 ? -1 : 1;
+}
+"#;
+    let cm_fs = check_and_certify("f_stmt.ibx.ts", f_stmt, false).unwrap();
+    let frep_fs = falsify_module(&cm_fs, &FalsifyOptions::default()).unwrap();
+    for name in ["bugAssert777", "bugIdx777"] {
+        assert!(
+            frep_fs.findings.iter().any(|f| f.fn_name == name && f.kind == crate::FindingKind::ConfirmedBug),
+            "falsifier missed `{name}`: {:?}",
+            frep_fs.findings
+        );
+    }
+
+    // 7. Live `ibex3c` CLI: failing `--verify --explain` 0 stderr + diagnostics + obligations, self-overwrite, output collision!
+    if let Some(ibex3c) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(|d| d.join("ibex3c")))
+        .filter(|p| p.exists())
+    {
+        let bad_p = dir.join("bad_v0109.ibx.ts");
+        let ok_p = dir.join("ok_v0109.ibx.ts");
+        std::fs::write(
+            &bad_p,
+            "export function inc(x: i32): i32 { requires(x >= 0 && x <= 10); ensures((r) => r < 0); return (x + 1) | 0; }\n",
+        )
+        .unwrap();
+        std::fs::write(&ok_p, "export function ok(x: i32): i32 { return x; }\n").unwrap();
+
+        let out_fve = Command::new(&ibex3c)
+            .args(["--ibx", "--verify", "--explain"])
+            .arg(&bad_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_fve.status.code(), Some(1));
+        assert!(
+            out_fve.stderr.is_empty(),
+            "failing --verify --explain must emit 0 bytes on stderr: {}",
+            String::from_utf8_lossy(&out_fve.stderr)
+        );
+        let s_fve = String::from_utf8_lossy(&out_fve.stdout);
+        assert!(
+            s_fve.contains("\"diagnostics\":[") && s_fve.contains("\"obligations\":[") && s_fve.contains("\"repairPackets\":["),
+            "failing --verify --explain must include diagnostics + obligations + repairPackets:\n{s_fve}"
+        );
+
+        let out_ovw = Command::new(&ibex3c)
+            .args(["--ibx", "--diagnostics-json", "--emit-c"])
+            .arg(&ok_p)
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_ovw.status.code(), Some(2));
+        assert!(out_ovw.stderr.is_empty());
+
+        let coll = dir.join("same.out");
+        let out_col = Command::new(&ibex3c)
+            .args(["--ibx", "--diagnostics-json", "--emit-c"])
+            .arg(&coll)
+            .arg("--emit-h")
+            .arg(&coll)
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_col.status.code(), Some(2));
+        assert!(out_col.stderr.is_empty());
+
+        let out_fdv = Command::new(&ibex3c)
+            .args(["--ibx", "--diagnostics-json", "--fix-dry-run", "--verify"])
+            .arg(&ok_p)
+            .output()
+            .unwrap();
+        assert_eq!(out_fdv.status.code(), Some(2));
+        assert!(out_fdv.stderr.is_empty());
+    }
+}

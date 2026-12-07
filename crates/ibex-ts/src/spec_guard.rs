@@ -866,6 +866,7 @@ fn collect_proof_hints(stmts: &[Stmt], func: &Function, module: &Module, out: &m
 
 #[derive(Clone, Debug)]
 pub struct PerturbationSurvivor {
+    pub file: String,
     pub fn_name: String,
     pub perturbation: String,
 }
@@ -880,6 +881,7 @@ pub struct MutantSurvivor {
 
 #[derive(Clone, Debug)]
 pub struct DegenerateWarning {
+    pub file: String,
     pub fn_name: String,
     pub dominant_return: String,
     pub fraction_pct: u32,
@@ -944,7 +946,9 @@ impl SpecStrengthReport {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"fn\":");
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &p.file);
+            out.push_str(",\"fn\":");
             push_json_str(&mut out, &p.fn_name);
             out.push_str(",\"perturbation\":");
             push_json_str(&mut out, &p.perturbation);
@@ -968,7 +972,9 @@ impl SpecStrengthReport {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"fn\":");
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &d.file);
+            out.push_str(",\"fn\":");
             push_json_str(&mut out, &d.fn_name);
             let _ = write!(out, ",\"fractionPct\":{},\"dominantReturn\":", d.fraction_pct);
             push_json_str(&mut out, &d.dominant_return);
@@ -1200,8 +1206,16 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
             perturbations_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("PERT_SURV ") {
             let mut p = rest.splitn(2, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             perturbation_survivors.push(PerturbationSurvivor {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 perturbation: p.next().unwrap_or("").to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("MUT_KILLED ") {
@@ -1223,8 +1237,16 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
             });
         } else if let Some(rest) = line.strip_prefix("DEGEN ") {
             let mut p = rest.splitn(3, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             degenerate_warnings.push(DegenerateWarning {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 fraction_pct: p.next().unwrap_or("0").parse().unwrap_or(0),
                 dominant_return: p.next().unwrap_or("").to_owned(),
             });

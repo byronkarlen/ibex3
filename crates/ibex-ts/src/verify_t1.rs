@@ -31,7 +31,9 @@ use crate::verify_summary::{
     prove_binary_access, prove_subarray_bounds, topo_order_functions,
 };
 use crate::verify_t1_eval::*;
-pub(crate) use crate::verify_t1_loops::{has_any_while, sim_step_stmt, sim_step_stmts};
+pub(crate) use crate::verify_t1_loops::{
+    body_has_opaque_branch, has_any_while, sim_step_stmt, sim_step_stmts,
+};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ObligationStatus {
@@ -434,6 +436,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             in_loop: false,
             loop_body_open_brace_end: None,
             caller_depends_on_requires: req_idx > 0,
+            has_opaque_branch: body_has_opaque_branch(&module.functions[fi].body),
         };
 
         let out = verifier.exec_stmts(&mut module.functions[fi].body, after_req);
@@ -469,6 +472,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         &immut_globals,
         &fn_names,
         &fn_ret_brands,
+        &mut summary.obligations,
         &mut summary.repair_packets,
         diags,
     );
@@ -506,6 +510,7 @@ pub(crate) struct FnVerifier<'a> {
     pub(crate) in_loop: bool,
     pub(crate) loop_body_open_brace_end: Option<u32>,
     pub(crate) caller_depends_on_requires: bool,
+    pub(crate) has_opaque_branch: bool,
 }
 
 impl<'a> FnVerifier<'a> {
