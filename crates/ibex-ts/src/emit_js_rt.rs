@@ -823,6 +823,15 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
 }
 
 pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
+    let push_f64 = |v: f64, buf: &mut String| {
+        if v.is_nan() {
+            buf.push_str("NaN");
+        } else if v.is_infinite() {
+            buf.push_str(if v < 0.0 { "-Infinity" } else { "Infinity" });
+        } else {
+            let _ = write!(buf, "{v:?}");
+        }
+    };
     let _ = write!(out, "new {}([", data.ta_kind().js_name());
     match data {
         ConstTableData::F64(vals) => {
@@ -830,7 +839,7 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{v:?}");
+                push_f64(*v, out);
             }
         }
         ConstTableData::F32(vals) => {
@@ -838,7 +847,7 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{:?}", *v as f64);
+                push_f64(*v as f64, out);
             }
         }
         ConstTableData::I32(vals) => {
@@ -1262,5 +1271,47 @@ impl<'a> JsEmitter<'a> {
         self.out.push_str("if (!(");
         self.emit_expr(cond);
         let _ = writeln!(self.out, ")) __ibxTrap(\"{msg}\");");
+    }
+
+    pub(crate) fn emit_slab_offset_checked(
+        &mut self,
+        slab: &Expr,
+        index: &Expr,
+        unchecked: bool,
+        stride_elems: u32,
+        offset_elems: u32,
+    ) {
+        if unchecked && self.allow_unchecked() {
+            self.emit_slab_offset(index, stride_elems, offset_elems);
+        } else {
+            self.used.slab_idx = true;
+            if stride_elems != 1 {
+                self.out.push('(');
+            }
+            self.out.push_str("__ibxSlabIdx(");
+            self.emit_expr(slab);
+            self.out.push_str(".length, ");
+            self.emit_expr(index);
+            self.out.push(')');
+            if stride_elems != 1 {
+                let _ = write!(self.out, ") * {stride_elems}");
+            }
+            if offset_elems != 0 {
+                let _ = write!(self.out, " + {offset_elems}");
+            }
+        }
+    }
+
+    pub(crate) fn emit_slab_offset(&mut self, index: &Expr, stride_elems: u32, offset_elems: u32) {
+        if stride_elems == 1 {
+            self.emit_expr(index);
+        } else {
+            self.out.push('(');
+            self.emit_expr(index);
+            let _ = write!(self.out, ") * {stride_elems}");
+        }
+        if offset_elems != 0 {
+            let _ = write!(self.out, " + {offset_elems}");
+        }
     }
 }

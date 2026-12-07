@@ -59,6 +59,7 @@ pub(crate) fn sim_step_stmts(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
     let o = sim.exec_stmts(stmts, state);
     (o.normal, o.continues)
@@ -104,17 +105,226 @@ pub(crate) fn sim_step_stmt(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
     let o = sim.exec_stmt(stmt, state);
     (o.normal, o.continues)
 }
 
 impl<'a> FnVerifier<'a> {
+    pub(crate) fn havoc_va_target(&mut self, state: &mut Dbm, arr: &Expr, exact_zero: bool) {
+        crate::verify_v010::havoc_va_expr_direct(state, arr, self.vmap, exact_zero);
+        match arr.kind {
+            ExprKind::Local(l) => {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                    self.facts.kill_var(lv);
+                    if self.vmap.param_va_len_vars.contains(&lv) {
+                        for &glv in &self.vmap.global_va_len_vars {
+                            self.facts.kill_var(glv);
+                        }
+                        for &plv in &self.vmap.param_va_len_vars {
+                            self.facts.kill_var(plv);
+                        }
+                    }
+                }
+            }
+            ExprKind::Global(g) => {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Global(g)) {
+                    self.facts.kill_var(lv);
+                }
+                for &plv in &self.vmap.param_va_len_vars {
+                    self.facts.kill_var(plv);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn exec_switch_union(
+        &mut self,
+        scrutinee: LocalId,
+        arms: &mut [UnionSwitchArm],
+        default_body: &mut [Stmt],
+        has_default: bool,
+        state: Dbm,
+    ) -> FlowOut {
+        let n = self.vmap.n();
+        let mut normal = Dbm::bottom(n);
+        let breaks = Dbm::bottom(n);
+        let mut continues = Dbm::bottom(n);
+        let mut returns = Vec::new();
+        let base_facts = self.facts.clone();
+        let mut merged_facts: Option<LinFactStore> = None;
+        let prev_in_block = self.cur_stmt_in_block;
+        self.cur_stmt_in_block = false;
+        let mut pending_fallthrough: Option<Dbm> = None;
+        let mut pending_facts: Option<LinFactStore> = None;
+        for a in arms {
+            let mut arm_s = state.clone();
+            if let Some(&tv) = self.vmap.union_tag_var.get(&scrutinee) {
+                arm_s.add_range(tv, a.tag as i128, a.tag as i128);
+            }
+            let mut arm_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                arm_s = join_preserving_union_arms(&arm_s, &ft, self.vmap);
+                arm_facts = crate::verify_t1::join_opt_facts(Some(arm_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            if a.body.is_empty() {
+                pending_fallthrough = Some(arm_s);
+                pending_facts = Some(arm_facts);
+                continue;
+            }
+            self.facts = arm_facts;
+            let o = self.exec_stmts(&mut a.body, arm_s);
+            let arm_exit = o.normal.join(&o.breaks);
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
+            }
+            normal = join_preserving_union_arms(&normal, &arm_exit, self.vmap);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        if has_default || !default_body.is_empty() || pending_fallthrough.is_some() {
+            let mut def_s = state;
+            let mut def_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                def_s = join_preserving_union_arms(&def_s, &ft, self.vmap);
+                def_facts = crate::verify_t1::join_opt_facts(Some(def_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            self.facts = def_facts;
+            let o = if default_body.is_empty() {
+                FlowOut::normal(def_s)
+            } else {
+                self.exec_stmts(default_body, def_s)
+            };
+            let arm_exit = o.normal.join(&o.breaks);
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
+            }
+            normal = normal.join(&arm_exit);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        self.cur_stmt_in_block = prev_in_block;
+        self.facts = merged_facts.unwrap_or(base_facts);
+        FlowOut {
+            normal,
+            breaks,
+            break_facts: None,
+            continues,
+            returns,
+        }
+    }
+
+    pub(crate) fn exec_switch_int(
+        &mut self,
+        scrutinee: &mut Expr,
+        arms: &mut [(i32, Vec<Stmt>)],
+        default_body: &mut [Stmt],
+        mut state: Dbm,
+    ) -> FlowOut {
+        let n = self.vmap.n();
+        self.check_expr(scrutinee, &mut state);
+        let s_lin = eval_lin_expr(scrutinee, &state, self.vmap);
+        let mut normal = Dbm::bottom(n);
+        let mut continues = Dbm::bottom(n);
+        let mut returns = Vec::new();
+        let base_facts = self.facts.clone();
+        let mut merged_facts: Option<LinFactStore> = None;
+        let prev_in_block = self.cur_stmt_in_block;
+        self.cur_stmt_in_block = false;
+        let mut pending_fallthrough: Option<Dbm> = None;
+        let mut pending_facts: Option<LinFactStore> = None;
+        for (tag, body) in arms {
+            let mut arm_s = state.clone();
+            if let Some(lv) = s_lin
+                && lv.var != 0
+            {
+                let target = (*tag as i128) - lv.off;
+                arm_s.add_range(lv.var, target, target);
+            }
+            let mut arm_facts = base_facts.clone();
+            if let Some(ft) = pending_fallthrough.take() {
+                arm_s = arm_s.join(&ft);
+                arm_facts = crate::verify_t1::join_opt_facts(Some(arm_facts), pending_facts.take())
+                    .unwrap_or_default();
+            }
+            // Empty `case X:` falls directly into the next case or `default` (matching check_stmt/emit_c/emit_js).
+            if body.is_empty() {
+                pending_fallthrough = Some(arm_s);
+                pending_facts = Some(arm_facts);
+                continue;
+            }
+            self.facts = arm_facts;
+            let o = self.exec_stmts(body, arm_s);
+            let arm_exit = o.normal.join(&o.breaks);
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
+            }
+            normal = normal.join(&arm_exit);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        let mut def_s = state;
+        let mut def_facts = base_facts.clone();
+        if let Some(ft) = pending_fallthrough.take() {
+            def_s = def_s.join(&ft);
+            def_facts = crate::verify_t1::join_opt_facts(Some(def_facts), pending_facts.take())
+                .unwrap_or_default();
+        }
+        self.facts = def_facts;
+        let o_def = if default_body.is_empty() {
+            FlowOut::normal(def_s)
+        } else {
+            self.exec_stmts(default_body, def_s)
+        };
+        let def_exit = o_def.normal.join(&o_def.breaks);
+        if !o_def.normal.is_bottom() {
+            merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+        }
+        if !o_def.breaks.is_bottom() {
+            merged_facts = crate::verify_t1::join_opt_facts(
+                merged_facts,
+                Some(o_def.break_facts.unwrap_or_default()),
+            );
+        }
+        self.cur_stmt_in_block = prev_in_block;
+        self.facts = merged_facts.unwrap_or(base_facts);
+        normal = normal.join(&def_exit);
+        continues = continues.join(&o_def.continues);
+        returns.extend(o_def.returns);
+        FlowOut {
+            normal,
+            breaks: Dbm::bottom(n),
+            break_facts: None,
+            continues,
+            returns,
+        }
+    }
+
     pub(crate) fn exec_counted_for(&mut self, cf: &mut CountedFor, mut entry: Dbm) -> FlowOut {
-        self.check_expr(&mut cf.init, &entry);
-        self.check_expr(&mut cf.limit, &entry);
-        havoc_push_effects(&mut entry, &cf.init, self.vmap);
-        havoc_push_effects(&mut entry, &cf.limit, self.vmap);
+        self.check_expr(&mut cf.init, &mut entry);
+        self.check_expr(&mut cf.limit, &mut entry);
         apply_assign(&mut entry, cf.iv, &cf.init, self.vmap);
 
         let raw_lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
@@ -214,6 +424,7 @@ impl<'a> FnVerifier<'a> {
                     in_loop: false,
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
+        has_opaque_branch: false,
                 };
                 let b_in = assume_for_cond(st, true);
                 let mut out = sim.exec_stmts(body, b_in);
@@ -265,8 +476,18 @@ impl<'a> FnVerifier<'a> {
             let mut modified = BTreeSet::new();
             modified.insert(cf.iv);
             collect_assigned_locals(&cf.body, &mut modified);
+            let mut touched_param_va = false;
             for l in modified {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l))
+                    && self.vmap.param_va_len_vars.contains(&lv)
+                {
+                    touched_param_va = true;
+                }
                 forget_local_dbm(&mut fallback, l, self.vmap);
+            }
+            if touched_param_va || crate::verify_v010::stmts_touch_global_va(&cf.body) {
+                crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -311,8 +532,22 @@ impl<'a> FnVerifier<'a> {
         loop_mod_locals.insert(cf.iv);
         collect_assigned_locals(&cf.body, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
+        let mut loop_touched_param_va = false;
         for l in &loop_mod_locals {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
+                && self.vmap.param_va_len_vars.contains(&lv)
+            {
+                loop_touched_param_va = true;
+            }
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
+        }
+        if loop_touched_param_va || crate::verify_v010::stmts_touch_global_va(&cf.body) {
+            for &glv in &self.vmap.global_va_len_vars {
+                loop_mod_vars.insert(glv);
+            }
+            for &plv in &self.vmap.param_va_len_vars {
+                loop_mod_vars.insert(plv);
+            }
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
@@ -339,6 +574,7 @@ impl<'a> FnVerifier<'a> {
             let (line, col) = self.diags.line_col(cf.span);
             let inv_strs = safe_inv.format_invariants(&self.vmap.names);
             self.loop_witnesses.push(LoopWitness {
+                file: self.diags.file().to_owned(),
                 fn_name: self.fn_name.to_owned(),
                 line,
                 col,
@@ -387,6 +623,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal: exit_normal,
             breaks: Dbm::bottom(self.vmap.n()),
+            break_facts: None,
             continues: Dbm::bottom(self.vmap.n()),
             returns: body_out.returns,
         }
@@ -441,8 +678,11 @@ impl<'a> FnVerifier<'a> {
                     in_loop: false,
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
+        has_opaque_branch: false,
                 };
-                let b_in = refine_cond(st, cond, true, vmap);
+                let mut cond_st = st.clone();
+                havoc_push_effects(&mut cond_st, cond, vmap);
+                let b_in = crate::verify_v010::refine_cond_after_havoc(&cond_st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);
                 out.normal = out.normal.join(&out.continues);
                 out
@@ -485,8 +725,22 @@ impl<'a> FnVerifier<'a> {
             let mut fallback = entry.clone();
             let mut modified = BTreeSet::new();
             collect_assigned_locals(body, &mut modified);
+            collect_pushed_locals_expr(cond, &mut modified);
+            let mut touched_param_va = false;
             for l in modified {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l))
+                    && self.vmap.param_va_len_vars.contains(&lv)
+                {
+                    touched_param_va = true;
+                }
                 forget_local_dbm(&mut fallback, l, self.vmap);
+            }
+            if touched_param_va
+                || crate::verify_v010::stmts_touch_global_va(body)
+                || crate::verify_v010::expr_touches_global_va(cond)
+            {
+                crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
+                crate::verify_v010::havoc_all_param_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -534,6 +788,7 @@ impl<'a> FnVerifier<'a> {
             for (m_expr, m_span) in &dec_exprs {
                 let proved = prove_while_decreases(
                     &body_in,
+                    cond,
                     m_expr,
                     body,
                     self.vmap,
@@ -562,6 +817,7 @@ impl<'a> FnVerifier<'a> {
             }
             let (line, col) = self.diags.line_col(span);
             self.loop_witnesses.push(LoopWitness {
+                file: self.diags.file().to_owned(),
                 fn_name: self.fn_name.to_owned(),
                 line,
                 col,
@@ -579,16 +835,36 @@ impl<'a> FnVerifier<'a> {
         }
         let mut loop_mod_locals = BTreeSet::new();
         collect_assigned_locals(body, &mut loop_mod_locals);
+        collect_pushed_locals_expr(cond, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
+        let mut loop_touched_param_va = false;
         for l in &loop_mod_locals {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
+                && self.vmap.param_va_len_vars.contains(&lv)
+            {
+                loop_touched_param_va = true;
+            }
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
+        }
+        if loop_touched_param_va
+            || crate::verify_v010::stmts_touch_global_va(body)
+            || crate::verify_v010::expr_touches_global_va(cond)
+        {
+            for &glv in &self.vmap.global_va_len_vars {
+                loop_mod_vars.insert(glv);
+            }
+            for &plv in &self.vmap.param_va_len_vars {
+                loop_mod_vars.insert(plv);
+            }
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
         self.facts = loop_inv_facts.clone();
-        self.check_expr(cond, &safe_inv);
-        let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+        let mut cond_post = safe_inv.clone();
+        self.check_expr(cond, &mut cond_post);
+        let body_in = crate::verify_v010::refine_cond_after_havoc(&cond_post, cond, true, self.vmap);
         self.facts.refine_cond(cond, true, &body_in, self.vmap);
+        self.kill_pushed_facts(cond);
         let prev_in_loop = self.in_loop;
         let prev_in_block = self.cur_stmt_in_block;
         let prev_loop_brace = self.loop_body_open_brace_end;
@@ -601,10 +877,12 @@ impl<'a> FnVerifier<'a> {
         self.loop_body_open_brace_end = prev_loop_brace;
         self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
-        let exit_normal = refine_cond(&safe_inv, cond, false, self.vmap).join(&body_out.breaks);
+        let exit_normal = crate::verify_v010::refine_cond_after_havoc(&cond_post, cond, false, self.vmap)
+            .join(&body_out.breaks);
         FlowOut {
             normal: exit_normal,
             breaks: Dbm::bottom(self.vmap.n()),
+            break_facts: None,
             continues: Dbm::bottom(self.vmap.n()),
             returns: body_out.returns,
         }
@@ -639,6 +917,7 @@ impl FnVarMap {
             }
         }
 
+        let mut param_va_len_vars = Vec::new();
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
             if l.ty.is_int() {
@@ -651,8 +930,12 @@ impl FnVarMap {
                 if names.len() >= MAX_DBM_VARS {
                     return None;
                 }
-                len_var.insert(BufRef::Local(lid), names.len());
+                let lv = names.len();
+                len_var.insert(BufRef::Local(lid), lv);
                 names.push(format!("{}.length", l.name));
+                if l.is_param && matches!(l.ty, Ty::ValueArray(_)) {
+                    param_va_len_vars.push(lv);
+                }
             } else if let Ty::Struct(sid) = l.ty {
                 local_struct_id.insert(lid, sid);
                 let sdef = module.types.struct_def(sid);
@@ -683,10 +966,15 @@ impl FnVarMap {
                 }
             }
         }
+        let mut global_va_len_vars = Vec::new();
         for (gi, g) in module.globals.iter().enumerate() {
             if g.ty.is_buffer() && names.len() < MAX_DBM_VARS {
-                len_var.insert(BufRef::Global(GlobalId(gi as u32)), names.len());
+                let v = names.len();
+                len_var.insert(BufRef::Global(GlobalId(gi as u32)), v);
                 names.push(format!("{}.length", g.name));
+                if matches!(g.ty, Ty::ValueArray(_)) {
+                    global_va_len_vars.push(v);
+                }
             }
         }
         let mut old_locals = BTreeSet::new();
@@ -741,6 +1029,8 @@ impl FnVarMap {
             union_field_var,
             struct_field_ranges,
             global_ranges,
+            global_va_len_vars,
+            param_va_len_vars,
             local_struct_id,
             result_var,
             names,
@@ -854,15 +1144,21 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
                 .iter()
                 .filter_map(|(&(l, t, fi), &v)| (l == dst && t == *arm_tag).then_some((fi, v)))
                 .collect();
+            let any_havoc = fields.iter().any(crate::verify_v010::expr_has_va_havoc);
+            let mut cur_s = state.clone();
             let mut updates = Vec::with_capacity(active_vars.len());
-            for (fi, fv) in active_vars {
-                if let Some(fe) = fields.get(fi) {
+            for (fi, fe) in fields.iter().enumerate() {
+                if let Some(&(_, fv)) = active_vars.iter().find(|&&(f, _)| f == fi) {
                     updates.push((
                         fv,
-                        eval_lin_expr(fe, state, vmap),
-                        eval_interval(fe, state, vmap),
+                        if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) },
+                        eval_interval(fe, &cur_s, vmap),
                     ));
                 }
+                crate::verify_v010::havoc_push_effects(&mut cur_s, fe, vmap);
+            }
+            if any_havoc {
+                *state = cur_s;
             }
             state.assign_const(tag_v, *arm_tag as i128);
             for (&(l, t, _), &fv) in &vmap.union_field_var {
@@ -877,10 +1173,12 @@ pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap
             then_expr,
             else_expr,
         } => {
-            let mut s_t = refine_cond(state, cond, true, vmap);
-            let mut s_f = refine_cond(state, cond, false, vmap);
+            let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, vmap);
+            let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, vmap);
             apply_union_assign(&mut s_t, dst, then_expr, vmap);
+            crate::verify_v010::havoc_push_effects(&mut s_t, then_expr, vmap);
             apply_union_assign(&mut s_f, dst, else_expr, vmap);
+            crate::verify_v010::havoc_push_effects(&mut s_f, else_expr, vmap);
             *state = join_preserving_union_arms(&s_t, &s_f, vmap);
         }
         ExprKind::Local(src) if *src != dst => {
@@ -989,6 +1287,22 @@ pub(crate) fn collect_old_local_ids(stmts: &[Stmt], out: &mut BTreeSet<LocalId>)
             }
             Stmt::While { body, .. } => collect_old_local_ids(body, out),
             Stmt::ForCounted(cf) => collect_old_local_ids(&cf.body, out),
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    collect_old_local_ids(&a.body, out);
+                }
+                collect_old_local_ids(default_body, out);
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    collect_old_local_ids(b, out);
+                }
+                collect_old_local_ids(default_body, out);
+            }
             _ => {}
         }
     }
@@ -1026,6 +1340,91 @@ fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
         }
         _ => {}
     }
+}
+
+pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
+    fn is_dbm_const(e: &Expr) -> bool {
+        matches!(
+            e.kind,
+            ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+        )
+    }
+    fn is_dbm_atom(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::Local(_)
+            | ExprKind::LengthGet { .. } => true,
+            ExprKind::Bin { op: BinOp::Add, left, right }
+            | ExprKind::I53Bin { op: BinOp::Add, left, right, .. } => {
+                (is_dbm_atom(left) && is_dbm_const(right))
+                    || (is_dbm_const(left) && is_dbm_atom(right))
+            }
+            ExprKind::Bin { op: BinOp::Sub, left, right }
+            | ExprKind::I53Bin { op: BinOp::Sub, left, right, .. } => {
+                is_dbm_atom(left) && is_dbm_const(right)
+            }
+            ExprKind::Bin { op: BinOp::BitOr, left, right }
+                if matches!(right.kind, ExprKind::LitI32(0)) && left.ty.is_int() =>
+            {
+                is_dbm_atom(left)
+            }
+            ExprKind::Cast { arg, .. } if arg.ty == e.ty => is_dbm_atom(arg),
+            ExprKind::RangedCheck { expr: arg, .. } => is_dbm_atom(arg),
+            _ => false,
+        }
+    }
+    fn is_dbm_exact_cond(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::LitBool(_) => true,
+            ExprKind::Bin { op: BinOp::And | BinOp::Or, left, right } => {
+                is_dbm_exact_cond(left) && is_dbm_exact_cond(right)
+            }
+            ExprKind::Un { op: UnOp::Not, arg } => is_dbm_exact_cond(arg),
+            ExprKind::Bin {
+                op: BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+                left,
+                right,
+            } => is_dbm_atom(left) && is_dbm_atom(right),
+            _ => false,
+        }
+    }
+    fn expr_is_opaque_assign(e: &Expr) -> bool {
+        if e.ty.is_int() {
+            !is_dbm_atom(e)
+        } else if e.ty == Ty::Bool {
+            !is_dbm_exact_cond(e)
+        } else {
+            false
+        }
+    }
+    for s in stmts {
+        let hit = match s {
+            Stmt::If { cond, then_body, else_body, .. } => {
+                !is_dbm_exact_cond(cond)
+                    || body_has_opaque_branch(then_body)
+                    || body_has_opaque_branch(else_body)
+            }
+            Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } => expr_is_opaque_assign(init),
+            Stmt::While { body, .. } => body_has_opaque_branch(body),
+            Stmt::ForCounted(cf) => body_has_opaque_branch(&cf.body),
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                arms.iter().any(|a| body_has_opaque_branch(&a.body))
+                    || body_has_opaque_branch(default_body)
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                !is_dbm_atom(scrutinee)
+                    || arms.iter().any(|(_, b)| body_has_opaque_branch(b))
+                    || body_has_opaque_branch(default_body)
+            }
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn has_any_while(stmts: &[Stmt]) -> bool {

@@ -184,13 +184,15 @@ impl<'a> FnCEmitter<'a> {
     pub(crate) fn emit_impl_fn_with_old_snaps(
         &mut self,
         targets: &OldSnapTargets,
+        owned_vas: &[LocalId],
+        va_temps: &[(usize, Ty)],
         req_prefix: usize,
     ) {
         let is_rec = self.is_fn_recursive(self.func.id);
         let pfx = &self.opts.symbol_prefix;
         let chk_name = format!("ibx_chkbody_{}", c_fn_symbol(self.func, pfx));
 
-        // 1. Emit inner `static uint32_t ibx_chkbody_{name}(..., old_snaps...)` first.
+        // 1. Emit inner `static uint32_t ibx_chkbody_{name}(..., old_snaps..., owned_vas...)` first.
         let _ = write!(self.out, "static uint32_t {chk_name}(");
         let mut first = true;
         for &pid in &self.func.params {
@@ -231,15 +233,37 @@ impl<'a> FnCEmitter<'a> {
             let p = &self.func.locals[pid.0 as usize];
             let _ = write!(self.out, ", {} ibx_old_p_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
         }
+        for &vid in owned_vas {
+            let v = &self.func.locals[vid.0 as usize];
+            let _ = write!(self.out, ", {} *l_{}", c_type(&self.module.types, v.ty, pfx), vid.0);
+        }
+        for (ti, (_, tty)) in va_temps.iter().enumerate() {
+            let _ = write!(
+                self.out,
+                ", {} *ibx_vatmp_{ti}",
+                c_type(&self.module.types, *tty, pfx)
+            );
+        }
         self.out.push_str(") {\n");
         self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
         if is_rec {
             self.out.push_str("    (void)ibx_depth;\n");
         }
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
+        for &vid in owned_vas {
+            let _ = writeln!(self.out, "    (void)l_{};", vid.0);
+        }
+        for ti in 0..va_temps.len() {
+            let _ = writeln!(self.out, "    (void)ibx_vatmp_{ti};");
+        }
         self.old_param_snaps.clear();
         for &pid in targets.buf_params.iter().chain(targets.val_params.iter()) {
             self.old_param_snaps.push((pid, format!("ibx_old_p_{}", pid.0)));
         }
+        self.owned_va_ptrs = owned_vas.to_vec();
+        self.va_temp_slots = va_temps.to_vec();
         self.emit_fn_contract_entry();
         self.emit_stmts(&self.func.body[req_prefix..]);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
@@ -249,11 +273,79 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n\n");
         self.old_param_snaps.clear();
         self.old_snapshots.clear();
+        self.owned_va_ptrs.clear();
+        self.va_temp_slots.clear();
+
+        let has_req_prefix = self.func.body[..req_prefix]
+            .iter()
+            .any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Requires, .. }));
+        let req_fn_name = format!("ibx_chkreq_{}", c_fn_symbol(self.func, pfx));
+        if has_req_prefix && !va_temps.is_empty() {
+            let _ = write!(self.out, "static uint32_t {req_fn_name}(");
+            let mut rfirst = true;
+            for &pid in &self.func.params {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                let p = &self.func.locals[pid.0 as usize];
+                if matches!(p.ty, Ty::ValueArray(_)) {
+                    let _ = write!(self.out, "{} *l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+                } else {
+                    let _ = write!(self.out, "{} l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+                }
+            }
+            if is_rec {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                self.out.push_str("uint32_t ibx_depth");
+            }
+            if !rfirst {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+            for (ti, (_, tty)) in va_temps.iter().enumerate() {
+                let _ = write!(
+                    self.out,
+                    ", {} *ibx_vatmp_{ti}",
+                    c_type(&self.module.types, *tty, pfx)
+                );
+            }
+            self.out.push_str(") {\n    (void)ibx_budget;\n    (void)ibx_msg;\n");
+            if is_rec {
+                self.out.push_str("    (void)ibx_depth;\n");
+            }
+            for &pid in &self.func.params {
+                let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+            }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "    (void)ibx_vatmp_{ti};");
+            }
+            self.va_temp_slots = va_temps.to_vec();
+            for stmt in &self.func.body[..req_prefix] {
+                if let Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } = stmt
+                {
+                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                }
+            }
+            self.va_temp_slots.clear();
+            self.out.push_str("    return IBX_OK;\n}\n\n");
+        }
 
         // 2. Emit outer `ibx_impl_{name}` performing guards + leading `requires` + deep snapshots + cleanup.
         crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.out);
         self.out.push_str(" {\n");
         self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
         if is_rec {
             let _ = writeln!(
                 self.out,
@@ -263,15 +355,53 @@ impl<'a> FnCEmitter<'a> {
         for &(a, b) in &self.func.entry_exclusivity_pairs {
             self.emit_impl_disjoint_guard(a, b);
         }
-        for stmt in &self.func.body[..req_prefix] {
-            if let Stmt::Contract {
-                kind: ContractKind::Requires,
-                cond,
-                label,
-                ..
-            } = stmt
-            {
-                self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+        for (ti, (_, tty)) in va_temps.iter().enumerate() {
+            let _ = writeln!(
+                self.out,
+                "    {} ibx_vatmp_{ti} = {{ NULL, 0u, 0u }};",
+                c_type(&self.module.types, *tty, pfx)
+            );
+        }
+        if has_req_prefix && !va_temps.is_empty() {
+            let _ = write!(self.out, "    uint32_t ibx_req_rc = {req_fn_name}(");
+            let mut rfirst = true;
+            for &pid in &self.func.params {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                let _ = write!(self.out, "l_{}", pid.0);
+            }
+            if is_rec {
+                if !rfirst {
+                    self.out.push_str(", ");
+                }
+                rfirst = false;
+                self.out.push_str("ibx_depth");
+            }
+            if !rfirst {
+                self.out.push_str(", ");
+            }
+            self.out.push_str("ibx_budget, ibx_msg");
+            for ti in 0..va_temps.len() {
+                let _ = write!(self.out, ", &ibx_vatmp_{ti}");
+            }
+            self.out.push_str(");\n    if (IBX_UNLIKELY(ibx_req_rc != IBX_OK)) {\n");
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "        if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
+            }
+            self.out.push_str("        return ibx_req_rc;\n    }\n");
+        } else {
+            for stmt in &self.func.body[..req_prefix] {
+                if let Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    label,
+                    ..
+                } = stmt
+                {
+                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
+                }
             }
         }
         let mut heap_vars: Vec<String> = Vec::with_capacity(targets.buf_params.len());
@@ -307,6 +437,9 @@ impl<'a> FnCEmitter<'a> {
             for prev in &heap_vars {
                 let _ = writeln!(self.out, "                if ({prev}) free({prev});");
             }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "                if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
+            }
             let _ = writeln!(self.out, "                IBX_RET_TRAP(IBX_TRAP_ALLOC, \"old() snapshot oom\");");
             let _ = writeln!(self.out, "            }}");
             let _ = writeln!(
@@ -316,6 +449,9 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "            if (!{heap}) {{");
             for prev in &heap_vars {
                 let _ = writeln!(self.out, "                if ({prev}) free({prev});");
+            }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "                if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
             }
             let _ = writeln!(self.out, "                IBX_RET_TRAP(IBX_TRAP_ALLOC, \"old() snapshot oom\");");
             let _ = writeln!(self.out, "            }}");
@@ -341,6 +477,14 @@ impl<'a> FnCEmitter<'a> {
         }
         for &pid in &targets.val_params {
             snap_args.push(format!("l_{}", pid.0));
+        }
+        for &vid in owned_vas {
+            let v = &self.func.locals[vid.0 as usize];
+            let _ = writeln!(self.out, "    {} l_{} = {{ NULL, 0u, 0u }};", c_type(&self.module.types, v.ty, pfx), vid.0);
+            snap_args.push(format!("&l_{}", vid.0));
+        }
+        for (ti, _) in va_temps.iter().enumerate() {
+            snap_args.push(format!("&ibx_vatmp_{ti}"));
         }
 
         let _ = write!(self.out, "    uint32_t ibx_body_rc = {chk_name}(");
@@ -377,7 +521,62 @@ impl<'a> FnCEmitter<'a> {
         for hv in &heap_vars {
             let _ = writeln!(self.out, "    if ({hv}) free({hv});");
         }
+        for &vid in owned_vas {
+            let _ = writeln!(self.out, "    if (l_{0}.ptr) free(l_{0}.ptr);", vid.0);
+        }
+        for ti in 0..va_temps.len() {
+            let _ = writeln!(self.out, "    if (ibx_vatmp_{ti}.ptr) free(ibx_vatmp_{ti}.ptr);");
+        }
         self.out.push_str("    return ibx_body_rc;\n}\n\n");
+    }
+
+    pub(crate) fn emit_assign_owned_va(&mut self, local: LocalId, expr: &Expr) {
+        if let ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } = &expr.kind
+        {
+            let c = self.eval_expr(cond);
+            self.write_indent();
+            let _ = writeln!(self.out, "if ({c}) {{");
+            self.indent += 1;
+            self.emit_assign_owned_va(local, then_expr);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("} else {\n");
+            self.indent += 1;
+            self.emit_assign_owned_va(local, else_expr);
+            self.indent -= 1;
+            self.write_indent();
+            self.out.push_str("}\n");
+            return;
+        }
+        let rhs = self.eval_expr(expr);
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}",
+            local.0
+        );
+        self.write_indent();
+        let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
+    }
+
+    pub(crate) fn maybe_stash_va_temp(&mut self, e: &Expr, res: String) -> String {
+        let addr = std::ptr::from_ref(e) as usize;
+        if let Some(slot) = self.va_temp_slots.iter().position(|(a, _)| *a == addr) {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if (ibx_vatmp_{slot}->ptr) {{ free(ibx_vatmp_{slot}->ptr); ibx_vatmp_{slot}->ptr = NULL; }}"
+            );
+            self.write_indent();
+            let _ = writeln!(self.out, "(*ibx_vatmp_{slot}) = {res};");
+            format!("(*ibx_vatmp_{slot})")
+        } else {
+            res
+        }
     }
 
     /// Lower `ExprKind::Clamp { val, lo, hi, unchecked }` to strict ISO C11 (LLP 0020.007 §2.3).
@@ -606,5 +805,201 @@ pub(crate) fn impl_buf_ptr_bytes(ty: Ty, expr: &str) -> (String, String) {
             format!("(uint64_t){expr}.len * (uint64_t){expr}.stride"),
         ),
         _ => (format!("{expr}.ptr"), "0u".to_owned()),
+    }
+}
+
+/// Collect every `NewValueArray` or `ValueArray`-returning `Call` expression not owned directly
+/// by `Stmt::Let`/`Stmt::Assign` so the C11 wrapper hoists, reuses, and frees it on all exits
+/// (including mid-body traps and trapping `ensures` on `return mk();`).
+pub(crate) fn collect_unnamed_va_temps(func: &Function) -> Vec<(usize, Ty)> {
+    let mut out = Vec::new();
+    collect_va_temps_stmts(&func.body, &mut out);
+    out
+}
+
+fn collect_va_temps_stmts(stmts: &[Stmt], out: &mut Vec<(usize, Ty)>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { init, .. } => collect_va_temps_expr(init, true, out),
+            Stmt::Assign { value, .. } => collect_va_temps_expr(value, true, out),
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_va_temps_expr(index, false, out);
+                collect_va_temps_expr(value, false, out);
+            }
+            Stmt::BinaryWrite { offset, value, .. } => {
+                collect_va_temps_expr(offset, false, out);
+                collect_va_temps_expr(value, false, out);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_va_temps_expr(cond, false, out);
+                collect_va_temps_stmts(then_body, out);
+                collect_va_temps_stmts(else_body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_va_temps_expr(cond, false, out);
+                collect_va_temps_stmts(body, out);
+            }
+            Stmt::ForCounted(fc) => {
+                collect_va_temps_expr(&fc.init, false, out);
+                collect_va_temps_expr(&fc.limit, false, out);
+                collect_va_temps_stmts(&fc.body, out);
+            }
+            Stmt::SwitchUnion {
+                arms,
+                default_body,
+                ..
+            } => {
+                for a in arms {
+                    collect_va_temps_stmts(&a.body, out);
+                }
+                collect_va_temps_stmts(default_body, out);
+            }
+            Stmt::SwitchInt {
+                scrutinee,
+                arms,
+                default_body,
+                ..
+            } => {
+                collect_va_temps_expr(scrutinee, false, out);
+                for (_, b) in arms {
+                    collect_va_temps_stmts(b, out);
+                }
+                collect_va_temps_stmts(default_body, out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_va_temps_expr(v, false, out);
+                }
+            }
+            Stmt::ExprStmt { expr, .. }
+            | Stmt::Fail { code: expr, .. }
+            | Stmt::Contract { cond: expr, .. } => collect_va_temps_expr(expr, false, out),
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    collect_va_temps_expr(a, false, out);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize, Ty)>) {
+    let is_va_alloc = matches!(e.ty, Ty::ValueArray(_))
+        && matches!(e.kind, ExprKind::NewValueArray { .. } | ExprKind::Call { .. });
+    if is_va_alloc && !owned_by_binding {
+        let addr = std::ptr::from_ref(e) as usize;
+        if !out.iter().any(|(a, _)| *a == addr) {
+            out.push((addr, e.ty));
+        }
+    }
+    match &e.kind {
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => {}
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => collect_va_temps_expr(arg, false, out),
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        }
+        | ExprKind::ValueArrayPush {
+            arr: left,
+            value: right,
+        } => {
+            collect_va_temps_expr(left, false, out);
+            collect_va_temps_expr(right, false, out);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_va_temps_expr(cond, false, out);
+            collect_va_temps_expr(then_expr, owned_by_binding, out);
+            collect_va_temps_expr(else_expr, owned_by_binding, out);
+        }
+        ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
+            ..
+        }
+        | ExprKind::StrSlice {
+            base: cond,
+            start: then_expr,
+            end: else_expr,
+        }
+        | ExprKind::Subarray {
+            base: cond,
+            start: then_expr,
+            end: else_expr,
+            ..
+        } => {
+            collect_va_temps_expr(cond, false, out);
+            collect_va_temps_expr(then_expr, false, out);
+            collect_va_temps_expr(else_expr, false, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_va_temps_expr(lo, false, out);
+            collect_va_temps_expr(hi, false, out);
+            collect_va_temps_expr(body, false, out);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. } => {
+            for a in args {
+                collect_va_temps_expr(a, false, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } | ExprKind::UnionLit { fields, .. } => {
+            for f in fields {
+                collect_va_temps_expr(f, false, out);
+            }
+        }
     }
 }

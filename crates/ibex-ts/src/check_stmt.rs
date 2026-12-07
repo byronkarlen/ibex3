@@ -92,7 +92,7 @@ impl Checker {
                             let init = self.check_expr(init_ast, declared, ctx);
                             let ty = declared.unwrap_or(init.ty);
                             if matches!(ty, Ty::ValueArray(_))
-                                && !matches!(init.kind, ExprKind::NewValueArray { .. } | ExprKind::Call { .. })
+                                && !crate::check_v010::va_expr_is_fresh_owned(&init)
                             {
                                 self.diags.error(
                                     "IBX1044",
@@ -272,6 +272,7 @@ impl Checker {
             Statement::ReturnStatement(ret) => {
                 let value = if let Some(arg) = &ret.argument {
                     let e = self.check_expr(arg, Some(ctx.ret_ty), ctx);
+                    self.check_va_return_ownership(&e, ret.span.start, ctx);
                     self.expect_type(ctx.ret_ty, e.ty, ret.span.start, "`return` value");
                     self.expect_brand(
                         ctx.ret_brand,
@@ -585,10 +586,12 @@ impl Checker {
         // Semantic correspondence: counted-`for` snapshots `limit` once at loop entry.
         // If the AST body mutates any identifier referenced by `limit` (or `iv`), fall back to `While`
         // BEFORE checking `f.body` (zero duplicate diagnostics) so compiled C11 and TypeScript agree 100%!
+        let limit_is_va = matches!(limit_buf, Some(BufRef::Local(l)) if matches!(ctx.locals[l.0 as usize].ty, Ty::ValueArray(_)))
+            || matches!(limit_buf, Some(BufRef::Global(g)) if matches!(self.globals[g.0 as usize].ty, Ty::ValueArray(_)));
         let mut lim_names: HashSet<String> = HashSet::default();
         collect_ast_expr_idents(&test_bin.right, &mut lim_names);
         lim_names.insert(iv_name.clone());
-        if ast_stmt_mutates_any(&f.body, &lim_names) {
+        if ast_stmt_mutates_any(&f.body, &lim_names, limit_is_va) {
             return None;
         }
         ctx.push_scope();
@@ -651,6 +654,7 @@ impl Checker {
             );
         }
         let mut arms = Vec::new();
+        let mut seen_cases = HashSet::default();
         let mut default_body = Vec::new();
         let n_cases = sw.cases.len();
         for (idx, case) in sw.cases.iter().enumerate() {
@@ -681,7 +685,25 @@ impl Checker {
                     }
                 });
                 if let Some(v) = const_val {
-                    arms.push((v, body));
+                    if disc.ty == Ty::U32 && v < 0 {
+                        self.diags.error(
+                            "IBX1005",
+                            test.span().start,
+                            format!("Negative `switch` case label `{v}` is out of range for `u32` discriminant"),
+                            "C converts negative case labels to large unsigned values while JavaScript never matches them.",
+                            "Use non-negative `u32` case labels (`0..2147483647`) or switch on an `i32`.",
+                        );
+                    } else if !seen_cases.insert(v) {
+                        self.diags.error(
+                            "IBX1005",
+                            test.span().start,
+                            format!("Duplicate `switch` case label `{v}`"),
+                            "Duplicate case labels are a compile error in C11 and dead code in JavaScript.",
+                            "Remove or merge the duplicate `case` branch.",
+                        );
+                    } else {
+                        arms.push((v, body));
+                    }
                 } else {
                     self.diags.error(
                         "IBX1005",
@@ -729,13 +751,17 @@ impl Checker {
         for (idx, case) in sw.cases.iter().enumerate() {
             let is_last = idx + 1 == n_cases;
             if let Some(test) = &case.test {
-                let tag_opt = if let Expression::StringLiteral(sl) = test {
-                    self.types
-                        .union_def(uid)
-                        .find_arm_by_str(sl.value.as_str().unwrap_or(""))
-                        .map(|a| a.tag)
+                let (tag_opt, tag_disp) = if let Expression::StringLiteral(sl) = test {
+                    let s = sl.value.as_str().unwrap_or("");
+                    (
+                        self.types
+                            .union_def(uid)
+                            .find_arm_by_str(s)
+                            .map(|a| a.tag),
+                        format!("\"{s}\""),
+                    )
                 } else {
-                    extract_const_i32_expr(test).or_else(|| {
+                    let v = extract_const_i32_expr(test).or_else(|| {
                         if let Expression::Identifier(id) = test
                             && let Some(sym) = self.interner.get(id.name.as_str())
                         {
@@ -743,7 +769,8 @@ impl Checker {
                         } else {
                             None
                         }
-                    })
+                    });
+                    (v, v.map_or_else(|| "?".to_owned(), |n| n.to_string()))
                 };
                 let Some(tag) = tag_opt else {
                     self.diags.error(
@@ -765,7 +792,16 @@ impl Checker {
                     );
                     continue;
                 };
-                covered.insert(tag);
+                if !covered.insert(tag) {
+                    self.diags.error(
+                        "IBX1005",
+                        test.span().start,
+                        format!("Duplicate union `switch` case for tag `{tag_disp}`"),
+                        "Duplicate case labels are a compile error in C11 and unreachable in JavaScript.",
+                        "Remove or merge the duplicate `case` branch.",
+                    );
+                    continue;
+                }
                 ctx.push_scope();
                 let prev = ctx.narrowed.insert(lid, (uid, tag, arm_sid));
                 let mut body = Vec::new();
@@ -820,7 +856,11 @@ impl Checker {
                 .arms
                 .iter()
                 .filter(|a| !covered.contains(&a.tag))
-                .map(|a| a.tag.to_string())
+                .map(|a| {
+                    a.tag_str
+                        .as_ref()
+                        .map_or_else(|| a.tag.to_string(), |s| format!("\"{s}\""))
+                })
                 .collect();
             if !missing.is_empty() {
                 self.diags.error(
@@ -842,6 +882,7 @@ impl Checker {
             union_id: uid,
             arms,
             default_body,
+            has_default,
             span: sw.span.start,
         });
     }
@@ -1283,71 +1324,79 @@ fn collect_ast_expr_idents(e: &Expression<'_>, out: &mut HashSet<String>) {
     }
 }
 
-fn ast_stmt_mutates_any(stmt: &Statement<'_>, names: &HashSet<String>) -> bool {
+fn ast_stmt_mutates_any(stmt: &Statement<'_>, names: &HashSet<String>, limit_is_va: bool) -> bool {
     match stmt {
-        Statement::BlockStatement(b) => b.body.iter().any(|s| ast_stmt_mutates_any(s, names)),
+        Statement::BlockStatement(b) => b.body.iter().any(|s| ast_stmt_mutates_any(s, names, limit_is_va)),
         Statement::IfStatement(i) => {
-            ast_stmt_mutates_any(&i.consequent, names)
+            ast_expr_mutates_any(&i.test, names, limit_is_va)
+                || ast_stmt_mutates_any(&i.consequent, names, limit_is_va)
                 || i.alternate
                     .as_ref()
-                    .is_some_and(|a| ast_stmt_mutates_any(a, names))
+                    .is_some_and(|a| ast_stmt_mutates_any(a, names, limit_is_va))
         }
-        Statement::WhileStatement(w) => ast_stmt_mutates_any(&w.body, names),
-        Statement::ForStatement(f) => ast_stmt_mutates_any(&f.body, names),
+        Statement::WhileStatement(w) => {
+            ast_expr_mutates_any(&w.test, names, limit_is_va)
+                || ast_stmt_mutates_any(&w.body, names, limit_is_va)
+        }
+        Statement::ForStatement(f) => ast_stmt_mutates_any(&f.body, names, limit_is_va),
         Statement::SwitchStatement(sw) => sw
             .cases
             .iter()
-            .any(|c| c.consequent.iter().any(|s| ast_stmt_mutates_any(s, names))),
-        Statement::ExpressionStatement(es) => ast_expr_mutates_any(&es.expression, names),
+            .any(|c| c.consequent.iter().any(|s| ast_stmt_mutates_any(s, names, limit_is_va))),
+        Statement::ExpressionStatement(es) => ast_expr_mutates_any(&es.expression, names, limit_is_va),
         Statement::VariableDeclaration(vd) => vd.declarations.iter().any(|d| {
             d.init
                 .as_ref()
-                .is_some_and(|e| ast_expr_mutates_any(e, names))
+                .is_some_and(|e| ast_expr_mutates_any(e, names, limit_is_va))
         }),
         Statement::ReturnStatement(r) => r
             .argument
             .as_ref()
-            .is_some_and(|e| ast_expr_mutates_any(e, names)),
+            .is_some_and(|e| ast_expr_mutates_any(e, names, limit_is_va)),
         _ => false,
     }
 }
 
-fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>) -> bool {
+fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>, limit_is_va: bool) -> bool {
     match e {
         Expression::AssignmentExpression(a) => {
             let lhs_hit = matches!(
                 &a.left,
                 AssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
             );
-            lhs_hit || ast_expr_mutates_any(&a.right, names)
+            lhs_hit || ast_expr_mutates_any(&a.right, names, limit_is_va)
         }
         Expression::UpdateExpression(u) => matches!(
             &u.argument,
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) if names.contains(id.name.as_str())
         ),
         Expression::CallExpression(c) => {
-            let push_hit = matches!(
+            let va_mut_hit = matches!(
                 &c.callee,
                 Expression::StaticMemberExpression(m)
-                    if m.property.name == "push"
-                        && matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str()))
+                    if matches!(m.property.name.as_str(), "push" | "pop" | "clear")
+                        && (limit_is_va
+                            || matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str())))
             );
-            push_hit
+            let call_may_mut_va = limit_is_va
+                && matches!(&c.callee, Expression::Identifier(id) if !crate::check_v010::is_reserved_intrinsic_name(id.name.as_str()));
+            va_mut_hit
+                || call_may_mut_va
                 || c.arguments
                     .iter()
-                    .any(|a| a.as_expression().is_some_and(|ae| ast_expr_mutates_any(ae, names)))
+                    .any(|a| a.as_expression().is_some_and(|ae| ast_expr_mutates_any(ae, names, limit_is_va)))
         }
-        Expression::ParenthesizedExpression(p) => ast_expr_mutates_any(&p.expression, names),
+        Expression::ParenthesizedExpression(p) => ast_expr_mutates_any(&p.expression, names, limit_is_va),
         Expression::BinaryExpression(b) => {
-            ast_expr_mutates_any(&b.left, names) || ast_expr_mutates_any(&b.right, names)
+            ast_expr_mutates_any(&b.left, names, limit_is_va) || ast_expr_mutates_any(&b.right, names, limit_is_va)
         }
         Expression::LogicalExpression(l) => {
-            ast_expr_mutates_any(&l.left, names) || ast_expr_mutates_any(&l.right, names)
+            ast_expr_mutates_any(&l.left, names, limit_is_va) || ast_expr_mutates_any(&l.right, names, limit_is_va)
         }
         Expression::ConditionalExpression(c) => {
-            ast_expr_mutates_any(&c.test, names)
-                || ast_expr_mutates_any(&c.consequent, names)
-                || ast_expr_mutates_any(&c.alternate, names)
+            ast_expr_mutates_any(&c.test, names, limit_is_va)
+                || ast_expr_mutates_any(&c.consequent, names, limit_is_va)
+                || ast_expr_mutates_any(&c.alternate, names, limit_is_va)
         }
         _ => false,
     }

@@ -15,7 +15,7 @@ use crate::verify_ranged::{
     fn_has_ranged_or_checked, prove_expr_in_range, verify_ranged_without_requires,
 };
 use crate::verify_summary::FnSummary;
-use crate::verify_t1::{FnVarMap, FnVerifier, ObligationStatus};
+use crate::verify_t1::{FnVarMap, FnVerifier, ObligationRecord, ObligationStatus};
 use crate::verify_t1_eval::{eval_interval, eval_lin_expr};
 
 /// Run modular soundness closure + no-erasable-`requires` Ranged re-check + `checkedBrand` discharge sync.
@@ -31,6 +31,7 @@ pub(crate) fn run_no_requires_ranged_closure(
     immut_globals: &[String],
     fn_names: &[String],
     fn_ret_brands: &[Option<SymId>],
+    obligations: &mut Vec<ObligationRecord>,
     repair_packets: &mut Vec<RepairPacket>,
     diags: &mut DiagBag,
 ) {
@@ -68,7 +69,9 @@ pub(crate) fn run_no_requires_ranged_closure(
                 types: &module.types,
                 ret_brand_alias: ret_alias,
                 ret_is_branded: f.ret_brand.is_some(),
+                fn_no_trap: f.req.no_trap,
                 req_allowed_idents: &req_idents,
+                requires_exprs: &[],
                 fn_body_open_brace_end: f.body_open_brace_end,
             };
             let mut tmp_pkts = Vec::new();
@@ -83,7 +86,32 @@ pub(crate) fn run_no_requires_ranged_closure(
                 &mut tmp_pkts,
                 diags,
             );
-            for pkt in tmp_pkts {
+            for mut pkt in tmp_pkts {
+                if let Some(ob) = obligations.iter_mut().find(|o| {
+                    o.fn_name == pkt.fn_name
+                        && o.kind == pkt.kind
+                        && o.line == pkt.line
+                        && o.col == pkt.col
+                }) {
+                    if ob.status == ObligationStatus::Proved {
+                        ob.status = ObligationStatus::Residual;
+                        ob.witness_hash.clear();
+                    }
+                    pkt.obligation_id = ob.id.clone();
+                } else {
+                    obligations.push(ObligationRecord {
+                        id: pkt.obligation_id.clone(),
+                        file: pkt.file.clone(),
+                        fn_name: pkt.fn_name.clone(),
+                        kind: pkt.kind,
+                        line: pkt.line,
+                        col: pkt.col,
+                        status: ObligationStatus::Residual,
+                        tier: "T1",
+                        witness_hash: String::new(),
+                        label: pkt.goal.clone(),
+                    });
+                }
                 if !repair_packets.iter().any(|existing| {
                     existing.fn_name == pkt.fn_name
                         && existing.kind == pkt.kind
@@ -280,7 +308,7 @@ pub(crate) fn prove_clamp_bounds_ordered(
     false
 }
 
-/// Sound interval evaluation of `clamp(val, lo, hi)` assuming execution only continues when `lo <= hi`.
+/// Sound interval evaluation of `clamp(val, lo, hi)` with left-to-right havoc propagation.
 pub(crate) fn eval_clamp_interval(
     val: &Expr,
     lo: &Expr,
@@ -288,12 +316,27 @@ pub(crate) fn eval_clamp_interval(
     state: &Dbm,
     vmap: &FnVarMap,
 ) -> Option<(i128, i128)> {
-    let (l0, l1) = eval_interval(lo, state, vmap)?;
-    let (h0, h1) = eval_interval(hi, state, vmap)?;
+    let val_iv = eval_interval(val, state, vmap);
+    let s_lo = if expr_has_va_havoc(val) {
+        let mut h = state.clone();
+        havoc_push_effects(&mut h, val, vmap);
+        std::borrow::Cow::Owned(h)
+    } else {
+        std::borrow::Cow::Borrowed(state)
+    };
+    let (l0, l1) = eval_interval(lo, &s_lo, vmap)?;
+    let s_hi = if expr_has_va_havoc(lo) {
+        let mut h = s_lo.into_owned();
+        havoc_push_effects(&mut h, lo, vmap);
+        std::borrow::Cow::Owned(h)
+    } else {
+        s_lo
+    };
+    let (h0, h1) = eval_interval(hi, &s_hi, vmap)?;
     if l0 > h1 {
         return None;
     }
-    if let Some((x0, x1)) = eval_interval(val, state, vmap) {
+    if let Some((x0, x1)) = val_iv {
         let rlo = l0.max(x0.min(h0));
         let rhi = h1.min(x1.max(l1));
         if rlo <= rhi {
@@ -312,9 +355,23 @@ pub(crate) fn apply_clamp_assign(
     hi: &Expr,
     vmap: &FnVarMap,
 ) {
+    let any_havoc = expr_has_va_havoc(val) || expr_has_va_havoc(lo) || expr_has_va_havoc(hi);
     let iv = eval_clamp_interval(val, lo, hi, state, vmap);
-    let lo_lin = eval_lin_expr(lo, state, vmap).filter(|l| l.var != dv);
-    let hi_lin = eval_lin_expr(hi, state, vmap).filter(|l| l.var != dv);
+    let lo_lin = if any_havoc {
+        None
+    } else {
+        eval_lin_expr(lo, state, vmap).filter(|l| l.var != dv)
+    };
+    let hi_lin = if any_havoc {
+        None
+    } else {
+        eval_lin_expr(hi, state, vmap).filter(|l| l.var != dv)
+    };
+    if any_havoc {
+        havoc_push_effects(state, val, vmap);
+        havoc_push_effects(state, lo, vmap);
+        havoc_push_effects(state, hi, vmap);
+    }
     state.forget(dv);
     if let Some((rlo, rhi)) = iv {
         state.add_range(dv, rlo, rhi);
@@ -376,32 +433,210 @@ pub(crate) fn check_checked_brand_expr(
     }
 }
 
+pub(crate) fn havoc_va_expr_direct(
+    state: &mut Dbm,
+    arr: &Expr,
+    vmap: &FnVarMap,
+    exact_zero: bool,
+) {
+    match arr.kind {
+        ExprKind::Local(l) => {
+            if let Some(&lv) = vmap.len_var.get(&BufRef::Local(l)) {
+                if exact_zero {
+                    state.assign_const(lv, 0);
+                } else {
+                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+                if vmap.param_va_len_vars.contains(&lv) {
+                    havoc_all_global_va_lens(state, vmap);
+                    for &plv in &vmap.param_va_len_vars {
+                        if plv != lv {
+                            state.assign_interval(plv, Some(0), Some(I32_MAX_128));
+                        }
+                    }
+                }
+            }
+        }
+        ExprKind::Global(g) => {
+            if let Some(&lv) = vmap.len_var.get(&BufRef::Global(g)) {
+                if exact_zero {
+                    state.assign_const(lv, 0);
+                } else {
+                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+            }
+            havoc_all_param_va_lens(state, vmap);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn havoc_all_global_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
+    for &lv in &vmap.global_va_len_vars {
+        state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+}
+
+pub(crate) fn havoc_all_param_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
+    for &lv in &vmap.param_va_len_vars {
+        state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+}
+
+pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. }
+        | ExprKind::CallParam { .. }
+        | ExprKind::ValueArrayPush { .. }
+        | ExprKind::ValueArrayPop { .. }
+        | ExprKind::ValueArrayClear { .. } => true,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_has_va_havoc(left) || expr_has_va_havoc(right)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::Old(arg) => expr_has_va_havoc(arg),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_va_havoc),
+        _ => false,
+    }
+}
+
+pub(crate) fn refine_cond_after_havoc(
+    state: &Dbm,
+    cond: &Expr,
+    want_true: bool,
+    vmap: &FnVarMap,
+) -> Dbm {
+    crate::verify_t1_eval::refine_cond(state, cond, want_true, vmap)
+}
+
+pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::CallParam { .. } => true,
+        ExprKind::ValueArrayPush { arr, value } => {
+            matches!(arr.kind, ExprKind::Global(_))
+                || expr_touches_global_va(arr)
+                || expr_touches_global_va(value)
+        }
+        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+            matches!(arr.kind, ExprKind::Global(_)) || expr_touches_global_va(arr)
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_touches_global_va(left) || expr_touches_global_va(right)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::Old(arg) => expr_touches_global_va(arg),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            expr_touches_global_va(cond)
+                || expr_touches_global_va(then_expr)
+                || expr_touches_global_va(else_expr)
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_touches_global_va),
+        _ => false,
+    }
+}
+
+pub(crate) fn stmts_touch_global_va(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::ExprStmt { expr: init, .. }
+        | Stmt::Fail { code: init, .. }
+        | Stmt::Contract { cond: init, .. } => expr_touches_global_va(init),
+        Stmt::Print { args, .. } => args.iter().any(expr_touches_global_va),
+        Stmt::Return { value: Some(v), .. } => expr_touches_global_va(v),
+        Stmt::IndexAssign { buf, index, value, .. }
+        | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            expr_touches_global_va(buf)
+                || expr_touches_global_va(index)
+                || expr_touches_global_va(value)
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_touches_global_va(cond)
+                || stmts_touch_global_va(then_body)
+                || stmts_touch_global_va(else_body)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_touches_global_va(cond) || stmts_touch_global_va(body)
+        }
+        Stmt::ForCounted(cf) => {
+            expr_touches_global_va(&cf.init)
+                || expr_touches_global_va(&cf.limit)
+                || stmts_touch_global_va(&cf.body)
+        }
+        Stmt::SwitchUnion { arms, default_body, .. } => {
+            arms.iter().any(|a| stmts_touch_global_va(&a.body))
+                || stmts_touch_global_va(default_body)
+        }
+        Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            expr_touches_global_va(scrutinee)
+                || arms.iter().any(|(_, b)| stmts_touch_global_va(b))
+                || stmts_touch_global_va(default_body)
+        }
+        Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => false,
+    })
+}
+
 pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
     match &e.kind {
         ExprKind::ValueArrayPush { arr, value } => {
             havoc_push_effects(state, arr, vmap);
             havoc_push_effects(state, value, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
-            }
+            havoc_va_expr_direct(state, arr, vmap, false);
         }
         ExprKind::ValueArrayPop { arr } => {
             havoc_push_effects(state, arr, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
-            }
+            havoc_va_expr_direct(state, arr, vmap, false);
         }
         ExprKind::ValueArrayClear { arr } => {
             havoc_push_effects(state, arr, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_const(lv, 0);
-            }
+            havoc_va_expr_direct(state, arr, vmap, true);
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
@@ -431,16 +666,15 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
         }
-        ExprKind::Call { args, .. } => {
+        ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } => {
             for a in args {
-                if matches!(a.ty, Ty::ValueArray(_))
-                    && let ExprKind::Local(l) = a.kind
-                    && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-                {
-                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                if matches!(a.ty, Ty::ValueArray(_)) {
+                    havoc_va_expr_direct(state, a, vmap, false);
                 }
                 havoc_push_effects(state, a, vmap);
             }
+            havoc_all_global_va_lens(state, vmap);
+            havoc_all_param_va_lens(state, vmap);
         }
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -500,6 +734,12 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
                 }
                 collect_assigned_locals(default_body, out);
             }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    collect_pushed_locals_expr(a, out);
+                }
+            }
+            Stmt::Fail { code, .. } => collect_pushed_locals_expr(code, out),
             Stmt::Return { value: Some(v), .. } => collect_pushed_locals_expr(v, out),
             _ => {}
         }
@@ -813,4 +1053,195 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) => {}
     }
+}
+
+/// Exhaustive capture-free substitution of callee `formal_params` with `actual_args`.
+/// Returns `None` if ANY free `LocalId` not in `formal_params` appears anywhere in `e`,
+/// preventing callee locals from capturing unrelated caller locals (`verify_summary`).
+pub(crate) fn substitute_expr_args_checked(
+    e: &Expr,
+    formal_params: &[LocalId],
+    actual_args: &[Expr],
+) -> Option<Expr> {
+    let mut map = std::collections::BTreeMap::new();
+    for (&fp, arg) in formal_params.iter().zip(actual_args.iter()) {
+        map.insert(fp, arg);
+    }
+    subst_expr_checked_inner(e, &map)
+}
+
+fn subst_expr_checked_inner(
+    e: &Expr,
+    map: &std::collections::BTreeMap<LocalId, &Expr>,
+) -> Option<Expr> {
+    let kind = match &e.kind {
+        ExprKind::Local(l) => return map.get(l).map(|rep| (*rep).clone()),
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => e.kind.clone(),
+        ExprKind::Bin { op, left, right } => ExprKind::Bin {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+        },
+        ExprKind::I53Bin { op, left, right, unchecked, spec_exact } => ExprKind::I53Bin {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+            unchecked: *unchecked,
+            spec_exact: *spec_exact,
+        },
+        ExprKind::IntDiv { op, left, right, unchecked } => ExprKind::IntDiv {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::Un { op, arg } => ExprKind::Un {
+            op: *op,
+            arg: Box::new(subst_expr_checked_inner(arg, map)?),
+        },
+        ExprKind::Cast { to, arg, mode } => ExprKind::Cast {
+            to: *to,
+            arg: Box::new(subst_expr_checked_inner(arg, map)?),
+            mode: *mode,
+        },
+        ExprKind::LengthGet { buf } => ExprKind::LengthGet {
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+        },
+        ExprKind::FieldGet { base, struct_id, field_idx } => ExprKind::FieldGet {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            struct_id: *struct_id,
+            field_idx: *field_idx,
+        },
+        ExprKind::UnionTag { base, union_id } => ExprKind::UnionTag {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            union_id: *union_id,
+        },
+        ExprKind::UnionFieldGet { base, union_id, arm_tag, struct_id, field_idx } => {
+            ExprKind::UnionFieldGet {
+                base: Box::new(subst_expr_checked_inner(base, map)?),
+                union_id: *union_id,
+                arm_tag: *arm_tag,
+                struct_id: *struct_id,
+                field_idx: *field_idx,
+            }
+        }
+        ExprKind::IndexGet { buf, index, unchecked } => ExprKind::IndexGet {
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::SlabAtField { slab, struct_id, index, field_idx, unchecked, range } => {
+            ExprKind::SlabAtField {
+                slab: Box::new(subst_expr_checked_inner(slab, map)?),
+                struct_id: *struct_id,
+                index: Box::new(subst_expr_checked_inner(index, map)?),
+                field_idx: *field_idx,
+                unchecked: *unchecked,
+                range: *range,
+            }
+        }
+        ExprKind::SlabRowRev { slab, index, unchecked } => ExprKind::SlabRowRev {
+            slab: Box::new(subst_expr_checked_inner(slab, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::BinaryRead { kind, buf, offset, unchecked } => ExprKind::BinaryRead {
+            kind: *kind,
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            offset: Box::new(subst_expr_checked_inner(offset, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::OpenSlab { struct_id, bytes } => ExprKind::OpenSlab {
+            struct_id: *struct_id,
+            bytes: Box::new(subst_expr_checked_inner(bytes, map)?),
+        },
+        ExprKind::NewTypedArray { kind, len } => ExprKind::NewTypedArray {
+            kind: *kind,
+            len: Box::new(subst_expr_checked_inner(len, map)?),
+        },
+        ExprKind::NewValueArray { elem, initial_cap } => ExprKind::NewValueArray {
+            elem: *elem,
+            initial_cap: Box::new(subst_expr_checked_inner(initial_cap, map)?),
+        },
+        ExprKind::ValueArrayPush { arr, value } => ExprKind::ValueArrayPush {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+            value: Box::new(subst_expr_checked_inner(value, map)?),
+        },
+        ExprKind::ValueArrayPop { arr } => ExprKind::ValueArrayPop {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+        },
+        ExprKind::ValueArrayClear { arr } => ExprKind::ValueArrayClear {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+        },
+        ExprKind::Ternary { cond, then_expr, else_expr } => ExprKind::Ternary {
+            cond: Box::new(subst_expr_checked_inner(cond, map)?),
+            then_expr: Box::new(subst_expr_checked_inner(then_expr, map)?),
+            else_expr: Box::new(subst_expr_checked_inner(else_expr, map)?),
+        },
+        ExprKind::StrSlice { base, start, end } => ExprKind::StrSlice {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            start: Box::new(subst_expr_checked_inner(start, map)?),
+            end: Box::new(subst_expr_checked_inner(end, map)?),
+        },
+        ExprKind::Subarray { base, start, end, unchecked } => ExprKind::Subarray {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            start: Box::new(subst_expr_checked_inner(start, map)?),
+            end: Box::new(subst_expr_checked_inner(end, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::RangedCheck { expr, lo, hi, runtime_checked, unchecked } => {
+            ExprKind::RangedCheck {
+                expr: Box::new(subst_expr_checked_inner(expr, map)?),
+                lo: *lo,
+                hi: *hi,
+                runtime_checked: *runtime_checked,
+                unchecked: *unchecked,
+            }
+        }
+        ExprKind::Clamp { val, lo, hi, unchecked } => ExprKind::Clamp {
+            val: Box::new(subst_expr_checked_inner(val, map)?),
+            lo: Box::new(subst_expr_checked_inner(lo, map)?),
+            hi: Box::new(subst_expr_checked_inner(hi, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::Old(inner) => ExprKind::Old(Box::new(subst_expr_checked_inner(inner, map)?)),
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: *callee,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::Math { op, args } => ExprKind::Math {
+            op: *op,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::StrOp { op, args } => ExprKind::StrOp {
+            op: *op,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::StructLit { struct_id, fields } => ExprKind::StructLit {
+            struct_id: *struct_id,
+            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::UnionLit { union_id, arm_tag, struct_id, fields } => ExprKind::UnionLit {
+            union_id: *union_id,
+            arm_tag: *arm_tag,
+            struct_id: *struct_id,
+            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::CallParam { .. } | ExprKind::Quantifier { .. } => return None,
+    };
+    Some(Expr {
+        ty: e.ty,
+        span: e.span,
+        brand: e.brand,
+        kind,
+    })
 }

@@ -60,8 +60,13 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if uses_alloc {
         out.push_str(IBX_KERNEL_ALLOC_H);
     }
-    if !opts.emit_main && module_uses_print(module) {
-        out.push_str("#include <stdio.h>\n");
+    let uses_print = module_uses_print(module);
+    let uses_print_f64 = module_uses_print_f64(module);
+    if opts.emit_main || uses_print {
+        out.push_str("#include <stdio.h>\n#include <stdlib.h>\n");
+    }
+    if uses_print_f64 {
+        out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }
     out.push('\n');
 
@@ -81,6 +86,8 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
+            owned_va_ptrs: Vec::new(),
+            va_temp_slots: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -102,42 +109,52 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
 }
 
 fn module_uses_print(module: &Module) -> bool {
-    module.functions.iter().any(|f| stmts_use_print(&f.body))
+    module.functions.iter().any(|f| stmts_use_print(&f.body, false))
 }
 
-fn stmts_use_print(stmts: &[Stmt]) -> bool {
+fn module_uses_print_f64(module: &Module) -> bool {
+    module.functions.iter().any(|f| stmts_use_print(&f.body, true))
+}
+
+fn stmts_use_print(stmts: &[Stmt], f64_only: bool) -> bool {
     for s in stmts {
         match s {
-            Stmt::Print { .. } => return true,
+            Stmt::Print { args, .. } if !f64_only || args.iter().any(|a| a.ty == Ty::F64) => {
+                return true;
+            }
             Stmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                if stmts_use_print(then_body) || stmts_use_print(else_body) {
+                if stmts_use_print(then_body, f64_only) || stmts_use_print(else_body, f64_only) {
                     return true;
                 }
             }
             Stmt::While { body, .. } => {
-                if stmts_use_print(body) {
+                if stmts_use_print(body, f64_only) {
                     return true;
                 }
             }
             Stmt::ForCounted(cf) => {
-                if stmts_use_print(&cf.body) {
+                if stmts_use_print(&cf.body, f64_only) {
                     return true;
                 }
             }
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
-                if arms.iter().any(|a| stmts_use_print(&a.body)) || stmts_use_print(default_body) {
+                if arms.iter().any(|a| stmts_use_print(&a.body, f64_only))
+                    || stmts_use_print(default_body, f64_only)
+                {
                     return true;
                 }
             }
             Stmt::SwitchInt {
                 arms, default_body, ..
-            } if arms.iter().any(|(_, b)| stmts_use_print(b)) || stmts_use_print(default_body) => {
+            } if arms.iter().any(|(_, b)| stmts_use_print(b, f64_only))
+                || stmts_use_print(default_body, f64_only) =>
+            {
                 return true;
             }
             _ => {}
@@ -298,6 +315,8 @@ fn emit_fn_prototypes(
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
+            owned_va_ptrs: Vec::new(),
+            va_temp_slots: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -334,6 +353,8 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) slab_aliases: Vec<(BufRef, String, String, String, String)>,
     pub(crate) old_snapshots: Vec<(usize, String)>,
     pub(crate) old_param_snaps: Vec<(LocalId, String)>,
+    pub(crate) owned_va_ptrs: Vec<LocalId>,
+    pub(crate) va_temp_slots: Vec<(usize, Ty)>,
     pub(crate) in_old_eval: bool,
     pub(crate) cur_result_var: Option<String>,
     pub(crate) while_measures: Vec<(String, String)>,
@@ -386,12 +407,24 @@ impl<'a> FnCEmitter<'a> {
                 _ => break,
             }
         }
-        if self.opts.contracts == ContractMode::Check {
-            let targets = crate::emit_c_old::collect_old_snapshot_targets(self.func);
-            if !targets.is_empty() {
-                self.emit_impl_fn_with_old_snaps(&targets, req_prefix);
-                return;
-            }
+        let targets = if self.opts.contracts == ContractMode::Check {
+            crate::emit_c_old::collect_old_snapshot_targets(self.func)
+        } else {
+            crate::emit_c_old::OldSnapTargets::default()
+        };
+        let owned_vas: Vec<LocalId> = self
+            .func
+            .locals
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| {
+                (!l.is_param && matches!(l.ty, Ty::ValueArray(_))).then_some(LocalId(idx as u32))
+            })
+            .collect();
+        let va_temps = crate::emit_c_old::collect_unnamed_va_temps(self.func);
+        if !targets.is_empty() || !owned_vas.is_empty() || !va_temps.is_empty() {
+            self.emit_impl_fn_with_old_snaps(&targets, &owned_vas, &va_temps, req_prefix);
+            return;
         }
         let is_rec = self.is_fn_recursive(self.func.id);
         emit_impl_signature(
@@ -404,6 +437,9 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str(" {\n");
         self.out.push_str("    (void)ibx_budget;\n");
         self.out.push_str("    (void)ibx_msg;\n");
+        for &pid in &self.func.params {
+            let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+        }
         if is_rec {
             let _ = writeln!(
                 self.out,
@@ -701,14 +737,18 @@ impl<'a> FnCEmitter<'a> {
     }
 
     pub(crate) fn allow_unchecked(&self) -> bool {
-        !self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase
+        !self.func.unchecked_depends_on_requires
+            || self.opts.contracts == ContractMode::Check
+            || (self.opts.contracts == ContractMode::Boundary && self.func.exported)
     }
 
     pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {
         match b {
             BufRef::Local(l) => {
                 let loc = &self.func.locals[l.0 as usize];
-                if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                if (loc.is_param && matches!(loc.ty, Ty::ValueArray(_)))
+                    || self.owned_va_ptrs.contains(&l)
+                {
                     format!("(*l_{})", l.0)
                 } else {
                     format!("l_{}", l.0)
@@ -735,15 +775,23 @@ impl<'a> FnCEmitter<'a> {
         match s {
             Stmt::Let { local, init, .. } => {
                 let ty = self.func.locals[local.0 as usize].ty;
-                let rhs = self.eval_expr(init);
-                self.write_indent();
-                write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
-                let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
+                if self.owned_va_ptrs.contains(local) {
+                    self.emit_assign_owned_va(*local, init);
+                } else {
+                    let rhs = self.eval_expr(init);
+                    self.write_indent();
+                    write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
+                    let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
+                }
             }
             Stmt::Assign { local, value, .. } => {
-                let rhs = self.eval_expr(value);
-                self.write_indent();
-                let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
+                if self.owned_va_ptrs.contains(local) {
+                    self.emit_assign_owned_va(*local, value);
+                } else {
+                    let rhs = self.eval_expr(value);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
+                }
             }
             Stmt::IndexAssign {
                 buf,
@@ -951,7 +999,7 @@ impl<'a> FnCEmitter<'a> {
                     }
                     match a.ty {
                         Ty::F64 => {
-                            let _ = write!(self.out, "printf(\"%.17g\", {v}); ");
+                            let _ = write!(self.out, "ibx_print_f64({v}); ");
                         }
                         Ty::I32 => {
                             let _ = write!(self.out, "printf(\"%d\", {v}); ");
@@ -964,6 +1012,12 @@ impl<'a> FnCEmitter<'a> {
                         }
                         Ty::Bool => {
                             let _ = write!(self.out, "fputs(({v}) ? \"true\" : \"false\", stdout); ");
+                        }
+                        Ty::BytesView | Ty::StrSlice => {
+                            let _ = write!(
+                                self.out,
+                                "if (({v}).len > 0u) fwrite(({v}).ptr, 1, (size_t)(({v}).len), stdout); "
+                            );
                         }
                         _ => {
                             self.out.push_str("fputs(\"[value]\", stdout); ");
@@ -1069,7 +1123,8 @@ impl<'a> FnCEmitter<'a> {
             }
             self.out.push_str(") {\n");
             self.indent += 1;
-            self.emit_counted_for_inner(cf, &init_var, &lim_var, true);
+            let use_restrict = cf.cert.bounds_eliminated && self.allow_unchecked();
+            self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
             self.indent -= 1;
             self.write_indent();
             self.out.push_str("} else {\n");
@@ -1079,10 +1134,14 @@ impl<'a> FnCEmitter<'a> {
             self.write_indent();
             self.out.push_str("}\n");
         } else {
-            // Soundness (C11 §6.7.3.1p4): only qualify hoisted pointers as `restrict` when every
-            // access inside the loop is bounds-eliminated (so checked fallback reads via `l_k.ptr`
-            // never mix with a `restrict`-qualified pointer to the same buffer!).
-            let use_restrict = cf.cert.disjoint_buffers && cf.cert.bounds_eliminated && self.allow_unchecked();
+            // Soundness (C11 §6.7.3.1p4): only qualify hoisted pointers as `restrict` when zero
+            // unguarded alias pairs remain, at least one buffer is restrict-eligible, and every
+            // access inside the loop is bounds-eliminated.
+            let use_restrict = cf.cert.disjoint_buffers
+                && cf.cert.alias_guard_pairs.is_empty()
+                && !cf.cert.restrict_bufs.is_empty()
+                && cf.cert.bounds_eliminated
+                && self.allow_unchecked();
             self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
         }
 
@@ -1132,9 +1191,14 @@ impl<'a> FnCEmitter<'a> {
         let saved_ptrs_len = self.ptr_aliases.len();
         let saved_slabs_len = self.slab_aliases.len();
 
+        if self.allow_unchecked() {
         for &bref in &cf.cert.hoisted_bufs {
             let be = self.buf_c_expr(bref);
-            let restr = if use_restrict { " restrict" } else { "" };
+            let restr = if use_restrict && cf.cert.restrict_bufs.contains(&bref) {
+                " restrict"
+            } else {
+                ""
+            };
             match self.buf_ty(bref) {
                 Ty::TypedArray(k) => {
                     let pname = self.fresh("p");
@@ -1181,6 +1245,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 _ => {}
             }
+        }
         }
 
         let leaf_hoistable = cf.cert.bounds_eliminated
@@ -1266,14 +1331,14 @@ impl<'a> FnCEmitter<'a> {
             if cf.step > 0 {
                 let _ = writeln!(
                     self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci});",
-                    cf.iv.0
+                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci}); (void)l_{};",
+                    cf.iv.0, cf.iv.0
                 );
             } else {
                 let _ = writeln!(
                     self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci});",
-                    cf.iv.0
+                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci}); (void)l_{};",
+                    cf.iv.0, cf.iv.0
                 );
             }
             self.emit_stmts(&cf.body);
@@ -1337,7 +1402,7 @@ impl<'a> FnCEmitter<'a> {
         }
         self.indent += 1;
         self.write_indent();
-        let _ = writeln!(self.out, "{iv_c} l_{} = ({iv_c}){iv64};", cf.iv.0);
+        let _ = writeln!(self.out, "{iv_c} l_{} = ({iv_c}){iv64}; (void)l_{};", cf.iv.0, cf.iv.0);
         if per_iter_tick {
             self.emit_loop_fuel_tick();
         }

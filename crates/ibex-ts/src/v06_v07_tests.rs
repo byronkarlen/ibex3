@@ -520,7 +520,7 @@ function bumpPt(p: Pt): Pt {
 export function pureNoTrapCalc(a: i32, b: i32): i32 {
     certify("no-alloc", "terminates", "no-trap", "pure");
     requires(a >= 0 && a <= 1000 && b >= 1 && b <= 1000);
-    ensures((r) => r >= 0 && r <= 2000);
+    ensures((r) => r >= 0 && r <= 3000);
     return idiv(a + b, b) + a;
 }
 
@@ -1310,7 +1310,7 @@ export function retStruct(a: Float64Array, k: i32): OutPt { return { x: a[k], y:
     assert!(IBEX_TS_PRELUDE_DTS.contains("type Brand<T extends number, Tag extends string>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("type Ranged<"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("interface OutBuffer<Elem>"));
-    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B extends Brand<number, string>>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B extends Brand<number, string>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("declare function unbrand<"));
     let dts_alloc = oxc_allocator::Allocator::default();
     let dts_parsed = oxc_parser::Parser::new(

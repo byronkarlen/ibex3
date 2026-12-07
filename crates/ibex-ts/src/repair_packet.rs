@@ -104,7 +104,9 @@ pub(crate) struct FnPacketMeta<'a> {
     pub types: &'a TypeArena,
     pub ret_brand_alias: Option<&'a str>,
     pub ret_is_branded: bool,
+    pub fn_no_trap: bool,
     pub req_allowed_idents: &'a BTreeSet<String>,
+    pub requires_exprs: &'a [Expr],
     pub fn_body_open_brace_end: u32,
 }
 
@@ -141,15 +143,20 @@ pub(crate) struct PacketBuildCtx<'a> {
     pub ret_range: Option<(i128, i128)>,
     pub ret_brand_alias: Option<&'a str>,
     pub ret_is_branded: bool,
+    pub fn_no_trap: bool,
     pub facts: &'a LinFactStore,
     pub in_loop: bool,
     pub guard_anchor: Option<PatchAnchor>,
     pub req_anchor: Option<PatchAnchor>,
     pub inv_anchor: Option<PatchAnchor>,
     pub req_allowed_idents: Option<&'a BTreeSet<String>>,
+    pub requires_exprs: &'a [Expr],
+    pub override_obligation_id: Option<&'a str>,
     pub override_vertex: Option<&'a [i128]>,
     pub goal_check: Option<GoalCheck<'a>>,
     pub allow_code_patches: bool,
+    pub is_refuted: bool,
+    pub path_is_opaque: bool,
 }
 
 /// Pretty-print a `TypedIR` expression as valid `.ibx.ts` source syntax.
@@ -558,7 +565,10 @@ pub(crate) fn build_repair_packet(
     missing_bridge: String,
     houdini_invs: Vec<String>,
 ) -> RepairPacket {
-    let obligation_id = stable_obligation_id(ctx.fn_name, kind, label, goal);
+    let obligation_id = ctx
+        .override_obligation_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| stable_obligation_id(ctx.fn_name, kind, label, goal));
     let known_facts = state
         .format_invariants(&vmap.names)
         .into_iter()
@@ -597,18 +607,41 @@ pub(crate) fn build_repair_packet(
             if ctx.goal_check.and_then(|gc| gc.is_violated(vals, vmap)) == Some(false) {
                 vertex.clear();
             }
-            RepairClass::InvariantTooWeak
-        } else if !vertex_satisfies_lin_facts(vals, ctx.facts) {
+            if ctx.is_refuted && kind == "invariant" {
+                RepairClass::InvariantTooStrong
+            } else {
+                RepairClass::InvariantTooWeak
+            }
+        } else if ctx.path_is_opaque || (kind != "ensures" && !vertex_satisfies_lin_facts(vals, ctx.facts)) {
             RepairClass::AbstractCounterexample
         } else {
-            match ctx.goal_check.map(|gc| gc.is_violated(vals, vmap)) {
-                Some(Some(true)) | None => RepairClass::ReachableCounterexample,
-                Some(Some(false)) => {
-                    // Spurious abstract vertex concretely satisfies the goal; do not report a false CTI!
-                    vertex.clear();
-                    RepairClass::AbstractCounterexample
+            let mut req_falsified = false;
+            let mut req_opaque = false;
+            for req in ctx.requires_exprs {
+                match crate::repair_cti::eval_cond_at_vertex(req, vals, vmap) {
+                    Some(true) => {}
+                    Some(false) => {
+                        req_falsified = true;
+                        break;
+                    }
+                    None => req_opaque = true,
                 }
-                Some(None) => RepairClass::AbstractCounterexample,
+            }
+            if req_falsified {
+                vertex.clear();
+                RepairClass::AbstractCounterexample
+            } else if req_opaque {
+                RepairClass::AbstractCounterexample
+            } else {
+                match ctx.goal_check.map(|gc| gc.is_violated(vals, vmap)) {
+                    Some(Some(true)) | None => RepairClass::ReachableCounterexample,
+                    Some(Some(false)) => {
+                        // Spurious abstract vertex concretely satisfies the goal; do not report a false CTI!
+                        vertex.clear();
+                        RepairClass::AbstractCounterexample
+                    }
+                    Some(None) => RepairClass::AbstractCounterexample,
+                }
             }
         }
     } else {
@@ -640,8 +673,9 @@ pub(crate) fn build_repair_packet(
             ctx.ret_brand_alias,
             ctx.ret_is_branded,
         );
+        let suppress_trapping_guard = ctx.fn_no_trap && early_ret.starts_with("fail(");
         let guard_patch = format!("if (!({missing_bridge})) {early_ret}");
-        if is_valid_ts_patch(&guard_patch) {
+        if kind != "invariant" && !suppress_trapping_guard && is_valid_ts_patch(&guard_patch) {
             suggested_patches.push(RepairPatch {
                 edit_class: "add_guard",
                 patch: guard_patch,
@@ -724,7 +758,7 @@ fn build_early_return(
         (Ty::I53, _) => "return i53(-1);".to_owned(),
         (Ty::F64, _) => "return -1.0;".to_owned(),
         (Ty::Struct(_) | Ty::Union(_), _) => "fail(1, \"precondition failed\");".to_owned(),
-        _ => "return;".to_owned(),
+        _ => "fail(1, \"precondition failed\");".to_owned(),
     }
 }
 
@@ -772,6 +806,14 @@ impl<'a> FnVerifier<'a> {
             .packet_meta
             .map(|m| self.make_anchor(m.fn_body_open_brace_end));
         let inv_anchor = self.loop_body_open_brace_end.map(|off| self.make_anchor(off));
+        let (override_obligation_id, is_refuted) = self
+            .obligations
+            .last()
+            .filter(|o| o.fn_name == self.fn_name && o.kind == kind && o.line == line && o.col == col)
+            .map_or((None, false), |o| {
+                (Some(o.id.as_str()), o.status == crate::verify_t1::ObligationStatus::Refuted)
+            });
+        let path_is_opaque = !is_refuted && self.has_opaque_branch;
         let ctx = PacketBuildCtx {
             file: self.diags.file(),
             fn_name: self.fn_name,
@@ -779,15 +821,20 @@ impl<'a> FnVerifier<'a> {
             ret_range: self.ret_range,
             ret_brand_alias: self.packet_meta.and_then(|m| m.ret_brand_alias),
             ret_is_branded: self.packet_meta.is_some_and(|m| m.ret_is_branded),
+            fn_no_trap: self.packet_meta.is_some_and(|m| m.fn_no_trap),
             facts: &self.facts,
             in_loop: self.in_loop,
             guard_anchor,
             req_anchor,
             inv_anchor,
             req_allowed_idents: self.packet_meta.map(|m| m.req_allowed_idents),
+            requires_exprs: self.packet_meta.map_or(&[], |m| m.requires_exprs),
+            override_obligation_id,
             override_vertex,
             goal_check,
             allow_code_patches,
+            is_refuted,
+            path_is_opaque,
         };
         let pkt = build_repair_packet(
             &ctx,
@@ -907,6 +954,7 @@ impl<'a> FnVerifier<'a> {
         } else {
             String::new()
         };
+        let cdbm = crate::repair_cti::build_overflow_counter_dbm(state, op, ty, left, right, self.vmap);
         self.push_repair_packet(
             kind,
             line,
@@ -914,7 +962,7 @@ impl<'a> FnVerifier<'a> {
             "exact integer arithmetic",
             &goal,
             state,
-            None,
+            cdbm.as_ref(),
             None,
             Some(GoalCheck::Overflow { op, ty, left, right }),
             is_dl,
@@ -1074,26 +1122,33 @@ impl<'a> FnVerifier<'a> {
         let prev_in_block = self.cur_stmt_in_block;
         self.cur_stmt_in_block = false;
         for (e_cond, e_span, e_label) in ensures_list {
+            let saved_facts = std::mem::take(&mut self.facts);
+            for (ret_dbm, ret_lin, ret_iv) in all_exits {
+                let mut bound = ret_dbm.clone();
+                if let Some(rv) = self.vmap.result_var {
+                    if let Some(lv) = *ret_lin {
+                        if lv.var == 0 {
+                            bound.assign_const(rv, lv.off);
+                        } else {
+                            bound.assign_var_plus_const(rv, lv.var, lv.off);
+                        }
+                    } else if let Some((lo, hi)) = *ret_iv {
+                        bound.assign_interval(rv, Some(lo), Some(hi));
+                    }
+                }
+                self.facts = LinFactStore::default();
+                crate::verify_ranged::check_ranged_in_contract(self, e_cond, &bound);
+            }
+            self.facts = saved_facts;
             let (line, col) = self.diags.line_col(*e_span);
             let failing_exit = all_exits.iter().find(|(ret_dbm, ret_lin, ret_iv)| {
                 !check_ensures_cond(ret_dbm, e_cond, *ret_lin, *ret_iv, self.vmap)
             });
             let all_proved = !all_exits.is_empty() && failing_exit.is_none();
-            let lbl = e_label.as_deref().unwrap_or("postcondition");
-            self.push_obligation(
-                "ensures",
-                line,
-                col,
-                if all_proved {
-                    ObligationStatus::Proved
-                } else {
-                    ObligationStatus::Residual
-                },
-                lbl,
-                if all_proved { "dbm-ensures" } else { "" },
-            );
-            if !all_proved {
-                let (sample, cdbm) = if let Some((d, rlin, riv)) = failing_exit {
+            let all_exits_refuted = !all_proved
+                && !all_exits.is_empty()
+                && !crate::verify_v010::expr_has_va_havoc(e_cond)
+                && all_exits.iter().all(|(d, rlin, riv)| {
                     let mut bound = d.clone();
                     if let Some(rv) = self.vmap.result_var {
                         if let Some(lv) = *rlin {
@@ -1106,10 +1161,61 @@ impl<'a> FnVerifier<'a> {
                             bound.assign_interval(rv, Some(lo), Some(hi));
                         }
                     }
-                    let neg = refine_cond(&bound, e_cond, false, self.vmap);
-                    (bound.clone(), (!neg.is_bottom() && !bound.le(&neg)).then_some(neg))
+                    !bound.is_bottom() && refine_cond(&bound, e_cond, true, self.vmap).is_bottom()
+                });
+            let lbl = e_label.as_deref().unwrap_or("postcondition");
+            self.push_obligation(
+                "ensures",
+                line,
+                col,
+                if all_proved {
+                    ObligationStatus::Proved
+                } else if all_exits_refuted {
+                    ObligationStatus::Refuted
                 } else {
-                    (Dbm::top(self.vmap.n()), None)
+                    ObligationStatus::Residual
+                },
+                lbl,
+                if all_proved {
+                    "dbm-ensures"
+                } else if all_exits_refuted {
+                    "dbm-refuted"
+                } else {
+                    ""
+                },
+            );
+            if !all_proved {
+                if all_exits_refuted {
+                    self.diags.error(
+                        "IBX3005",
+                        *e_span,
+                        format!("[ENSURES_REFUTED] Refuted `ensures` postcondition in `{}` (violated on every reachable return)", self.fn_name),
+                        "Tier 1 DBM proved that every reachable return path contradicts this `ensures(...)` clause.",
+                        "Fix the return value or update the postcondition (note: bare parameter names in `ensures` denote post-state values; use `old(param)` for entry-state values).",
+                    );
+                }
+                let (sample, cdbm, exit_refuted) = if let Some((d, rlin, riv)) = failing_exit {
+                    let mut bound = d.clone();
+                    if let Some(rv) = self.vmap.result_var {
+                        if let Some(lv) = *rlin {
+                            if lv.var == 0 {
+                                bound.assign_const(rv, lv.off);
+                            } else {
+                                bound.assign_var_plus_const(rv, lv.var, lv.off);
+                            }
+                        } else if let Some((lo, hi)) = *riv {
+                            bound.assign_interval(rv, Some(lo), Some(hi));
+                        }
+                    }
+                    let exit_ref = refine_cond(&bound, e_cond, true, self.vmap).is_bottom();
+                    let neg = refine_cond(&bound, e_cond, false, self.vmap);
+                    (
+                        bound.clone(),
+                        (!neg.is_bottom() && (exit_ref || !bound.le(&neg))).then_some(neg),
+                        exit_ref,
+                    )
+                } else {
+                    (Dbm::top(self.vmap.n()), None, false)
                 };
                 let is_dl = expr_is_domain_limit(e_cond)
                     || (e_cond_mentions_result(e_cond)
@@ -1131,7 +1237,7 @@ impl<'a> FnVerifier<'a> {
                     Some(GoalCheck::Cond(e_cond)),
                     is_dl,
                     bridge.clone(),
-                    !is_dl,
+                    !is_dl && !all_exits_refuted && !exit_refuted,
                 );
             }
         }
@@ -1210,12 +1316,11 @@ pub fn format_facts_at_line(snapshots: &[LineFacts], target_line: u32) -> String
     format_facts_at_file_line(snapshots, None, target_line)
 }
 
-/// Format verified facts matching an optional file suffix and target line (`--facts-at file.ibx.ts:42`).
-pub fn format_facts_at_file_line(
-    snapshots: &[LineFacts],
+fn find_facts_at_file_line<'a>(
+    snapshots: &'a [LineFacts],
     file_filter: Option<&str>,
     target_line: u32,
-) -> String {
+) -> Option<&'a LineFacts> {
     let mut best: Option<&LineFacts> = None;
     for s in snapshots {
         if let Some(ff) = file_filter
@@ -1225,14 +1330,25 @@ pub fn format_facts_at_file_line(
             continue;
         }
         if s.line == target_line {
-            best = Some(s);
-            break;
+            return Some(s);
         }
-        if s.line <= target_line && best.is_none_or(|b| s.line >= b.line) {
+        if s.line < target_line
+            && target_line - s.line <= 5
+            && best.is_none_or(|b| s.line >= b.line)
+        {
             best = Some(s);
         }
     }
-    let Some(snap) = best else {
+    best
+}
+
+/// Format verified facts matching an optional file suffix and target line (`--facts-at file.ibx.ts:42`).
+pub fn format_facts_at_file_line(
+    snapshots: &[LineFacts],
+    file_filter: Option<&str>,
+    target_line: u32,
+) -> String {
+    let Some(snap) = find_facts_at_file_line(snapshots, file_filter, target_line) else {
         return format!("No verified DBM facts recorded near line {target_line}.\n");
     };
     let mut out = format!(
@@ -1246,6 +1362,32 @@ pub fn format_facts_at_file_line(
             let _ = writeln!(out, "  • {f}");
         }
     }
+    out
+}
+
+/// Format `--facts-at` lookup as a single JSON object (embedded inside unified CLI JSON output).
+pub fn format_facts_at_file_line_json(
+    snapshots: &[LineFacts],
+    file_filter: Option<&str>,
+    target_line: u32,
+) -> String {
+    let Some(snap) = find_facts_at_file_line(snapshots, file_filter, target_line) else {
+        return format!(
+            "{{\"requestedLine\":{target_line},\"found\":false,\"facts\":[]}}"
+        );
+    };
+    let mut out = format!("{{\"requestedLine\":{target_line},\"found\":true,\"file\":");
+    push_json_str(&mut out, &snap.file);
+    let _ = write!(out, ",\"line\":{},\"fn\":", snap.line);
+    push_json_str(&mut out, &snap.fn_name);
+    out.push_str(",\"facts\":[");
+    for (i, f) in snap.facts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, f);
+    }
+    out.push_str("]}");
     out
 }
 

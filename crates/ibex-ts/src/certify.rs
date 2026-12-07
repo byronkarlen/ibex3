@@ -20,7 +20,9 @@ use crate::repair_packet::{LineFacts, RepairPacket};
 use crate::trap::compute_recursive_fns;
 use crate::types::{FnId, Ty};
 use crate::verify_farkas::FarkasCert;
-use crate::verify_summary::{FnSummary, check_trap_atomic_fn, compute_fn_may_trap};
+use crate::verify_summary::{
+    FnSummary, check_trap_atomic_fn, compute_fn_may_trap, compute_fn_violates_trap_atomic,
+};
 use crate::verify_t1::{LoopWitness, ObligationRecord, ObligationStatus, verify_module_t1};
 use crate::verify_t15::verify_fn_finite_f64;
 
@@ -41,6 +43,7 @@ pub struct LoopCertEntry {
 #[derive(Clone, Debug)]
 pub struct FnCertEntry {
     pub name: String,
+    pub file: String,
     pub line: u32,
     pub col: u32,
     pub exported: bool,
@@ -59,6 +62,7 @@ pub struct FnCertEntry {
 #[derive(Clone, Debug)]
 pub struct CertReport {
     pub filename: String,
+    pub source_files: Vec<String>,
     pub certified_ok: bool,
     pub functions: Vec<FnCertEntry>,
     pub obligations: Vec<ObligationRecord>,
@@ -81,12 +85,15 @@ impl CertReport {
             if self.certified_ok { "PASS" } else { "FAIL" }
         );
         for f in &self.functions {
+            let loc = if f.file != self.filename {
+                format!("{}:{}:{}", f.file, f.line, f.col)
+            } else {
+                format!("{}:{}", f.line, f.col)
+            };
             let _ = writeln!(
                 out,
-                "  fn {} ({}:{}) [{}|safe={}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={} excl={}",
+                "  fn {} ({loc}) [{}|safe={}] no-alloc={} bounds-elim={} no-indirect={} disjoint={} no-vm={} excl={}",
                 f.name,
-                f.line,
-                f.col,
                 f.tier,
                 yes_no(f.export_safe),
                 yes_no(f.no_alloc),
@@ -149,16 +156,28 @@ impl CertReport {
     }
 
     pub fn format_json(&self) -> String {
+        format!("{{{}}}", self.format_json_fields(true, true))
+    }
+
+    /// Format the interior fields of the certification JSON object with optional `"ok"` and
+    /// `"diagnostics"` keys so CLI wrappers can embed certification fields cleanly without
+    /// duplicate JSON keys.
+    pub fn format_json_fields(&self, include_ok: bool, include_diagnostics: bool) -> String {
         let mut out = String::with_capacity(self.functions.len() * 256 + 128);
-        out.push_str("{\"file\":");
+        out.push_str("\"file\":");
         push_json_str(&mut out, &self.filename);
-        let _ = write!(out, ",\"ok\":{},\"functions\":[", self.certified_ok);
+        if include_ok {
+            let _ = write!(out, ",\"ok\":{}", self.certified_ok);
+        }
+        out.push_str(",\"functions\":[");
         for (i, f) in self.functions.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
             out.push_str("{\"name\":");
             push_json_str(&mut out, &f.name);
+            out.push_str(",\"file\":");
+            push_json_str(&mut out, &f.file);
             let _ = write!(
                 out,
                 ",\"line\":{},\"col\":{},\"exported\":{},\"exportSafe\":{},\"tier\":\"{}\",\"noAlloc\":{},\"boundsEliminated\":{},\"noIndirectCall\":{},\"disjointBuffers\":{},\"noVmBoundary\":{},\"entryExclusivityChecks\":{},\"loops\":[",
@@ -209,36 +228,16 @@ impl CertReport {
             out.push_str("]}");
         }
         out.push_str("],\"certVersion\":2,\"vacuityChecked\":");
-        let _ = write!(out, "{},\"obligations\":[", self.vacuity_checked);
-        for (i, o) in self.obligations.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"id\":");
-            push_json_str(&mut out, &o.id);
-            out.push_str(",\"fn\":");
-            push_json_str(&mut out, &o.fn_name);
-            out.push_str(",\"kind\":");
-            push_json_str(&mut out, o.kind);
-            let _ = write!(
-                out,
-                ",\"line\":{},\"col\":{},\"status\":\"{}\",\"tier\":\"{}\",\"witnessHash\":",
-                o.line,
-                o.col,
-                o.status.as_str(),
-                o.tier
-            );
-            push_json_str(&mut out, &o.witness_hash);
-            out.push_str(",\"label\":");
-            push_json_str(&mut out, &o.label);
-            out.push('}');
-        }
-        out.push_str("],\"loopWitnesses\":[");
+        let _ = write!(out, "{},", self.vacuity_checked);
+        out.push_str(&self.format_json_obligations());
+        out.push_str(",\"loopWitnesses\":[");
         for (i, w) in self.loop_witnesses.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"fn\":");
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &w.file);
+            out.push_str(",\"fn\":");
             push_json_str(&mut out, &w.fn_name);
             let _ = write!(
                 out,
@@ -262,20 +261,55 @@ impl CertReport {
             push_json_str(&mut out, &fc.to_lean_check_expr());
             out.push('}');
         }
-        out.push_str("],\"diagnostics\":[");
-        for (i, d) in self.diagnostics.iter().enumerate() {
+        out.push(']');
+        if include_diagnostics {
+            out.push_str(",\"diagnostics\":[");
+            for (i, d) in self.diagnostics.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"code\":");
+                push_json_str(&mut out, d.code);
+                let _ = write!(out, ",\"line\":{},\"col\":{},\"message\":", d.line, d.col);
+                push_json_str(&mut out, &d.message);
+                out.push_str(",\"fix\":");
+                push_json_str(&mut out, &d.fix_hint);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        out
+    }
+
+    /// Format the `"obligations":[...]` JSON field (used by both passing and failing `--certify-json`).
+    pub fn format_json_obligations(&self) -> String {
+        let mut out = String::from("\"obligations\":[");
+        for (i, o) in self.obligations.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"code\":");
-            push_json_str(&mut out, d.code);
-            let _ = write!(out, ",\"line\":{},\"col\":{},\"message\":", d.line, d.col);
-            push_json_str(&mut out, &d.message);
-            out.push_str(",\"fix\":");
-            push_json_str(&mut out, &d.fix_hint);
+            out.push_str("{\"id\":");
+            push_json_str(&mut out, &o.id);
+            out.push_str(",\"file\":");
+            push_json_str(&mut out, &o.file);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &o.fn_name);
+            out.push_str(",\"kind\":");
+            push_json_str(&mut out, o.kind);
+            let _ = write!(
+                out,
+                ",\"line\":{},\"col\":{},\"status\":\"{}\",\"tier\":\"{}\",\"witnessHash\":",
+                o.line,
+                o.col,
+                o.status.as_str(),
+                o.tier
+            );
+            push_json_str(&mut out, &o.witness_hash);
+            out.push_str(",\"label\":");
+            push_json_str(&mut out, &o.label);
             out.push('}');
         }
-        out.push_str("]}");
+        out.push(']');
         out
     }
 }
@@ -345,7 +379,6 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     // Step 2: Analyze every function and every counted loop, mutating `TypedIR` to mark
     // proven-safe `unchecked = true` indexing, entry exclusivity checks, and `LoopCert` guards.
     let global_tys: Vec<Ty> = module.globals.iter().map(|g| g.ty).collect();
-    let global_is_const: Vec<bool> = module.globals.iter().map(|g| g.is_const).collect();
     let mut fn_entries = Vec::with_capacity(nf);
 
     for i in 0..nf {
@@ -371,7 +404,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             &mut func.body,
             &local_tys,
             &global_tys,
-            &global_is_const,
+            &alias_effects.global_roots,
             &may_alloc,
             &alias_effects.impure,
             &disjoint_set,
@@ -455,6 +488,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
 
         fn_entries.push(FnCertEntry {
             name: func.name.clone(),
+            file: module.filename.clone(),
             line,
             col,
             exported: func.exported,
@@ -550,15 +584,40 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         }
     }
 
-    // Step 5: Verify `@ibx:require(trap-atomic)` (zero trap sites reachable after first `Out`/`InOut` write).
-    let fn_may_trap = compute_fn_may_trap(module);
+    // Step 5: Verify `@ibx:require(trap-atomic)` (compositional: zero trap sites reachable after
+    // first `Out`/`InOut`/view/VA/global mutation, directly or via any non-atomic callee).
+    let fn_may_trap = compute_fn_may_trap(
+        module,
+        &t1.obligations,
+        &recursive_fns,
+        &alias_effects.unproved_export_alias_spans,
+    );
     let fn_writes_any: Vec<bool> = written_params
         .iter()
-        .map(|wp| wp.iter().any(|&w| w))
+        .enumerate()
+        .map(|(i, wp)| alias_effects.wrote_global[i] || wp.iter().any(|&w| w))
         .collect();
-    for func in &module.functions {
+    let fn_violates_atomic = compute_fn_violates_trap_atomic(
+        module,
+        &alias_effects.fn_roots,
+        &fn_may_trap,
+        &fn_writes_any,
+        &alias_effects.unproved_export_alias_spans,
+        &t1.obligations,
+        &diags,
+    );
+    for (fi, func) in module.functions.iter().enumerate() {
         if func.req.trap_atomic {
-            let violations = check_trap_atomic_fn(func, &fn_may_trap, &fn_writes_any);
+            let violations = check_trap_atomic_fn(
+                func,
+                &alias_effects.fn_roots[fi],
+                &fn_may_trap,
+                &fn_writes_any,
+                &fn_violates_atomic,
+                &alias_effects.unproved_export_alias_spans[fi],
+                &t1.obligations,
+                &diags,
+            );
             for (vspan, why) in violations {
                 diags.error(
                     "IBX2011",
@@ -582,15 +641,37 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             );
         }
         if func.req.finite {
-            let violations = verify_fn_finite_f64(func);
-            for (vspan, why) in violations {
-                diags.error(
-                    "IBX2012",
-                    vspan,
-                    format!("Function `{}` failed `finite` certification ({why})", func.name),
-                    "Outward-rounded IEEE-754 interval analysis could not prove this `f64` operation stays finite (non-NaN, non-Inf).",
-                    "Bound input `f64` parameters via `requires(x >= -1000 && x <= 1000)` and guard divisors away from 0 / `Math.sqrt` inputs >= 0.",
-                );
+            // Check `func` AND every transitively called internal function so `void`/`i32` helpers
+            // cannot smuggle unguarded non-finite `f64` operations past `certify("finite")`.
+            let mut visited = BTreeSet::new();
+            let mut queue = vec![func.id.0 as usize];
+            visited.insert(func.id.0 as usize);
+            while let Some(cur_idx) = queue.pop() {
+                let target_fn = &module.functions[cur_idx];
+                let violations = verify_fn_finite_f64(target_fn, cur_idx == func.id.0 as usize);
+                for (vspan, why) in violations {
+                    let msg = if cur_idx == func.id.0 as usize {
+                        format!("Function `{}` failed `finite` certification ({why})", func.name)
+                    } else {
+                        format!(
+                            "Function `{}` failed `finite` certification via callee `{}` ({why})",
+                            func.name, target_fn.name
+                        )
+                    };
+                    diags.error(
+                        "IBX2012",
+                        if cur_idx == func.id.0 as usize { vspan } else { func.span },
+                        msg,
+                        "Outward-rounded IEEE-754 interval analysis could not prove this `f64` operation stays finite (non-NaN, non-Inf).",
+                        "Bound input `f64` parameters via `requires(x >= -1000 && x <= 1000)` and guard divisors away from 0 / `Math.sqrt` inputs >= 0.",
+                    );
+                }
+                for &callee in &direct_calls[cur_idx] {
+                    let ci = callee.0 as usize;
+                    if visited.insert(ci) {
+                        queue.push(ci);
+                    }
+                }
             }
         }
     }
@@ -598,6 +679,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     let certified_ok = !diags.has_errors();
     CertReport {
         filename: module.filename.clone(),
+        source_files: vec![module.filename.clone()],
         certified_ok,
         functions: fn_entries,
         obligations: t1.obligations,
@@ -700,7 +782,7 @@ fn certify_stmts(
     stmts: &mut [Stmt],
     local_tys: &[Ty],
     global_tys: &[Ty],
-    global_is_const: &[bool],
+    global_roots: &[Option<BufRoot>],
     may_alloc: &[bool],
     impure_fns: &[bool],
     disjoint_set: &BTreeSet<(LocalId, LocalId)>,
@@ -716,7 +798,7 @@ fn certify_stmts(
                     cf,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -736,7 +818,7 @@ fn certify_stmts(
                     body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -785,7 +867,7 @@ fn certify_stmts(
                     then_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -798,7 +880,7 @@ fn certify_stmts(
                     else_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -816,7 +898,7 @@ fn certify_stmts(
                         &mut a.body,
                         local_tys,
                         global_tys,
-                        global_is_const,
+                        global_roots,
                         may_alloc,
                         impure_fns,
                         disjoint_set,
@@ -830,7 +912,7 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -848,7 +930,7 @@ fn certify_stmts(
                         b,
                         local_tys,
                         global_tys,
-                        global_is_const,
+                        global_roots,
                         may_alloc,
                         impure_fns,
                         disjoint_set,
@@ -862,7 +944,7 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -882,7 +964,7 @@ fn certify_counted_for(
     cf: &mut CountedFor,
     local_tys: &[Ty],
     global_tys: &[Ty],
-    global_is_const: &[bool],
+    global_roots: &[Option<BufRoot>],
     may_alloc: &[bool],
     impure_fns: &[bool],
     disjoint_set: &BTreeSet<(LocalId, LocalId)>,
@@ -905,6 +987,7 @@ fn certify_counted_for(
 
     // 2. Check iv & buffer invariance + gather all indexed buffers.
     let mut mutated_locals = BTreeSet::new();
+    let mut declared_in_loop = BTreeSet::new();
     let mut pushed_bufs = BTreeSet::new();
     let mut read_bufs = BTreeSet::new();
     let mut written_bufs = BTreeSet::new();
@@ -915,6 +998,7 @@ fn certify_counted_for(
         &cf.body,
         cf.iv,
         &mut mutated_locals,
+        &mut declared_in_loop,
         &mut pushed_bufs,
         &mut read_bufs,
         &mut written_bufs,
@@ -959,10 +1043,22 @@ fn certify_counted_for(
     }
 
     let has_early_exit = stmts_have_early_exit(&cf.body);
+    let body_touches_global_va = crate::verify_v010::stmts_touch_global_va(&cf.body)
+        || pushed_bufs.iter().any(|b| match b {
+            BufRef::Global(_) => true,
+            BufRef::Local(l) => matches!(fn_roots.get(l), Some(BufRoot::Param(_))),
+        });
     if direction_safe && iv_clean {
         for (&bref, &max_off) in &iv_indexed_bufs {
-            let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));
-            let resized = pushed_bufs.contains(&bref);
+            let reassigned = matches!(
+                bref,
+                BufRef::Local(l) if mutated_locals.contains(&l) || declared_in_loop.contains(&l)
+            );
+            let is_va_buf = match bref {
+                BufRef::Local(l) => matches!(local_tys.get(l.0 as usize), Some(Ty::ValueArray(_))),
+                BufRef::Global(g) => matches!(global_tys.get(g.0 as usize), Some(Ty::ValueArray(_))),
+            };
+            let resized = pushed_bufs.contains(&bref) || (is_va_buf && body_touches_global_va);
             // Soundness: if the loop can `return`/`break` early (e.g. `firstZero`), NEVER emit a
             // speculative pre-loop trap guard `lim > buf.len` that would trap before the early exit!
             // Only hoist unconditionally when no runtime pre-loop guard is needed (`limit == buf.length`,
@@ -994,7 +1090,7 @@ fn certify_counted_for(
         &mut cf.body,
         local_tys,
         global_tys,
-        global_is_const,
+        global_roots,
         may_alloc,
         impure_fns,
         disjoint_set,
@@ -1018,7 +1114,12 @@ fn certify_counted_for(
     let mut restrict_bufs = Vec::new();
     let all_bufs: BTreeSet<BufRef> = read_bufs.union(&written_bufs).copied().collect();
     let all_loop_invariant = all_bufs.iter().all(|b| match b {
-        BufRef::Local(l) => !mutated_locals.contains(l) && !pushed_bufs.contains(b),
+        BufRef::Local(l) => {
+            !mutated_locals.contains(l)
+                && !pushed_bufs.contains(b)
+                && (!declared_in_loop.contains(l)
+                    || (!written_bufs.contains(b) && fn_roots.contains_key(l)))
+        }
         BufRef::Global(_) => !pushed_bufs.contains(b),
     });
 
@@ -1028,7 +1129,11 @@ fn certify_counted_for(
     } else if all_loop_invariant && calls_all_pure {
         for &w in &written_bufs {
             let w_ty = buf_ty(w, local_tys, global_tys);
-            if matches!(w_ty, Ty::TypedArray(_)) {
+            let w_loop_local = matches!(w, BufRef::Local(l) if declared_in_loop.contains(&l));
+            if !w_loop_local
+                && matches!(w_ty, Ty::TypedArray(_))
+                && !loop_body_has_non_hoisted_buf_use(&cf.body, w)
+            {
                 restrict_bufs.push(w);
             }
             for &other in &all_bufs {
@@ -1039,13 +1144,7 @@ fn certify_counted_for(
                 let buf_root = |br: BufRef| -> Option<BufRoot> {
                     match br {
                         BufRef::Local(l) => fn_roots.get(&l).copied(),
-                        BufRef::Global(g) => {
-                            if global_is_const[g.0 as usize] {
-                                Some(BufRoot::ConstGlobal(g))
-                            } else {
-                                Some(BufRoot::MutGlobal(g))
-                            }
-                        }
+                        BufRef::Global(g) => global_roots.get(g.0 as usize).copied().flatten(),
                     }
                 };
                 let already_entry_guarded =
@@ -1059,7 +1158,12 @@ fn certify_counted_for(
             }
         }
         for &r in &read_bufs {
-            if !restrict_bufs.contains(&r) && matches!(buf_ty(r, local_tys, global_tys), Ty::TypedArray(_) | Ty::BytesView) {
+            let r_loop_local = matches!(r, BufRef::Local(l) if declared_in_loop.contains(&l));
+            if !r_loop_local
+                && !restrict_bufs.contains(&r)
+                && matches!(buf_ty(r, local_tys, global_tys), Ty::TypedArray(_) | Ty::BytesView)
+                && !loop_body_has_non_hoisted_buf_use(&cf.body, r)
+            {
                 restrict_bufs.push(r);
             }
         }

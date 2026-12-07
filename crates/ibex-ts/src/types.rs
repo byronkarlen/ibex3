@@ -688,7 +688,8 @@ declare const __ibx_out: unique symbol;
 type i32 = number & { readonly [__ibx_num]?: "i32" };
 type u32 = number & { readonly [__ibx_num]?: "u32" };
 type i53 = number & { readonly [__ibx_num]?: "i53" };
-type f64 = number;
+type f64 = number & { readonly [__ibx_num]?: "f64" };
+type IntIndex = i32 | u32 | i53;
 
 /** Zero-cost nominal brand type (`IBX1045` rejects cross-brand, unbranded, or arithmetic mixups). */
 type Brand<T extends number, Tag extends string> = T & {
@@ -708,7 +709,7 @@ interface OutBuffer<Elem> {
   readonly length: i32;
   readonly [__ibx_out]: Elem;
   [index: number]: Elem;
-  subarray(start?: i32, end?: i32): OutBuffer<Elem>;
+  subarray(start?: IntIndex, end?: IntIndex): OutBuffer<Elem>;
 }
 
 type In<T> = Readonly<T>;
@@ -721,20 +722,37 @@ type Out<T> = T extends Float64Array | Float32Array
       : T;
 type InOut<T> = T;
 
-type UnbrandedNum<T extends number> = T extends Brand<number, string> ? never : T;
-declare function brand<B extends Brand<number, string>>(x: B["__ibx_brand__"]["base"]): B;
+type Unbranded<T> = T extends Brand<number, string> ? never : T;
+type ClampReturn<T> = [T] extends [i32]
+  ? [T] extends [f64]
+    ? number
+    : i32
+  : [T] extends [u32]
+    ? u32
+    : [T] extends [i53]
+      ? i53
+      : [T] extends [f64]
+        ? f64
+        : number;
+declare function brand<B extends Brand<number, string>>(
+  x: B["__ibx_brand__"]["base"] & { readonly __ibx_brand__?: B["__ibx_brand__"] },
+): B;
 declare function checkedBrand<B extends Brand<number, string>>(
-  x: B["__ibx_brand__"]["base"],
+  x: B["__ibx_brand__"]["base"] & { readonly __ibx_brand__?: B["__ibx_brand__"] },
   lo: number,
   hi: number,
 ): B;
 declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
-declare function clamp<T extends number>(
-  x: UnbrandedNum<T>,
-  lo: UnbrandedNum<T>,
-  hi: UnbrandedNum<T>,
-): UnbrandedNum<T>;
-declare function asBytes(u8: Uint8Array): Bytes;
+declare function clamp<
+  X extends number,
+  L extends ClampReturn<X>,
+  H extends ClampReturn<X> & ClampReturn<L>,
+>(
+  x: Unbranded<X>,
+  lo: Unbranded<L>,
+  hi: Unbranded<H>,
+): ClampReturn<X> & ClampReturn<L> & ClampReturn<H>;
+declare function asBytes(u8: Uint8Array | Bytes): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
 type Value<T extends Record<string, unknown>> = Readonly<T>;
@@ -743,8 +761,8 @@ type Value<T extends Record<string, unknown>> = Readonly<T>;
 interface ValueArray<T> {
   readonly length: i32;
   [index: number]: T;
-  get(index: i32): T;
-  set(index: i32, value: T): void;
+  get(index: IntIndex): T;
+  set(index: IntIndex, value: T): void;
   push(value: T): i32;
   pop(): T;
   clear(): void;
@@ -757,16 +775,16 @@ declare const ValueArray: {
 interface SlabView<Row> {
   readonly length: i32;
   readonly [index: number]: Row;
-  at(index: i32): Row;
-  rowRev(index: i32): u32;
+  at(index: IntIndex): Row;
+  rowRev(index: IntIndex): u32;
 }
 
 /** Read-only zero-copy borrow over SharedBytes / Uint8Array (LLP 0007). */
 interface Bytes {
   readonly length: i32;
   readonly [index: number]: i32;
-  slice(start: i32, end: i32): Bytes;
-  subarray(start: i32, end?: i32): Bytes;
+  slice(start: IntIndex, end: IntIndex): Bytes;
+  subarray(start: IntIndex, end?: IntIndex): Bytes;
   eq(other: Bytes | Uint8Array): boolean;
   startsWith(prefix: Bytes | Uint8Array): boolean;
   contains(needle: Bytes | Uint8Array): boolean;
@@ -778,10 +796,10 @@ type BytesView = Bytes;
 type StrSlice = Bytes;
 
 /** Checked scalar conversions & trapping-unless-proven integer division/modulo. */
-declare function i32(x: number): i32;
-declare function u32(x: number): u32;
-declare function i53(x: number): i53;
-declare function f64(x: number): f64;
+declare function i32(x: number | boolean): i32;
+declare function u32(x: number | boolean): u32;
+declare function i53(x: number | boolean): i53;
+declare function f64(x: number | boolean): f64;
 declare function idiv(a: i32, b: i32): i32;
 declare function idiv(a: i53, b: i53): i53;
 declare function idiv53(a: i53, b: i53): i53;
@@ -802,7 +820,7 @@ declare function openSlab<Row>(
   buf: Uint8Array | Bytes,
   layout?: readonly SlabFieldSpec[],
 ): SlabView<Row>;
-declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number>>(buf: T, start: i32, end: i32): T;
+declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number>>(buf: T, start: IntIndex, end: IntIndex): T;
 
 type CertProperty =
   | "no-alloc"
@@ -827,6 +845,7 @@ declare function ensures<T>(pred: (result: T) => boolean, label?: string): void;
 declare function invariant(cond: boolean, label?: string): void;
 declare function decreases(measure: i32 | u32 | i53): void;
 declare function assert(cond: boolean, label?: string): void;
+declare function print(...args: readonly (i32 | u32 | i53 | f64 | boolean | Bytes)[]): void;
 declare function fail(code: i32, message?: string): never;
 declare function old<T>(expr: T): T;
 declare function result<T = i32>(): T;
@@ -835,7 +854,7 @@ declare function exists(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
 
 /** Compile-time UTF-8 byte literals & zero-allocation UTF-8 byte-slice intrinsics. */
 declare function bytes(literal: string): Bytes;
-declare function strSlice(s: Bytes | Uint8Array, start: i32, end: i32): Bytes;
+declare function strSlice(s: Bytes | Uint8Array, start: IntIndex, end: IntIndex): Bytes;
 declare function strEq(a: Bytes | Uint8Array, b: Bytes | Uint8Array): boolean;
 declare function strStartsWith(s: Bytes | Uint8Array, prefix: Bytes | Uint8Array): boolean;
 declare function strContains(haystack: Bytes | Uint8Array, needle: Bytes | Uint8Array): boolean;
@@ -844,30 +863,30 @@ declare function strCompare(a: Bytes | Uint8Array, b: Bytes | Uint8Array): i32;
 declare function strHash32(s: Bytes | Uint8Array): u32;
 
 /** Bounds-checked little- and big-endian binary codec intrinsics (zero UB in C11 & JS). */
-declare function readU16BE(buf: Uint8Array | Bytes, offset: i32): i32;
-declare function readI16BE(buf: Uint8Array | Bytes, offset: i32): i32;
-declare function readI32BE(buf: Uint8Array | Bytes, offset: i32): i32;
-declare function readU32BE(buf: Uint8Array | Bytes, offset: i32): u32;
-declare function readF32BE(buf: Uint8Array | Bytes, offset: i32): f64;
-declare function readF64BE(buf: Uint8Array | Bytes, offset: i32): f64;
-declare function writeU16BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeI16BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeI32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeU32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: u32): void;
-declare function writeF32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
-declare function writeF64BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
-declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
-declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
-declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
-declare function readU32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
-declare function readF32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
-declare function readF64LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
-declare function writeU16LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeI16LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeI32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
-declare function writeU32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: u32): void;
-declare function writeF32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
-declare function writeF64LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
+declare function readU16BE(buf: Uint8Array | Bytes, offset: IntIndex): i32;
+declare function readI16BE(buf: Uint8Array | Bytes, offset: IntIndex): i32;
+declare function readI32BE(buf: Uint8Array | Bytes, offset: IntIndex): i32;
+declare function readU32BE(buf: Uint8Array | Bytes, offset: IntIndex): u32;
+declare function readF32BE(buf: Uint8Array | Bytes, offset: IntIndex): f64;
+declare function readF64BE(buf: Uint8Array | Bytes, offset: IntIndex): f64;
+declare function writeU16BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeI16BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeI32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeU32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u32): void;
+declare function writeF32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+declare function writeF64BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
+declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
+declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
+declare function readU32LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): u32;
+declare function readF32LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): f64;
+declare function readF64LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): f64;
+declare function writeU16LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeI16LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeI32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i32): void;
+declare function writeU32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u32): void;
+declare function writeF32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+declare function writeF64LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
 
 /** Compile-time read-only constant lookup tables (zero runtime allocation). */
 declare function f64Table(values: readonly number[]): Float64Array;

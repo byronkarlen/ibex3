@@ -169,7 +169,7 @@ impl<'a> FnCEmitter<'a> {
         let v = self.eval_expr(e);
         if later.iter().any(|x| expr_may_trap_or_call(x))
             && !expr_is_pure_atom(e)
-            && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_))
+            && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_) | Ty::ValueArray(_))
         {
             let tmp = self.fresh("lhs");
             let ty = if is_spec_i128(e) {
@@ -190,12 +190,12 @@ impl<'a> FnCEmitter<'a> {
         match &e.kind {
             ExprKind::LitF64(v) => {
                 if v.is_nan() {
-                    "NAN".to_owned()
+                    "((double)NAN)".to_owned()
                 } else if v.is_infinite() {
                     if *v < 0.0 {
-                        "(-INFINITY)".to_owned()
+                        "(-((double)INFINITY))".to_owned()
                     } else {
-                        "INFINITY".to_owned()
+                        "((double)INFINITY)".to_owned()
                     }
                 } else if *v == 0.0 && v.is_sign_negative() {
                     "(-0.0)".to_owned()
@@ -227,7 +227,9 @@ impl<'a> FnCEmitter<'a> {
                     snap.clone()
                 } else {
                     let loc = &self.func.locals[l.0 as usize];
-                    if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                    if (loc.is_param && matches!(loc.ty, Ty::ValueArray(_)))
+                        || self.owned_va_ptrs.contains(l)
+                    {
                         format!("(*l_{})", l.0)
                     } else {
                         format!("l_{}", l.0)
@@ -447,7 +449,8 @@ impl<'a> FnCEmitter<'a> {
                 let mut evaled = Vec::with_capacity(args.len() + 3);
                 for (i, a) in args.iter().enumerate() {
                     let later: Vec<&Expr> = args[i + 1..].iter().collect();
-                    let v = self.eval_expr_for_lhs(a, &later);
+                    let v_raw = self.eval_expr_for_lhs(a, &later);
+                    let v = self.emit_narrow_spec_i128(a, &v_raw);
                     let is_va_param = f
                         .params
                         .get(i)
@@ -486,7 +489,7 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "uint32_t {st} = {sym}({});", evaled.join(", "));
                     self.write_indent();
                     let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                    res
+                    self.maybe_stash_va_temp(e, res)
                 }
             }
             ExprKind::StructLit { struct_id, fields } => {
@@ -494,7 +497,8 @@ impl<'a> FnCEmitter<'a> {
                 let mut fvals = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
                     let later: Vec<&Expr> = fields[i + 1..].iter().collect();
-                    fvals.push(self.eval_expr_for_lhs(f, &later));
+                    let fv = self.eval_expr_for_lhs(f, &later);
+                    fvals.push(self.emit_narrow_spec_i128(f, &fv));
                 }
                 let cname = c_pod_struct_name(&s.name, &self.opts.symbol_prefix);
                 let mut out = format!("({cname}){{ ");
@@ -521,7 +525,8 @@ impl<'a> FnCEmitter<'a> {
                 let mut fvals = Vec::with_capacity(fields.len());
                 for (i, f) in fields.iter().enumerate() {
                     let later: Vec<&Expr> = fields[i + 1..].iter().collect();
-                    fvals.push(self.eval_expr_for_lhs(f, &later));
+                    let fv = self.eval_expr_for_lhs(f, &later);
+                    fvals.push(self.emit_narrow_spec_i128(f, &fv));
                 }
                 let cname = c_pod_union_name(&u.name, &self.opts.symbol_prefix);
                 let mut out = format!(
@@ -685,7 +690,8 @@ impl<'a> FnCEmitter<'a> {
                         return res;
                     }
                     let sv = self.eval_expr_for_lhs(slab, &[index]);
-                    let iv = self.eval_expr(index);
+                    let iv_raw = self.eval_expr(index);
+                    let iv = self.emit_narrow_spec_i128(index, &iv_raw);
                     let idx_tmp = self.fresh("si");
                     let sl_tmp = self.fresh("sl");
                     let res = self.fresh("str");
@@ -810,11 +816,13 @@ impl<'a> FnCEmitter<'a> {
                     && let Some((_, dname, _, _)) = self.lookup_slab_alias(br)
                 {
                     let dname = dname.to_owned();
-                    let iv = self.eval_expr(index);
+                    let iv_raw = self.eval_expr(index);
+                    let iv = self.emit_narrow_spec_i128(index, &iv_raw);
                     return format!("ibx_slab_read_u32({dname} + (size_t)(uint32_t)({iv}) * 24u + 8u)");
                 }
                 let sv = self.eval_expr_for_lhs(slab, &[index]);
-                let iv = self.eval_expr(index);
+                let iv_raw = self.eval_expr(index);
+                let iv = self.emit_narrow_spec_i128(index, &iv_raw);
                 if eff_unchecked {
                     return format!(
                         "ibx_slab_read_u32(({sv}).dir + (size_t)(uint32_t)({iv}) * 24u + 8u)"
@@ -887,7 +895,8 @@ impl<'a> FnCEmitter<'a> {
                     TaKind::I8 => "ibx_new_i8_arr",
                     TaKind::U8 => "ibx_new_u8_arr",
                 };
-                let lv = self.eval_expr(len);
+                let lv_raw = self.eval_expr(len);
+                let lv = self.emit_narrow_spec_i128(len, &lv_raw);
                 let res = self.fresh("arr");
                 let st = self.fresh("st");
                 self.write_indent();
@@ -905,7 +914,8 @@ impl<'a> FnCEmitter<'a> {
                 elem,
                 initial_cap,
             } => {
-                let lv = self.eval_expr(initial_cap);
+                let lv_raw = self.eval_expr(initial_cap);
+                let lv = self.emit_narrow_spec_i128(initial_cap, &lv_raw);
                 let pfx = &self.opts.symbol_prefix;
                 let (ty_s, ctor) = match elem {
                     ValueElem::Struct(sid) => {
@@ -928,7 +938,7 @@ impl<'a> FnCEmitter<'a> {
                 );
                 self.write_indent();
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                res
+                self.maybe_stash_va_temp(e, res)
             }
             ExprKind::ValueArrayPush { arr, value } => {
                 let av = self.eval_expr_for_lhs(arr, &[value]);
@@ -975,8 +985,10 @@ impl<'a> FnCEmitter<'a> {
             }
             ExprKind::StrSlice { base, start, end } => {
                 let bv = self.eval_expr_for_lhs(base, &[start, end]);
-                let sv = self.eval_expr_for_lhs(start, &[end]);
-                let ev = self.eval_expr(end);
+                let sv_raw = self.eval_expr_for_lhs(start, &[end]);
+                let sv = self.emit_narrow_spec_i128(start, &sv_raw);
+                let ev_raw = self.eval_expr(end);
+                let ev = self.emit_narrow_spec_i128(end, &ev_raw);
                 let s64 = i64_offset_str(start.ty, &sv);
                 let e64 = i64_offset_str(end.ty, &ev);
                 let res = self.fresh("slc");
@@ -999,8 +1011,10 @@ impl<'a> FnCEmitter<'a> {
                 unchecked,
             } => {
                 let bv = self.eval_expr_for_lhs(base, &[start, end]);
-                let sv = self.eval_expr_for_lhs(start, &[end]);
-                let ev = self.eval_expr(end);
+                let sv_raw = self.eval_expr_for_lhs(start, &[end]);
+                let sv = self.emit_narrow_spec_i128(start, &sv_raw);
+                let ev_raw = self.eval_expr(end);
+                let ev = self.emit_narrow_spec_i128(end, &ev_raw);
                 let s64 = i64_offset_str(start.ty, &sv);
                 let e64 = i64_offset_str(end.ty, &ev);
                 let b_tmp = self.fresh("sb");
@@ -1079,7 +1093,8 @@ impl<'a> FnCEmitter<'a> {
             } => {
                 let helper = kind.c_read_helper();
                 let bv = self.eval_expr_for_lhs(buf, &[offset]);
-                let ov = self.eval_expr(offset);
+                let ov_raw = self.eval_expr(offset);
+                let ov = self.emit_narrow_spec_i128(offset, &ov_raw);
                 let o64 = i64_offset_str(offset.ty, &ov);
                 let res = self.fresh("rd");
                 let st = self.fresh("st");
@@ -1341,7 +1356,7 @@ impl<'a> FnCEmitter<'a> {
             MathOp::Tan => format!("tan({})", vals[0]),
             MathOp::Exp => format!("exp({})", vals[0]),
             MathOp::Log => format!("log({})", vals[0]),
-            MathOp::Pow => format!("pow({}, {})", vals[0], vals[1]),
+            MathOp::Pow => format!("ibx_f64_pow({}, {})", vals[0], vals[1]),
             MathOp::F64TotalCmp => format!("ibx_f64_total_cmp({}, {})", vals[0], vals[1]),
         }
     }

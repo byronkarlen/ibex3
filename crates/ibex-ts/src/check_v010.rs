@@ -9,6 +9,7 @@
 //! @ref LLP 0020.007#2-milestone-a--first-class-exprbrand-checked-constructors--surface-parity
 
 use oxc_ast::ast::*;
+use oxc_span::GetSpan;
 
 use crate::check::{Checker, FnCtx};
 use crate::check_expr::err_expr;
@@ -30,7 +31,12 @@ pub(crate) struct SlabLayoutEntry {
 pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
     matches!(
         name,
-        "clamp"
+        "i32"
+            | "u32"
+            | "i53"
+            | "f64"
+            | "print"
+            | "clamp"
             | "checkedBrand"
             | "brand"
             | "unbrand"
@@ -47,6 +53,42 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
             | "subview"
             | "asBytes"
             | "bytes"
+            | "strSlice"
+            | "strEq"
+            | "strStartsWith"
+            | "strContains"
+            | "strContainsAsciiFold"
+            | "strCompare"
+            | "strHash32"
+            | "readU16LE"
+            | "readI16LE"
+            | "readI32LE"
+            | "readU32LE"
+            | "readF32LE"
+            | "readF64LE"
+            | "writeU16LE"
+            | "writeI16LE"
+            | "writeI32LE"
+            | "writeU32LE"
+            | "writeF32LE"
+            | "writeF64LE"
+            | "readU16BE"
+            | "readI16BE"
+            | "readI32BE"
+            | "readU32BE"
+            | "readF32BE"
+            | "readF64BE"
+            | "writeU16BE"
+            | "writeI16BE"
+            | "writeI32BE"
+            | "writeU32BE"
+            | "writeF32BE"
+            | "writeF64BE"
+            | "f64Table"
+            | "f32Table"
+            | "i32Table"
+            | "u32Table"
+            | "u8Table"
             | "certify"
             | "requires"
             | "ensures"
@@ -61,7 +103,8 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
     )
 }
 
-/// True when a variable type annotation is omitted or explicitly `readonly SlabFieldSpec[]` / `SlabFieldSpec[]`.
+/// True when a variable type annotation is omitted, `readonly SlabFieldSpec[]`, `SlabFieldSpec[]`,
+/// or `ReadonlyArray<SlabFieldSpec>` / `Array<SlabFieldSpec>`.
 pub(crate) fn is_slab_layout_type_ann(ann: Option<&oxc_ast::ast::TSTypeAnnotation<'_>>) -> bool {
     let Some(a) = ann else {
         return true;
@@ -75,6 +118,16 @@ pub(crate) fn is_slab_layout_type_ann(ann: Option<&oxc_ast::ast::TSTypeAnnotatio
         && let TSTypeName::IdentifierReference(id) = &tr.type_name
     {
         return id.name.as_str() == "SlabFieldSpec";
+    }
+    if let TSType::TSTypeReference(tr) = t
+        && let TSTypeName::IdentifierReference(id) = &tr.type_name
+        && matches!(id.name.as_str(), "ReadonlyArray" | "Array")
+        && let Some(ta) = &tr.type_arguments
+        && ta.params.len() == 1
+        && let TSType::TSTypeReference(elem) = &ta.params[0]
+        && let TSTypeName::IdentifierReference(eid) = &elem.type_name
+    {
+        return eid.name.as_str() == "SlabFieldSpec";
     }
     false
 }
@@ -105,6 +158,38 @@ fn ts_type_mentions_unresolved(
         TSType::TSArrayType(arr) => ts_type_mentions_unresolved(&arr.element_type, unresolved),
         TSType::TSUnionType(u) => u.types.iter().any(|t| ts_type_mentions_unresolved(t, unresolved)),
         TSType::TSIntersectionType(i) => i.types.iter().any(|t| ts_type_mentions_unresolved(t, unresolved)),
+        TSType::TSTupleType(tup) => tup.element_types.iter().any(|el| match el {
+            oxc_ast::ast::TSTupleElement::TSOptionalType(o) => {
+                ts_type_mentions_unresolved(&o.type_annotation, unresolved)
+            }
+            oxc_ast::ast::TSTupleElement::TSRestType(r) => {
+                ts_type_mentions_unresolved(&r.type_annotation, unresolved)
+            }
+            oxc_ast::ast::TSTupleElement::TSNamedTupleMember(m) => {
+                if let Some(t) = m.element_type.as_ts_type() {
+                    ts_type_mentions_unresolved(t, unresolved)
+                } else {
+                    false
+                }
+            }
+            other => other
+                .as_ts_type()
+                .is_some_and(|t| ts_type_mentions_unresolved(t, unresolved)),
+        }),
+        TSType::TSTypeLiteral(lit) => lit.members.iter().any(|m| match m {
+            oxc_ast::ast::TSSignature::TSPropertySignature(p) => p
+                .type_annotation
+                .as_ref()
+                .is_some_and(|a| ts_type_mentions_unresolved(&a.type_annotation, unresolved)),
+            _ => false,
+        }),
+        TSType::TSFunctionType(ft) => {
+            ft.params.items.iter().any(|p| {
+                p.type_annotation
+                    .as_ref()
+                    .is_some_and(|a| ts_type_mentions_unresolved(&a.type_annotation, unresolved))
+            }) || ts_type_mentions_unresolved(&ft.return_type.type_annotation, unresolved)
+        }
         _ => false,
     }
 }
@@ -293,8 +378,60 @@ impl Checker {
             );
             return err_expr(span);
         }
-        let hint = expected.filter(|t| t.is_numeric());
-        let val = self.check_arg(&c.arguments[0], hint, ctx);
+        fn unwrap_parens<'b>(mut e: &'b Expression<'b>) -> &'b Expression<'b> {
+            while let Expression::ParenthesizedExpression(p) = e {
+                e = &p.expression;
+            }
+            e
+        }
+        fn is_bare_num_lit(arg: &Argument<'_>) -> bool {
+            let Some(e) = arg.as_expression().map(unwrap_parens) else {
+                return false;
+            };
+            matches!(e, Expression::NumericLiteral(_))
+                || matches!(e, Expression::UnaryExpression(u) if matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_)))
+        }
+        fn is_neg_num_lit(arg: &Argument<'_>) -> bool {
+            let Some(e) = arg.as_expression().map(unwrap_parens) else {
+                return false;
+            };
+            matches!(
+                e,
+                Expression::UnaryExpression(u)
+                    if u.operator == UnaryOperator::UnaryNegation
+                        && matches!(unwrap_parens(&u.argument), Expression::NumericLiteral(_))
+            )
+        }
+        let mut hint = expected.filter(|t| t.is_numeric());
+        let mut pre_lo: Option<Expr> = None;
+        let mut pre_hi: Option<Expr> = None;
+        if hint.is_none() && is_bare_num_lit(&c.arguments[0]) {
+            if !is_bare_num_lit(&c.arguments[1]) {
+                let cand_lo = self.check_arg(&c.arguments[1], None, ctx);
+                if cand_lo.ty.is_numeric() {
+                    hint = Some(cand_lo.ty);
+                }
+                pre_lo = Some(cand_lo);
+            } else {
+                let cand_hi = self.check_arg(&c.arguments[2], None, ctx);
+                if cand_hi.ty.is_numeric() {
+                    hint = Some(cand_hi.ty);
+                }
+                pre_hi = Some(cand_hi);
+            }
+        }
+        let val = if hint == Some(Ty::U32) && is_neg_num_lit(&c.arguments[0]) {
+            self.diags.error(
+                "IBX1003",
+                c.arguments[0].span().start,
+                "Type mismatch in `clamp` value: expected `u32`, found negative literal",
+                "Unsigned `u32` values cannot hold negative numbers.",
+                "Use a non-negative `u32` value (e.g. `u32(0)`) or `i32` bounds.",
+            );
+            Expr::unbranded(Ty::U32, c.arguments[0].span().start, ExprKind::LitU32(0))
+        } else {
+            self.check_arg(&c.arguments[0], hint, ctx)
+        };
         let ty = if val.ty.is_numeric() {
             val.ty
         } else {
@@ -303,8 +440,29 @@ impl Checker {
         if !val.ty.is_numeric() && val.ty != Ty::Error {
             self.expect_type(ty, val.ty, val.span, "`clamp` value");
         }
-        let lo = self.check_arg(&c.arguments[1], Some(ty), ctx);
-        let hi = self.check_arg(&c.arguments[2], Some(ty), ctx);
+        let check_clamp_bound = |this: &mut Self,
+                                 arg: &Argument<'_>,
+                                 pre: Option<Expr>,
+                                 label: &str,
+                                 ctx: &mut FnCtx|
+         -> Expr {
+            if let Some(e) = pre {
+                return e;
+            }
+            if ty == Ty::U32 && is_neg_num_lit(arg) {
+                this.diags.error(
+                    "IBX1003",
+                    arg.span().start,
+                    format!("Type mismatch in {label}: expected `u32`, found negative literal"),
+                    "Unsigned `u32` values cannot hold negative numbers.",
+                    "Use a non-negative `u32` literal (e.g. `u32(0)`) or `i32` bounds.",
+                );
+                return Expr::unbranded(Ty::U32, arg.span().start, ExprKind::LitU32(0));
+            }
+            this.check_arg(arg, Some(ty), ctx)
+        };
+        let lo = check_clamp_bound(self, &c.arguments[1], pre_lo, "`clamp` lower bound", ctx);
+        let hi = check_clamp_bound(self, &c.arguments[2], pre_hi, "`clamp` upper bound", ctx);
         self.expect_type(ty, lo.ty, lo.span, "`clamp` lower bound");
         self.expect_type(ty, hi.ty, hi.span, "`clamp` upper bound");
         for (arg, label) in [(&val, "`clamp` value"), (&lo, "`clamp` lower bound"), (&hi, "`clamp` upper bound")] {
@@ -335,9 +493,9 @@ impl Checker {
             self.diags.error(
                 "IBX1010",
                 span,
-                "`checkedBrand<Target>(x, lo?, hi?)` requires a ranged `Brand` type argument",
+                "`checkedBrand<Target>(x, lo, hi)` requires a ranged `Brand` type argument",
                 "Specify the ranged nominal brand type to validate and construct at runtime.",
-                "Write `checkedBrand<SafeScore>(x)` or `checkedBrand<SafeScore>(x, 0, 100)`.",
+                "Write `checkedBrand<SafeScore>(x, 0, 100)`.",
             );
             return err_expr(span);
         };
@@ -348,15 +506,21 @@ impl Checker {
             self.diags.error(
                 "IBX1046",
                 span,
-                "`checkedBrand<Target>(x)` requires a ranged `Brand<Ranged<Lo, Hi>, Tag>` type argument",
+                "`checkedBrand<Target>(x, lo, hi)` requires a ranged `Brand<Ranged<Lo, Hi>, Tag>` type argument",
                 "Use `checkedBrand` only for nominal brands with an integer refinement range; plain brands have no runtime check.",
                 "Use `brand<MyBrand>(x)` for unranged brands, or declare `type Score = Brand<Ranged<0, 100>, \"Score\">`.",
             );
-            return err_expr(span);
+            return Expr::branded(Ty::Error, span, ExprKind::LitI32(0), target_brand);
         };
         if c.arguments.len() != 3 {
-            if c.arguments.len() == 1 && c.span.end > c.span.start {
-                let insert_pos = c.span.end - 1;
+            if (c.arguments.len() == 1 || c.arguments.len() == 2) && c.span.end > c.span.start {
+                let arg0_end = c.arguments[0].span().end;
+                let close_paren = c.span.end - 1;
+                let (ed_start, ed_end) = if arg0_end <= close_paren {
+                    (arg0_end, close_paren)
+                } else {
+                    (close_paren, close_paren)
+                };
                 self.diags.error_with_edit(
                     "IBX1046",
                     span,
@@ -366,8 +530,8 @@ impl Checker {
                     "Type arguments are erased when running directly under Node with `@ibex/prelude`, so explicit `(lo, hi)` bounds guarantee identical runtime trapping across C11, compiled JS, and Node.",
                     format!("Pass `checkedBrand<Target>(x, {lo}, {hi})` (or run `--fix` to insert `, {lo}, {hi}`)."),
                     crate::diag::TextEdit {
-                        start: insert_pos,
-                        end: insert_pos,
+                        start: ed_start,
+                        end: ed_end,
                         replacement: format!(", {lo}, {hi}"),
                     },
                 );
@@ -380,7 +544,7 @@ impl Checker {
                     format!("Call `checkedBrand<Target>(x, {lo}, {hi})`."),
                 );
             }
-            return err_expr(span);
+            return Expr::branded(Ty::Error, span, ExprKind::LitI32(0), Some(tag_sym));
         }
         let arg = self.check_arg(&c.arguments[0], Some(target_ty), ctx);
         self.expect_type(target_ty, arg.ty, arg.span, "`checkedBrand<...>` argument");
@@ -402,7 +566,9 @@ impl Checker {
             .as_expression()
             .and_then(extract_const_i128_value);
         if got_lo != Some(lo) || got_hi != Some(hi) {
-            self.diags.error(
+            let s1 = c.arguments[1].span().start;
+            let e2 = c.arguments[2].span().end;
+            self.diags.error_with_edit(
                 "IBX1046",
                 span,
                 format!(
@@ -410,6 +576,11 @@ impl Checker {
                 ),
                 "Explicit `(lo, hi)` arguments must exactly match the declared `Ranged` bounds so C11, compiled JS, and `@ibex/prelude` enforce the exact same interval.",
                 format!("Pass `checkedBrand<Target>(x, {lo}, {hi})`."),
+                crate::diag::TextEdit {
+                    start: s1,
+                    end: e2,
+                    replacement: format!("{lo}, {hi}"),
+                },
             );
         }
         Expr::branded(
@@ -481,6 +652,24 @@ impl Checker {
         span: u32,
         ctx: &mut FnCtx,
     ) -> Option<Expr> {
+        if matches!(method, "push" | "pop" | "clear" | "set")
+            && !matches!(
+                obj.kind,
+                ExprKind::Local(_)
+                    | ExprKind::Global(_)
+                    | ExprKind::NewValueArray { .. }
+                    | ExprKind::Call { .. }
+            )
+        {
+            self.diags.error(
+                "IBX1044",
+                span,
+                format!("Cannot call mutating `.{method}()` on a conditional `ValueArray<T>` expression"),
+                "Mutating a `ValueArray<T>` requires an addressable owner or hoisted temporary.",
+                "Use `if`/`else` to select the `ValueArray<T>` before calling `.push`/`.pop`/`.clear`/`.set`.",
+            );
+            return Some(err_expr(span));
+        }
         match method {
             "push" => {
                 if args.len() != 1 {
@@ -711,11 +900,7 @@ impl Checker {
     /// Resolve type aliases order-independently (fixpoint over forward alias references).
     pub(crate) fn resolve_pending_aliases<'a>(&mut self, pending_aliases: Vec<(SymId, &'a TSType<'a>, u32)>) {
         let mut remaining = pending_aliases;
-        let max_passes = remaining.len().max(1);
-        for pass in 0..max_passes {
-            if remaining.is_empty() {
-                break;
-            }
+        while !remaining.is_empty() {
             let unresolved: rustc_hash::FxHashSet<String> = remaining
                 .iter()
                 .map(|(s, _, _)| self.interner.resolve(*s).to_owned())
@@ -723,7 +908,7 @@ impl Checker {
             let mut next = Vec::new();
             let mut progressed = false;
             for (sym, ts_ty, alias_span) in remaining {
-                if pass + 1 < max_passes && ts_type_mentions_unresolved(ts_ty, &unresolved) {
+                if ts_type_mentions_unresolved(ts_ty, &unresolved) {
                     next.push((sym, ts_ty, alias_span));
                     continue;
                 }
@@ -732,8 +917,49 @@ impl Checker {
             }
             remaining = next;
             if !progressed {
-                for (sym, ts_ty, alias_span) in remaining {
-                    self.resolve_one_alias(sym, ts_ty, alias_span);
+                // Compute exact cycle membership via DFS so self-cycles (`type A = A;`) emit IBX1007
+                // while downstream non-cycle dependents (`type C = A;`) are not falsely blamed.
+                let names: Vec<String> = remaining
+                    .iter()
+                    .map(|(s, _, _)| self.interner.resolve(*s).to_owned())
+                    .collect();
+                let mut edges: Vec<Vec<usize>> = vec![Vec::new(); remaining.len()];
+                for (i, (_, ts_ty, _)) in remaining.iter().enumerate() {
+                    for (j, name_j) in names.iter().enumerate() {
+                        let mut one = rustc_hash::FxHashSet::default();
+                        one.insert(name_j.clone());
+                        if ts_type_mentions_unresolved(ts_ty, &one) {
+                            edges[i].push(j);
+                        }
+                    }
+                }
+                let mut in_cycle = vec![false; remaining.len()];
+                for start in 0..remaining.len() {
+                    let mut stack = edges[start].clone();
+                    let mut seen = vec![false; remaining.len()];
+                    while let Some(u) = stack.pop() {
+                        if u == start {
+                            in_cycle[start] = true;
+                            break;
+                        }
+                        if !seen[u] {
+                            seen[u] = true;
+                            stack.extend_from_slice(&edges[u]);
+                        }
+                    }
+                }
+                for (i, (sym, _ts_ty, alias_span)) in remaining.into_iter().enumerate() {
+                    if in_cycle[i] {
+                        let aname = &names[i];
+                        self.diags.error(
+                            "IBX1007",
+                            alias_span,
+                            format!("Cyclic type alias definition involving `{aname}`"),
+                            "Type aliases in Ibex TS must be acyclic so scalar, brand, and range resolution terminates.",
+                            format!("Break the cycle in `type {aname} = ...`."),
+                        );
+                    }
+                    self.type_aliases.insert(sym, Ty::Error);
                 }
                 break;
             }
@@ -758,5 +984,114 @@ impl Checker {
             }
         }
         self.type_aliases.insert(sym, resolved);
+    }
+
+    /// Recursively verify `return` ownership for `ValueArray<T>` values (rejects borrowed
+    /// parameters and globals even inside nested `Ternary` expressions).
+    pub(crate) fn check_va_return_ownership(&mut self, e: &Expr, span: u32, ctx: &FnCtx) {
+        if !matches!(e.ty, Ty::ValueArray(_)) {
+            return;
+        }
+        match &e.kind {
+            ExprKind::Local(l) => {
+                if ctx.locals[l.0 as usize].is_param {
+                    self.diags.error(
+                        "IBX1044",
+                        span,
+                        "Cannot return a borrowed `ValueArray<T>` parameter",
+                        "Returning a `ValueArray<T>` parameter would create two C11 owners for the same heap allocation.",
+                        "Mutate the caller's `ValueArray<T>` parameter in place and return `void` or a scalar.",
+                    );
+                }
+            }
+            ExprKind::Global(_) => {
+                self.diags.error(
+                    "IBX1044",
+                    span,
+                    "Cannot return a global `ValueArray<T>`",
+                    "Returning a global `ValueArray<T>` would alias ownership between the caller and global state.",
+                    "Return a newly allocated `ValueArray<T>` or scalar instead.",
+                );
+            }
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.check_va_return_ownership(then_expr, span, ctx);
+                self.check_va_return_ownership(else_expr, span, ctx);
+            }
+            ExprKind::NewValueArray { .. } | ExprKind::Call { .. } => {}
+            _ => {
+                self.diags.error(
+                    "IBX1044",
+                    span,
+                    "Cannot return a non-owned `ValueArray<T>` expression",
+                    "`ValueArray<T>` returns must transfer unique heap ownership.",
+                    "Return an owned local `ValueArray<T>` or a fresh `new ValueArray<T>(...)` / factory call.",
+                );
+            }
+        }
+    }
+
+    /// Reject reassigning a borrowed `ValueArray<T>` parameter or aliasing a `ValueArray<T>` via `=`.
+    pub(crate) fn check_va_assign_ownership(
+        &mut self,
+        lid: LocalId,
+        lhs_ty: Ty,
+        value: &Expr,
+        span: u32,
+        ctx: &FnCtx,
+    ) {
+        if !matches!(lhs_ty, Ty::ValueArray(_)) {
+            return;
+        }
+        if ctx.locals[lid.0 as usize].is_param {
+            self.diags.error(
+                "IBX1044",
+                span,
+                "Cannot reassign a borrowed `ValueArray<T>` parameter",
+                "Rebinding a `ValueArray<T>` parameter would overwrite the caller's owned buffer pointer.",
+                "Mutate the parameter in place with `.clear()` / `.push(...)` instead.",
+            );
+            return;
+        }
+        if !va_expr_is_fresh_owned(value) {
+            self.diags.error(
+                "IBX1044",
+                span,
+                "`ValueArray<T>` cannot be aliased via assignment",
+                "Assigning an existing `ValueArray<T>` to another variable would create two C11 owners.",
+                "Assign a fresh `new ValueArray<T>(...)` or factory call result instead.",
+            );
+        }
+    }
+
+    /// Reject non-addressable conditional `ValueArray<T>` expressions passed to `ValueArray<T>` parameters.
+    pub(crate) fn check_va_call_arg(&mut self, expected_ty: Ty, arg: &Expr) {
+        if matches!(expected_ty, Ty::ValueArray(_))
+            && matches!(arg.kind, ExprKind::Ternary { .. })
+        {
+            self.diags.error(
+                "IBX1044",
+                arg.span,
+                "Cannot pass a conditional `ValueArray<T>` expression by reference",
+                "C11 passes `ValueArray<T>` parameters by pointer (`IbxVA_* *`), which requires a single addressable owner.",
+                "Use an `if`/`else` statement to pass each `ValueArray<T>` directly.",
+            );
+        }
+    }
+}
+
+/// True when `e` produces a freshly owned `ValueArray<T>` on every control-flow arm.
+pub(crate) fn va_expr_is_fresh_owned(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::NewValueArray { .. } | ExprKind::Call { .. } => true,
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => va_expr_is_fresh_owned(then_expr) && va_expr_is_fresh_owned(else_expr),
+        _ => false,
     }
 }

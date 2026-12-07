@@ -16,22 +16,25 @@ function _trap(msg) {
 
 // --- Checked scalar casts (Option A exact-or-trap) ---
 export function i32(x) {
-  if (!Number.isFinite(x)) _trap("i32: non-finite");
-  const t = Math.trunc(x);
+  const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
+  if (!Number.isFinite(v)) _trap("i32: non-finite");
+  const t = Math.trunc(v);
   if (t < -2147483648 || t > 2147483647) _trap("i32: overflow");
   return t | 0;
 }
 
 export function u32(x) {
-  if (!Number.isFinite(x)) _trap("u32: non-finite");
-  const t = Math.trunc(x);
+  const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
+  if (!Number.isFinite(v)) _trap("u32: non-finite");
+  const t = Math.trunc(v);
   if (t < 0 || t > 4294967295) _trap("u32: overflow");
   return t >>> 0;
 }
 
 export function i53(x) {
-  if (!Number.isFinite(x)) _trap("i53: non-finite");
-  const t = Math.trunc(x);
+  const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
+  if (!Number.isFinite(v)) _trap("i53: non-finite");
+  const t = Math.trunc(v);
   if (t < -9007199254740991 || t > 9007199254740991) _trap("i53: overflow");
   return t === 0 ? 0 : t;
 }
@@ -512,5 +515,9 @@ export class ValueArray {
     return this._items.pop();
   }
   clear() { this._items.length = 0; }
+}
+export function print(...args) {
+  const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;
+  console.log(...args.map((a) => (a instanceof Uint8Array && dec ? dec.decode(a) : a)));
 }
 "#;

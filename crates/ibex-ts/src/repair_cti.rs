@@ -97,6 +97,116 @@ impl GoalCheck<'_> {
     }
 }
 
+/// Construct a counterexample DBM violating `[tlo, thi]` for `left op right` so `GoalCheck::Overflow`
+/// can concretely validate reachable arithmetic overflow witnesses.
+pub(crate) fn build_overflow_counter_dbm(
+    state: &Dbm,
+    op: BinOp,
+    ty: Ty,
+    left: &Expr,
+    right: &Expr,
+    vmap: &FnVarMap,
+) -> Option<Dbm> {
+    let (tlo, thi) = ty_int_limits(ty)?;
+    let ll = eval_lin_expr(left, state, vmap)?;
+    let rl = eval_lin_expr(right, state, vmap)?;
+    match op {
+        BinOp::Sub => {
+            // `ll.var - rl.var > thi - (ll.off - rl.off)` => `rl.var - ll.var <= -(thi - ll.off + rl.off + 1)`
+            let mut hi_d = state.clone();
+            hi_d.add_diff(rl.var, ll.var, -(thi - ll.off + rl.off + 1));
+            if !hi_d.is_bottom() {
+                return Some(hi_d);
+            }
+            let mut lo_d = state.clone();
+            lo_d.add_diff(ll.var, rl.var, tlo - ll.off + rl.off - 1);
+            if !lo_d.is_bottom() {
+                return Some(lo_d);
+            }
+            None
+        }
+        BinOp::Add => {
+            if rl.var == 0 && ll.var != 0 {
+                let mut hi_d = state.clone();
+                hi_d.add_lower(ll.var, thi - ll.off - rl.off + 1);
+                if !hi_d.is_bottom() {
+                    return Some(hi_d);
+                }
+                let mut lo_d = state.clone();
+                lo_d.add_upper(ll.var, tlo - ll.off - rl.off - 1);
+                if !lo_d.is_bottom() {
+                    return Some(lo_d);
+                }
+            } else if ll.var == 0 && rl.var != 0 {
+                let mut hi_d = state.clone();
+                hi_d.add_lower(rl.var, thi - ll.off - rl.off + 1);
+                if !hi_d.is_bottom() {
+                    return Some(hi_d);
+                }
+                let mut lo_d = state.clone();
+                lo_d.add_upper(rl.var, tlo - ll.off - rl.off - 1);
+                if !lo_d.is_bottom() {
+                    return Some(lo_d);
+                }
+            } else if ll.var != 0 && rl.var != 0 {
+                let target_hi = thi - ll.off - rl.off + 1;
+                let half = (thi - ll.off - rl.off) / 2 + 1;
+                let mut hi_d = state.clone();
+                hi_d.add_lower(ll.var, half);
+                hi_d.add_lower(rl.var, half);
+                if !hi_d.is_bottom() {
+                    return Some(hi_d);
+                }
+                // Asymmetric upper-overflow pin: fix one operand at its feasible upper bound.
+                let (l_lo, l_hi) = state.bounds(ll.var);
+                let (r_lo, r_hi) = state.bounds(rl.var);
+                if let Some(lh) = l_hi {
+                    let mut d = state.clone();
+                    d.add_lower(ll.var, lh);
+                    d.add_lower(rl.var, target_hi.saturating_sub(lh));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                if let Some(rh) = r_hi {
+                    let mut d = state.clone();
+                    d.add_lower(rl.var, rh);
+                    d.add_lower(ll.var, target_hi.saturating_sub(rh));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                let target_lo = tlo - ll.off - rl.off - 1;
+                let half_lo = (tlo - ll.off - rl.off) / 2 - 1;
+                let mut lo_d = state.clone();
+                lo_d.add_upper(ll.var, half_lo);
+                lo_d.add_upper(rl.var, half_lo);
+                if !lo_d.is_bottom() {
+                    return Some(lo_d);
+                }
+                if let Some(lo_l) = l_lo {
+                    let mut d = state.clone();
+                    d.add_upper(ll.var, lo_l);
+                    d.add_upper(rl.var, target_lo.saturating_sub(lo_l));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                if let Some(lo_r) = r_lo {
+                    let mut d = state.clone();
+                    d.add_upper(rl.var, lo_r);
+                    d.add_upper(ll.var, target_lo.saturating_sub(lo_r));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn eval_buf_len_at_vertex(buf: &Expr, vals: &[i128], vmap: &FnVarMap) -> Option<i128> {
     let bref = match buf.kind {
         ExprKind::Local(l) => BufRef::Local(l),

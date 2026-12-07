@@ -64,6 +64,28 @@ impl<'a> FnCEmitter<'a> {
 
     pub(crate) fn emit_return_with_contracts(&mut self, value: Option<&Expr>) {
         if let Some(v) = value {
+            if matches!(v.ty, Ty::ValueArray(_))
+                && let ExprKind::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &v.kind
+            {
+                let c = self.eval_expr(cond);
+                self.write_indent();
+                let _ = writeln!(self.out, "if ({c}) {{");
+                self.indent += 1;
+                self.emit_return_with_contracts(Some(then_expr));
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("} else {\n");
+                self.indent += 1;
+                self.emit_return_with_contracts(Some(else_expr));
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+                return;
+            }
             let r_val = self.eval_expr(v);
             let rtmp = self.fresh("ret");
             let rty = c_type(&self.module.types, self.func.ret_ty, &self.opts.symbol_prefix);
@@ -72,6 +94,26 @@ impl<'a> FnCEmitter<'a> {
             self.emit_fn_contract_ensures(Some(&rtmp));
             self.write_indent();
             let _ = writeln!(self.out, "*ibx_out = {rtmp};");
+            if let ExprKind::Local(l) = v.kind
+                && self.owned_va_ptrs.contains(&l)
+            {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "(*l_{0}).ptr = NULL; (*l_{0}).len = 0u; (*l_{0}).cap = 0u;",
+                    l.0
+                );
+            } else if let Some(slot) = self
+                .va_temp_slots
+                .iter()
+                .position(|(addr, _)| *addr == std::ptr::from_ref(v) as usize)
+            {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "(*ibx_vatmp_{slot}).ptr = NULL; (*ibx_vatmp_{slot}).len = 0u; (*ibx_vatmp_{slot}).cap = 0u;"
+                );
+            }
         } else {
             self.emit_fn_contract_ensures(None);
         }
@@ -632,7 +674,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && std::is_same<decltype((({va} *)0)->ptr), {sc} *>::value, \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && _Generic((({va} *)0)->ptr, {sc} *: 1, default: 0), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
     for u in &module.types.unions {
@@ -656,7 +698,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && std::is_same<decltype((({va} *)0)->ptr), {uc} *>::value, \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && _Generic((({va} *)0)->ptr, {uc} *: 1, default: 0), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
 }
@@ -681,9 +723,9 @@ pub(crate) fn write_const_table_elems(data: &ConstTableData, out: &mut String) {
                     out.push_str(", ");
                 }
                 if v.is_nan() {
-                    out.push_str("NAN");
+                    out.push_str("((double)NAN)");
                 } else if v.is_infinite() {
-                    out.push_str(if *v < 0.0 { "(-INFINITY)" } else { "INFINITY" });
+                    out.push_str(if *v < 0.0 { "(-((double)INFINITY))" } else { "((double)INFINITY)" });
                 } else {
                     let s = format!("{v:?}");
                     if s.contains('.') || s.contains('e') || s.contains('E') {

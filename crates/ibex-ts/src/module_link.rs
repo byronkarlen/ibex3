@@ -64,6 +64,23 @@ impl FileSegment {
         endpoint_hit
     }
 
+    fn map_combined_byte_end(&self, comb_off: u32) -> Option<(u32, u32, u32)> {
+        if comb_off < self.combined_byte_start || comb_off > self.combined_orig_byte_end {
+            return None;
+        }
+        let local = comb_off - self.combined_byte_start;
+        for &(c_off, o_off, len) in &self.chunks {
+            if local == c_off + len {
+                let orig_byte = o_off + len;
+                let line_idx = self.orig_line_starts.partition_point(|&s| s <= orig_byte).saturating_sub(1);
+                let line = (line_idx as u32) + 1;
+                let col = orig_byte.saturating_sub(self.orig_line_starts[line_idx]) + 1;
+                return Some((orig_byte, line, col));
+            }
+        }
+        self.map_combined_byte(comb_off)
+    }
+
     fn remap_line_col(&self, local_line: u32, comb_col: u32) -> (u32, u32) {
         let idx = local_line.saturating_sub(1) as usize;
         if let Some(&ls) = self.comb_line_starts.get(idx) {
@@ -97,8 +114,13 @@ impl LinkedSource {
                     d.line = ol;
                     d.col = oc;
                     d.edits.retain_mut(|ed| {
+                        let end_mapped = if ed.end > ed.start {
+                            seg.map_combined_byte_end(ed.end)
+                        } else {
+                            seg.map_combined_byte(ed.end)
+                        };
                         if let (Some((os, _, _)), Some((oe, _, _))) =
-                            (seg.map_combined_byte(ed.start), seg.map_combined_byte(ed.end))
+                            (seg.map_combined_byte(ed.start), end_mapped)
                         {
                             ed.start = os;
                             ed.end = oe;
@@ -116,7 +138,59 @@ impl LinkedSource {
     /// Remap every `RepairPacket`, `PatchAnchor` (`insertAt`), and `LineFacts` snapshot in `report`
     /// back to its originating `.ibx.ts` file and byte-exact offsets (LLP 0020.007 §4.2).
     pub fn remap_report(&self, report: &mut CertReport) {
+        report.source_files = self.segments.iter().map(|s| s.display_path.clone()).collect();
         self.remap_diagnostics(&mut report.diagnostics);
+        for f in &mut report.functions {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if f.line >= seg.start_line && f.line < end_line {
+                    let local_line = f.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, f.col);
+                    f.file = seg.display_path.clone();
+                    f.line = ol;
+                    f.col = oc;
+                    break;
+                }
+            }
+            for l in &mut f.loops {
+                for seg in &self.segments {
+                    let end_line = seg.start_line + seg.line_count;
+                    if l.line >= seg.start_line && l.line < end_line {
+                        let local_line = l.line - seg.start_line + 1;
+                        let (ol, oc) = seg.remap_line_col(local_line, l.col);
+                        l.line = ol;
+                        l.col = oc;
+                        break;
+                    }
+                }
+            }
+        }
+        for o in &mut report.obligations {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if o.line >= seg.start_line && o.line < end_line {
+                    let local_line = o.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, o.col);
+                    o.file = seg.display_path.clone();
+                    o.line = ol;
+                    o.col = oc;
+                    break;
+                }
+            }
+        }
+        for w in &mut report.loop_witnesses {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if w.line >= seg.start_line && w.line < end_line {
+                    let local_line = w.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, w.col);
+                    w.file = seg.display_path.clone();
+                    w.line = ol;
+                    w.col = oc;
+                    break;
+                }
+            }
+        }
         for pkt in &mut report.repair_packets {
             for seg in &self.segments {
                 let end_line = seg.start_line + seg.line_count;
@@ -189,6 +263,15 @@ struct ParsedUnit {
 
 /// Link `entry_path` and all transitive relative `.ibx.ts` imports into a [`LinkedSource`].
 pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnostic>> {
+    link_module_path_with_entry_src(entry_path, None)
+}
+
+/// Same as [`link_module_path`], with an optional in-memory override source for the entry file
+/// (used by multi-file `--fix-dry-run`).
+pub fn link_module_path_with_entry_src(
+    entry_path: &Path,
+    entry_override: Option<&str>,
+) -> Result<LinkedSource, Vec<Diagnostic>> {
     let canonical_entry = std::fs::canonicalize(entry_path).map_err(|e| {
         vec![Diagnostic {
             code: "IBX0002",
@@ -209,6 +292,7 @@ pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnosti
         order: Vec::new(),
         exports_by_file: HashMap::default(),
         diags: Vec::new(),
+        entry_override: entry_override.map(str::to_owned),
     };
     state.visit(&canonical_entry, entry_path, true);
     if !state.diags.is_empty() {
@@ -263,6 +347,7 @@ struct LinkState {
     order: Vec<ParsedUnit>,
     exports_by_file: HashMap<PathBuf, HashMap<String, ExportKind>>,
     diags: Vec<Diagnostic>,
+    entry_override: Option<String>,
 }
 
 impl LinkState {
@@ -271,19 +356,24 @@ impl LinkState {
             return;
         }
         let display = display_path.display().to_string();
-        let Ok(src) = std::fs::read_to_string(canonical) else {
-            self.diags.push(Diagnostic {
-                code: "IBX0002",
-                severity: crate::diag::Severity::Error,
-                file: display,
-                line: 1,
-                col: 1,
-                message: format!("Failed to read `{}`", canonical.display()),
-                why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
-                fix_hint: "Verify the relative import path.".into(),
-                edits: Vec::new(),
-            });
-            return;
+        let src = if is_entry && let Some(ref ov) = self.entry_override {
+            ov.clone()
+        } else {
+            let Ok(s) = std::fs::read_to_string(canonical) else {
+                self.diags.push(Diagnostic {
+                    code: "IBX0002",
+                    severity: crate::diag::Severity::Error,
+                    file: display,
+                    line: 1,
+                    col: 1,
+                    message: format!("Failed to read `{}`", canonical.display()),
+                    why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
+                    fix_hint: "Verify the relative import path.".into(),
+                    edits: Vec::new(),
+                });
+                return;
+            };
+            s
         };
 
         self.visiting.push(canonical.to_path_buf());

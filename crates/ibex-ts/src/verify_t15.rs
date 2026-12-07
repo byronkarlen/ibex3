@@ -175,7 +175,14 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
         ExprKind::Un { op: UnOp::BitNot, arg } => eval_expr_tnum_dbm(arg, state, vmap).bitnot(),
         ExprKind::Bin { op, left, right } => {
             let l = eval_expr_tnum_dbm(left, state, vmap);
-            let r = eval_expr_tnum_dbm(right, state, vmap);
+            let r_state = if crate::verify_v010::expr_has_va_havoc(left) {
+                let mut h = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut h, left, vmap);
+                std::borrow::Cow::Owned(h)
+            } else {
+                std::borrow::Cow::Borrowed(state)
+            };
+            let r = eval_expr_tnum_dbm(right, &r_state, vmap);
             match op {
                 BinOp::BitAnd => l.bitand(r),
                 BinOp::BitOr => l.bitor(r),
@@ -214,7 +221,16 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
             right,
             ..
         } if matches!(e.ty, Ty::I32 | Ty::U32) => {
-            eval_expr_tnum_dbm(left, state, vmap).add(eval_expr_tnum_dbm(right, state, vmap))
+            let l = eval_expr_tnum_dbm(left, state, vmap);
+            let mut right_state;
+            let r_s = if crate::verify_v010::expr_has_va_havoc(left) {
+                right_state = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut right_state, left, vmap);
+                &right_state
+            } else {
+                state
+            };
+            l.add(eval_expr_tnum_dbm(right, r_s, vmap))
         }
         ExprKind::Cast {
             to: Ty::I32 | Ty::U32,
@@ -392,7 +408,7 @@ impl FloatInterval {
 
 /// Verify `@ibx:require(finite)` on a function using outward-rounded IEEE-754 interval analysis!
 /// Returns spans + reasons of any operation that could produce NaN or ±Infinity.
-pub(crate) fn verify_fn_finite_f64(func: &Function) -> Vec<(u32, String)> {
+pub(crate) fn verify_fn_finite_f64(func: &Function, assume_requires: bool) -> Vec<(u32, String)> {
     let mut env: BTreeMap<LocalId, FloatInterval> = BTreeMap::new();
     for &pid in &func.params {
         let ty = func.locals[pid.0 as usize].ty;
@@ -412,23 +428,26 @@ pub(crate) fn verify_fn_finite_f64(func: &Function) -> Vec<(u32, String)> {
             _ => {}
         }
     }
-    // Refine `f64` parameters from leading `requires(...)` clauses!
-    for s in &func.body {
-        match s {
-            Stmt::Contract {
-                kind: ContractKind::Requires,
-                cond,
-                ..
-            } => refine_float_cond(cond, true, &mut env),
-            Stmt::Contract {
-                kind: ContractKind::Ensures,
-                ..
-            } => {}
-            _ => break,
+    // Refine `f64` parameters from leading `requires(...)` clauses ONLY on the certified entry
+    // function itself (never on transitive callees whose erasable `requires` aren't proved at call sites).
+    if assume_requires {
+        for s in &func.body {
+            match s {
+                Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    ..
+                } => refine_float_cond(cond, true, &mut env),
+                Stmt::Contract {
+                    kind: ContractKind::Ensures,
+                    ..
+                } => {}
+                _ => break,
+            }
         }
     }
     let mut violations = Vec::new();
-    check_finite_stmts(&func.body, &mut env, &mut violations);
+    let _ = check_finite_stmts(&func.body, env, &mut violations);
     violations
 }
 
@@ -446,6 +465,8 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
         ExprKind::Bin { op, left, right }
             if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) =>
         {
+            // IEEE-754 soundness: a negated comparison `!(x < c)` holds when `x` is NaN!
+            // Only invert a comparison when the variable is ALREADY proven finite (non-NaN).
             let eff = if want_true {
                 *op
             } else {
@@ -458,7 +479,9 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
                 }
             };
             if let (ExprKind::Local(l), Some(c)) = (&left.kind, const_f64_val(right)) {
-                tighten_float_local(*l, eff, c, env);
+                if want_true || env.get(l).is_some_and(|iv| iv.finite) {
+                    tighten_float_local(*l, eff, c, env);
+                }
             } else if let (Some(c), ExprKind::Local(l)) = (const_f64_val(left), &right.kind) {
                 let flipped = match eff {
                     BinOp::Lt => BinOp::Gt,
@@ -467,7 +490,9 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
                     BinOp::Ge => BinOp::Le,
                     _ => return,
                 };
-                tighten_float_local(*l, flipped, c, env);
+                if want_true || env.get(l).is_some_and(|iv| iv.finite) {
+                    tighten_float_local(*l, flipped, c, env);
+                }
             }
         }
         _ => {}
@@ -509,98 +534,199 @@ fn eval_finite_expr(
     e: &Expr,
     env: &BTreeMap<LocalId, FloatInterval>,
     violations: &mut Vec<(u32, String)>,
+    allow_unrefined_local: bool,
 ) -> FloatInterval {
     let res = match &e.kind {
         ExprKind::LitF64(v) => FloatInterval::constant(*v),
         ExprKind::LitI32(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitU32(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitI53(v) => FloatInterval::constant(*v as f64),
+        ExprKind::LitBool(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::Global(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => FloatInterval::TOP,
         ExprKind::Local(l) => env.get(l).copied().unwrap_or(FloatInterval::TOP),
-        ExprKind::Cast { to: Ty::F64, arg, .. } => match arg.ty {
-            Ty::I32 => FloatInterval::finite_range(i32::MIN as f64, i32::MAX as f64),
-            Ty::U32 => FloatInterval::finite_range(0.0, u32::MAX as f64),
-            Ty::I53 => FloatInterval::finite_range(-9007199254740991.0, 9007199254740991.0),
-            _ => eval_finite_expr(arg, env, violations),
-        },
-        ExprKind::RangedCheck { expr, .. } => eval_finite_expr(expr, env, violations),
-        ExprKind::Clamp { val, lo, hi, .. } if e.ty == Ty::F64 => {
-            let v = eval_finite_expr(val, env, violations);
-            let l = eval_finite_expr(lo, env, violations);
-            let h = eval_finite_expr(hi, env, violations);
-            if v.finite && l.finite && h.finite && l.lo <= h.hi {
+        ExprKind::Cast { to, arg, .. } => {
+            let a_iv = eval_finite_expr(arg, env, violations, false);
+            if *to == Ty::F64 {
+                match arg.ty {
+                    Ty::I32 => FloatInterval::finite_range(i32::MIN as f64, i32::MAX as f64),
+                    Ty::U32 => FloatInterval::finite_range(0.0, u32::MAX as f64),
+                    Ty::I53 => FloatInterval::finite_range(-9007199254740991.0, 9007199254740991.0),
+                    _ => a_iv,
+                }
+            } else {
+                FloatInterval::TOP
+            }
+        }
+        ExprKind::RangedCheck { expr, .. } => eval_finite_expr(expr, env, violations, false),
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            let v = eval_finite_expr(val, env, violations, false);
+            let l = eval_finite_expr(lo, env, violations, false);
+            let h = eval_finite_expr(hi, env, violations, false);
+            if e.ty == Ty::F64 && v.finite && l.finite && h.finite && l.lo <= h.hi {
                 FloatInterval::finite_range(l.lo.max(v.lo.min(h.lo)), h.hi.min(v.hi.max(l.hi)))
             } else {
                 FloatInterval::TOP
             }
         }
-        ExprKind::Un { op: UnOp::Neg, arg } => eval_finite_expr(arg, env, violations).neg_iv(),
-        ExprKind::Bin { op, left, right } if e.ty == Ty::F64 => {
-            let l = eval_finite_expr(left, env, violations);
-            let r = eval_finite_expr(right, env, violations);
-            match op {
-                BinOp::Add => l.add_iv(r),
-                BinOp::Sub => l.sub_iv(r),
-                BinOp::Mul => {
-                    if let (ExprKind::Local(a), ExprKind::Local(b)) = (&left.kind, &right.kind)
-                        && a == b
-                        && l.finite
-                    {
-                        let lo_sq = if l.lo <= 0.0 && l.hi >= 0.0 {
-                            0.0
-                        } else {
-                            (l.lo * l.lo).min(l.hi * l.hi).next_down().max(0.0)
-                        };
-                        let hi_sq = (l.lo * l.lo).max(l.hi * l.hi).next_up();
-                        FloatInterval::finite_range(lo_sq, hi_sq)
-                    } else {
-                        l.mul_iv(r)
-                    }
-                }
-                BinOp::Div => l.div_iv(r),
-                _ => FloatInterval::TOP,
+        ExprKind::Un { op, arg } => {
+            let a = eval_finite_expr(arg, env, violations, false);
+            if *op == UnOp::Neg && e.ty == Ty::F64 {
+                a.neg_iv()
+            } else {
+                FloatInterval::TOP
             }
         }
-        ExprKind::Math { op, args } if e.ty == Ty::F64 => match op {
-            MathOp::Sqrt => eval_finite_expr(&args[0], env, violations).sqrt(),
-            MathOp::Abs => eval_finite_expr(&args[0], env, violations).abs(),
-            MathOp::Min => {
-                let a = eval_finite_expr(&args[0], env, violations);
-                let b = eval_finite_expr(&args[1], env, violations);
-                if a.finite && b.finite {
-                    FloatInterval::finite_range(a.lo.min(b.lo), a.hi.min(b.hi))
-                } else {
-                    FloatInterval::TOP
+        ExprKind::Bin { op: BinOp::And, left, right } => {
+            let _ = eval_finite_expr(left, env, violations, false);
+            let mut et = env.clone();
+            refine_float_cond(left, true, &mut et);
+            let _ = eval_finite_expr(right, &et, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::Bin { op: BinOp::Or, left, right } => {
+            let _ = eval_finite_expr(left, env, violations, false);
+            let mut ef = env.clone();
+            refine_float_cond(left, false, &mut ef);
+            let _ = eval_finite_expr(right, &ef, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::Bin { op, left, right } => {
+            let is_cmp = matches!(
+                op,
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Neq
+            );
+            let l = eval_finite_expr(left, env, violations, is_cmp);
+            let r = eval_finite_expr(right, env, violations, is_cmp);
+            if e.ty == Ty::F64 {
+                match op {
+                    BinOp::Add => l.add_iv(r),
+                    BinOp::Sub => l.sub_iv(r),
+                    BinOp::Mul => {
+                        if let (ExprKind::Local(a), ExprKind::Local(b)) = (&left.kind, &right.kind)
+                            && a == b
+                            && l.finite
+                        {
+                            let lo_sq = if l.lo <= 0.0 && l.hi >= 0.0 {
+                                0.0
+                            } else {
+                                (l.lo * l.lo).min(l.hi * l.hi).next_down().max(0.0)
+                            };
+                            let hi_sq = (l.lo * l.lo).max(l.hi * l.hi).next_up();
+                            FloatInterval::finite_range(lo_sq, hi_sq)
+                        } else {
+                            l.mul_iv(r)
+                        }
+                    }
+                    BinOp::Div => l.div_iv(r),
+                    _ => FloatInterval::TOP,
                 }
+            } else {
+                FloatInterval::TOP
             }
-            MathOp::Max => {
-                let a = eval_finite_expr(&args[0], env, violations);
-                let b = eval_finite_expr(&args[1], env, violations);
-                if a.finite && b.finite {
-                    FloatInterval::finite_range(a.lo.max(b.lo), a.hi.max(b.hi))
-                } else {
-                    FloatInterval::TOP
+        }
+        ExprKind::Math { op, args } => {
+            let vals: Vec<FloatInterval> = args
+                .iter()
+                .map(|a| eval_finite_expr(a, env, violations, false))
+                .collect();
+            if e.ty == Ty::F64 {
+                match op {
+                    MathOp::Sqrt => vals[0].sqrt(),
+                    MathOp::Abs => vals[0].abs(),
+                    MathOp::Min => {
+                        if vals[0].finite && vals[1].finite {
+                            FloatInterval::finite_range(vals[0].lo.min(vals[1].lo), vals[0].hi.min(vals[1].hi))
+                        } else {
+                            FloatInterval::TOP
+                        }
+                    }
+                    MathOp::Max => {
+                        if vals[0].finite && vals[1].finite {
+                            FloatInterval::finite_range(vals[0].lo.max(vals[1].lo), vals[0].hi.max(vals[1].hi))
+                        } else {
+                            FloatInterval::TOP
+                        }
+                    }
+                    MathOp::Floor | MathOp::Ceil | MathOp::Trunc => {
+                        if vals[0].finite {
+                            FloatInterval::finite_range(vals[0].lo.floor(), vals[0].hi.ceil())
+                        } else {
+                            FloatInterval::TOP
+                        }
+                    }
+                    _ => FloatInterval::TOP,
                 }
+            } else {
+                FloatInterval::TOP
             }
-            MathOp::Floor | MathOp::Ceil | MathOp::Trunc => {
-                let a = eval_finite_expr(&args[0], env, violations);
-                if a.finite {
-                    FloatInterval::finite_range(a.lo.floor(), a.hi.ceil())
-                } else {
-                    FloatInterval::TOP
-                }
-            }
-            _ => FloatInterval::TOP,
-        },
-        ExprKind::Ternary { cond, then_expr, else_expr } if e.ty == Ty::F64 => {
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            let _ = eval_finite_expr(cond, env, violations, false);
             let mut et = env.clone();
             let mut ef = env.clone();
             refine_float_cond(cond, true, &mut et);
             refine_float_cond(cond, false, &mut ef);
-            eval_finite_expr(then_expr, &et, violations).join(eval_finite_expr(else_expr, &ef, violations))
+            let vt = eval_finite_expr(then_expr, &et, violations, false);
+            let vf = eval_finite_expr(else_expr, &ef, violations, false);
+            if e.ty == Ty::F64 {
+                vt.join(vf)
+            } else {
+                FloatInterval::TOP
+            }
         }
-        _ => FloatInterval::TOP,
+        ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            let _ = eval_finite_expr(left, env, violations, false);
+            let _ = eval_finite_expr(right, env, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Old(arg) => {
+            let _ = eval_finite_expr(arg, env, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::StrSlice { base: a, start: b, end: c }
+        | ExprKind::Subarray { base: a, start: b, end: c, .. }
+        | ExprKind::Quantifier { lo: a, hi: b, body: c, .. } => {
+            let _ = eval_finite_expr(a, env, violations, false);
+            let _ = eval_finite_expr(b, env, violations, false);
+            let _ = eval_finite_expr(c, env, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                let _ = eval_finite_expr(a, env, violations, false);
+            }
+            FloatInterval::TOP
+        }
     };
-    if e.ty == Ty::F64 && !res.finite {
+    let is_guard_var = allow_unrefined_local
+        && matches!(
+            e.kind,
+            ExprKind::Local(_) | ExprKind::Global(_) | ExprKind::ResultVal
+        );
+    if e.ty == Ty::F64 && !res.finite && !is_guard_var {
         violations.push((
             e.span,
             "f64 expression not proven finite (potential NaN or ±Infinity)".to_owned(),
@@ -609,41 +735,162 @@ fn eval_finite_expr(
     res
 }
 
+type FloatEnv = BTreeMap<LocalId, FloatInterval>;
+
+struct FiniteFlow {
+    normal: Option<FloatEnv>,
+    breaks: Option<FloatEnv>,
+}
+
+fn join_float_env(a: Option<FloatEnv>, b: Option<FloatEnv>) -> Option<FloatEnv> {
+    match (a, b) {
+        (Some(mut ea), Some(eb)) => {
+            for (k, vb) in eb {
+                ea.entry(k).and_modify(|va| *va = va.join(vb)).or_insert(vb);
+            }
+            Some(ea)
+        }
+        (Some(e), None) | (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
 fn check_finite_stmts(
     stmts: &[Stmt],
-    env: &mut BTreeMap<LocalId, FloatInterval>,
+    env_in: FloatEnv,
     violations: &mut Vec<(u32, String)>,
-) {
+) -> FiniteFlow {
+    let mut cur: Option<FloatEnv> = Some(env_in);
+    let mut breaks: Option<FloatEnv> = None;
     for s in stmts {
+        let Some(mut env) = cur else {
+            break;
+        };
         match s {
             Stmt::Let { local, init, .. } | Stmt::Assign { local, value: init, .. } => {
+                let iv = eval_finite_expr(init, &env, violations, false);
                 if init.ty == Ty::F64 {
-                    let iv = eval_finite_expr(init, env, violations);
                     env.insert(*local, iv);
                 }
+                cur = Some(env);
             }
             Stmt::If { cond, then_body, else_body, .. } => {
+                let _ = eval_finite_expr(cond, &env, violations, false);
                 let mut et = env.clone();
-                let mut ef = env.clone();
+                let mut ef = env;
                 refine_float_cond(cond, true, &mut et);
                 refine_float_cond(cond, false, &mut ef);
-                check_finite_stmts(then_body, &mut et, violations);
-                check_finite_stmts(else_body, &mut ef, violations);
-                for (k, vt) in et {
-                    if let Some(&vf) = ef.get(&k) {
-                        env.insert(k, vt.join(vf));
-                    }
-                }
+                let ft = check_finite_stmts(then_body, et, violations);
+                let ff = check_finite_stmts(else_body, ef, violations);
+                cur = join_float_env(ft.normal, ff.normal);
+                breaks = join_float_env(breaks, join_float_env(ft.breaks, ff.breaks));
             }
             Stmt::Return { value: Some(v), .. } => {
-                if v.ty == Ty::F64 {
-                    let _ = eval_finite_expr(v, env, violations);
+                let _ = eval_finite_expr(v, &env, violations, false);
+                cur = None;
+            }
+            Stmt::Return { value: None, .. } | Stmt::Continue { .. } => {
+                cur = None;
+            }
+            Stmt::Break { .. } => {
+                breaks = join_float_env(breaks, Some(env));
+                cur = None;
+            }
+            Stmt::IndexAssign { buf, index, value, .. } => {
+                let _ = eval_finite_expr(buf, &env, violations, false);
+                let _ = eval_finite_expr(index, &env, violations, false);
+                let _ = eval_finite_expr(value, &env, violations, false);
+                cur = Some(env);
+            }
+            Stmt::BinaryWrite { buf, offset, value, .. } => {
+                let _ = eval_finite_expr(buf, &env, violations, false);
+                let _ = eval_finite_expr(offset, &env, violations, false);
+                let _ = eval_finite_expr(value, &env, violations, false);
+                cur = Some(env);
+            }
+            Stmt::While { cond, body, .. } => {
+                let mut modified = std::collections::BTreeSet::new();
+                crate::verify_v010::collect_assigned_locals(body, &mut modified);
+                for l in modified {
+                    env.insert(l, FloatInterval::TOP);
                 }
+                let _ = eval_finite_expr(cond, &env, violations, false);
+                let mut eb = env.clone();
+                refine_float_cond(cond, true, &mut eb);
+                let fb = check_finite_stmts(body, eb, violations);
+                cur = join_float_env(Some(env), fb.breaks);
             }
-            Stmt::IndexAssign { value, .. } if value.ty == Ty::F64 => {
-                let _ = eval_finite_expr(value, env, violations);
+            Stmt::ForCounted(cf) => {
+                let _ = eval_finite_expr(&cf.init, &env, violations, false);
+                let _ = eval_finite_expr(&cf.limit, &env, violations, false);
+                let mut modified = std::collections::BTreeSet::new();
+                crate::verify_v010::collect_assigned_locals(&cf.body, &mut modified);
+                for l in modified {
+                    env.insert(l, FloatInterval::TOP);
+                }
+                let eb = env.clone();
+                let fb = check_finite_stmts(&cf.body, eb, violations);
+                cur = join_float_env(Some(env), fb.breaks);
             }
-            _ => {}
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                let base = env;
+                let mut out_env: Option<FloatEnv> = None;
+                let mut pending: Option<FloatEnv> = None;
+                for arm in arms {
+                    let ea = join_float_env(Some(base.clone()), pending.take()).unwrap();
+                    if arm.body.is_empty() {
+                        pending = Some(ea);
+                        continue;
+                    }
+                    let fa = check_finite_stmts(&arm.body, ea, violations);
+                    out_env = join_float_env(out_env, join_float_env(fa.normal, fa.breaks));
+                }
+                let ed = join_float_env(Some(base), pending.take()).unwrap();
+                let fd = check_finite_stmts(default_body, ed, violations);
+                out_env = join_float_env(out_env, join_float_env(fd.normal, fd.breaks));
+                cur = out_env;
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                let _ = eval_finite_expr(scrutinee, &env, violations, false);
+                let base = env;
+                let mut out_env: Option<FloatEnv> = None;
+                let mut pending: Option<FloatEnv> = None;
+                for (_, body) in arms {
+                    let ea = join_float_env(Some(base.clone()), pending.take()).unwrap();
+                    if body.is_empty() {
+                        pending = Some(ea);
+                        continue;
+                    }
+                    let fa = check_finite_stmts(body, ea, violations);
+                    out_env = join_float_env(out_env, join_float_env(fa.normal, fa.breaks));
+                }
+                let ed = join_float_env(Some(base), pending.take()).unwrap();
+                let fd = check_finite_stmts(default_body, ed, violations);
+                out_env = join_float_env(out_env, join_float_env(fd.normal, fd.breaks));
+                cur = out_env;
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                let _ = eval_finite_expr(expr, &env, violations, false);
+                cur = Some(env);
+            }
+            Stmt::Fail { code: expr, .. } => {
+                let _ = eval_finite_expr(expr, &env, violations, false);
+                cur = None;
+            }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    let _ = eval_finite_expr(a, &env, violations, false);
+                }
+                cur = Some(env);
+            }
+            Stmt::Contract { cond, .. } => {
+                let _ = eval_finite_expr(cond, &env, violations, false);
+                cur = Some(env);
+            }
         }
+    }
+    FiniteFlow {
+        normal: cur,
+        breaks,
     }
 }

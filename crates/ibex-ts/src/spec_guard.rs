@@ -20,8 +20,11 @@ use crate::CheckedModule;
 use crate::diag::{Diagnostic, Severity, push_json_str};
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::ir::*;
+use crate::spec_guard_mut::{
+    SPEC_STRENGTH_DRIVER_JS, apply_mutant_site, collect_mutant_sites, perturb_returns,
+};
 use crate::trap::sha256_hex;
-use crate::types::{ParamMode, TaKind, Ty};
+use crate::types::{FnId, ParamMode, TaKind, Ty};
 
 static SPEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -29,6 +32,9 @@ static SPEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FnTheoremSurface {
     pub fn_name: String,
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
     pub exported: bool,
     pub signature: String,
     pub tier: String,
@@ -64,12 +70,11 @@ impl ModuleTheoremLock {
     pub fn from_checked(checked: &CheckedModule) -> Self {
         let mut functions = Vec::with_capacity(checked.module.functions.len());
         for (i, f) in checked.module.functions.iter().enumerate() {
-            let tier = checked
-                .report
-                .functions
-                .get(i)
-                .map_or("T1", |e| e.tier)
-                .to_owned();
+            let entry = checked.report.functions.get(i);
+            let tier = entry.map_or("T1", |e| e.tier).to_owned();
+            let fn_file = entry.map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
+            let line = entry.map_or(1, |e| e.line);
+            let col = entry.map_or(1, |e| e.col);
             let mut sig = String::new();
             for (pi, &pid) in f.params.iter().enumerate() {
                 if pi > 0 {
@@ -81,7 +86,7 @@ impl ModuleTheoremLock {
                     ParamMode::Out => "Out",
                     ParamMode::InOut => "InOut",
                 };
-                let _ = write!(sig, "{mode}:{}", l.ty.display(&checked.module.types));
+                let _ = write!(sig, "{mode}:{}", ty_lock_sig(l.ty, &checked.module));
                 if let Some((lo, hi)) = l.range {
                     let _ = write!(sig, "[{lo}..{hi}]");
                 }
@@ -89,7 +94,7 @@ impl ModuleTheoremLock {
                     let _ = write!(sig, "@{}", checked.module.interner.resolve(b));
                 }
             }
-            let _ = write!(sig, "->{}", f.ret_ty.display(&checked.module.types));
+            let _ = write!(sig, "->{}", ty_lock_sig(f.ret_ty, &checked.module));
             if let Some((lo, hi)) = f.ret_range {
                 let _ = write!(sig, "[{lo}..{hi}]");
             }
@@ -131,6 +136,9 @@ impl ModuleTheoremLock {
             let hint_raw = hints.join(";");
             functions.push(FnTheoremSurface {
                 fn_name: f.name.clone(),
+                file: fn_file,
+                line,
+                col,
                 exported: f.exported,
                 signature: sig,
                 tier,
@@ -204,23 +212,43 @@ pub fn check_theorem_lock(
     let mut violations = Vec::new();
     let mut diagnostics = Vec::new();
 
+    let tier_rank = |t: &str| match t {
+        "T0" => 0u8,
+        "T1" => 1u8,
+        "T2" => 2u8,
+        _ => 3u8,
+    };
+
     for bf in &baseline.functions {
         let Some(cf) = current.functions.iter().find(|f| f.fn_name == bf.fn_name) else {
             if bf.exported {
                 push_lock_viol(
-                    &current.file,
+                    &bf.file,
+                    (bf.line, bf.col),
                     &bf.fn_name,
                     "export-removed",
-                    format!("Exported function `{}` was removed", bf.fn_name),
+                    format!("Exported function `{}` was removed from `{}`", bf.fn_name, current.file),
                     &mut violations,
                     &mut diagnostics,
                 );
             }
             continue;
         };
+        if bf.exported && !cf.exported {
+            push_lock_viol(
+                &cf.file,
+                (cf.line, cf.col),
+                &bf.fn_name,
+                "export-removed",
+                format!("Exported function `{}` dropped `export` modifier", bf.fn_name),
+                &mut violations,
+                &mut diagnostics,
+            );
+        }
         if bf.signature != cf.signature {
             push_lock_viol(
-                &current.file,
+                &cf.file,
+                (cf.line, cf.col),
                 &bf.fn_name,
                 "signature-changed",
                 format!(
@@ -231,12 +259,13 @@ pub fn check_theorem_lock(
                 &mut diagnostics,
             );
         }
-        if bf.tier == "T0" && cf.tier != "T0" {
+        if tier_rank(&cf.tier) > tier_rank(&bf.tier) {
             push_lock_viol(
-                &current.file,
+                &cf.file,
+                (cf.line, cf.col),
                 &bf.fn_name,
                 "tier-regression",
-                format!("Function `{}` regressed from `T0` to `{}`", bf.fn_name, cf.tier),
+                format!("Function `{}` regressed from `{}` to `{}`", bf.fn_name, bf.tier, cf.tier),
                 &mut violations,
                 &mut diagnostics,
             );
@@ -244,7 +273,8 @@ pub fn check_theorem_lock(
         for fac in &bf.facets {
             if !cf.facets.contains(fac) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
+                    (cf.line, cf.col),
                     &bf.fn_name,
                     "facet-dropped",
                     format!("Function `{}` dropped `@ibx:require({fac})`", bf.fn_name),
@@ -257,11 +287,12 @@ pub fn check_theorem_lock(
         for req in &cf.requires {
             if !bf.requires.contains(req) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
+                    (cf.line, cf.col),
                     &bf.fn_name,
                     "requires-strengthened",
                     format!(
-                        "Function `{}` added/modified `requires` precondition `{req}`",
+                        "Function `{}` added/modified `requires` precondition `{req}` (may narrow accepted inputs and weaken the locked contract)",
                         bf.fn_name
                     ),
                     &mut violations,
@@ -273,7 +304,8 @@ pub fn check_theorem_lock(
         for ens in &bf.ensures {
             if !cf.ensures.contains(ens) {
                 push_lock_viol(
-                    &current.file,
+                    &cf.file,
+                    (cf.line, cf.col),
                     &bf.fn_name,
                     "ensures-weakened",
                     format!(
@@ -296,6 +328,7 @@ pub fn check_theorem_lock(
 
 fn push_lock_viol(
     file: &str,
+    (line, col): (u32, u32),
     fn_name: &str,
     kind: &'static str,
     detail: String,
@@ -306,11 +339,11 @@ fn push_lock_viol(
         code: "IBX4001",
         severity: Severity::Error,
         file: file.to_owned(),
-        line: 1,
-        col: 1,
+        line,
+        col,
         message: format!("[THEOREM_WEAKENED] ({kind}) {detail}"),
         why: "The locked contract surface cannot be weakened silently during implementation repair.".to_owned(),
-        fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without weakening `requires`/`ensures`, or explicitly authorize with `--allow-spec-edit`.".to_owned(),
+        fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without altering `requires`/`ensures`, or regenerate the lock baseline if the contract change is intentional.".to_owned(),
         edits: Vec::new(),
     });
     violations.push(LockViolation {
@@ -344,14 +377,198 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
 }
 
 /// Canonical span-free & rename-insensitive expression encoding for theorem hashing
-/// (parameters normalized by positional index `p0`, `p1`, ...!).
+/// (parameters normalized by positional index `p0`, `p1`, ...; exhaustive over all `ExprKind`s
+/// and transitively hashes the bodies of helper functions called from contracts).
 fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(func.id);
+    canonical_expr_rec(e, func, module, &mut visited)
+}
+
+fn canonical_fn_body_hash(
+    callee: FnId,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+) -> String {
+    if !visited.insert(callee) {
+        return "rec".to_owned();
+    }
+    let f = &module.functions[callee.0 as usize];
+    let mut raw = String::new();
+    for s in &f.body {
+        canonical_stmt_rec(s, f, module, visited, &mut raw);
+        raw.push(';');
+    }
+    visited.remove(&callee);
+    let h = sha256_hex(raw.as_bytes());
+    h[..12].to_owned()
+}
+
+fn canonical_stmt_rec(
+    s: &Stmt,
+    func: &Function,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+    out: &mut String,
+) {
+    match s {
+        Stmt::Let { local, init, .. } => {
+            let _ = write!(
+                out,
+                "let l{}={}",
+                local.0,
+                canonical_expr_rec(init, func, module, visited)
+            );
+        }
+        Stmt::Assign { local, value, .. } => {
+            let _ = write!(
+                out,
+                "l{}={}",
+                local.0,
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::IndexAssign { buf, index, value, .. } => {
+            let _ = write!(
+                out,
+                "{}[{}]={}",
+                canonical_expr_rec(buf, func, module, visited),
+                canonical_expr_rec(index, func, module, visited),
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::BinaryWrite { kind, buf, offset, value, .. } => {
+            let _ = write!(
+                out,
+                "w_{kind:?}({},{},{})",
+                canonical_expr_rec(buf, func, module, visited),
+                canonical_expr_rec(offset, func, module, visited),
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            let _ = write!(out, "if({}){{", canonical_expr_rec(cond, func, module, visited));
+            for st in then_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push_str("}else{");
+            for st in else_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::While { cond, body, .. } => {
+            let _ = write!(out, "while({}){{", canonical_expr_rec(cond, func, module, visited));
+            for st in body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::ForCounted(cf) => {
+            let _ = write!(
+                out,
+                "for(l{}={};{};{};{}){{",
+                cf.iv.0,
+                canonical_expr_rec(&cf.init, func, module, visited),
+                canonical_expr_rec(&cf.limit, func, module, visited),
+                cf.inclusive,
+                cf.step
+            );
+            for st in &cf.body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::SwitchUnion { scrutinee, arms, default_body, .. } => {
+            let _ = write!(out, "swu(l{}){{", scrutinee.0);
+            for a in arms {
+                let _ = write!(out, "c{}:", a.tag);
+                for st in &a.body {
+                    canonical_stmt_rec(st, func, module, visited, out);
+                    out.push(';');
+                }
+            }
+            out.push_str("d:");
+            for st in default_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            let _ = write!(out, "swi({}){{", canonical_expr_rec(scrutinee, func, module, visited));
+            for (tag, body) in arms {
+                let _ = write!(out, "c{tag}:");
+                for st in body {
+                    canonical_stmt_rec(st, func, module, visited, out);
+                    out.push(';');
+                }
+            }
+            out.push_str("d:");
+            for st in default_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::Return { value, .. } => {
+            out.push_str("ret");
+            if let Some(v) = value {
+                let _ = write!(out, "({})", canonical_expr_rec(v, func, module, visited));
+            }
+        }
+        Stmt::Break { .. } => out.push_str("brk"),
+        Stmt::Continue { .. } => out.push_str("cnt"),
+        Stmt::ExprStmt { expr, .. } => out.push_str(&canonical_expr_rec(expr, func, module, visited)),
+        Stmt::Print { args, .. } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            let _ = write!(out, "print({})", a.join(","));
+        }
+        Stmt::Fail { code, msg, .. } => {
+            let _ = write!(
+                out,
+                "fail({},{msg:?})",
+                canonical_expr_rec(code, func, module, visited)
+            );
+        }
+        Stmt::Contract { kind, cond, .. } => {
+            let _ = write!(
+                out,
+                "ctr_{kind:?}({})",
+                canonical_expr_rec(cond, func, module, visited)
+            );
+        }
+    }
+}
+
+fn canonical_expr_rec(
+    e: &Expr,
+    func: &Function,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+) -> String {
     match &e.kind {
         ExprKind::LitI32(v) => format!("i32({v})"),
         ExprKind::LitU32(v) => format!("u32({v})"),
         ExprKind::LitI53(v) => format!("i53({v})"),
         ExprKind::LitF64(v) => format!("f64({:x})", v.to_bits()),
         ExprKind::LitBool(b) => format!("{b}"),
+        ExprKind::BytesLit(b) => {
+            let mut s = String::from("bytes(");
+            for byte in b {
+                let _ = write!(s, "{byte:02x}");
+            }
+            s.push(')');
+            s
+        }
+        ExprKind::ConstTable(data) => format!("const_table({data:?})"),
         ExprKind::Local(l) => {
             if let Some(pi) = func.params.iter().position(|&p| p == *l) {
                 format!("p{pi}")
@@ -359,9 +576,16 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
                 format!("l{}", l.0)
             }
         }
-        ExprKind::Global(g) => format!("g:{}", module.globals[g.0 as usize].name),
+        ExprKind::Global(g) => {
+            let gd = &module.globals[g.0 as usize];
+            let init_enc = canonical_expr_rec(&gd.init, func, module, visited);
+            let h = sha256_hex(init_enc.as_bytes());
+            let mut_tag = if gd.is_const { "const" } else { "let" };
+            format!("g:{mut_tag}:{}#{}", gd.name, &h[..12])
+        }
+        ExprKind::FnRef(fid) => format!("fn:{}", module.functions[fid.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
-        ExprKind::Old(inner) => format!("old({})", canonical_expr(inner, func, module)),
+        ExprKind::Old(inner) => format!("old({})", canonical_expr_rec(inner, func, module, visited)),
         ExprKind::RangedCheck {
             expr,
             lo,
@@ -374,45 +598,115 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             } else {
                 "ranged"
             };
-            format!("{tag}<{lo},{hi}>({})", canonical_expr(expr, func, module))
+            format!("{tag}<{lo},{hi}>({})", canonical_expr_rec(expr, func, module, visited))
         }
         ExprKind::Clamp { val, lo, hi, .. } => format!(
             "clamp({}, {}, {})",
-            canonical_expr(val, func, module),
-            canonical_expr(lo, func, module),
-            canonical_expr(hi, func, module)
+            canonical_expr_rec(val, func, module, visited),
+            canonical_expr_rec(lo, func, module, visited),
+            canonical_expr_rec(hi, func, module, visited)
         ),
-        ExprKind::ValueArrayPop { arr } => format!("{}.pop()", canonical_expr(arr, func, module)),
-        ExprKind::ValueArrayClear { arr } => format!("{}.clear()", canonical_expr(arr, func, module)),
-        ExprKind::LengthGet { buf } => format!("{}.length", canonical_expr(buf, func, module)),
-        ExprKind::Un { op, arg } => format!("({op:?} {})", canonical_expr(arg, func, module)),
-        ExprKind::Cast { to, arg, .. } => format!(
-            "cast<{}>({})",
-            to.display(&module.types),
-            canonical_expr(arg, func, module)
+        ExprKind::ValueArrayPush { arr, value } => format!(
+            "{}.push({})",
+            canonical_expr_rec(arr, func, module, visited),
+            canonical_expr_rec(value, func, module, visited)
+        ),
+        ExprKind::ValueArrayPop { arr } => {
+            format!("{}.pop()", canonical_expr_rec(arr, func, module, visited))
+        }
+        ExprKind::ValueArrayClear { arr } => {
+            format!("{}.clear()", canonical_expr_rec(arr, func, module, visited))
+        }
+        ExprKind::LengthGet { buf } => {
+            format!("{}.length", canonical_expr_rec(buf, func, module, visited))
+        }
+        ExprKind::Un { op, arg } => {
+            format!("({op:?} {})", canonical_expr_rec(arg, func, module, visited))
+        }
+        ExprKind::Cast { to, arg, mode } => format!(
+            "cast<{}:{mode:?}>({})",
+            ty_lock_sig(*to, module),
+            canonical_expr_rec(arg, func, module, visited)
         ),
         ExprKind::Bin { op, left, right } => format!(
             "({} {op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::I53Bin { op, left, right, .. } => format!(
             "({} i53:{op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::IntDiv { op, left, right, .. } => format!(
             "({} {op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::IndexGet { buf, index, .. } => format!(
             "{}[{}]",
-            canonical_expr(buf, func, module),
-            canonical_expr(index, func, module)
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(index, func, module, visited)
         ),
+        ExprKind::SlabAtField {
+            slab,
+            struct_id,
+            index,
+            field_idx,
+            ..
+        } => {
+            let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
+            format!(
+                "slab({}[{}].{fname})",
+                canonical_expr_rec(slab, func, module, visited),
+                canonical_expr_rec(index, func, module, visited)
+            )
+        }
+        ExprKind::SlabRowRev { slab, index, .. } => format!(
+            "slab_rev({},{})",
+            canonical_expr_rec(slab, func, module, visited),
+            canonical_expr_rec(index, func, module, visited)
+        ),
+        ExprKind::BinaryRead { kind, buf, offset, .. } => format!(
+            "read_{kind:?}({},{})",
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(offset, func, module, visited)
+        ),
+        ExprKind::OpenSlab { bytes, struct_id } => format!(
+            "openSlab<{}>({})",
+            ty_lock_sig(Ty::Struct(*struct_id), module),
+            canonical_expr_rec(bytes, func, module, visited)
+        ),
+        ExprKind::NewTypedArray { kind, len } => format!(
+            "new_{kind:?}({})",
+            canonical_expr_rec(len, func, module, visited)
+        ),
+        ExprKind::NewValueArray { elem, initial_cap } => format!(
+            "new_va<{}>({})",
+            ty_lock_sig(elem.ty(), module),
+            canonical_expr_rec(initial_cap, func, module, visited)
+        ),
+        ExprKind::StrSlice { base, start, end } => format!(
+            "strSlice({},{},{})",
+            canonical_expr_rec(base, func, module, visited),
+            canonical_expr_rec(start, func, module, visited),
+            canonical_expr_rec(end, func, module, visited)
+        ),
+        ExprKind::Subarray { base, start, end, .. } => format!(
+            "subarray({},{},{})",
+            canonical_expr_rec(base, func, module, visited),
+            canonical_expr_rec(start, func, module, visited),
+            canonical_expr_rec(end, func, module, visited)
+        ),
+        ExprKind::StrOp { op, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("str_{op:?}({})", a.join(","))
+        }
         ExprKind::FieldGet { base, field_idx, .. } => {
-            format!("{}.f{field_idx}", canonical_expr(base, func, module))
+            format!("{}.f{field_idx}", canonical_expr_rec(base, func, module, visited))
         }
         ExprKind::Ternary {
             cond,
@@ -420,9 +714,9 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             else_expr,
         } => format!(
             "({}?{}:{})",
-            canonical_expr(cond, func, module),
-            canonical_expr(then_expr, func, module),
-            canonical_expr(else_expr, func, module)
+            canonical_expr_rec(cond, func, module, visited),
+            canonical_expr_rec(then_expr, func, module, visited),
+            canonical_expr_rec(else_expr, func, module, visited)
         ),
         ExprKind::Quantifier {
             is_forall,
@@ -433,15 +727,103 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
         } => format!(
             "{}({},{},{})",
             if *is_forall { "forall" } else { "exists" },
-            canonical_expr(lo, func, module),
-            canonical_expr(hi, func, module),
-            canonical_expr(body, func, module)
+            canonical_expr_rec(lo, func, module, visited),
+            canonical_expr_rec(hi, func, module, visited),
+            canonical_expr_rec(body, func, module, visited)
         ),
         ExprKind::Call { callee, args } => {
-            let a: Vec<String> = args.iter().map(|x| canonical_expr(x, func, module)).collect();
-            format!("{}({})", module.functions[callee.0 as usize].name, a.join(","))
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            let bh = canonical_fn_body_hash(*callee, module, visited);
+            format!("{}#{bh}({})", module.functions[callee.0 as usize].name, a.join(","))
         }
-        _ => format!("{:?}", e.ty),
+        ExprKind::CallParam { param, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("fnparam(l{},[{}])", param.0, a.join(","))
+        }
+        ExprKind::Math { op, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("Math.{op:?}({})", a.join(","))
+        }
+        ExprKind::UnionTag { base, .. } => {
+            format!("{}.kind", canonical_expr_rec(base, func, module, visited))
+        }
+        ExprKind::UnionFieldGet {
+            base,
+            struct_id,
+            field_idx,
+            ..
+        } => {
+            let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
+            format!("{}.{fname}", canonical_expr_rec(base, func, module, visited))
+        }
+        ExprKind::StructLit { struct_id, fields } => {
+            let s = module.types.struct_def(*struct_id);
+            let f: Vec<String> = fields
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("{}{{{}}}", s.name, f.join(","))
+        }
+        ExprKind::UnionLit {
+            union_id,
+            arm_tag,
+            fields,
+            ..
+        } => {
+            let u = module.types.union_def(*union_id);
+            let f: Vec<String> = fields
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("{}#{arm_tag}{{{}}}", u.name, f.join(","))
+        }
+    }
+}
+
+fn ty_lock_sig(ty: Ty, module: &Module) -> String {
+    match ty {
+        Ty::Struct(sid) => {
+            let s = module.types.struct_def(sid);
+            let mut out = format!("{}{{", s.name);
+            for (i, fld) in s.fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}:{}", fld.name, ty_lock_sig(fld.ty, module));
+                if let Some((lo, hi)) = fld.range {
+                    let _ = write!(out, "[{lo}..{hi}]");
+                }
+                if let Some(b) = fld.brand {
+                    let _ = write!(out, "@{}", module.interner.resolve(b));
+                }
+            }
+            out.push('}');
+            out
+        }
+        Ty::Union(uid) => {
+            let u = module.types.union_def(uid);
+            let mut out = format!("{}(", u.name);
+            for (i, arm) in u.arms.iter().enumerate() {
+                if i > 0 {
+                    out.push('|');
+                }
+                out.push_str(&ty_lock_sig(Ty::Struct(arm.struct_id), module));
+            }
+            out.push(')');
+            out
+        }
+        Ty::SlabView(sid) => format!("SlabView<{}>", ty_lock_sig(Ty::Struct(sid), module)),
+        Ty::ValueArray(elem) => format!("ValueArray<{}>", ty_lock_sig(elem.ty(), module)),
+        _ => ty.display(&module.types),
     }
 }
 
@@ -484,12 +866,14 @@ fn collect_proof_hints(stmts: &[Stmt], func: &Function, module: &Module, out: &m
 
 #[derive(Clone, Debug)]
 pub struct PerturbationSurvivor {
+    pub file: String,
     pub fn_name: String,
     pub perturbation: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct MutantSurvivor {
+    pub file: String,
     pub fn_name: String,
     pub line: u32,
     pub description: String,
@@ -497,6 +881,7 @@ pub struct MutantSurvivor {
 
 #[derive(Clone, Debug)]
 pub struct DegenerateWarning {
+    pub file: String,
     pub fn_name: String,
     pub dominant_return: String,
     pub fraction_pct: u32,
@@ -534,8 +919,8 @@ impl SpecStrengthReport {
         for m in &self.mutant_survivors {
             let _ = writeln!(
                 out,
-                "  SURVIVED_MUTANT `{}` L{}: {} (not caught by any contract)",
-                m.fn_name, m.line, m.description
+                "  SURVIVED_MUTANT `{}` ({}:L{}): {} (not caught by any contract)",
+                m.fn_name, m.file, m.line, m.description
             );
         }
         for d in &self.degenerate_warnings {
@@ -545,6 +930,57 @@ impl SpecStrengthReport {
                 d.fn_name, d.fraction_pct, d.dominant_return
             );
         }
+        out
+    }
+
+    pub fn format_json(&self) -> String {
+        let mut out = format!(
+            "{{\"elapsedMs\":{},\"perturbationsTested\":{},\"perturbationsKilled\":{},\"mutantsTested\":{},\"mutantsKilled\":{},\"perturbationSurvivors\":[",
+            self.elapsed_ms,
+            self.perturbations_tested,
+            self.perturbations_killed,
+            self.mutants_tested,
+            self.mutants_killed
+        );
+        for (i, p) in self.perturbation_survivors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &p.file);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &p.fn_name);
+            out.push_str(",\"perturbation\":");
+            push_json_str(&mut out, &p.perturbation);
+            out.push('}');
+        }
+        out.push_str("],\"mutantSurvivors\":[");
+        for (i, m) in self.mutant_survivors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &m.file);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &m.fn_name);
+            let _ = write!(out, ",\"line\":{},\"description\":", m.line);
+            push_json_str(&mut out, &m.description);
+            out.push('}');
+        }
+        out.push_str("],\"degenerateWarnings\":[");
+        for (i, d) in self.degenerate_warnings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"file\":");
+            push_json_str(&mut out, &d.file);
+            out.push_str(",\"fn\":");
+            push_json_str(&mut out, &d.fn_name);
+            let _ = write!(out, ",\"fractionPct\":{},\"dominantReturn\":", d.fraction_pct);
+            push_json_str(&mut out, &d.dominant_return);
+            out.push('}');
+        }
+        out.push_str("]}");
         out
     }
 }
@@ -691,7 +1127,11 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
                 );
                 let vname = format!("__mut_{}", mut_specs.len());
                 let _ = writeln!(script, "const {vname} = (() => {{\n{js_m}\nreturn {};\n}})();", f.name);
-                let line = span_to_line_approx(span);
+                let fn_entry = checked.report.functions.iter().find(|e| e.name == f.name);
+                let raw_line = span_to_line(&checked.source, span);
+                let fn_raw_line = span_to_line(&checked.source, f.span);
+                let line = fn_entry
+                    .map_or(raw_line, |e| e.line + raw_line.saturating_sub(fn_raw_line));
                 mut_specs.push(MutSpec {
                     fn_name: f.name.clone(),
                     line,
@@ -766,23 +1206,47 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
             perturbations_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("PERT_SURV ") {
             let mut p = rest.splitn(2, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             perturbation_survivors.push(PerturbationSurvivor {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 perturbation: p.next().unwrap_or("").to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("MUT_KILLED ") {
             mutants_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MUT_SURV ") {
             let mut p = rest.splitn(3, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             mutant_survivors.push(MutantSurvivor {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 line: p.next().unwrap_or("1").parse().unwrap_or(1),
                 description: p.next().unwrap_or("").to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("DEGEN ") {
             let mut p = rest.splitn(3, '\t');
+            let fn_name = p.next().unwrap_or("").to_owned();
+            let file = checked
+                .report
+                .functions
+                .iter()
+                .find(|e| e.name == fn_name)
+                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
             degenerate_warnings.push(DegenerateWarning {
-                fn_name: p.next().unwrap_or("").to_owned(),
+                file,
+                fn_name,
                 fraction_pct: p.next().unwrap_or("0").parse().unwrap_or(0),
                 dominant_return: p.next().unwrap_or("").to_owned(),
             });
@@ -801,295 +1265,7 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
     })
 }
 
-fn span_to_line_approx(span: u32) -> u32 {
-    (span / 40).max(1)
+fn span_to_line(src: &str, span: u32) -> u32 {
+    let end = (span as usize).min(src.len());
+    (src.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() as u32) + 1
 }
-
-fn perturb_returns(stmts: &mut [Stmt], ret_ty: Ty, delta: i32) {
-    for s in stmts {
-        match s {
-            Stmt::Return { value: Some(v), span } => {
-                let sp = *span;
-                if delta == 0 {
-                    v.kind = match ret_ty {
-                        Ty::U32 => ExprKind::LitU32(0),
-                        Ty::I53 => ExprKind::LitI53(0),
-                        _ => ExprKind::LitI32(0),
-                    };
-                } else {
-                    let orig = v.clone();
-                    let lit = Expr {
-                        ty: ret_ty,
-                        span: sp,
-                        brand: None,
-                        kind: match ret_ty {
-                            Ty::U32 => ExprKind::LitU32(delta.unsigned_abs()),
-                            Ty::I53 => ExprKind::LitI53(delta as i64),
-                            _ => ExprKind::LitI32(delta),
-                        },
-                    };
-                    let op = if delta < 0 && ret_ty == Ty::U32 {
-                        BinOp::Sub
-                    } else {
-                        BinOp::Add
-                    };
-                    v.kind = if ret_ty == Ty::I53 {
-                        ExprKind::I53Bin {
-                            op,
-                            left: Box::new(orig),
-                            right: Box::new(lit),
-                            unchecked: false,
-                            spec_exact: false,
-                        }
-                    } else {
-                        ExprKind::Bin {
-                            op,
-                            left: Box::new(orig),
-                            right: Box::new(lit),
-                        }
-                    };
-                }
-            }
-            Stmt::If { then_body, else_body, .. } => {
-                perturb_returns(then_body, ret_ty, delta);
-                perturb_returns(else_body, ret_ty, delta);
-            }
-            Stmt::While { body, .. } => perturb_returns(body, ret_ty, delta),
-            Stmt::ForCounted(cf) => perturb_returns(&mut cf.body, ret_ty, delta),
-            Stmt::SwitchUnion { arms, default_body, .. } => {
-                for a in arms {
-                    perturb_returns(&mut a.body, ret_ty, delta);
-                }
-                perturb_returns(default_body, ret_ty, delta);
-            }
-            Stmt::SwitchInt { arms, default_body, .. } => {
-                for (_, b) in arms {
-                    perturb_returns(b, ret_ty, delta);
-                }
-                perturb_returns(default_body, ret_ty, delta);
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_mutant_sites(stmts: &[Stmt], limit: usize) -> Vec<(u32, String)> {
-    let mut out = Vec::new();
-    fn walk_expr(e: &Expr, out: &mut Vec<(u32, String)>, limit: usize) {
-        if out.len() >= limit {
-            return;
-        }
-        match &e.kind {
-            ExprKind::Bin { op, left, right } => {
-                if let Some(desc) = match op {
-                    BinOp::Lt => Some("flip `<` to `<=`"),
-                    BinOp::Le => Some("flip `<=` to `<`"),
-                    BinOp::Gt => Some("flip `>` to `>=`"),
-                    BinOp::Ge => Some("flip `>=` to `>`"),
-                    _ => None,
-                } {
-                    out.push((e.span, desc.to_owned()));
-                }
-                walk_expr(left, out, limit);
-                walk_expr(right, out, limit);
-            }
-            ExprKind::Ternary { cond, then_expr, else_expr } => {
-                walk_expr(cond, out, limit);
-                walk_expr(then_expr, out, limit);
-                walk_expr(else_expr, out, limit);
-            }
-            _ => {}
-        }
-    }
-    fn walk_stmts(stmts: &[Stmt], out: &mut Vec<(u32, String)>, limit: usize) {
-        for s in stmts {
-            if out.len() >= limit {
-                return;
-            }
-            match s {
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    walk_expr(cond, out, limit);
-                    walk_stmts(then_body, out, limit);
-                    walk_stmts(else_body, out, limit);
-                }
-                Stmt::While { body, .. } => walk_stmts(body, out, limit),
-                Stmt::ForCounted(cf) => walk_stmts(&cf.body, out, limit),
-                Stmt::IndexAssign { span, .. } => {
-                    out.push((*span, "drop buffer write".to_owned()));
-                }
-                _ => {}
-            }
-        }
-    }
-    walk_stmts(stmts, &mut out, limit);
-    out
-}
-
-fn apply_mutant_site(stmts: &mut [Stmt], target_idx: usize) -> bool {
-    let mut cur = 0usize;
-    fn mut_expr(e: &mut Expr, cur: &mut usize, target: usize) -> bool {
-        match &mut e.kind {
-            ExprKind::Bin { op, left, right } => {
-                let flipped = match *op {
-                    BinOp::Lt => Some(BinOp::Le),
-                    BinOp::Le => Some(BinOp::Lt),
-                    BinOp::Gt => Some(BinOp::Ge),
-                    BinOp::Ge => Some(BinOp::Gt),
-                    _ => None,
-                };
-                if let Some(new_op) = flipped {
-                    if *cur == target {
-                        *op = new_op;
-                        return true;
-                    }
-                    *cur += 1;
-                }
-                mut_expr(left, cur, target) || mut_expr(right, cur, target)
-            }
-            ExprKind::Ternary { cond, then_expr, else_expr } => {
-                mut_expr(cond, cur, target)
-                    || mut_expr(then_expr, cur, target)
-                    || mut_expr(else_expr, cur, target)
-            }
-            _ => false,
-        }
-    }
-    fn mut_stmts(stmts: &mut [Stmt], cur: &mut usize, target: usize) -> bool {
-        for s in stmts {
-            match s {
-                Stmt::If { cond, then_body, else_body, .. } => {
-                    if mut_expr(cond, cur, target)
-                        || mut_stmts(then_body, cur, target)
-                        || mut_stmts(else_body, cur, target)
-                    {
-                        return true;
-                    }
-                }
-                Stmt::While { body, .. } => {
-                    if mut_stmts(body, cur, target) {
-                        return true;
-                    }
-                }
-                Stmt::ForCounted(cf) => {
-                    if mut_stmts(&mut cf.body, cur, target) {
-                        return true;
-                    }
-                }
-                Stmt::IndexAssign { span, .. } => {
-                    if *cur == target {
-                        let sp = *span;
-                        *s = Stmt::ExprStmt {
-                            expr: Expr {
-                                ty: Ty::I32,
-                                span: sp,
-                                brand: None,
-                                kind: ExprKind::LitI32(0),
-                            },
-                            span: sp,
-                        };
-                        return true;
-                    }
-                    *cur += 1;
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-    mut_stmts(stmts, &mut cur, target_idx)
-}
-
-const SPEC_STRENGTH_DRIVER_JS: &str = r#"
-let __rng = 0x59EC_2026n;
-function __nextU32() {
-  let x = __rng;
-  x ^= x << 13n; x &= 0xffffffffffffffffn;
-  x ^= x >> 7n;
-  x ^= x << 17n; x &= 0xffffffffffffffffn;
-  __rng = x;
-  return Number(x & 0xffffffffn) >>> 0;
-}
-const __CTORS = { Float64Array, Float32Array, Int32Array, Uint32Array, Int16Array, Uint16Array, Int8Array, Uint8Array };
-const __I32 = [0, 1, -1, 2, 5, 10, 42, -7];
-const __U32 = [0, 1, 2, 5, 10, 42];
-function __clone(args, params) {
-  return args.map((v, i) => __CTORS[params[i]] ? new __CTORS[params[i]](v) : v);
-}
-function __makeVec(params, round) {
-  const args = new Array(params.length);
-  const lens = [];
-  for (let i = 0; i < params.length; i++) {
-    const Ctor = __CTORS[params[i]];
-    if (Ctor) {
-      const len = (round % 6) + 1;
-      const a = new Ctor(len);
-      for (let j = 0; j < len; j++) a[j] = ((__nextU32() % 11) - 3);
-      args[i] = a;
-      lens.push(len);
-    }
-  }
-  for (let i = 0; i < params.length; i++) {
-    const k = params[i];
-    if (__CTORS[k]) continue;
-    if (k === "bool") args[i] = ((round + i) & 1) === 1;
-    else if (k === "i32") args[i] = (lens.length && round % 3 === 0) ? lens[0] : __I32[(round + i) % __I32.length];
-    else if (k === "u32") args[i] = __U32[(round + i) % __U32.length];
-    else if (k === "i53") args[i] = __I32[(round + i) % __I32.length];
-    else args[i] = (round % 5) - 2;
-  }
-  return args;
-}
-
-// Collect valid (requires-passing) input pool per function + check degenerate constant returns!
-const __validPool = {};
-for (const [name, t] of Object.entries(__targets)) {
-  const pool = [];
-  const retCounts = new Map();
-  for (let r = 0; r < 64; r++) {
-    const args = __makeVec(t.params, r);
-    try {
-      const rv = t.fn(...__clone(args, t.params));
-      pool.push(args);
-      const key = String(rv);
-      retCounts.set(key, (retCounts.get(key) || 0) + 1);
-    } catch (_) {}
-  }
-  __validPool[name] = pool;
-  if (pool.length >= 16 && t.params.length > 0) {
-    let bestK = "", bestC = 0;
-    for (const [k, c] of retCounts.entries()) {
-      if (c > bestC) { bestK = k; bestC = c; }
-    }
-    const pct = Math.round((bestC * 100) / pool.length);
-    if (pct >= 96 && bestK !== "undefined") {
-      console.log("DEGEN " + name + "\t" + pct + "\t" + bestK);
-    }
-  }
-}
-
-let pertKilled = 0;
-for (const p of __perts) {
-  const pool = __validPool[p.fnName] || [];
-  const params = __targets[p.fnName].params;
-  let killed = false;
-  for (const args of pool) {
-    try { p.fn(...__clone(args, params)); } catch (_) { killed = true; break; }
-  }
-  if (killed) pertKilled++;
-  else if (pool.length > 0) console.log("PERT_SURV " + p.fnName + "\t" + p.label);
-}
-console.log("PERT_KILLED " + pertKilled);
-
-let mutKilled = 0;
-for (const m of __muts) {
-  const pool = __validPool[m.fnName] || [];
-  const params = __targets[m.fnName].params;
-  let killed = false;
-  for (const args of pool) {
-    try { m.fn(...__clone(args, params)); } catch (_) { killed = true; break; }
-  }
-  if (killed) mutKilled++;
-  else if (pool.length > 0) console.log("MUT_SURV " + m.fnName + "\t" + m.line + "\t" + m.desc);
-}
-console.log("MUT_KILLED " + mutKilled);
-"#;

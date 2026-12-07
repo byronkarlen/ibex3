@@ -1326,7 +1326,7 @@ impl Checker {
             if let Some(b) = eff_brand {
                 self.global_brands.insert(gid, b);
             }
-            let is_readonly = matches!(init.kind, ExprKind::ConstTable(_) | ExprKind::BytesLit(_))
+            let is_readonly = self.expr_is_readonly_global_init(&init)
                 || matches!(ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_));
             let inferred_range = if is_const
                 && let ExprKind::RangedCheck { lo, hi, .. } = init.kind
@@ -1348,6 +1348,26 @@ impl Checker {
                 init,
                 span: d.span.start,
             });
+        }
+    }
+
+    fn expr_is_readonly_global_init(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::ConstTable(_) | ExprKind::BytesLit(_) => true,
+            ExprKind::Global(g) => self.globals[g.0 as usize].is_readonly,
+            ExprKind::Subarray { base, .. }
+            | ExprKind::StrSlice { base, .. }
+            | ExprKind::OpenSlab { bytes: base, .. }
+            | ExprKind::SlabAtField { slab: base, .. } => self.expr_is_readonly_global_init(base),
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                self.expr_is_readonly_global_init(then_expr)
+                    || self.expr_is_readonly_global_init(else_expr)
+            }
+            _ => false,
         }
     }
 

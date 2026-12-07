@@ -1,11 +1,11 @@
 //! Bottom-up acyclic modular call summaries, `BinaryRead`/`BinaryWrite` DBM discharge,
 //! program-constant widening thresholds, and `@ibx:require(trap-atomic)` verification (v0.5.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::diag::DiagBag;
 use crate::ir::*;
-use crate::types::{ParamMode, Ty};
+use crate::types::Ty;
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_t1::{FnVarMap, LinVal, sim_step_stmt, sim_step_stmts};
 use crate::verify_t1_eval::{
@@ -68,7 +68,7 @@ pub(crate) fn topo_order_functions(module: &Module) -> Vec<usize> {
     order
 }
 
-fn collect_direct_callees_stmts(stmts: &[Stmt], out: &mut BTreeSet<usize>) {
+pub(crate) fn collect_direct_callees_stmts(stmts: &[Stmt], out: &mut BTreeSet<usize>) {
     for s in stmts {
         match s {
             Stmt::Let { init, .. }
@@ -127,18 +127,23 @@ fn collect_direct_callees_stmts(stmts: &[Stmt], out: &mut BTreeSet<usize>) {
                 }
                 collect_direct_callees_stmts(default_body, out);
             }
-            Stmt::Return { value: Some(v), .. } => collect_direct_callees_expr(v, out),
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
+                collect_direct_callees_expr(v, out)
+            }
             Stmt::Print { args, .. } => {
                 for a in args {
                     collect_direct_callees_expr(a, out);
                 }
             }
-            _ => {}
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
         }
     }
 }
 
-fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
+pub(crate) fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
     match &e.kind {
         ExprKind::Call { callee, args } => {
             out.insert(callee.0 as usize);
@@ -348,121 +353,6 @@ fn join_ret_minus_var(exits: &[ExitReturnState], target_var: usize) -> Option<(i
     }
 }
 
-/// Substitute formal parameter locals in `e` with caller argument expressions so a callee's
-/// `requires(...)` clause can be proved directly in the caller's DBM state!
-pub(crate) fn substitute_expr_args(
-    e: &Expr,
-    formal_params: &[LocalId],
-    actual_args: &[Expr],
-) -> Expr {
-    let mut map = BTreeMap::new();
-    for (&fp, arg) in formal_params.iter().zip(actual_args.iter()) {
-        map.insert(fp, arg);
-    }
-    subst_expr_inner(e, &map)
-}
-
-fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::Local(l) => {
-            if let Some(rep) = map.get(l) {
-                return (*rep).clone();
-            }
-            ExprKind::Local(*l)
-        }
-        ExprKind::Bin { op, left, right } => ExprKind::Bin {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-        },
-        ExprKind::I53Bin {
-            op,
-            left,
-            right,
-            unchecked,
-            spec_exact,
-        } => ExprKind::I53Bin {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-            unchecked: *unchecked,
-            spec_exact: *spec_exact,
-        },
-        ExprKind::IntDiv {
-            op,
-            left,
-            right,
-            unchecked,
-        } => ExprKind::IntDiv {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-            unchecked: *unchecked,
-        },
-        ExprKind::Un { op, arg } => ExprKind::Un {
-            op: *op,
-            arg: Box::new(subst_expr_inner(arg, map)),
-        },
-        ExprKind::Cast { to, arg, mode } => ExprKind::Cast {
-            to: *to,
-            arg: Box::new(subst_expr_inner(arg, map)),
-            mode: *mode,
-        },
-        ExprKind::LengthGet { buf } => ExprKind::LengthGet {
-            buf: Box::new(subst_expr_inner(buf, map)),
-        },
-        ExprKind::FieldGet {
-            base,
-            struct_id,
-            field_idx,
-        } => ExprKind::FieldGet {
-            base: Box::new(subst_expr_inner(base, map)),
-            struct_id: *struct_id,
-            field_idx: *field_idx,
-        },
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => ExprKind::Ternary {
-            cond: Box::new(subst_expr_inner(cond, map)),
-            then_expr: Box::new(subst_expr_inner(then_expr, map)),
-            else_expr: Box::new(subst_expr_inner(else_expr, map)),
-        },
-        ExprKind::RangedCheck {
-            expr,
-            lo,
-            hi,
-            runtime_checked,
-            unchecked,
-        } => ExprKind::RangedCheck {
-            expr: Box::new(subst_expr_inner(expr, map)),
-            lo: *lo,
-            hi: *hi,
-            runtime_checked: *runtime_checked,
-            unchecked: *unchecked,
-        },
-        ExprKind::Clamp {
-            val,
-            lo,
-            hi,
-            unchecked,
-        } => ExprKind::Clamp {
-            val: Box::new(subst_expr_inner(val, map)),
-            lo: Box::new(subst_expr_inner(lo, map)),
-            hi: Box::new(subst_expr_inner(hi, map)),
-            unchecked: *unchecked,
-        },
-        other => other.clone(),
-    };
-    Expr {
-        ty: e.ty,
-        span: e.span,
-        brand: e.brand,
-        kind,
-    }
-}
-
 /// Check every `requires(...)` clause of `callee_summary` at a caller call site.
 /// Returns `Vec<(proved, label)>`.
 pub(crate) fn check_call_requires(
@@ -471,10 +361,17 @@ pub(crate) fn check_call_requires(
     args: &[Expr],
     caller_vmap: &FnVarMap,
 ) -> Vec<(bool, String)> {
+    let args_have_havoc = args.len() > 1
+        && args.iter().any(crate::verify_v010::expr_has_va_havoc);
     let mut out = Vec::with_capacity(summary.requires_clauses.len());
     for (req_expr, req_label) in &summary.requires_clauses {
-        let subst = substitute_expr_args(req_expr, &summary.formal_params, args);
-        let ok = is_cond_proved(caller_state, &subst, caller_vmap);
+        let ok = !args_have_havoc
+            && crate::verify_v010::substitute_expr_args_checked(
+                req_expr,
+                &summary.formal_params,
+                args,
+            )
+            .is_some_and(|subst| is_cond_proved(caller_state, &subst, caller_vmap));
         let lbl = req_label
             .clone()
             .unwrap_or_else(|| format!("callee `{}` requires", summary.fn_name));
@@ -503,17 +400,25 @@ pub(crate) fn apply_call_return_summary(
         return;
     }
     // Pre-compute argument linear terms BEFORE forgetting `dv` (in case `dst` appears in `args`!).
+    // Soundness: skip relational links to `ValueArray` lengths or across havoc-containing args so
+    // `idAndWipe(a.length, a)` cannot bind `result == post_clear(a.length)`!
+    let skip_va_rel = args.iter().any(|a| {
+        matches!(a.ty, Ty::ValueArray(_)) || crate::verify_v010::expr_has_va_havoc(a)
+    });
     let mut rel_constraints: Vec<(usize, i128, i128)> = Vec::new();
     for &(pi, lo_off, hi_off) in &summary.ret_rel_params {
-        if let Some(arg) = args.get(pi)
+        if !skip_va_rel
+            && let Some(arg) = args.get(pi)
             && let Some(lv) = eval_lin_expr(arg, state, vmap)
             && lv.var != dv
+            && !vmap.global_va_len_vars.contains(&lv.var)
+            && !vmap.param_va_len_vars.contains(&lv.var)
         {
             rel_constraints.push((lv.var, lo_off + lv.off, hi_off + lv.off));
         }
     }
     for &(pi, lo_off, hi_off) in &summary.ret_rel_lens {
-        if let Some(arg) = args.get(pi) {
+        if !skip_va_rel && let Some(arg) = args.get(pi) && !matches!(arg.ty, Ty::ValueArray(_)) {
             let bref = match arg.kind {
                 ExprKind::Local(l) => Some(BufRef::Local(l)),
                 ExprKind::Global(g) => Some(BufRef::Global(g)),
@@ -522,6 +427,8 @@ pub(crate) fn apply_call_return_summary(
             if let Some(br) = bref
                 && let Some(&lvar) = vmap.len_var.get(&br)
                 && lvar != dv
+                && !vmap.global_va_len_vars.contains(&lvar)
+                && !vmap.param_va_len_vars.contains(&lvar)
             {
                 rel_constraints.push((lvar, lo_off, hi_off));
             }
@@ -773,487 +680,9 @@ fn collect_small_lits_expr(e: &Expr, out: &mut BTreeSet<i128>) {
     }
 }
 
-/// Check `@ibx:require(trap-atomic)`: verify ZERO trap sites are reachable AFTER the first
-/// write to any `Out`/`InOut` parameter (guarantees outputs are never left half-written on a trap!).
-/// Returns spans of any post-write trap sites found.
-pub(crate) fn check_trap_atomic_fn(
-    func: &Function,
-    fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
-) -> Vec<(u32, &'static str)> {
-    let mut violations = Vec::new();
-    let _ = scan_atomic_stmts(
-        &func.body,
-        func,
-        false,
-        fn_may_trap,
-        fn_writes_any,
-        &mut violations,
-    );
-    violations
-}
-
-/// True if `func` has any remaining checked trap site (after Tier 1 discharge).
-pub(crate) fn compute_fn_may_trap(module: &Module) -> Vec<bool> {
-    let nf = module.functions.len();
-    let mut may_trap = vec![false; nf];
-    for (i, f) in module.functions.iter().enumerate() {
-        may_trap[i] = stmts_have_direct_trap(&f.body);
-    }
-    let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nf];
-    for (i, f) in module.functions.iter().enumerate() {
-        collect_direct_callees_stmts(&f.body, &mut deps[i]);
-    }
-    loop {
-        let mut changed = false;
-        for i in 0..nf {
-            for &c in &deps[i] {
-                if may_trap[c] && !may_trap[i] {
-                    may_trap[i] = true;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    may_trap
-}
-
-fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
-                if !*unchecked
-                    || expr_has_direct_trap(buf)
-                    || expr_has_direct_trap(index)
-                    || expr_has_direct_trap(value)
-                {
-                    return true;
-                }
-            }
-            Stmt::BinaryWrite {
-                buf,
-                offset,
-                value,
-                unchecked,
-                ..
-            } => {
-                if !*unchecked
-                    || expr_has_direct_trap(buf)
-                    || expr_has_direct_trap(offset)
-                    || expr_has_direct_trap(value)
-                {
-                    return true;
-                }
-            }
-            Stmt::Let { init, .. }
-            | Stmt::Assign { value: init, .. }
-            | Stmt::ExprStmt { expr: init, .. } => {
-                if expr_has_direct_trap(init) {
-                    return true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                if expr_has_direct_trap(cond)
-                    || stmts_have_direct_trap(then_body)
-                    || stmts_have_direct_trap(else_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                if expr_has_direct_trap(cond) || stmts_have_direct_trap(body) {
-                    return true;
-                }
-            }
-            Stmt::ForCounted(cf) => {
-                let unproved_hoisted = cf.cert.hoisted_bufs.iter().enumerate().any(|(bi, &bref)| {
-                    let proved = cf.cert.hoisted_guard_proved.get(bi).copied().unwrap_or(false);
-                    if proved {
-                        return false;
-                    }
-                    if cf.step > 0 {
-                        let max_off = cf.cert.hoisted_max_off.get(bi).copied().unwrap_or(0);
-                        cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0
-                    } else {
-                        true
-                    }
-                });
-                if unproved_hoisted
-                    || expr_has_direct_trap(&cf.init)
-                    || expr_has_direct_trap(&cf.limit)
-                    || stmts_have_direct_trap(&cf.body)
-                {
-                    return true;
-                }
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                if arms.iter().any(|a| stmts_have_direct_trap(&a.body))
-                    || stmts_have_direct_trap(default_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                if expr_has_direct_trap(scrutinee)
-                    || arms.iter().any(|(_, b)| stmts_have_direct_trap(b))
-                    || stmts_have_direct_trap(default_body)
-                {
-                    return true;
-                }
-            }
-            Stmt::Return { value: Some(v), .. } if expr_has_direct_trap(v) => return true,
-            Stmt::Fail { .. } => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn expr_has_direct_trap(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::OpenSlab { .. }
-        | ExprKind::StrSlice { .. }
-        | ExprKind::NewTypedArray { .. }
-        | ExprKind::NewValueArray { .. }
-        | ExprKind::ValueArrayPush { .. }
-        | ExprKind::ValueArrayPop { .. } => true,
-        ExprKind::ValueArrayClear { arr } => expr_has_direct_trap(arr),
-        ExprKind::Clamp {
-            val,
-            lo,
-            hi,
-            unchecked,
-        } => {
-            !*unchecked
-                || expr_has_direct_trap(val)
-                || expr_has_direct_trap(lo)
-                || expr_has_direct_trap(hi)
-        }
-        ExprKind::Subarray {
-            base,
-            start,
-            end,
-            unchecked,
-        } => {
-            !*unchecked
-                || expr_has_direct_trap(base)
-                || expr_has_direct_trap(start)
-                || expr_has_direct_trap(end)
-        }
-        ExprKind::IndexGet {
-            buf,
-            index,
-            unchecked,
-        } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(index),
-        ExprKind::BinaryRead {
-            buf,
-            offset,
-            unchecked,
-            ..
-        } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(offset),
-        ExprKind::SlabAtField {
-            slab,
-            index,
-            unchecked,
-            range,
-            ..
-        } => {
-            !*unchecked
-                || range.is_some()
-                || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
-                || expr_has_direct_trap(slab)
-                || expr_has_direct_trap(index)
-        }
-        ExprKind::SlabRowRev {
-            slab,
-            index,
-            unchecked,
-        } => !*unchecked || expr_has_direct_trap(slab) || expr_has_direct_trap(index),
-        ExprKind::I53Bin {
-            left,
-            right,
-            unchecked,
-            spec_exact,
-            ..
-        } => (!*spec_exact && !*unchecked) || expr_has_direct_trap(left) || expr_has_direct_trap(right),
-        ExprKind::IntDiv {
-            left,
-            right,
-            unchecked,
-            ..
-        } => !*unchecked || expr_has_direct_trap(left) || expr_has_direct_trap(right),
-        ExprKind::Cast { arg, mode, .. } => {
-            matches!(mode, CastMode::Checked { unchecked: false }) || expr_has_direct_trap(arg)
-        }
-        ExprKind::Math { op: MathOp::Abs, args } if e.ty == Ty::I32 => {
-            true || args.iter().any(expr_has_direct_trap)
-        }
-        ExprKind::Bin { left, right, .. } => {
-            expr_has_direct_trap(left) || expr_has_direct_trap(right)
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg } => expr_has_direct_trap(arg),
-        ExprKind::RangedCheck {
-            expr: arg,
-            runtime_checked,
-            unchecked,
-            ..
-        } => (*runtime_checked && !*unchecked) || expr_has_direct_trap(arg),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            expr_has_direct_trap(cond)
-                || expr_has_direct_trap(then_expr)
-                || expr_has_direct_trap(else_expr)
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_direct_trap),
-        _ => false,
-    }
-}
-
-fn scan_atomic_stmts(
-    stmts: &[Stmt],
-    func: &Function,
-    mut written_so_far: bool,
-    fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
-    violations: &mut Vec<(u32, &'static str)>,
-) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                span,
-            } => {
-                if written_so_far
-                    && (!*unchecked
-                        || expr_may_trap_with_calls(buf, fn_may_trap)
-                        || expr_may_trap_with_calls(index, fn_may_trap)
-                        || expr_may_trap_with_calls(value, fn_may_trap))
-                {
-                    violations.push((*span, "checked index write after earlier output mutation"));
-                }
-                if is_param_buf(buf, func) {
-                    written_so_far = true;
-                }
-            }
-            Stmt::BinaryWrite {
-                buf,
-                offset,
-                value,
-                unchecked,
-                span,
-                ..
-            } => {
-                if written_so_far
-                    && (!*unchecked
-                        || expr_may_trap_with_calls(buf, fn_may_trap)
-                        || expr_may_trap_with_calls(offset, fn_may_trap)
-                        || expr_may_trap_with_calls(value, fn_may_trap))
-                {
-                    violations.push((*span, "checked binary write after earlier output mutation"));
-                }
-                if is_param_buf(buf, func) {
-                    written_so_far = true;
-                }
-            }
-            Stmt::Let { init, span, .. }
-            | Stmt::Assign { value: init, span, .. }
-            | Stmt::ExprStmt { expr: init, span, .. } => {
-                if written_so_far && expr_may_trap_with_calls(init, fn_may_trap) {
-                    violations.push((*span, "trapping expression after earlier output mutation"));
-                }
-                if expr_calls_writer(init, fn_writes_any) {
-                    written_so_far = true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                span,
-                ..
-            } => {
-                if written_so_far && expr_may_trap_with_calls(cond, fn_may_trap) {
-                    violations.push((*span, "trapping branch condition after output mutation"));
-                }
-                let wt = scan_atomic_stmts(then_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                let we = scan_atomic_stmts(else_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                written_so_far = wt || we;
-            }
-            Stmt::While { cond, body, span, .. } => {
-                // Inside a loop, any write on iteration k precedes traps on iteration k+1!
-                let body_writes = stmts_write_param(body, func, fn_writes_any);
-                if (written_so_far || body_writes) && expr_may_trap_with_calls(cond, fn_may_trap) {
-                    violations.push((*span, "trapping loop condition reachable after output write"));
-                }
-                let w = scan_atomic_stmts(
-                    body,
-                    func,
-                    written_so_far || body_writes,
-                    fn_may_trap,
-                    fn_writes_any,
-                    violations,
-                );
-                written_so_far |= w;
-            }
-            Stmt::ForCounted(cf) => {
-                let body_writes = stmts_write_param(&cf.body, func, fn_writes_any);
-                if written_so_far
-                    && (expr_may_trap_with_calls(&cf.init, fn_may_trap)
-                        || expr_may_trap_with_calls(&cf.limit, fn_may_trap))
-                {
-                    violations.push((cf.span, "trapping loop header after output write"));
-                }
-                let w = scan_atomic_stmts(
-                    &cf.body,
-                    func,
-                    written_so_far || body_writes,
-                    fn_may_trap,
-                    fn_writes_any,
-                    violations,
-                );
-                written_so_far |= w;
-            }
-            Stmt::SwitchUnion { arms, default_body, .. } => {
-                let mut any_w = written_so_far;
-                for a in arms {
-                    any_w |= scan_atomic_stmts(&a.body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                }
-                any_w |= scan_atomic_stmts(default_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                written_so_far = any_w;
-            }
-            Stmt::SwitchInt { scrutinee, arms, default_body, span } => {
-                if written_so_far && expr_may_trap_with_calls(scrutinee, fn_may_trap) {
-                    violations.push((*span, "trapping switch scrutinee after output write"));
-                }
-                let mut any_w = written_so_far;
-                for (_, b) in arms {
-                    any_w |= scan_atomic_stmts(b, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                }
-                any_w |= scan_atomic_stmts(default_body, func, written_so_far, fn_may_trap, fn_writes_any, violations);
-                written_so_far = any_w;
-            }
-            Stmt::Return { value: Some(v), span } => {
-                if written_so_far && expr_may_trap_with_calls(v, fn_may_trap) {
-                    violations.push((*span, "trapping return expression after output write"));
-                }
-                return written_so_far;
-            }
-            Stmt::Fail { span, .. } => {
-                if written_so_far {
-                    violations.push((*span, "`fail(...)` trap after output write"));
-                }
-                return written_so_far;
-            }
-            Stmt::Return { value: None, .. } => return written_so_far,
-            _ => {}
-        }
-    }
-    written_so_far
-}
-
-fn is_param_buf(e: &Expr, func: &Function) -> bool {
-    if let ExprKind::Local(l) = e.kind {
-        let d = &func.locals[l.0 as usize];
-        d.is_param && d.ty.is_buffer() && d.param_mode != ParamMode::In
-    } else {
-        false
-    }
-}
-
-fn expr_may_trap_with_calls(e: &Expr, fn_may_trap: &[bool]) -> bool {
-    if expr_has_direct_trap(e) {
-        return true;
-    }
-    let mut callees = BTreeSet::new();
-    collect_direct_callees_expr(e, &mut callees);
-    callees
-        .into_iter()
-        .any(|ci| fn_may_trap.get(ci).copied().unwrap_or(false))
-}
-
-fn expr_calls_writer(e: &Expr, fn_writes_any: &[bool]) -> bool {
-    let mut callees = BTreeSet::new();
-    collect_direct_callees_expr(e, &mut callees);
-    callees
-        .into_iter()
-        .any(|ci| fn_writes_any.get(ci).copied().unwrap_or(false))
-}
-
-fn stmts_write_param(stmts: &[Stmt], func: &Function, fn_writes_any: &[bool]) -> bool {
-    for s in stmts {
-        match s {
-            Stmt::IndexAssign { buf, .. } | Stmt::BinaryWrite { buf, .. } if is_param_buf(buf, func) => {
-                return true;
-            }
-            Stmt::Let { init, .. }
-            | Stmt::Assign { value: init, .. }
-            | Stmt::ExprStmt { expr: init, .. }
-                if expr_calls_writer(init, fn_writes_any) =>
-            {
-                return true;
-            }
-            Stmt::If { then_body, else_body, .. } => {
-                if stmts_write_param(then_body, func, fn_writes_any)
-                    || stmts_write_param(else_body, func, fn_writes_any)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { body, .. } if stmts_write_param(body, func, fn_writes_any) => return true,
-            Stmt::ForCounted(cf) if stmts_write_param(&cf.body, func, fn_writes_any) => return true,
-            Stmt::SwitchUnion { arms, default_body, .. } => {
-                if arms.iter().any(|a| stmts_write_param(&a.body, func, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_writes_any)
-                {
-                    return true;
-                }
-            }
-            Stmt::SwitchInt { arms, default_body, .. }
-                if arms.iter().any(|(_, b)| stmts_write_param(b, func, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_writes_any) =>
-            {
-                return true;
-            }
-            _ => {}
-        }
-    }
-    false
-}
+pub(crate) use crate::verify_trap::{
+    check_trap_atomic_fn, compute_fn_may_trap, compute_fn_violates_trap_atomic,
+};
 
 /// Extract leading `invariant(...)` predicates at the top of a loop body.
 pub(crate) fn leading_loop_invariants(body: &[Stmt]) -> Vec<Expr> {
@@ -1316,8 +745,10 @@ where
 /// 1. Under `body_in`, `measure >= 0`,
 /// 2. After executing one body iteration from a symbolic snapshot `m0 = measure`, `measure' < m0`
 ///    on EVERY backedge (including `continue` edges without executing the loop suffix!).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_while_decreases(
     body_in: &Dbm,
+    cond: &Expr,
     measure: &Expr,
     body: &mut [Stmt],
     vmap: &FnVarMap,
@@ -1346,13 +777,14 @@ pub(crate) fn prove_while_decreases(
             eval_lin_expr(right, body_in, vmap),
         )
     {
-        return prove_diff_measure_decreases(body_in, la, lb, body, vmap, diags, summaries);
+        return prove_diff_measure_decreases(body_in, cond, la, lb, body, vmap, diags, summaries);
     }
     if let Some(lx) = eval_lin_expr(measure, body_in, vmap)
         && lx.var != 0
     {
         return prove_diff_measure_decreases(
             body_in,
+            cond,
             lx,
             LinVal { var: 0, off: 0 },
             body,
@@ -1364,8 +796,10 @@ pub(crate) fn prove_while_decreases(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prove_diff_measure_decreases(
     body_in: &Dbm,
+    cond: &Expr,
     a: LinVal,
     b: LinVal,
     body: &mut [Stmt],
@@ -1401,6 +835,8 @@ fn prove_diff_measure_decreases(
         union_field_var: vmap.union_field_var.clone(),
         struct_field_ranges: vmap.struct_field_ranges.clone(),
         global_ranges: vmap.global_ranges.clone(),
+        global_va_len_vars: vmap.global_va_len_vars.clone(),
+        param_va_len_vars: vmap.param_va_len_vars.clone(),
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         names: ext_names,
@@ -1461,5 +897,10 @@ fn prove_diff_measure_decreases(
         }
     }
     backedges.extend(path_states);
-    !backedges.is_empty() && backedges.iter().all(check_exit)
+    !backedges.is_empty()
+        && backedges.iter().all(|be| {
+            let mut after_cond = be.clone();
+            crate::verify_v010::havoc_push_effects(&mut after_cond, cond, &ext_vmap);
+            check_exit(&after_cond)
+        })
 }

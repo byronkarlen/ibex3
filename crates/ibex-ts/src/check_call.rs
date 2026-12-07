@@ -588,6 +588,7 @@ impl Checker {
                 expr.span,
                 &format!("argument {} of `{cname}`", idx + 1),
             );
+            self.check_va_call_arg(expected_ty, &expr);
             args.push(expr);
         }
         Expr::branded(

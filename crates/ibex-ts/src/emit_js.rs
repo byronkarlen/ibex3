@@ -169,7 +169,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         if let Some(f) = entry {
             let _ = writeln!(
                 out,
-                "const __ibxPrint = typeof print === \"function\" ? print : console.log;"
+                "const __ibxPrint = typeof globalThis.window === \"undefined\" && typeof print === \"function\" ? print : console.log;"
             );
             if f.ret_ty == Ty::Void {
                 let _ = writeln!(out, "{}();", f.name);
@@ -218,9 +218,11 @@ pub(crate) struct JsEmitter<'a> {
 }
 
 impl<'a> JsEmitter<'a> {
-    fn allow_unchecked(&self) -> bool {
+    pub(crate) fn allow_unchecked(&self) -> bool {
         !self.opts.force_checked_bounds
-            && (!self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase)
+            && (!self.func.unchecked_depends_on_requires
+                || self.opts.contracts == ContractMode::Check
+                || (self.opts.contracts == ContractMode::Boundary && self.func.exported))
     }
 
     pub(crate) fn write_indent(&mut self) {
@@ -639,12 +641,22 @@ impl<'a> JsEmitter<'a> {
             }
             Stmt::Print { args, .. } => {
                 self.write_indent();
-                self.out.push_str("(typeof print === \"function\" ? print : console.log)(");
+                self.out.push_str(
+                    "(typeof globalThis.window === \"undefined\" && typeof print === \"function\" ? print : console.log)(",
+                );
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.emit_expr(a);
+                    if matches!(a.ty, Ty::BytesView | Ty::StrSlice) {
+                        self.out.push_str("(typeof TextDecoder === \"function\" ? new TextDecoder().decode(");
+                        self.emit_expr(a);
+                        self.out.push_str(") : String(");
+                        self.emit_expr(a);
+                        self.out.push_str("))");
+                    } else {
+                        self.emit_expr(a);
+                    }
                 }
                 self.out.push_str(");\n");
             }
@@ -1444,48 +1456,6 @@ impl<'a> JsEmitter<'a> {
         self.out.push_str("(__ibxT = ");
         self.emit_expr(e);
         self.out.push_str("), 0, __ibxT.length");
-    }
-
-    fn emit_slab_offset_checked(
-        &mut self,
-        slab: &Expr,
-        index: &Expr,
-        unchecked: bool,
-        stride_elems: u32,
-        offset_elems: u32,
-    ) {
-        if unchecked && self.allow_unchecked() {
-            self.emit_slab_offset(index, stride_elems, offset_elems);
-        } else {
-            self.used.slab_idx = true;
-            if stride_elems != 1 {
-                self.out.push('(');
-            }
-            self.out.push_str("__ibxSlabIdx(");
-            self.emit_expr(slab);
-            self.out.push_str(".length, ");
-            self.emit_expr(index);
-            self.out.push(')');
-            if stride_elems != 1 {
-                let _ = write!(self.out, ") * {stride_elems}");
-            }
-            if offset_elems != 0 {
-                let _ = write!(self.out, " + {offset_elems}");
-            }
-        }
-    }
-
-    fn emit_slab_offset(&mut self, index: &Expr, stride_elems: u32, offset_elems: u32) {
-        if stride_elems == 1 {
-            self.emit_expr(index);
-        } else {
-            self.out.push('(');
-            self.emit_expr(index);
-            let _ = write!(self.out, ") * {stride_elems}");
-        }
-        if offset_elems != 0 {
-            let _ = write!(self.out, " + {offset_elems}");
-        }
     }
 
     fn contracts_boundary_or_check(&self) -> bool {

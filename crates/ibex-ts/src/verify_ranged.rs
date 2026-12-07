@@ -369,6 +369,8 @@ pub(crate) fn verify_globals_ranged(
         union_field_var: Default::default(),
         struct_field_ranges: sfr,
         global_ranges: Default::default(),
+        global_va_len_vars: Vec::new(),
+        param_va_len_vars: Vec::new(),
         local_struct_id: Default::default(),
         result_var: None,
         names: vec!["0".to_owned()],
@@ -576,7 +578,8 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
             check_ranged_in_contract(v, left, state);
             check_ranged_in_contract(v, right, state);
         }
@@ -586,8 +589,15 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
-        ExprKind::Ternary { cond, then_expr, else_expr } => {
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. } => {
             check_ranged_in_contract(v, cond, state);
             check_ranged_in_contract(v, then_expr, state);
             check_ranged_in_contract(v, else_expr, state);
@@ -597,16 +607,41 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
             check_ranged_in_contract(v, hi, state);
             check_ranged_in_contract(v, body, state);
         }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
+        ExprKind::Call { callee, args } => {
+            for a in args {
+                check_ranged_in_contract(v, a, state);
+            }
+            check_ranged_call_args(v, callee.0 as usize, args, state);
+            if let Some(s) = v.fn_summaries.get_mut(callee.0 as usize) {
+                s.call_count += 1;
+                s.all_callers_proved_requires = false;
+            }
+        }
+        ExprKind::StructLit { struct_id, fields }
+        | ExprKind::UnionLit { struct_id, fields, .. } => {
+            for a in fields {
+                check_ranged_in_contract(v, a, state);
+            }
+            check_ranged_struct_fields(v, *struct_id, fields, state);
+        }
+        ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::CallParam { args, .. } => {
             for a in args {
                 check_ranged_in_contract(v, a, state);
             }
         }
-        _ => {}
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => {}
     }
 }
 
@@ -763,8 +798,56 @@ pub(crate) fn verify_ranged_without_requires(
         in_loop: false,
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
+        has_opaque_branch: false,
     };
-    let _ = verifier.exec_stmts(&mut body_clone, entry_no_req);
+    let out = verifier.exec_stmts(&mut body_clone, entry_no_req);
+    let ensures_list: Vec<Expr> = func
+        .body
+        .iter()
+        .take_while(|s| {
+            matches!(
+                s,
+                Stmt::Contract {
+                    kind: ContractKind::Requires | ContractKind::Ensures,
+                    ..
+                }
+            )
+        })
+        .filter_map(|s| match s {
+            Stmt::Contract {
+                kind: ContractKind::Ensures,
+                cond,
+                ..
+            } => Some(cond.clone()),
+            _ => None,
+        })
+        .collect();
+    if !ensures_list.is_empty() {
+        let mut exits = out.returns;
+        if !out.normal.is_bottom() {
+            exits.push((out.normal, None, None));
+        }
+        let saved_facts = std::mem::take(&mut verifier.facts);
+        for e_cond in &ensures_list {
+            for (ret_dbm, ret_lin, ret_iv) in &exits {
+                let mut bound = ret_dbm.clone();
+                if let Some(rv) = verifier.vmap.result_var {
+                    if let Some(lv) = *ret_lin {
+                        if lv.var == 0 {
+                            bound.assign_const(rv, lv.off);
+                        } else {
+                            bound.assign_var_plus_const(rv, lv.var, lv.off);
+                        }
+                    } else if let Some((lo, hi)) = *ret_iv {
+                        bound.assign_interval(rv, Some(lo), Some(hi));
+                    }
+                }
+                verifier.facts = LinFactStore::default();
+                check_ranged_in_contract(&mut verifier, e_cond, &bound);
+            }
+        }
+        verifier.facts = saved_facts;
+    }
     body_clone
 }
 
