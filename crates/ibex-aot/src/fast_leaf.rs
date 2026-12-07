@@ -66,6 +66,10 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Neg { .. }
         | DecodedOp::AddI8N { .. }
         | DecodedOp::BitAndI8N { .. }
+        | DecodedOp::BitAndU16N { .. }
+        | DecodedOp::ShlI8 { .. }
+        | DecodedOp::ShrI8 { .. }
+        | DecodedOp::UShrI8 { .. }
         | DecodedOp::BitAnd { .. }
         | DecodedOp::BitOr { .. }
         | DecodedOp::BitXor { .. }
@@ -100,7 +104,9 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::JLessN { target, .. }
         | DecodedOp::JLeN { target, .. }
         | DecodedOp::JStrictEq { target, .. }
-        | DecodedOp::JStrictNeq { target, .. } => target > pc,
+        | DecodedOp::JStrictNeq { target, .. }
+        | DecodedOp::JStrictEqI8 { target, .. }
+        | DecodedOp::JStrictNeqI8 { target, .. } => target > pc,
 
         _ => false,
     }
@@ -263,9 +269,9 @@ pub fn emit_fast_leaf_helper(
     let has_alloc = has_new_obj || has_put;
     let always_inline = fa.meta.code_len <= 24 && !has_new_obj && !has_put;
     let fn_attr = if always_inline {
-        "static __attribute__((always_inline)) inline"
+        "IBEX_AOT_FL_INLINE"
     } else {
-        "static __attribute__((unused))"
+        "IBEX_AOT_LEAF_LINK __attribute__((unused))"
     };
     let _ = writeln!(
         out,
@@ -413,14 +419,24 @@ pub fn emit_fast_leaf_helper(
                 );
             }
             DecodedOp::BitAndI8N { dst, src, imm } => {
-                let _ = writeln!(
-                    out,
-                    "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();"
-                );
-                let _ = writeln!(
-                    out,
-                    "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}))); }}"
-                );
+                let _ = writeln!(out, "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}))); }}");
+            }
+            DecodedOp::BitAndU16N { dst, src, imm } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}u))); }}");
+            }
+            DecodedOp::ShlI8 { dst, src, imm } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(_da) << {}u)); }}", imm & 31);
+            }
+            DecodedOp::ShrI8 { dst, src, imm } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(js_to_i32(_da) >> {}u)); }}", imm & 31);
+            }
+            DecodedOp::UShrI8 { dst, src, imm } => {
+                let _ = writeln!(out, "    if (__builtin_expect(!(r{src} < FIRST_TAG_BITS), 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ double _da = u64_to_f64(r{src}); r{dst} = f64_to_u64((double)(((uint32_t)js_to_i32(_da)) >> {}u)); }}", imm & 31);
             }
             DecodedOp::BitAnd { dst, a, b } => {
                 emit_fl_bit_binop(out, dst, a, b, "(double)(js_to_i32(_da) & js_to_i32(_db))");
@@ -525,6 +541,12 @@ pub fn emit_fast_leaf_helper(
             }
             DecodedOp::JStrictNeq { a, b, target } => {
                 emit_fl_jstrict(out, a, b, target, true);
+            }
+            DecodedOp::JStrictEqI8 { a, imm, target } => {
+                let _ = writeln!(out, "    if (r{a} < FIRST_TAG_BITS && u64_to_f64(r{a}) == (double)({imm})) goto L_fl_pc_{target};");
+            }
+            DecodedOp::JStrictNeqI8 { a, imm, target } => {
+                let _ = writeln!(out, "    if (!(r{a} < FIRST_TAG_BITS && u64_to_f64(r{a}) == (double)({imm}))) goto L_fl_pc_{target};");
             }
 
             DecodedOp::GetLength { dst, obj } => {
@@ -658,7 +680,7 @@ pub fn emit_fast_leaf_helper(
 pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves: &[u32]) {
     let _ = writeln!(
         out,
-        "static __attribute__((noinline, unused)) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        "IBEX_AOT_LEAF_LINK __attribute__((noinline, unused)) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
     );
     if dispatch_leaves.is_empty() {
         let _ = writeln!(out, "    (void)vm; (void)cage; (void)cfid; (void)cl_off; (void)tv; (void)a0; (void)a1; (void)a2; (void)out_ret; return 0;");
@@ -677,7 +699,7 @@ pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves
     let _ = writeln!(out, "}}\n");
     let _ = writeln!(
         out,
-        "static __attribute__((noinline, unused)) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        "IBEX_AOT_LEAF_LINK __attribute__((noinline, unused)) int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
     );
     let _ = writeln!(out, "    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;");
     let _ = writeln!(out, "    const uint8_t *cl = cage + (uint32_t)cv; uint64_t cw0; memcpy(&cw0, cl, 8);");

@@ -174,6 +174,7 @@ fn match_dv_calls(view: &ModuleView<'_>, fa: &FuncAnalysis) -> Vec<MatchedDvCall
                 | DecodedOp::Call2 { .. }
                 | DecodedOp::Call3 { .. }
                 | DecodedOp::CallProp0 { .. }
+                | DecodedOp::CallProp1 { .. }
                 | DecodedOp::CallBuiltin { .. }
                 | DecodedOp::Construct { .. } => break,
                 _ => {
@@ -307,6 +308,7 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::Call2 { .. }
             | DecodedOp::Call3 { .. }
             | DecodedOp::CallProp0 { .. }
+            | DecodedOp::CallProp1 { .. }
             | DecodedOp::Add { .. }
             | DecodedOp::AddN { .. }
             | DecodedOp::Sub { .. }
@@ -327,6 +329,10 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::Not { .. }
             | DecodedOp::AddI8N { .. }
             | DecodedOp::BitAndI8N { .. }
+            | DecodedOp::BitAndU16N { .. }
+            | DecodedOp::ShlI8 { .. }
+            | DecodedOp::ShrI8 { .. }
+            | DecodedOp::UShrI8 { .. }
             | DecodedOp::Eq { .. }
             | DecodedOp::Neq { .. }
             | DecodedOp::StrictEq { .. }
@@ -344,6 +350,8 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::JLeN { .. }
             | DecodedOp::JStrictEq { .. }
             | DecodedOp::JStrictNeq { .. }
+            | DecodedOp::JStrictEqI8 { .. }
+            | DecodedOp::JStrictNeqI8 { .. }
             | DecodedOp::IncAndJLessN { .. }
     )
 }

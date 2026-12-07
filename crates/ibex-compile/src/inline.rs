@@ -588,6 +588,19 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         self.release(mark);
                         return Ok(());
                     }
+                    if op == "&" && (128.0..=65535.0).contains(&n) {
+                        let [lo, hi] = (n as u16).to_le_bytes();
+                        self.emit(Opcode::BitAndU16N, &[dst, a, lo, hi]);
+                        self.release(mark);
+                        return Ok(());
+                    }
+                    if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
+                        let sh = ((n as i64) as u32 & 31) as u8;
+                        let opc = match op { "<<" => Opcode::ShlI8, ">>" => Opcode::ShrI8, _ => Opcode::UShrI8 };
+                        self.emit(opc, &[dst, a, sh]);
+                        self.release(mark);
+                        return Ok(());
+                    }
                     if op == "-" && (-127.0..=127.0).contains(&n) && n != 0.0 {
                         self.emit(Opcode::AddI8N, &[dst, a, (-(n as i8)) as u8]);
                         self.release(mark);

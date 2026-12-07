@@ -508,6 +508,24 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         if let Expression::BinaryExpression(test) = condition {
+            if matches!(test.operator.as_str(), "===" | "!==") {
+                let eq_branch = (test.operator.as_str() == "===") == when_true;
+                let op_i8 = if eq_branch {
+                    Opcode::JStrictEqI8
+                } else {
+                    Opcode::JStrictNeqI8
+                };
+                if let Some(imm) = i8_const_expr(&test.right) {
+                    let a = self.expr(&test.left)?;
+                    self.ir.branch(op_i8, &[a, imm as u8], target);
+                    return Ok(());
+                }
+                if let Some(imm) = i8_const_expr(&test.left) {
+                    let b = self.expr(&test.right)?;
+                    self.ir.branch(op_i8, &[b, imm as u8], target);
+                    return Ok(());
+                }
+            }
             let numeric = opt::is_number(&test.left, self.analysis, &self.numbers)
                 && opt::is_number(&test.right, self.analysis, &self.numbers);
             let opcode = match test.operator.as_str() {
@@ -611,5 +629,30 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) fn i8_const_expr(expr: &Expression<'_>) -> Option<i8> {
+    match expr.without_parentheses() {
+        Expression::NumericLiteral(n) => {
+            let v = n.value;
+            if v.is_finite() && v.fract() == 0.0 && (-128.0..=127.0).contains(&v) {
+                Some(v as i8)
+            } else {
+                None
+            }
+        }
+        Expression::UnaryExpression(u)
+            if u.operator.as_str() == "-"
+                && let Expression::NumericLiteral(n) = u.argument.without_parentheses() =>
+        {
+            let v = -n.value;
+            if v.is_finite() && v.fract() == 0.0 && (-128.0..=127.0).contains(&v) {
+                Some(v as i8)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }

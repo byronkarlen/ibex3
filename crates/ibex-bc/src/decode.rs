@@ -74,6 +74,10 @@ pub enum DecodedOp {
     TypeOf { dst: u8, src: u8 },
     AddI8N { dst: u8, src: u8, imm: i8 },
     BitAndI8N { dst: u8, src: u8, imm: i8 },
+    ShlI8 { dst: u8, src: u8, imm: u8 },
+    ShrI8 { dst: u8, src: u8, imm: u8 },
+    UShrI8 { dst: u8, src: u8, imm: u8 },
+    BitAndU16N { dst: u8, src: u8, imm: u16 },
 
     Eq { dst: u8, a: u8, b: u8 },
     Neq { dst: u8, a: u8, b: u8 },
@@ -94,6 +98,8 @@ pub enum DecodedOp {
     JStrictEq { a: u8, b: u8, target: usize },
     JStrictNeq { a: u8, b: u8, target: usize },
     IncAndJLessN { ra: u8, rb: u8, target: usize },
+    JStrictEqI8 { a: u8, imm: i8, target: usize },
+    JStrictNeqI8 { a: u8, imm: i8, target: usize },
 
     NewObject { dst: u8, cap: u8 },
     NewObjectWithBuffer { dst: u8, tid: u16 },
@@ -127,6 +133,7 @@ pub enum DecodedOp {
     Call2 { dst: u8, callee: u8, a0: u8, a1: u8 },
     Call3 { dst: u8, callee: u8, a0: u8, a1: u8, a2: u8 },
     CallProp0 { dst: u8, obj: u8, atom: u16, ic: u8 },
+    CallProp1 { dst: u8, obj: u8, a0: u8, atom: u16, ic: u8 },
     NewRestArray { dst: u8, start: u8 },
 
     Throw(u8),
@@ -148,7 +155,9 @@ impl DecodedOp {
             | Self::JLeN { target, .. }
             | Self::JStrictEq { target, .. }
             | Self::JStrictNeq { target, .. }
-            | Self::IncAndJLessN { target, .. } => Some(target),
+            | Self::IncAndJLessN { target, .. }
+            | Self::JStrictEqI8 { target, .. }
+            | Self::JStrictNeqI8 { target, .. } => Some(target),
             Self::Ret(_)
             | Self::RetUndef
             | Self::Mov { .. }
@@ -184,6 +193,10 @@ impl DecodedOp {
             | Self::TypeOf { .. }
             | Self::AddI8N { .. }
             | Self::BitAndI8N { .. }
+            | Self::ShlI8 { .. }
+            | Self::ShrI8 { .. }
+            | Self::UShrI8 { .. }
+            | Self::BitAndU16N { .. }
             | Self::Eq { .. }
             | Self::Neq { .. }
             | Self::StrictEq { .. }
@@ -223,6 +236,7 @@ impl DecodedOp {
             | Self::Call2 { .. }
             | Self::Call3 { .. }
             | Self::CallProp0 { .. }
+            | Self::CallProp1 { .. }
             | Self::NewRestArray { .. }
             | Self::Throw(_)
             | Self::InstanceOf { .. }
@@ -291,6 +305,10 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::TypeOf => DecodedOp::TypeOf { dst: ins[1], src: ins[2] },
         Opcode::AddI8N => DecodedOp::AddI8N { dst: ins[1], src: ins[2], imm: ins[3] as i8 },
         Opcode::BitAndI8N => DecodedOp::BitAndI8N { dst: ins[1], src: ins[2], imm: ins[3] as i8 },
+        Opcode::ShlI8 => DecodedOp::ShlI8 { dst: ins[1], src: ins[2], imm: ins[3] },
+        Opcode::ShrI8 => DecodedOp::ShrI8 { dst: ins[1], src: ins[2], imm: ins[3] },
+        Opcode::UShrI8 => DecodedOp::UShrI8 { dst: ins[1], src: ins[2], imm: ins[3] },
+        Opcode::BitAndU16N => DecodedOp::BitAndU16N { dst: ins[1], src: ins[2], imm: rd_u16(ins, 3) },
 
         Opcode::Eq => DecodedOp::Eq { dst: ins[1], a: ins[2], b: ins[3] },
         Opcode::Neq => DecodedOp::Neq { dst: ins[1], a: ins[2], b: ins[3] },
@@ -311,6 +329,8 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::JStrictEq => DecodedOp::JStrictEq { a: ins[1], b: ins[2], target: tgt16(3) },
         Opcode::JStrictNeq => DecodedOp::JStrictNeq { a: ins[1], b: ins[2], target: tgt16(3) },
         Opcode::IncAndJLessN => DecodedOp::IncAndJLessN { ra: ins[1], rb: ins[2], target: tgt16(3) },
+        Opcode::JStrictEqI8 => DecodedOp::JStrictEqI8 { a: ins[1], imm: ins[2] as i8, target: tgt16(3) },
+        Opcode::JStrictNeqI8 => DecodedOp::JStrictNeqI8 { a: ins[1], imm: ins[2] as i8, target: tgt16(3) },
 
         Opcode::NewObject => DecodedOp::NewObject { dst: ins[1], cap: ins[2] },
         Opcode::NewObjectWithBuffer => DecodedOp::NewObjectWithBuffer { dst: ins[1], tid: rd_u16(ins, 2) },
@@ -344,6 +364,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::Call2 => DecodedOp::Call2 { dst: ins[1], callee: ins[2], a0: ins[3], a1: ins[4] },
         Opcode::Call3 => DecodedOp::Call3 { dst: ins[1], callee: ins[2], a0: ins[3], a1: ins[4], a2: ins[5] },
         Opcode::CallProp0 => DecodedOp::CallProp0 { dst: ins[1], obj: ins[2], atom: rd_u16(ins, 3), ic: ins[5] },
+        Opcode::CallProp1 => DecodedOp::CallProp1 { dst: ins[1], obj: ins[2], a0: ins[3], atom: rd_u16(ins, 4), ic: ins[6] },
         Opcode::NewRestArray => DecodedOp::NewRestArray { dst: ins[1], start: ins[2] },
 
         Opcode::Throw => DecodedOp::Throw(ins[1]),

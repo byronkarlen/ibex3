@@ -192,7 +192,7 @@ pub fn emit_function(
     let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
     let _ = writeln!(
         out,
-        "static {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
     );
 
     let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS || fa.label_pcs.len() > 64;
@@ -269,6 +269,7 @@ pub fn emit_function(
                     | DecodedOp::Call2 { .. }
                     | DecodedOp::Call3 { .. }
                     | DecodedOp::CallProp0 { .. }
+                    | DecodedOp::CallProp1 { .. }
             )
         })
         .count();
@@ -517,9 +518,24 @@ fn emit_inst(
             let _ = writeln!(out, " r{dst} = f64_to_u64(_da + (double)({imm})); }}");
         }
         DecodedOp::BitAndI8N { dst, src, imm } => {
-            let _ = write!(out, "    {{ double _da; ");
-            ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
+            let _ = write!(out, "    {{ double _da; "); ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
             let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}))); }}");
+        }
+        DecodedOp::BitAndU16N { dst, src, imm } => {
+            let _ = write!(out, "    {{ double _da; "); ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
+            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) & (int32_t)({imm}u))); }}");
+        }
+        DecodedOp::ShlI8 { dst, src, imm } => {
+            let _ = write!(out, "    {{ double _da; "); ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
+            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(_da) << {}u)); }}", imm & 31);
+        }
+        DecodedOp::ShrI8 { dst, src, imm } => {
+            let _ = write!(out, "    {{ double _da; "); ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
+            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(js_to_i32(_da) >> {}u)); }}", imm & 31);
+        }
+        DecodedOp::UShrI8 { dst, src, imm } => {
+            let _ = write!(out, "    {{ double _da; "); ctx.to_num(out, "_da", src, inst_idx, pc, live_after);
+            let _ = writeln!(out, " r{dst} = f64_to_u64((double)(((uint32_t)js_to_i32(_da)) >> {}u)); }}", imm & 31);
         }
 
         DecodedOp::Eq { dst, a, b } => emit_abs_eq(out, ctx, inst_idx, pc, dst, a, b, false, live_after),
@@ -567,6 +583,17 @@ fn emit_inst(
         }
         DecodedOp::JStrictEq { a, b, target } => emit_jstrict(out, ctx, inst_idx, pc, a, b, target, false, live_after),
         DecodedOp::JStrictNeq { a, b, target } => emit_jstrict(out, ctx, inst_idx, pc, a, b, target, true, live_after),
+        DecodedOp::JStrictEqI8 { a, imm, target } | DecodedOp::JStrictNeqI8 { a, imm, target } => {
+            let neg = if matches!(op, DecodedOp::JStrictNeqI8 { .. }) { "!" } else { "" };
+            let cond = if ctx.num_plan.is_num(inst_idx, a) {
+                format!("{neg}(u64_to_f64(r{a}) == (double)({imm}))")
+            } else {
+                format!("{neg}(r{a} < FIRST_TAG_BITS && u64_to_f64(r{a}) == (double)({imm}))")
+            };
+            let _ = write!(out, "    if ({cond}) {{ ");
+            if target <= pc { ctx.backedge(out, target); }
+            let _ = writeln!(out, " goto L_pc_{target}; }}");
+        }
         DecodedOp::IncAndJLessN { ra, rb, target } => {
             if ctx.num_plan.is_num(inst_idx, ra) && ctx.num_plan.is_num(inst_idx, rb) {
                 let _ = write!(out, "    {{ double _da = u64_to_f64(r{ra}) + 1.0; r{ra} = f64_to_u64(_da); if (__builtin_expect(_da < u64_to_f64(r{rb}), 1)) {{ ");
@@ -937,24 +964,19 @@ fn emit_inst(
             let hint = resolve_call_hint(ctx, inst_idx, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after, hint);
         }
-        DecodedOp::CallProp0 { dst, obj, atom, ic } => {
+        DecodedOp::CallProp0 { dst, obj, atom, ic } | DecodedOp::CallProp1 { dst, obj, atom, ic, .. } => {
             let prefix = ctx.prefix;
-            let hint = ctx
-                .view
-                .string_entry(u32::from(atom))
-                .filter(|se| !se.is_two_byte)
+            let hint = ctx.view.string_entry(u32::from(atom)).filter(|se| !se.is_two_byte)
                 .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied());
+            let mut a_buf = [0u8; 1];
+            let args: &[u8] = if let DecodedOp::CallProp1 { a0, .. } = op { a_buf[0] = *a0; &a_buf } else { &[] };
             let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
             let _ = writeln!(out, "      if (__builtin_expect(!inline_pic_get_obj(vm, cage, _cp_ov, &ics[{ic}u], &_cp_cv) && {prefix}_compact_get_by_id(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv) != 1, 0)) {{");
-            let _ = write!(out, "          ");
-            ctx.spill(out, live_in, pc);
-            let _ = writeln!(out, " uint64_t _ot = _cp_ov;");
-            let _ = writeln!(out, "          _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
-            let _ = write!(out, "          ");
-            ctx.check_slow(out, inst_idx, pc, live_in);
-            out.push('\n');
+            let _ = write!(out, "          "); ctx.spill(out, live_in, pc);
+            let _ = writeln!(out, " uint64_t _ot = _cp_ov; _cp_cv = ibex_slow_get_prop_for_call(vm, &_ot, {atom}u, &ics[{ic}u]); _cp_ov = _ot;");
+            let _ = write!(out, "          "); ctx.check_slow(out, inst_idx, pc, live_in); out.push('\n');
             let _ = writeln!(out, "      }}");
-            emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", &[], live_in, live_after, hint);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, "_cp_cv", "_cp_ov", args, live_in, live_after, hint);
             let _ = writeln!(out, "    }}");
         }
 

@@ -425,6 +425,30 @@
         goto L_call_native_slow;
     }
 
+    OP_LABEL(OP_CALL_PROP1, call_prop1) {
+        uint8_t dst = ip[1], a0_r = ip[3];
+        uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
+        if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[ip[6]], &callee_v), 0)) {
+            if (!(ics[ip[6]].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, rd_u16(ip + 4), &callee_v))) {
+                PREP_SLOW();
+                uint64_t ov_tmp = ov;
+                callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, rd_u16(ip + 4), &ics[ip[6]]);
+                ov = ov_tmp;
+                CHECK_SLOW_STATUS();
+                a0 = regs[a0_r];
+            }
+        }
+        TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP1, dst, OP_LEN_CALL_PROP1, 1u, 0, {
+            new_regs[0] = a0;
+            if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+        });
+        slow_callee = callee_v; slow_this = ov;
+        slow_abuf[0] = a0;
+        slow_args = slow_abuf; slow_argc = 1u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_PROP1;
+        goto L_call_native_slow;
+    }
+
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
         uint64_t r;
         if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {

@@ -1192,6 +1192,7 @@ int ibex_try_call_native_fast(
             uint64_t ohdr; memcpy(&ohdr, o, 8);
             if (((uint32_t)ohdr & 0xffu) == CELL_OBJECT) {
                 uint32_t sh = (uint32_t)(ohdr >> 32), kp = (uint32_t)kv;
+                if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
                 const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
                 if (be != NULL) {
                     uint32_t bk = be->slot_kind >> 24;

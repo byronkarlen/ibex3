@@ -224,7 +224,11 @@ fn analyze_dense_array_read_loop(
             DecodedOp::Neg { dst, src }
             | DecodedOp::BitNot { dst, src }
             | DecodedOp::AddI8N { dst, src, .. }
-            | DecodedOp::BitAndI8N { dst, src, .. } => {
+            | DecodedOp::BitAndI8N { dst, src, .. }
+            | DecodedOp::BitAndU16N { dst, src, .. }
+            | DecodedOp::ShlI8 { dst, src, .. }
+            | DecodedOp::ShrI8 { dst, src, .. }
+            | DecodedOp::UShrI8 { dst, src, .. } => {
                 if elem_regs.contains(&src)
                     || elem_regs.contains(&dst)
                     || dst == ra
@@ -327,7 +331,11 @@ fn analyze_pure_numeric_loop(
             }
             DecodedOp::Neg { dst, src }
             | DecodedOp::BitNot { dst, src }
-            | DecodedOp::BitAndI8N { dst, src, .. } => {
+            | DecodedOp::BitAndI8N { dst, src, .. }
+            | DecodedOp::BitAndU16N { dst, src, .. }
+            | DecodedOp::ShlI8 { dst, src, .. }
+            | DecodedOp::ShrI8 { dst, src, .. }
+            | DecodedOp::UShrI8 { dst, src, .. } => {
                 note_read(src, &written, &mut live_in, &mut all_regs);
                 if dst == ra { ra_simple = false; }
                 if dst == rb { rb_written = true; }
@@ -485,7 +493,11 @@ fn analyze_typed_numeric_loop(
             DecodedOp::Neg { dst, src }
             | DecodedOp::BitNot { dst, src }
             | DecodedOp::AddI8N { dst, src, .. }
-            | DecodedOp::BitAndI8N { dst, src, .. } => {
+            | DecodedOp::BitAndI8N { dst, src, .. }
+            | DecodedOp::BitAndU16N { dst, src, .. }
+            | DecodedOp::ShlI8 { dst, src, .. }
+            | DecodedOp::ShrI8 { dst, src, .. }
+            | DecodedOp::UShrI8 { dst, src, .. } => {
                 if !note_read(src, &arr_map, &written, &mut live_in, &mut all_nums)
                     || !note_write(dst, &arr_map, &mut written, &mut all_nums)
                 {
@@ -1397,14 +1409,24 @@ fn emit_unboxed_body(
                 }
             }
             DecodedOp::BitAndI8N { dst, src, imm } => {
-                if Some(src) == int_ra {
-                    let _ = writeln!(out, "{ind}_d{dst} = (double)(_ic & (int32_t)({imm}));");
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{ind}_d{dst} = (double)(js_to_i32(_d{src}) & (int32_t)({imm}));"
-                    );
-                }
+                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
+                let _ = writeln!(out, "{ind}_d{dst} = (double)({s} & (int32_t)({imm}));");
+            }
+            DecodedOp::BitAndU16N { dst, src, imm } => {
+                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
+                let _ = writeln!(out, "{ind}_d{dst} = (double)({s} & (int32_t)({imm}u));");
+            }
+            DecodedOp::ShlI8 { dst, src, imm } => {
+                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
+                let _ = writeln!(out, "{ind}_d{dst} = (double)(int32_t)((uint32_t)({s}) << {}u);", imm & 31);
+            }
+            DecodedOp::ShrI8 { dst, src, imm } => {
+                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
+                let _ = writeln!(out, "{ind}_d{dst} = (double)(({s}) >> {}u);", imm & 31);
+            }
+            DecodedOp::UShrI8 { dst, src, imm } => {
+                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
+                let _ = writeln!(out, "{ind}_d{dst} = (double)(((uint32_t)({s})) >> {}u);", imm & 31);
             }
             DecodedOp::BitAnd { dst, a, b } => {
                 let (sa, sb) = (d_ref(a, int_ra), d_ref(b, int_ra));

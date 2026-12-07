@@ -21,6 +21,15 @@ pub(crate) enum Instruction {
     Label(Label),
 }
 
+#[inline]
+fn branch_reg_count(op: Opcode, len: usize) -> usize {
+    if matches!(op, Opcode::JStrictEqI8 | Opcode::JStrictNeqI8) {
+        1
+    } else {
+        len
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
@@ -293,13 +302,15 @@ impl Ir {
                         target: Label(target),
                         ..
                     } => {
+                        let reg_n = branch_reg_count(*op, regs.len());
+                        let branch_regs = &regs[..reg_n];
                         let writes_dst = *op == Opcode::IncAndJLessN && regs[0] == dst;
                         let live_after = live[labels[*target]].contains(dst)
                             || (*op != Opcode::Jmp
                                 && live.get(j + 1).is_some_and(|l| l.contains(dst)));
-                        if live_after || writes_dst || (regs.contains(&dst) && crossed_edge) {
+                        if live_after || writes_dst || (branch_regs.contains(&dst) && crossed_edge) {
                             unsafe_move = true;
-                        } else if regs.contains(&dst) {
+                        } else if branch_regs.contains(&dst) {
                             uses.push(j);
                         }
                         break;
@@ -323,8 +334,9 @@ impl Ir {
                             b[position] = src;
                         }
                     }
-                } else if let Instruction::Branch { regs, .. } = &mut self.instructions[j] {
-                    for reg in regs {
+                } else if let Instruction::Branch { op, regs, .. } = &mut self.instructions[j] {
+                    let reg_n = branch_reg_count(*op, regs.len());
+                    for reg in &mut regs[..reg_n] {
                         if *reg == dst {
                             *reg = src;
                         }
@@ -381,8 +393,8 @@ impl Ir {
                         _ => {}
                     }
                 }
-                Instruction::Branch { regs, .. } => {
-                    for &r in regs {
+                Instruction::Branch { op, regs, .. } => {
+                    for &r in &regs[..branch_reg_count(*op, regs.len())] {
                         needed = needed.max(r as u16 + 1);
                     }
                 }
@@ -446,7 +458,7 @@ impl Ir {
                     if *op == Opcode::IncAndJLessN {
                         def = regs[0] as u16;
                     }
-                    for &reg in regs {
+                    for &reg in &regs[..branch_reg_count(*op, regs.len())] {
                         uses.insert(reg);
                     }
                 }

@@ -149,19 +149,21 @@ fi
 "$R_PROFDATA_BIN" merge -o "$PGO_DATA/rust.profdata" "${RUST_RAW_FILES[@]}"
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
-echo "==> [3/4] Building final PGO release ibex3 (Clang PGO + Rust PGO + fat LTO)..."
+echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
 RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-pgo-warn-missing-function" \
-  cargo build --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+  cargo build --release -p ibex-cli -p ibex-aot-rt --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 cp "$TARGET_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
+cp "$PGO_BUILD/$RUST_HOST/release/libibex_aot_rt.a" "$OUT_DIR/libibex_aot_rt.a"
 
 echo "==> [4/4] Done!"
 PGO_BYTES="$(wc -c < "$OUT_BIN" | tr -d ' ')"
 PGO_MIB="$(awk "BEGIN { printf \"%.2f\", $PGO_BYTES / (1024 * 1024) }")"
 echo "    PGO binary:      $OUT_BIN"
+echo "    PGO AOT runtime: $OUT_DIR/libibex_aot_rt.a"
 echo "    PGO size:        $PGO_BYTES bytes ($PGO_MIB MiB, stripped)"
 
 STD_BIN="$ROOT/target/release/ibex3"

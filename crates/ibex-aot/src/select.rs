@@ -192,6 +192,10 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::MulN { .. }
                     | DecodedOp::AddI8N { .. }
                     | DecodedOp::BitAndI8N { .. }
+                    | DecodedOp::BitAndU16N { .. }
+                    | DecodedOp::ShlI8 { .. }
+                    | DecodedOp::ShrI8 { .. }
+                    | DecodedOp::UShrI8 { .. }
                     | DecodedOp::BitAnd { .. }
                     | DecodedOp::BitOr { .. }
                     | DecodedOp::BitXor { .. }
@@ -210,6 +214,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::Call2 { .. }
                     | DecodedOp::Call3 { .. }
                     | DecodedOp::CallProp0 { .. }
+                    | DecodedOp::CallProp1 { .. }
                     | DecodedOp::Construct { .. }
             ) {
                 call_count += 1;
@@ -271,6 +276,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 match inst.op {
                     DecodedOp::GetById { atom, .. }
                     | DecodedOp::CallProp0 { atom, .. }
+                    | DecodedOp::CallProp1 { atom, .. }
                     | DecodedOp::GetGlobalById { atom, .. } => {
                         if let Some(se) = view.string_entry(u32::from(atom)) {
                             let s = String::from_utf8_lossy(se.raw);

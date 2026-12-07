@@ -202,13 +202,13 @@ pub struct RegExpCtorEntry {
     pub pad: u32,
 }
 
-/// 40-byte direct-mapped C cache entry for `ForInKeys` / `Object.keys` on clean non-dict shapes (<= 8 keys).
+/// 72-byte direct-mapped C cache entry for `ForInKeys` / `Object.keys` on clean non-dict shapes (<= 16 keys).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ForInCacheEntry {
     pub shape_id: u32,
     pub count: u32,
-    pub keys: [u32; 8],
+    pub keys: [u32; 16],
 }
 
 /// 24-byte direct-mapped C cache entry for `Object.assign(dst, src)` (`LLP 0007.016` §2.3).

@@ -475,7 +475,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if op == "&"
             && let Some(n) = opt::numeric_constant(left, self.boundary.is_some())
             && n.fract() == 0.0
-            && (-128.0..=127.0).contains(&n)
+            && (-128.0..=65535.0).contains(&n)
         {
             let b = if self.is_temp(dst) {
                 self.expr_into(right, dst)?;
@@ -483,7 +483,12 @@ impl<'a> Lower<'_, '_, 'a> {
             } else {
                 self.expr(right)?
             };
-            self.emit(Opcode::BitAndI8N, &[dst, b, (n as i8) as u8]);
+            if (-128.0..=127.0).contains(&n) {
+                self.emit(Opcode::BitAndI8N, &[dst, b, (n as i8) as u8]);
+            } else {
+                let [lo, hi] = (n as u16).to_le_bytes();
+                self.emit(Opcode::BitAndU16N, &[dst, b, lo, hi]);
+            }
             return Ok(());
         }
         let a = if self.is_temp(dst) {
@@ -497,6 +502,17 @@ impl<'a> Lower<'_, '_, 'a> {
         {
             if op == "&" && (-128.0..=127.0).contains(&n) {
                 self.emit(Opcode::BitAndI8N, &[dst, a, (n as i8) as u8]);
+                return Ok(());
+            }
+            if op == "&" && (128.0..=65535.0).contains(&n) {
+                let [lo, hi] = (n as u16).to_le_bytes();
+                self.emit(Opcode::BitAndU16N, &[dst, a, lo, hi]);
+                return Ok(());
+            }
+            if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
+                let sh = ((n as i64) as u32 & 31) as u8;
+                let opc = match op { "<<" => Opcode::ShlI8, ">>" => Opcode::ShrI8, _ => Opcode::UShrI8 };
+                self.emit(opc, &[dst, a, sh]);
                 return Ok(());
             }
             if op == "-" && (-127.0..=127.0).contains(&n) && n != 0.0 {
@@ -1112,6 +1128,38 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.release(mark);
                     return Ok(());
                 }
+                Expression::StaticMemberExpression(e)
+                    if !callee_wrapped
+                        && arguments.len() == 1
+                        && !matches!(
+                            e.property.name.as_str(),
+                            "length"
+                                | "getUint8"
+                                | "getInt8"
+                                | "getUint16"
+                                | "getInt16"
+                                | "getUint32"
+                                | "getInt32"
+                                | "getFloat32"
+                                | "getFloat64"
+                        )
+                        && self.is_pure_call_arg(arguments[0].to_expression()) =>
+                {
+                    let mark = self.mark();
+                    let obj = self.expr(&e.object)?;
+                    if let Some(ic) = self.try_ic() {
+                        let a0 = self.expr(arguments[0].to_expression())?;
+                        let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
+                        self.emit(Opcode::CallProp1, &[dst, obj, a0, a, b, ic]);
+                    } else {
+                        let callee_reg = self.alloc()?;
+                        self.get_id(callee_reg, obj, e.property.name.as_str())?;
+                        let a0 = self.expr(arguments[0].to_expression())?;
+                        self.call_registers(dst, callee_reg, Some(obj), &[a0])?;
+                    }
+                    self.release(mark);
+                    return Ok(());
+                }
                 Expression::StaticMemberExpression(_)
                 | Expression::ComputedMemberExpression(_)
                 | Expression::PrivateFieldExpression(_)
@@ -1199,5 +1247,34 @@ impl<'a> Lower<'_, '_, 'a> {
             self.ir.bind(end);
         }
         Ok(())
+    }
+
+    /// True if evaluating `expr` cannot throw, has no side effects, and cannot observe mutations
+    /// from an accessor getter on `obj.prop`. Allows fusing `GetById` + `Call` into `CallProp1`
+    /// without violating ES2024 evaluation order.
+    fn is_pure_call_arg(&self, expr: &Expression<'a>) -> bool {
+        match expr.without_parentheses() {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_) => true,
+            Expression::UnaryExpression(u)
+                if matches!(u.operator.as_str(), "-" | "+")
+                    && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_)) =>
+            {
+                true
+            }
+            Expression::Identifier(id) => {
+                self.active_enum.is_none()
+                    && self.analysis.symbol(id).is_some_and(|symbol| {
+                        !self.analysis.is_cell(symbol)
+                            && !self.analysis.needs_tdz(symbol)
+                            && !self.analysis.module_imports.contains_key(&symbol)
+                            && !self.analysis.class_inner_refs.contains_key(&id.span.start)
+                            && self.locals.contains_key(&symbol)
+                    })
+            }
+            _ => false,
+        }
     }
 }

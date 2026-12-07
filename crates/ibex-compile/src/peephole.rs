@@ -51,6 +51,7 @@ pub(crate) fn optimize_cells(ir: &mut Ir, private_cells: Registers, max_regs: &m
                     | Opcode::Call2
                     | Opcode::Call3
                     | Opcode::CallProp0
+                    | Opcode::CallProp1
                     | Opcode::Construct
                     | Opcode::CallBuiltin
                     | Opcode::Ret

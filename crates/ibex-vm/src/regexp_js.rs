@@ -8,7 +8,7 @@ use crate::object::{
     alloc_array, alloc_object_with_proto, array_push, put_own_prop_unchecked, value_to_number,
 };
 use crate::regexp::{
-    CompiledRegExp, FLAG_D, FLAG_G, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
+    CaptureSlots, CompiledRegExp, FLAG_D, FLAG_G, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
     RegExpError, RegExpInput, RegExpMatch, flags_to_string, parse_flags,
 };
 use crate::regexp_exec::FlatMatches;
@@ -114,6 +114,15 @@ fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) 
     if slice_units == 0 {
         let ep = vm.get_empty_str().map_err(|_| vm.make_range_error("Out of memory"))?;
         return Ok(Value::from_string(ep));
+    }
+    if !is_two_byte && slice_units == 1 {
+        let ch = unsafe {
+            let (src_raw, _, _, _) = string_parts(&vm.heap, str_ptr);
+            src_raw[s]
+        };
+        if ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null() {
+            return Ok(Value::from_string(vm.roots.ascii_chars[ch as usize]));
+        }
     }
     if !is_two_byte && slice_units <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
         let saved = vm.push_root(Value::from_string(str_ptr));
@@ -271,14 +280,32 @@ fn build_match_array(
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     vm.push_root(Value::from_object(arr));
 
-    for cap in &m.captures {
+    for (i, cap) in m.captures.iter().enumerate() {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let val = match cap {
             Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
             None => Value::UNDEFINED,
         };
+        let sv = if let Some(sp) = val.as_ptr() {
+            SmallValue::from_string(sp)
+        } else {
+            SmallValue::UNDEFINED
+        };
         let arr_live = vm.root_at(saved + 1).as_ptr().unwrap();
-        array_push(vm, arr_live, val).map_err(|_| vm.make_range_error("Out of memory"))?;
+        let st = unsafe {
+            let ac = vm.heap.ptr_to_raw(arr_live) as *mut ibex_heap::ArrayCell;
+            let st = (*ac).storage;
+            let sv_cell = vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell;
+            let dst = (sv_cell as *mut u8).add(core::mem::size_of::<ibex_heap::SmallValueArrayCell>())
+                as *mut SmallValue;
+            *dst.add(i) = sv;
+            (*sv_cell).len = (i + 1) as u32;
+            (*ac).header.extra = (i + 1) as u32;
+            st
+        };
+        if !vm.heap.is_nursery(st) {
+            vm.heap.write_barrier_sv(st, sv);
+        }
     }
 
     let (cflags, has_named) = {
@@ -313,7 +340,7 @@ fn build_match_array(
         let ind_arr = alloc_array(vm, m.captures.len(), ElementsKind::PackedValues)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let ind_root = vm.push_root(Value::from_object(ind_arr));
-        for cap in &m.captures {
+        for cap in m.captures.iter() {
             let entry = match cap {
                 Some((s, e)) => {
                     let pair = alloc_array(vm, 2, ElementsKind::PackedDouble)
@@ -928,7 +955,7 @@ pub fn string_replace_regexp(
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         let mut caps = Vec::new();
         if let Some(m) = m_opt {
-            for cap in m.captures {
+            for &cap in m.captures.iter() {
                 match cap {
                     Some((s, e)) => {
                         caps.push(s);
@@ -1022,10 +1049,7 @@ pub fn string_replace_regexp(
     for mi in 0..flat.len() {
         let (ms, me) = flat.match_span(mi);
         out.push_str(&full_str[u2b[last_end]..u2b[ms]]);
-        let mut captures = Vec::with_capacity(flat.num_captures);
-        for g in 0..flat.num_captures {
-            captures.push(flat.capture(mi, g));
-        }
+        let captures = CaptureSlots::from_iter_exact((0..flat.num_captures).map(|g| flat.capture(mi, g)));
         let m = RegExpMatch {
             start: ms,
             end: me,
@@ -1033,7 +1057,7 @@ pub fn string_replace_regexp(
         };
         if repl_is_fn {
             let arg_base = vm.roots.handles.len();
-            for cap in &m.captures {
+            for cap in m.captures.iter() {
                 let s_live = vm.root_at(saved).as_ptr().unwrap();
                 let v = match cap {
                     Some((s, e)) => slice_heap_string(vm, s_live, *s, *e)?,
@@ -1041,14 +1065,25 @@ pub fn string_replace_regexp(
                 };
                 vm.push_root(v);
             }
-            let mut call_args = Vec::with_capacity(m.captures.len() + 2);
-            for ci in 0..m.captures.len() {
-                call_args.push(vm.root_at(arg_base + ci));
-            }
-            call_args.push(Value::from_f64(m.start as f64));
-            call_args.push(vm.root_at(saved));
+            let n_args = m.captures.len() + 2;
             let cb = vm.root_at(saved + 2);
-            let res = vm.call_value(cb, Value::UNDEFINED, &call_args);
+            let res = if n_args <= 16 {
+                let mut stack_args = [Value::UNDEFINED; 16];
+                for (ci, slot) in stack_args.iter_mut().enumerate().take(m.captures.len()) {
+                    *slot = vm.root_at(arg_base + ci);
+                }
+                stack_args[m.captures.len()] = Value::from_f64(m.start as f64);
+                stack_args[m.captures.len() + 1] = vm.root_at(saved);
+                vm.call_value(cb, Value::UNDEFINED, &stack_args[..n_args])
+            } else {
+                let mut call_args = Vec::with_capacity(n_args);
+                for ci in 0..m.captures.len() {
+                    call_args.push(vm.root_at(arg_base + ci));
+                }
+                call_args.push(Value::from_f64(m.start as f64));
+                call_args.push(vm.root_at(saved));
+                vm.call_value(cb, Value::UNDEFINED, &call_args)
+            };
             vm.pop_roots(arg_base);
             let res = match res {
                 Ok(v) => v,

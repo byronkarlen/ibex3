@@ -305,6 +305,8 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
                     | Opcode::JLeN
                     | Opcode::JStrictEq
                     | Opcode::JStrictNeq
+                    | Opcode::JStrictEqI8
+                    | Opcode::JStrictNeqI8
                     | Opcode::IncAndJLessN => {
                         code.extend_from_slice(&[b, 0, 1, 5, 0, Opcode::RetUndef as u8]);
                     }

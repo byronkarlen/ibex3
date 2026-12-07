@@ -457,7 +457,7 @@ pub(crate) fn fast_object_keys_values_entries(
             vm.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
                 shape_id: cur_sh,
                 count: 0,
-                keys: [0; 8],
+                keys: [0; 16],
             };
         }
         return Ok(Some(Value::from_object(arr)));
@@ -493,8 +493,8 @@ pub(crate) fn fast_object_keys_values_entries(
                 vm.heap.write_barrier_sv(storage, sv);
             }
         }
-        if n <= 8 && !vm.shapes.is_dict(cur_sh) {
-            let mut keys_arr = [0u32; 8];
+        if n <= 16 && !vm.shapes.is_dict(cur_sh) {
+            let mut keys_arr = [0u32; 16];
             let str_keys = &vm.shapes.get(cur_sh).enum_cache.as_ref().unwrap().str_keys;
             for (i, &(atom, _)) in str_keys.iter().enumerate() {
                 keys_arr[i] = SmallValue::from_string(vm.roots.atoms.cells[atom as usize]).0;

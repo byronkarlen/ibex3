@@ -31,6 +31,10 @@ fn transfer_known_num(op: DecodedOp, in_set: RegSet, num_regs: u16) -> RegSet {
         | DecodedOp::LoadConstF64 { dst, .. }
         | DecodedOp::AddI8N { dst, .. }
         | DecodedOp::BitAndI8N { dst, .. }
+        | DecodedOp::BitAndU16N { dst, .. }
+        | DecodedOp::ShlI8 { dst, .. }
+        | DecodedOp::ShrI8 { dst, .. }
+        | DecodedOp::UShrI8 { dst, .. }
         | DecodedOp::UShr { dst, .. } => {
             out.insert(dst);
         }

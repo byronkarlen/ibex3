@@ -965,6 +965,127 @@ const re1 = /^v(\\d+)\\.(\\d+)$/;
 const mRes = ('nope'.match(re1) === null) + ':' + ('v1.2'.match(re1)[2]) + ':' + ('abc'.match(/z/g) === null);
 
 console.log(inlRes, bpSum, ioRes, clsRes, jRes, piRes, uriRes, numRes, wm.get(wk), mp.get('k'), mRes);` },
+  { name: '71_wave18_isa_regexp_keys_sharding', src: `
+// 1. ShlI8, ShrI8, UShrI8, BitAndU16N (including negative, >>> 0, shift >= 32, BigInt TypeError, valueOf, var loop inference)
+function bitOps(x) {
+  let a = (x << 3) | (x >> 2) | ((x >>> 1) & 0x7fff);
+  let b = (x << 33) + (x >>> 0) + (x & 65535) + (x & 0x1ff);
+  return a + ':' + b;
+}
+let voCalls = 0;
+const voObj = { valueOf() { voCalls++; return 513; } };
+let biErr = 'none';
+try { 1n << 2; } catch (e) { biErr = e.name; }
+let biAndErr = 'none';
+try { 1n & 511; } catch (e) { biAndErr = e.name; }
+function varLoops(n) {
+  let sum = 0;
+  for (var i = 0; i < n; ++i) {
+    sum += (i << 2) + (i & 32767);
+  }
+  { var k = 0; while (k < 5) { sum += k++; } }
+  return sum;
+}
+const bitRes = [bitOps(-17), bitOps(0x12345), (voObj & 511) + ':' + voCalls, biErr, biAndErr, varLoops(12)].join('|');
+
+// 2. CallProp1 (strings, arrays, maps, user methods, getter method, null TypeError, side-effect arg order)
+const s = 'hello world';
+const arr = [1, 2];
+arr.push(3);
+const mp = new Map([['a', 10]]);
+const userObj = { base: 5, add(x) { return this.base + x; } };
+let getterHits = 0;
+const getObj = {
+  base: 7,
+  get m() { getterHits++; return function(v) { return this.base * v; }; }
+};
+let nullErr = 'none';
+try { const n = null; n.foo(1); } catch (e) { nullErr = e.name; }
+const orderObj = {
+  m(x) { return 'old:' + x; }
+};
+const orderRes = orderObj.m((orderObj.m = () => 'new', 9));
+let badReceiverOrder = '';
+try {
+  const n = null;
+  n.m((badReceiverOrder += 'arg'));
+} catch (e) {
+  badReceiverOrder += e.name;
+}
+const cp1Res = [
+  s.charCodeAt(1), s.indexOf('w'), s.slice(6),
+  arr.includes(3), arr.length, mp.get('a'),
+  userObj.add(4), getObj.m(6) + ':' + getterHits,
+  nullErr, orderRes, badReceiverOrder
+].join(',');
+
+// 3. JStrictEqI8 / JStrictNeqI8 (-0 === 0, NaN, string, BigInt, switch cases, boundaries -128..127)
+function testEqI8(v) {
+  if (v === 0) return 'z';
+  if (v === -128) return 'min';
+  if (v === 127) return 'max';
+  if (42 === v) return 'ans';
+  if (v !== 7) return 'not7';
+  return 'seven';
+}
+function testSwitchI8(c) {
+  switch (c) {
+    case 9: case 10: case 13: case 32: return 'ws';
+    case -1: return 'eof';
+    case 127: return 'del';
+    default: return 'other:' + c;
+  }
+}
+const eqRes = [
+  testEqI8(-0), testEqI8(0), testEqI8(NaN), testEqI8('0'), testEqI8(0n),
+  testEqI8(-128), testEqI8(127), testEqI8(42), testEqI8(7), testEqI8(8),
+  testSwitchI8(32), testSwitchI8(-1), testSwitchI8(127), testSwitchI8(65)
+].join(',');
+
+// 4. Semver-style anchored capture regex reject & match + >12 capture groups (CaptureSlots::Heap)
+const reComp = /^([<>]?=?)\\s*(?:v)?(\\d+)\\.(\\d+)\\.(\\d+)$/;
+const reCaret = /^\\^\\s*(\\d+)\\.(\\d+)\\.(\\d+)$/;
+const reMany = /^(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)(n)(o)$/;
+const m1 = '>= 1.2.3'.match(reComp);
+const m2 = 'nope'.match(reComp);
+const m3 = '1.2.3'.match(reCaret);
+const m4 = '^ 4.5.6'.match(reCaret);
+const m5 = 'abcdefghijklmno'.match(reMany);
+const reRep = '^ 4.5.6'.replace(reCaret, (_, a, b, c) => a + '-' + b + '-' + c);
+const rxRes = [
+  m1[1] + ':' + m1[2] + '.' + m1[3] + '.' + m1[4],
+  m2 === null, m3 === null, m4[2],
+  m5.length + ':' + m5[1] + ':' + m5[15],
+  reRep
+].join('|');
+
+// 5. Object.keys (16-key shaped object, dense arrays 0..14, holey array, array with own prop, empty hasOwnProperty)
+const o16 = {};
+for (let i = 0; i < 16; i++) o16['k' + i] = i;
+const a15 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14];
+const holey = [1, , 3];
+const extraArr = [10, 20];
+extraArr.foo = 99;
+const emptyObj = {};
+const has = Object.prototype.hasOwnProperty;
+const keysRes = [
+  Object.keys(o16).length + ':' + Object.keys(o16)[15],
+  Object.keys(a15).join('.'),
+  Object.keys(holey).join('.'),
+  Object.keys(extraArr).join('.'),
+  Object.keys([]).length,
+  has.call(emptyObj, 'x'),
+  has.call(a15, '14'),
+  has.call(a15, '15')
+].join('|');
+
+// 6. Multi-shard AOT (>64 compiled functions calling across shards)
+` + Array.from({ length: 72 }, (_, i) => `function shf${i}(x) { return x + ${(i % 7) + 1}; }`).join('\n') + `
+let shSum = 0;
+const shFns = [${Array.from({ length: 72 }, (_, i) => `shf${i}`).join(',')}];
+for (let i = 0; i < shFns.length; i++) shSum += shFns[i](i);
+
+console.log(bitRes, cp1Res, eqRes, rxRes, keysRes, shSum);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

@@ -65,6 +65,7 @@ function executeIbc(blob, widths) {
           case 0x22:r[a]=typeof r[b];break;
           case 0x23:r[a]=r[b]+blob.readInt8(p+3);break;
           case 0x24:r[a]=r[b]&blob.readInt8(p+3);break;
+          case 0x25:r[a]=r[b]<<c;break;case 0x26:r[a]=r[b]>>c;break;case 0x27:r[a]=r[b]>>>c;break;
           case 0x28:r[a]=r[b]==r[c];break;case 0x29:r[a]=r[b]!=r[c];break;
           case 0x2a:r[a]=r[b]===r[c];break;case 0x2b:r[a]=r[b]!==r[c];break;
           case 0x2c:r[a]=r[b]<r[c];break;case 0x2d:r[a]=r[b]<=r[c];break;
@@ -78,6 +79,8 @@ function executeIbc(blob, widths) {
           case 0x37:if(r[a]===r[b])next=pc+blob.readInt16LE(p+3);break;
           case 0x38:if(r[a]!==r[b])next=pc+blob.readInt16LE(p+3);break;
           case 0x39:if(++r[a]<r[b])next=pc+blob.readInt16LE(p+3);break;
+          case 0x3a:if(r[a]===blob.readInt8(p+2))next=pc+blob.readInt16LE(p+3);break;
+          case 0x3b:if(r[a]!==blob.readInt8(p+2))next=pc+blob.readInt16LE(p+3);break;
           case 0x40:r[a]={};break;
           case 0x41:{
             const t=u32(u32(32)+u16(p+2)*4);r[a]={};
@@ -150,6 +153,8 @@ function executeIbc(blob, widths) {
           case 0x5f:r[a]=args.slice(b);break;
           case 0x60:throw r[a];case 0x61:r[a]=r[b] instanceof r[c];break;
           case 0x62:r[a]=r[b] in r[c];break;
+          case 0x63:r[a]=r[b]&u16(p+3);break;
+          case 0x64:{const o=r[b];r[a]=Reflect.apply(o[strings[u16(p+4)]],o,[r[c]]);break;}
           default:throw Error('unsupported opcode '+op);
         }
         pc=next;

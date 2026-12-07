@@ -49,6 +49,9 @@ pub enum Opcode {
     TypeOf = 0x22,
     AddI8N = 0x23,
     BitAndI8N = 0x24,
+    ShlI8 = 0x25,
+    ShrI8 = 0x26,
+    UShrI8 = 0x27,
 
     // Comparisons
     Eq = 0x28,
@@ -71,6 +74,8 @@ pub enum Opcode {
     JStrictEq = 0x37,
     JStrictNeq = 0x38,
     IncAndJLessN = 0x39,
+    JStrictEqI8 = 0x3A,
+    JStrictNeqI8 = 0x3B,
 
     // Objects, shapes, arrays & PICs
     NewObject = 0x40,
@@ -112,6 +117,8 @@ pub enum Opcode {
     Throw = 0x60,
     InstanceOf = 0x61,
     In = 0x62,
+    BitAndU16N = 0x63,
+    CallProp1 = 0x64,
 }
 
 impl Opcode {

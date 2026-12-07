@@ -380,10 +380,49 @@ pub(crate) struct SubProg {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum CaptureSlots {
+    Inline { data: [Option<(usize, usize)>; 12], len: u8 },
+    Heap(Vec<Option<(usize, usize)>>),
+}
+
+impl CaptureSlots {
+    #[inline(always)]
+    pub fn from_single(span: Option<(usize, usize)>, cap1: bool) -> Self {
+        let mut data = [None; 12];
+        data[0] = span;
+        if cap1 { data[1] = span; }
+        Self::Inline { data, len: if cap1 { 2 } else { 1 } }
+    }
+    #[inline(always)]
+    pub fn from_iter_exact<I: ExactSizeIterator<Item = Option<(usize, usize)>>>(it: I) -> Self {
+        if it.len() <= 12 {
+            let mut data = [None; 12];
+            let mut len = 0u8;
+            for v in it { data[len as usize] = v; len += 1; }
+            Self::Inline { data, len }
+        } else {
+            Self::Heap(it.collect())
+        }
+    }
+}
+
+impl core::ops::Deref for CaptureSlots {
+    type Target = [Option<(usize, usize)>];
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline { data, len } => &data[..*len as usize],
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct RegExpMatch {
     pub start: usize,
     pub end: usize,
-    pub captures: Vec<Option<(usize, usize)>>,
+    pub captures: CaptureSlots,
 }
 
 #[derive(Debug, Clone)]
@@ -921,89 +960,65 @@ pub(crate) fn set_mask_bit(m: &mut [u64; 2], b: u8) {
     m[(b >> 6) as usize] |= 1u64 << (b & 63);
 }
 
-/// Conservative 128-bit ASCII start-byte mask: returns `Some(mask)` if every possible
-/// match MUST consume a first character whose ASCII byte (when `< 128`) is in `mask`.
-fn extract_first_ascii_mask(ast: &Ast, icase: bool, unicode: bool) -> Option<[u64; 2]> {
-    if icase && unicode {
-        return None;
-    }
+/// Conservative 128-bit ASCII start-byte mask + nullability flag: returns `Some((mask, nullable))`
+/// where every non-empty match prefix MUST start with an ASCII byte in `mask` (if `< 128`).
+fn extract_first_ascii_mask(ast: &Ast, icase: bool, unicode: bool) -> Option<([u64; 2], bool)> {
+    if icase && unicode { return None; }
     match ast {
+        Ast::Empty | Ast::AnchorStart | Ast::AnchorEnd | Ast::WordBoundary(_) | Ast::Lookaround { .. } => {
+            Some(([0, 0], true))
+        }
         Ast::Lit(u) => {
             if *u < 128 {
                 let mut m = [0u64; 2];
                 set_mask_bit(&mut m, *u as u8);
-                if icase {
-                    set_mask_bit(&mut m, ascii_flip_case(*u as u8));
-                }
-                Some(m)
+                if icase { set_mask_bit(&mut m, ascii_flip_case(*u as u8)); }
+                Some((m, false))
             } else {
-                Some([0, 0])
+                Some(([0, 0], false))
             }
         }
         Ast::Digit(false) => {
             let mut m = [0u64; 2];
-            for b in b'0'..=b'9' {
-                set_mask_bit(&mut m, b);
-            }
-            Some(m)
+            for b in b'0'..=b'9' { set_mask_bit(&mut m, b); }
+            Some((m, false))
         }
         Ast::Word(false) => {
             let mut m = [0u64; 2];
-            for b in 0..128u8 {
-                if is_word(b as u16) {
-                    set_mask_bit(&mut m, b);
-                }
-            }
-            Some(m)
+            for b in 0..128u8 { if is_word(b as u16) { set_mask_bit(&mut m, b); } }
+            Some((m, false))
         }
         Ast::Space(false) => {
             let mut m = [0u64; 2];
-            for b in 0..128u8 {
-                if is_space(b as u16) {
-                    set_mask_bit(&mut m, b);
-                }
-            }
-            Some(m)
+            for b in 0..128u8 { if is_space(b as u16) { set_mask_bit(&mut m, b); } }
+            Some((m, false))
         }
         Ast::Class(cc) => {
             let mut m = [0u64; 2];
-            for b in 0..128u8 {
-                if cc.matches(b as u16, icase) {
-                    set_mask_bit(&mut m, b);
-                }
-            }
-            Some(m)
+            for b in 0..128u8 { if cc.matches(b as u16, icase) { set_mask_bit(&mut m, b); } }
+            Some((m, false))
         }
         Ast::Group { inner, .. } => extract_first_ascii_mask(inner, icase, unicode),
-        Ast::Repeat { inner, min, .. } if *min >= 1 => extract_first_ascii_mask(inner, icase, unicode),
+        Ast::Repeat { inner, min: 0, .. } => Some((extract_first_ascii_mask(inner, icase, unicode)?.0, true)),
+        Ast::Repeat { inner, .. } => extract_first_ascii_mask(inner, icase, unicode),
         Ast::Seq(items) => {
             let mut acc = [0u64; 2];
             for it in items {
-                match it {
-                    Ast::Empty | Ast::AnchorStart | Ast::WordBoundary(_) => continue,
-                    Ast::Repeat { inner, min: 0, .. } => {
-                        let m = extract_first_ascii_mask(inner, icase, unicode)?;
-                        acc[0] |= m[0];
-                        acc[1] |= m[1];
-                    }
-                    _ => {
-                        let m = extract_first_ascii_mask(it, icase, unicode)?;
-                        acc[0] |= m[0];
-                        acc[1] |= m[1];
-                        return Some(acc);
-                    }
-                }
+                let (m, nullable) = extract_first_ascii_mask(it, icase, unicode)?;
+                acc[0] |= m[0]; acc[1] |= m[1];
+                if !nullable { return Some((acc, false)); }
             }
-            None
+            Some((acc, true))
         }
         Ast::Alt(alts) if !alts.is_empty() => {
             let mut acc = [0u64; 2];
+            let mut any_null = false;
             for a in alts {
-                let m = extract_first_ascii_mask(a, icase, unicode)?;
-                acc[0] |= m[0];
-                acc[1] |= m[1];
+                let (m, nullable) = extract_first_ascii_mask(a, icase, unicode)?;
+                acc[0] |= m[0]; acc[1] |= m[1];
+                any_null |= nullable;
             }
-            Some(acc)
+            Some((acc, any_null))
         }
         _ => None,
     }
@@ -1027,7 +1042,7 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     extract_literal_prefix(&ast, (flags & FLAG_I) != 0, &mut literal_prefix);
     let (first_ascii_mask, has_first_ascii_mask) =
         match extract_first_ascii_mask(&ast, (flags & FLAG_I) != 0, (flags & FLAG_U) != 0) {
-            Some(m) if m != [u64::MAX, u64::MAX] => (m, true),
+            Some((m, false)) if m != [u64::MAX, u64::MAX] => (m, true),
             _ => ([u64::MAX, u64::MAX], false),
         };
 

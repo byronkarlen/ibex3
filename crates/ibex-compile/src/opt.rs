@@ -76,6 +76,10 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
                     | Opcode::UShr
                     | Opcode::AddI8N
                     | Opcode::BitAndI8N
+                    | Opcode::ShlI8
+                    | Opcode::ShrI8
+                    | Opcode::UShrI8
+                    | Opcode::BitAndU16N
                     | Opcode::Eq
                     | Opcode::Neq
                     | Opcode::Lt
@@ -276,13 +280,30 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Fx
             && analysis.owners.contains_key(&symbol)
         {
             let declaration = nodes.parent_node(node.id());
-            if matches!(declaration.kind(), AstKind::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var)
-                && !matches!(
-                    nodes.parent_kind(declaration.id()),
-                    AstKind::FunctionBody(_) | AstKind::Program(_)
-                )
-            {
-                continue;
+            if matches!(declaration.kind(), AstKind::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var) {
+                let parent = nodes.parent_kind(declaration.id());
+                let dominated_span = match parent {
+                    AstKind::FunctionBody(_) | AstKind::Program(_) => None,
+                    AstKind::ForStatement(f)
+                        if f.init.as_ref().is_some_and(|i| i.span() == declaration.kind().span())
+                            && !analysis.captured.contains(&symbol) =>
+                    {
+                        Some(f.span)
+                    }
+                    AstKind::BlockStatement(b) if !analysis.captured.contains(&symbol) => {
+                        Some(b.span)
+                    }
+                    _ => continue,
+                };
+                if let Some(dom) = dominated_span
+                    && (initializers.contains_key(&symbol)
+                        || analysis.scoping.get_resolved_references(symbol).any(|r| {
+                            let s = nodes.kind(r.node_id()).span();
+                            s.start < dom.start || s.end > dom.end
+                        }))
+                {
+                    continue;
+                }
             }
             if analysis
                 .scoping

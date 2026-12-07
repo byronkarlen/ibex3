@@ -185,6 +185,26 @@
         regs[ip[1]] = u;
         NEXT_AT(ip + OP_LEN_BIT_AND_I8_N);
     }
+    OP_LABEL(OP_SHL_I8, shl_i8) {
+        double da; TO_NUM(da, regs[ip[2]]);
+        regs[ip[1]] = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(da) << (ip[3] & 31u)));
+        NEXT_AT(ip + OP_LEN_SHL_I8);
+    }
+    OP_LABEL(OP_SHR_I8, shr_i8) {
+        double da; TO_NUM(da, regs[ip[2]]);
+        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) >> (ip[3] & 31u)));
+        NEXT_AT(ip + OP_LEN_SHR_I8);
+    }
+    OP_LABEL(OP_USHR_I8, ushr_i8) {
+        double da; TO_NUM(da, regs[ip[2]]);
+        regs[ip[1]] = f64_to_u64((double)(((uint32_t)js_to_i32(da)) >> (ip[3] & 31u)));
+        NEXT_AT(ip + OP_LEN_USHR_I8);
+    }
+    OP_LABEL(OP_BIT_AND_U16_N, bit_and_u16_n) {
+        double da; TO_NUM(da, regs[ip[2]]);
+        regs[ip[1]] = f64_to_u64((double)(js_to_i32(da) & (int32_t)(uint32_t)rd_u16(ip + 3)));
+        NEXT_AT(ip + OP_LEN_BIT_AND_U16_N);
+    }
 
     OP_LABEL(OP_EQ, eq) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
@@ -377,6 +397,28 @@
             NEXT_AT(ip + rel);
         }
         NEXT_AT(ip + OP_LEN_JSTRICT_NEQ);
+    }
+    OP_LABEL(OP_JSTRICT_EQ_I8, jstrict_eq_i8) {
+        uint64_t a = regs[ip[1]];
+        if (a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2]) {
+            int16_t rel = rd_i16(ip + 3);
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
+                REFILL_BUDGET_AT(ip + rel);
+            }
+            NEXT_AT(ip + rel);
+        }
+        NEXT_AT(ip + OP_LEN_JSTRICT_EQ_I8);
+    }
+    OP_LABEL(OP_JSTRICT_NEQ_I8, jstrict_neq_i8) {
+        uint64_t a = regs[ip[1]];
+        if (!(a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2])) {
+            int16_t rel = rd_i16(ip + 3);
+            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
+                REFILL_BUDGET_AT(ip + rel);
+            }
+            NEXT_AT(ip + rel);
+        }
+        NEXT_AT(ip + OP_LEN_JSTRICT_NEQ_I8);
     }
     OP_LABEL(OP_INC_AND_JLESS_N, inc_and_jless_n) {
         uint8_t ra = ip[1], rb = ip[2];

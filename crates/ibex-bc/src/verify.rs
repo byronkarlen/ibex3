@@ -1160,7 +1160,7 @@ fn analyze_fn_types(
                 | Opcode::TypeOf
                 | Opcode::GetLength
                 | Opcode::AddI8N
-                | Opcode::BitAndI8N
+                | Opcode::BitAndI8N | Opcode::ShlI8 | Opcode::ShrI8 | Opcode::UShrI8 | Opcode::BitAndU16N
                 | Opcode::GetById
                 | Opcode::DeleteById => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
@@ -1239,15 +1239,15 @@ fn analyze_fn_types(
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
-                Opcode::JLess
-                | Opcode::JLessN
-                | Opcode::JLeN
-                | Opcode::JStrictEq
-                | Opcode::JStrictNeq => {
+                Opcode::JLess | Opcode::JLessN | Opcode::JLeN | Opcode::JStrictEq | Opcode::JStrictNeq => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
-                    let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
-                    let tgt = ((pc as isize) + rel) as usize;
+                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IncAndJLessN => {
@@ -1367,11 +1367,11 @@ fn analyze_fn_types(
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call0 => {
+                Opcode::Call0 | Opcode::CallProp0 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call1 => {
+                Opcode::Call1 | Opcode::CallProp1 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
@@ -1387,10 +1387,6 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[4] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[5] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
-                }
-                Opcode::CallProp0 => {
-                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::CallBuiltin => {

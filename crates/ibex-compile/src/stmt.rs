@@ -636,7 +636,6 @@ impl<'a> Lower<'_, '_, 'a> {
             default = end;
             for (case, &label) in statement.cases.iter().zip(&labels) {
                 if let Some(test) = &case.test {
-                    let test = self.expr(test)?;
                     let disc = if let Some(slot) = disc_slot {
                         let r = self.alloc()?;
                         self.load_spill(r, slot)?;
@@ -644,7 +643,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     } else {
                         discriminant
                     };
-                    self.ir.branch(Opcode::JStrictEq, &[disc, test], label);
+                    if let Some(imm) = crate::loops::i8_const_expr(test) {
+                        self.ir.branch(Opcode::JStrictEqI8, &[disc, imm as u8], label);
+                    } else {
+                        let test = self.expr(test)?;
+                        self.ir.branch(Opcode::JStrictEq, &[disc, test], label);
+                    }
                     self.release(mark);
                 } else {
                     default = label;
@@ -681,9 +685,13 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         if cases.len() <= 3 {
             for &(val, lbl) in cases {
-                let c = self.alloc()?;
-                self.number(c, val as f64)?;
-                self.ir.branch(Opcode::JStrictEq, &[disc, c], lbl);
+                if let Ok(imm) = i8::try_from(val) {
+                    self.ir.branch(Opcode::JStrictEqI8, &[disc, imm as u8], lbl);
+                } else {
+                    let c = self.alloc()?;
+                    self.number(c, val as f64)?;
+                    self.ir.branch(Opcode::JStrictEq, &[disc, c], lbl);
+                }
                 self.release(mark);
             }
             self.ir.jump(default);

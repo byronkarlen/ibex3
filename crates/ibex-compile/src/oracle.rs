@@ -475,6 +475,22 @@ impl<'a> Oracle<'a> {
                         let v = r(src);
                         Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
                     }
+                    BitAndU16N { dst, src, imm } => {
+                        let v = r(src);
+                        Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
+                    }
+                    ShlI8 { dst, src, imm } => {
+                        let v = r(src);
+                        Some((dst, Value::Number(((v.number() as i32).wrapping_shl((imm & 31) as u32)) as f64)))
+                    }
+                    ShrI8 { dst, src, imm } => {
+                        let v = r(src);
+                        Some((dst, Value::Number(((v.number() as i32).wrapping_shr((imm & 31) as u32)) as f64)))
+                    }
+                    UShrI8 { dst, src, imm } => {
+                        let v = r(src);
+                        Some((dst, Value::Number((((v.number() as i32) as u32).wrapping_shr((imm & 31) as u32)) as f64)))
+                    }
                     Add { dst, a, b }
                     | AddN { dst, a, b }
                     | Sub { dst, a, b }
@@ -616,6 +632,13 @@ impl<'a> Oracle<'a> {
                         }
                         None
                     }
+                    JStrictEqI8 { a, imm, target } | JStrictNeqI8 { a, imm, target } => {
+                        let eq = r(a).same(&Value::Number(imm as f64));
+                        if matches!(inst.op, JStrictEqI8 { .. }) == eq {
+                            next = target;
+                        }
+                        None
+                    }
                     NewObject { dst, .. } => Some((dst, Value::Object(Rc::default()))),
                     NewObjectWithProto { dst, proto, .. } => Some((
                         dst,
@@ -753,6 +776,12 @@ impl<'a> Oracle<'a> {
                         let obj = r(obj);
                         let callee = Self::get(&obj, &self.string(atom as u32));
                         Some((dst, self.call(callee, obj, &[])?))
+                    }
+                    CallProp1 { dst, obj, a0, atom, .. } => {
+                        let obj = r(obj);
+                        let arg0 = r(a0);
+                        let callee = Self::get(&obj, &self.string(atom as u32));
+                        Some((dst, self.call(callee, obj, &[arg0])?))
                     }
                     NewRestArray { dst, start } => {
                         let start = start as usize;

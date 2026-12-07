@@ -842,22 +842,7 @@ int ibex_try_call_builtin_extra(
     if ((bid == 568u || bid == 11u) && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
         uint64_t a0 = args[0];
-        if (bid == 568u && (a0 == ETAG_NULL || a0 == ETAG_UNDEFINED)) {
-            if (vm->nursery_ptr + 56u > vm->nursery_end) return 0;
-            uint32_t sva_off = vm->nursery_ptr, off = sva_off + 32u;
-            vm->nursery_ptr = off + 24u;
-            uint8_t *sva = cage + sva_off;
-            uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), sw1 = 0ull;
-            uint64_t se = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
-            memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8); memcpy(sva + 16, &se, 8); memcpy(sva + 24, &se, 8);
-            uint8_t *ar = cage + off;
-            uint64_t w0 = (uint64_t)(CELL_ARRAY | (1u << 16));
-            uint64_t w1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
-            uint64_t w2 = (uint64_t)vm->empty_shape_id << 32;
-            memcpy(ar, &w0, 8); memcpy(ar + 8, &w1, 8); memcpy(ar + 16, &w2, 8);
-            *out_val = PTAG_OBJECT | (uint64_t)off;
-            return 1;
-        }
+        if (bid == 568u && (a0 == ETAG_NULL || a0 == ETAG_UNDEFINED)) goto L_empty_keys_arr;
         if ((a0 & PTAG_MASK) == PTAG_OBJECT) {
             const uint8_t *o = cage + (uint32_t)a0;
             uint64_t ohdr; memcpy(&ohdr, o, 8);
@@ -868,38 +853,57 @@ int ibex_try_call_builtin_extra(
                     const ForInCacheEntry *fe = &vm->for_in_cache[sh & 63u];
                     if (fe->shape_id == sh) {
                         uint32_t n = fe->count;
-                        if (n == 0u) {
-                            if (vm->nursery_ptr + 56u > vm->nursery_end) return 0;
-                            uint32_t sva_off = vm->nursery_ptr, off = sva_off + 32u;
-                            vm->nursery_ptr = off + 24u;
-                            uint8_t *sva = cage + sva_off;
-                            uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), sw1 = 0ull;
-                            uint64_t se = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
-                            memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8); memcpy(sva + 16, &se, 8); memcpy(sva + 24, &se, 8);
-                            uint8_t *ar = cage + off;
-                            uint64_t w0 = (uint64_t)(CELL_ARRAY | (1u << 16));
-                            uint64_t w1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
-                            uint64_t w2 = (uint64_t)vm->empty_shape_id << 32;
-                            memcpy(ar, &w0, 8); memcpy(ar + 8, &w1, 8); memcpy(ar + 16, &w2, 8);
-                            *out_val = PTAG_OBJECT | (uint64_t)off;
-                            return 1;
-                        }
-                        uint32_t cap = n < 4u ? 4u : n;
-                        uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
+                        if (n == 0u) goto L_empty_keys_arr;
+                        uint32_t cap = n < 4u ? 4u : n, sva_sz = (16u + cap * 4u + 7u) & ~7u;
                         if (vm->nursery_ptr + sva_sz + 24u > vm->nursery_end) return 0;
-                        uint32_t sva_off = vm->nursery_ptr;
-                        uint32_t arr_off = sva_off + sva_sz;
+                        uint32_t sva_off = vm->nursery_ptr, arr_off = sva_off + sva_sz;
                         vm->nursery_ptr = arr_off + 24u;
-                        uint8_t *sva = cage + sva_off;
+                        uint8_t *sva = cage + sva_off, *ar = cage + arr_off;
                         uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)n;
                         memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
                         memcpy(sva + 16, fe->keys, (size_t)n * 4u);
                         uint32_t emp = SV_EMPTY;
                         for (uint32_t _i = n; _i < cap; _i++) memcpy(sva + 16 + (size_t)_i * 4u, &emp, 4);
-                        uint8_t *ar = cage + arr_off;
-                        uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)n << 32);
-                        uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
-                        uint64_t aw2 = (uint64_t)vm->empty_shape_id << 32;
+                        uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)n << 32), aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32), aw2 = (uint64_t)vm->empty_shape_id << 32;
+                        memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
+                        *out_val = PTAG_OBJECT | (uint64_t)arr_off;
+                        return 1;
+                    }
+                }
+            } else if (bid == 11u && ((uint32_t)ohdr & 0xffu) == CELL_ARRAY) {
+                uint32_t ameta = (uint32_t)ohdr, alen = (uint32_t)(ohdr >> 32), ek = ameta >> 16, props;
+                memcpy(&props, o + 16, 4);
+                if (props == 0u && (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && ek <= 1u && alen <= 32u) {
+                    if (alen == 0u) goto L_empty_keys_arr;
+                    uint32_t st_off; memcpy(&st_off, o + 12, 4);
+                    int dense = (st_off != 0u);
+                    if (dense) {
+                        uint32_t st_len; memcpy(&st_len, cage + st_off + 8, 4);
+                        if (st_len < alen) dense = 0;
+                        else if (ek == 1u) for (uint32_t _i = 0; _i < alen; _i++) {
+                            uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)_i * 4u, 4);
+                            if (sv == SV_EMPTY) { dense = 0; break; }
+                        }
+                    }
+                    uint32_t n10 = alen < 10u ? alen : 10u;
+                    for (uint32_t _i = 0; dense && _i < n10; _i++) if (vm->ascii_chars['0' + _i] == 0u) dense = 0;
+                    uint32_t cap = alen < 4u ? 4u : alen, sva_sz = (16u + cap * 4u + 7u) & ~7u, str_sz = alen > 10u ? (alen - 10u) * 24u : 0u;
+                    if (dense && vm->nursery_ptr + sva_sz + 24u + str_sz <= vm->nursery_end) {
+                        uint32_t sva_off = vm->nursery_ptr, arr_off = sva_off + sva_sz, str_cur = arr_off + 24u;
+                        vm->nursery_ptr = str_cur + str_sz;
+                        uint8_t *sva = cage + sva_off, *ar = cage + arr_off;
+                        uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)alen;
+                        memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
+                        for (uint32_t _i = 0; _i < n10; _i++) { uint32_t sv = vm->ascii_chars['0' + _i] | STAG_STRING; memcpy(sva + 16 + (size_t)_i * 4u, &sv, 4); }
+                        for (uint32_t _i = 10u; _i < alen; _i++) {
+                            uint8_t *ds = cage + str_cur;
+                            uint64_t h0 = (uint64_t)CELL_STRING_INLINE | (2ull << 32), h1 = 2ull << 32;
+                            memcpy(ds, &h0, 8); memcpy(ds + 8, &h1, 8); ds[16] = (uint8_t)('0' + (_i / 10u)); ds[17] = (uint8_t)('0' + (_i % 10u));
+                            uint32_t sv = str_cur | STAG_STRING; memcpy(sva + 16 + (size_t)_i * 4u, &sv, 4); str_cur += 24u;
+                        }
+                        uint32_t emp = SV_EMPTY;
+                        for (uint32_t _i = alen; _i < cap; _i++) memcpy(sva + 16 + (size_t)_i * 4u, &emp, 4);
+                        uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)alen << 32), aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32), aw2 = (uint64_t)vm->empty_shape_id << 32;
                         memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
                         *out_val = PTAG_OBJECT | (uint64_t)arr_off;
                         return 1;
@@ -908,6 +912,19 @@ int ibex_try_call_builtin_extra(
             }
         }
         return 0;
+    L_empty_keys_arr:
+        if (vm->nursery_ptr + 56u > vm->nursery_end) return 0;
+        {
+            uint32_t sva_off = vm->nursery_ptr, off = sva_off + 32u;
+            vm->nursery_ptr = off + 24u;
+            uint8_t *sva = cage + sva_off, *ar = cage + off;
+            uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | (4ull << 32), sw1 = 0ull, se = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+            memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8); memcpy(sva + 16, &se, 8); memcpy(sva + 24, &se, 8);
+            uint64_t w0 = (uint64_t)(CELL_ARRAY | (1u << 16)), w1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32), w2 = (uint64_t)vm->empty_shape_id << 32;
+            memcpy(ar, &w0, 8); memcpy(ar + 8, &w1, 8); memcpy(ar + 16, &w2, 8);
+            *out_val = PTAG_OBJECT | (uint64_t)off;
+            return 1;
+        }
     }
     if (bid == 502u && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u || vm->args_cache_epoch != vm->proto_epoch

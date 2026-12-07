@@ -292,6 +292,10 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::UShr
         | Opcode::AddI8N
         | Opcode::BitAndI8N
+        | Opcode::ShlI8
+        | Opcode::ShrI8
+        | Opcode::UShrI8
+        | Opcode::BitAndU16N
         | Opcode::Eq
         | Opcode::Neq
         | Opcode::StrictEq
@@ -305,6 +309,8 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::JLeN
         | Opcode::JStrictEq
         | Opcode::JStrictNeq
+        | Opcode::JStrictEqI8
+        | Opcode::JStrictNeqI8
         | Opcode::NewObject
         | Opcode::NewObjectWithBuffer
         | Opcode::GetById
@@ -338,7 +344,8 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Call1
         | Opcode::Call2
         | Opcode::Call3
-        | Opcode::CallProp0 => (true, true, true),
+        | Opcode::CallProp0
+        | Opcode::CallProp1 => (true, true, true),
     }
 }
 
@@ -450,6 +457,10 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         | DecodedOp::TypeOf { dst, src }
         | DecodedOp::AddI8N { dst, src, .. }
         | DecodedOp::BitAndI8N { dst, src, .. }
+        | DecodedOp::ShlI8 { dst, src, .. }
+        | DecodedOp::ShrI8 { dst, src, .. }
+        | DecodedOp::UShrI8 { dst, src, .. }
+        | DecodedOp::BitAndU16N { dst, src, .. }
         | DecodedOp::NewCell { dst, src } => {
             u.insert(src);
             d.insert(dst);
@@ -502,7 +513,10 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             u.insert(b);
             d.insert(dst);
         }
-        DecodedOp::JTrue { cond, .. } | DecodedOp::JFalse { cond, .. } => {
+        DecodedOp::JTrue { cond, .. }
+        | DecodedOp::JFalse { cond, .. }
+        | DecodedOp::JStrictEqI8 { a: cond, .. }
+        | DecodedOp::JStrictNeqI8 { a: cond, .. } => {
             u.insert(cond);
         }
         DecodedOp::JLess { a, b, .. }
@@ -523,6 +537,11 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         | DecodedOp::DeleteById { dst, obj, .. }
         | DecodedOp::CallProp0 { dst, obj, .. } => {
             u.insert(obj);
+            d.insert(dst);
+        }
+        DecodedOp::CallProp1 { dst, obj, a0, .. } => {
+            u.insert(obj);
+            u.insert(a0);
             d.insert(dst);
         }
         DecodedOp::PutById { obj, val, .. } | DecodedOp::PutOwnBySlot { obj, val, .. } => {
@@ -659,6 +678,8 @@ pub(crate) fn op_normal_succs(
         | DecodedOp::JLeN { target, .. }
         | DecodedOp::JStrictEq { target, .. }
         | DecodedOp::JStrictNeq { target, .. }
+        | DecodedOp::JStrictEqI8 { target, .. }
+        | DecodedOp::JStrictNeqI8 { target, .. }
         | DecodedOp::IncAndJLessN { target, .. } => {
             [pc_to_idx.get(&target).copied(), fallthrough]
         }

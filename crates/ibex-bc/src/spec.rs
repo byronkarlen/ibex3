@@ -314,6 +314,15 @@ pub const OPCODE_SPECS: &[OpcodeSpec] = &[
     spec(Opcode::Throw, 0x60, "Throw", "THROW", "L_throw_op", 2, &[opnd("val", OperandKind::RegSrc, 1)], F_TERM.may_throw()),
     spec(Opcode::InstanceOf, 0x61, "InstanceOf", "INSTANCE_OF", "L_instanceof_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("lhs", OperandKind::RegSrc, 2), opnd("rhs", OperandKind::RegSrc, 3)], F_THROW_GC),
     spec(Opcode::In, 0x62, "In", "IN", "L_in_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("key", OperandKind::RegSrc, 2), opnd("obj", OperandKind::RegSrc, 3)], F_THROW_GC),
+    // Immediate bitwise shifts & 16-bit mask (0x25..0x27, 0x63)
+    spec(Opcode::ShlI8, 0x25, "ShlI8", "SHL_I8", "L_shl_i8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U8, 3)], F_THROW_GC),
+    spec(Opcode::ShrI8, 0x26, "ShrI8", "SHR_I8", "L_shr_i8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U8, 3)], F_THROW_GC),
+    spec(Opcode::UShrI8, 0x27, "UShrI8", "USHR_I8", "L_ushr_i8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U8, 3)], F_THROW_GC),
+    spec(Opcode::BitAndU16N, 0x63, "BitAndU16N", "BIT_AND_U16_N", "L_bit_and_u16_n", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U16, 3)], F_THROW_GC),
+    // Fused small-int strict-equality branches & 1-arg property call (0x3A..0x3B, 0x64)
+    spec(Opcode::JStrictEqI8, 0x3A, "JStrictEqI8", "JSTRICT_EQ_I8", "L_jstrict_eq_i8", 5, &[opnd("a", OperandKind::RegSrc, 1), opnd("imm", OperandKind::I8, 2), opnd("rel", OperandKind::Rel16, 3)], F_FUEL),
+    spec(Opcode::JStrictNeqI8, 0x3B, "JStrictNeqI8", "JSTRICT_NEQ_I8", "L_jstrict_neq_i8", 5, &[opnd("a", OperandKind::RegSrc, 1), opnd("imm", OperandKind::I8, 2), opnd("rel", OperandKind::Rel16, 3)], F_FUEL),
+    spec(Opcode::CallProp1, 0x64, "CallProp1", "CALL_PROP1", "L_call_prop1", 7, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("atom", OperandKind::AtomU16, 4), opnd("ic", OperandKind::IcU8, 6)], F_FUEL_THROW_GC.call_width(1)),
 ];
 
 /// Exhaustive index mapping guaranteeing at compile time that every `Opcode`
@@ -408,6 +417,13 @@ const fn opcode_spec_index(op: Opcode) -> usize {
         Opcode::Throw => 85,
         Opcode::InstanceOf => 86,
         Opcode::In => 87,
+        Opcode::ShlI8 => 88,
+        Opcode::ShrI8 => 89,
+        Opcode::UShrI8 => 90,
+        Opcode::BitAndU16N => 91,
+        Opcode::JStrictEqI8 => 92,
+        Opcode::JStrictNeqI8 => 93,
+        Opcode::CallProp1 => 94,
     }
 }
 
@@ -431,7 +447,7 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
         table[s.byte as usize] = Some(s);
         i += 1;
     }
-    assert!(OPCODE_SPECS.len() == 88, "Update OPCODE_SPECS count when adding/removing opcodes");
+    assert!(OPCODE_SPECS.len() == 95, "Update OPCODE_SPECS count when adding/removing opcodes");
     table
 }
 

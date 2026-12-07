@@ -8,9 +8,9 @@
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — RegExp execution engine
 
 use crate::regexp::{
-    CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS, MAX_BT_STACK, Op,
-    RegExpError, RegExpInput, RegExpMatch, is_digit, is_digit_cp, is_line_term, is_line_term_cp,
-    is_space, is_space_cp, is_word, is_word_cp, units_eq,
+    CaptureSlots, CompiledRegExp, FLAG_I, FLAG_M, FLAG_S, FLAG_U, FLAG_Y, MAX_BACKTRACK_STEPS,
+    MAX_BT_STACK, Op, RegExpError, RegExpInput, RegExpMatch, is_digit, is_digit_cp, is_line_term,
+    is_line_term_cp, is_space, is_space_cp, is_word, is_word_cp, units_eq,
 };
 
 pub(crate) const UNSET: usize = usize::MAX;
@@ -327,7 +327,7 @@ impl CompiledRegExp {
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
             Ok(Some(fast)) => {
                 let cap1 = self.fast_matcher.is_cap1_whole_match();
-                let captures = if cap1 { vec![fast, fast] } else { vec![fast] };
+                let captures = CaptureSlots::from_single(fast, cap1);
                 return (
                     Ok(fast.map(|(start, end)| RegExpMatch { start, end, captures })),
                     step_budget.saturating_sub(steps_left).max(1),
@@ -341,21 +341,11 @@ impl CompiledRegExp {
             Ok(true) => {
                 let start = scratch.caps[0];
                 let end = scratch.caps[1];
-                let mut captures = Vec::with_capacity(self.num_captures);
-                for i in 0..self.num_captures {
-                    let s = scratch.caps[i * 2];
-                    let e = scratch.caps[i * 2 + 1];
-                    if s != UNSET && e != UNSET {
-                        captures.push(Some((s, e)));
-                    } else {
-                        captures.push(None);
-                    }
-                }
-                Ok(Some(RegExpMatch {
-                    start,
-                    end,
-                    captures,
-                }))
+                let captures = CaptureSlots::from_iter_exact((0..self.num_captures).map(|i| {
+                    let (s, e) = (scratch.caps[i * 2], scratch.caps[i * 2 + 1]);
+                    if s != UNSET && e != UNSET { Some((s, e)) } else { None }
+                }));
+                Ok(Some(RegExpMatch { start, end, captures }))
             }
             Ok(false) => Ok(None),
             Err(e) => Err(e),

@@ -43,6 +43,7 @@ fn call_count(code: &[u8]) -> usize {
                     | Opcode::Call2
                     | Opcode::Call3
                     | Opcode::CallProp0
+                    | Opcode::CallProp1
             )
         })
         .count()
