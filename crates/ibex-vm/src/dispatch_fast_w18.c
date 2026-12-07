@@ -181,6 +181,20 @@ static inline int normalize_promise_cb_c(const uint8_t *cage, uint64_t v, uint32
     return 1;
 }
 
+static inline int is_cached_non_thenable_obj_c(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint32_t v_off
+) {
+    const uint8_t *vo = cage + v_off;
+    uint64_t vhdr; memcpy(&vhdr, vo, 8);
+    if ((uint8_t)vhdr != CELL_OBJECT) return 0;
+    uint32_t vproto; memcpy(&vproto, vo + 12, 4);
+    if (vproto != vm->object_proto && vproto != 0u) return 0;
+    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, (uint32_t)(vhdr >> 32), 0xfffffffdu);
+    return be != NULL && (be->slot_kind >> 24) == PIC_ABSENT;
+}
+
 static inline int normalize_c_microtask_cb(
     const VmState *vm,
     const uint8_t *cage,
@@ -210,7 +224,7 @@ int ibex_try_await_promise_pending_fast(
     uint64_t *out_val
 ) {
     if (__builtin_expect(argc != 3u, 0)) return 0;
-    if ((args[0] & PTAG_MASK) != PTAG_OBJECT) {
+    if ((args[0] & PTAG_MASK) != PTAG_OBJECT || is_cached_non_thenable_obj_c(vm, cage, (uint32_t)args[0])) {
         if (__builtin_expect(vm->c_microtasks_len >= vm->c_microtasks_cap, 0)) return 0;
         uint64_t cb;
         if (!normalize_c_microtask_cb(vm, cage, args[1], &cb)) return 0;
@@ -667,6 +681,107 @@ int ibex_try_ta_fill_byte_fast(
         memset(dp + start, bv, (size_t)(end - start));
     }
     *out_res = this_v;
+    return 1;
+}
+
+/* @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — pure-C BoundCallback::PromiseResolve(160) */
+int ibex_try_bound_promise_resolve_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t p_off,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    uint8_t *p = cage + p_off;
+    uint32_t p_meta; memcpy(&p_meta, p, 4);
+    if (__builtin_expect((p_meta & 0xffu) != CELL_PROMISE, 0)) return 0;
+    if (__builtin_expect((p_meta >> 16) != 0u, 0)) {
+        *out_res = ETAG_UNDEFINED;
+        return 2;
+    }
+    if (__builtin_expect((p_meta & 0x2000u) != 0u, 0)) return 0;
+    uint64_t val = (argc >= 1u) ? args[0] : ETAG_UNDEFINED;
+    if ((val & PTAG_MASK) == PTAG_OBJECT) {
+        uint32_t v_off = (uint32_t)val;
+        if (v_off == p_off || !is_cached_non_thenable_obj_c(vm, cage, v_off)) return 0;
+    }
+    uint32_t res_sv;
+    if (!try_pack_sv_fast(vm, cage, val, &res_sv)) return 0;
+    uint32_t r_off; memcpy(&r_off, p + 16, 4);
+    if (r_off != 0u) {
+        const uint8_t *ra = cage + r_off;
+        uint32_t rlen; memcpy(&rlen, ra + 8, 4);
+        uint32_t n_jobs = rlen / 3u;
+        if (vm->c_microtasks_len + n_jobs > vm->c_microtasks_cap) return 0;
+        const uint32_t *sl = (const uint32_t *)(ra + 16);
+        for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
+            if (sl[i + 2u] != SV_UNDEFINED) return 0;
+        }
+        uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
+        uint32_t zero = 0u;
+        memcpy(p, &new_meta, 4);
+        memcpy(p + 12, &res_sv, 4);
+        memcpy(p + 16, &zero, 4);
+        check_write_barrier(vm, cage, p_off, res_sv);
+        uint32_t idx = vm->c_microtasks_len;
+        for (uint32_t i = 0u; i + 3u <= rlen; i += 3u) {
+            vm->c_microtasks[idx].callback = unpack_sv(cage, sl[i]);
+            vm->c_microtasks[idx].arg = val;
+            idx++;
+        }
+        vm->c_microtasks_len = idx;
+    } else {
+        uint32_t new_meta = (p_meta & 0x0000ffffu) | 0x2000u | (1u << 16);
+        memcpy(p, &new_meta, 4);
+        memcpy(p + 12, &res_sv, 4);
+        check_write_barrier(vm, cage, p_off, res_sv);
+    }
+    *out_res = ETAG_UNDEFINED;
+    return 2;
+}
+
+/* @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — C nursery ObjectRest(407) shape-transition fast path */
+int ibex_try_object_rest_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u || argc < 2u || argc > 4u
+        || (args[0] & PTAG_MASK) != PTAG_OBJECT || (args[1] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    const uint8_t *src = cage + (uint32_t)args[0];
+    uint64_t shdr; memcpy(&shdr, src, 8);
+    if (__builtin_expect((uint8_t)shdr != CELL_OBJECT, 0)) return 0;
+    uint32_t sh = (uint32_t)(shdr >> 32);
+    uint32_t n_excl = argc - 1u;
+    uint32_t e0 = (uint32_t)args[1];
+    uint32_t idx = ((sh * 2654435761u) ^ (e0 * 40503u) ^ (n_excl * 2246822519u)) & 63u;
+    const ObjectRestEntry *re = &vm->rest_cache[idx];
+    if (__builtin_expect(re->src_shape != sh || re->excl_cnt != n_excl || re->excl[0] != e0, 0)) return 0;
+    if (n_excl >= 2u && ((args[2] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[2] != re->excl[1])) return 0;
+    if (n_excl == 3u && ((args[3] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[3] != re->excl[2])) return 0;
+    uint32_t out_icap = re->out_icap;
+    uint32_t copy_cnt = re->copy_cnt;
+    uint32_t sz = (16u + out_icap * 4u + 7u) & ~7u;
+    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz, 0)) return 0;
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + sz;
+    uint8_t *dst = cage + off;
+    uint64_t w0 = (uint64_t)(CELL_OBJECT | (out_icap << 16)) | ((uint64_t)re->out_shape << 32);
+    uint64_t w1 = ((uint64_t)vm->object_proto) << 32;
+    memcpy(dst, &w0, 8);
+    memcpy(dst + 8, &w1, 8);
+    const uint32_t *ssl = (const uint32_t *)(src + 16);
+    uint32_t *dsl = (uint32_t *)(dst + 16);
+    for (uint32_t i = 0u; i < copy_cnt; i++) {
+        dsl[i] = ssl[re->src_slots[i]];
+    }
+    for (uint32_t i = copy_cnt; i < out_icap; i++) {
+        dsl[i] = SV_UNDEFINED;
+    }
+    *out_res = PTAG_OBJECT | (uint64_t)off;
     return 1;
 }
 

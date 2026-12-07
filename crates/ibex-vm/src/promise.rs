@@ -129,7 +129,7 @@ pub fn settle_promise(
 
     let reactions_ptr = unsafe {
         let cell = vm.heap.ptr_to_raw(p_live) as *mut PromiseCell;
-        (*cell).header = CellHeader::new(CellKind::Promise, 0, state, 0);
+        (*cell).header = CellHeader::new(CellKind::Promise, (*cell).header.flags() | 0x2000, state, 0);
         (*cell).result = sv;
         let r = (*cell).reactions;
         (*cell).reactions = HeapPtr32::NULL;
@@ -190,7 +190,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
         }
     }
     // Check for thenable object (`.then` callable); fast-path non-thenable plain objects.
-    if val.is_object() && !crate::promise_es2024::is_non_thenable_plain_object(vm, val) {
+    if val.is_object() && !crate::promise_es2024::is_non_thenable_plain_object_and_cache(vm, val) {
         let mut scope = vm.root_scope();
         let h_p = scope.root(Value::from_object(promise));
         let h_val = scope.root(val);

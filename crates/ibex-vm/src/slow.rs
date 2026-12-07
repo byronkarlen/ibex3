@@ -719,7 +719,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 let mut tmp = Pic4::default();
                 let res = get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
-                    crate::pic_cache::record_by_val_get_from_pic(vm, sh, key_ptr, atom, tmp.entries[0]);
+                    crate::pic_cache::record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
                 }
                 return res.raw();
             }

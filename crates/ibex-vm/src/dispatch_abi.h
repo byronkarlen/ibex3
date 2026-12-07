@@ -157,50 +157,16 @@ typedef struct VmState VmState;
 typedef struct CallFrame CallFrame;
 typedef int32_t (*IbexAotFn)(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 
-typedef struct {
-    uint32_t shape_id;
-    uint32_t aux_u32;
-    uint32_t slot;
-    uint32_t kind_epoch;
-} PicEntry;
-
-typedef struct __attribute__((aligned(64))) {
-    PicEntry entries[4];
-} Pic4;
-
-typedef struct {
-    uint32_t shape_id;
-    uint32_t key_str;
-    uint32_t slot_kind;
-    uint32_t new_shape_id;
-} ByValEntry;
-
-typedef struct {
-    uint32_t shape_id;
-    uint32_t mod_key;
-    uint32_t aux_u32;
-    uint32_t slot;
-    uint32_t kind_epoch;
-    uint32_t pad;
-} MegaGetEntry;
-
-typedef struct {
-    uint64_t mask_lo;
-    uint64_t mask_hi;
-    uint32_t kind, aux; const uint8_t *lit_ptr;
-} RegExpFastEntry;
-
-typedef struct {
-    uint32_t pat_str;
-    uint32_t flags_str;
-    uint32_t src_str;
-    uint32_t compiled_id;
-    uint32_t flags;
-    uint32_t pad;
-} RegExpCtorEntry;
+typedef struct { uint32_t shape_id, aux_u32, slot, kind_epoch; } PicEntry;
+typedef struct __attribute__((aligned(64))) { PicEntry entries[4]; } Pic4;
+typedef struct { uint32_t shape_id, key_str, slot_kind, new_shape_id; } ByValEntry;
+typedef struct { uint32_t shape_id, mod_key, aux_u32, slot, kind_epoch, pad; } MegaGetEntry;
+typedef struct { uint64_t mask_lo, mask_hi; uint32_t kind, aux; const uint8_t *lit_ptr; } RegExpFastEntry;
+typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; } RegExpCtorEntry;
 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
 typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[8]; } ObjectAssignEntry;
+typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[8]; } ObjectRestEntry;
 
 #define CAP_FAST_NONE      0u
 #define CAP_FAST_F64_1     1u
@@ -391,7 +357,7 @@ struct VmState {
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
-    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4];
+    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -404,6 +370,7 @@ _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
+_Static_assert(sizeof(ObjectRestEntry) == 32, "ObjectRestEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 _Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
 _Static_assert(sizeof(CMicrotaskJob) == 16, "CMicrotaskJob size mismatch");

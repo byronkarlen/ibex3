@@ -1275,6 +1275,7 @@ pub(crate) fn record_by_val_put(
 #[inline]
 pub(crate) fn record_by_val_get_from_pic(
     vm: &mut Vm,
+    obj_ptr: HeapPtr32,
     sh: u32,
     key_ptr: HeapPtr32,
     atom: u32,
@@ -1286,10 +1287,9 @@ pub(crate) fn record_by_val_get_from_pic(
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {
                     record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
                 }
-            } else if (vm.shapes.is_frozen(sh) || vm.shapes.is_non_extensible(sh))
-                && (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT
-            {
-                record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+            } else {
+                // @ref LLP 0007.022#22-extensible-dict-pic_absent-in-by_val_get-with-o1-bucket-invalidation-pic_cachers-objectrs-descriptorrs — extensible/frozen dict PIC_ABSENT
+                crate::fast_paths_w18::try_record_dict_absent_by_val(vm, obj_ptr, sh, key_ptr, atom);
             }
         }
         return;
@@ -1434,7 +1434,7 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         let mut tmp = crate::abi::Pic4::default();
         let res = crate::object::get_prop_result(vm, target, atom, Some(&mut tmp));
         if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
-            record_by_val_get_from_pic(vm, sh, key_ptr, atom, tmp.entries[0]);
+            record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
         }
         return Some(res);
     }

@@ -423,6 +423,21 @@ impl Default for CallFrame {
     }
 }
 
+/// Flat C-side `ObjectRest(407)` shape-transition cache entry (32 bytes, cleared on GC / proto_epoch).
+///
+/// @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — ObjectRestEntry ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ObjectRestEntry {
+    pub src_shape: u32,
+    pub out_shape: u32,
+    pub excl: [u32; 3],
+    pub out_icap: u16,
+    pub excl_cnt: u8,
+    pub copy_cnt: u8,
+    pub src_slots: [u8; 8],
+}
+
 /// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)` (16 bytes).
 ///
 /// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — CMicrotaskJob ABI
@@ -639,6 +654,8 @@ pub struct VmState {
     /// 4-entry cache mapping Proxy handler `shape_id` -> `"set"` trap slot (inline or overflow).
     pub proxy_set_shapes: [u32; 4],
     pub proxy_set_slots: [u32; 4],
+    /// 64-entry direct-mapped C shape-transition cache for `ObjectRest(407)` (`LLP 0007.022` §2.3).
+    pub rest_cache: *mut ObjectRestEntry,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -694,6 +711,7 @@ const _: () = {
     assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
+    assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
     #[cfg(target_pointer_width = "64")]
     {

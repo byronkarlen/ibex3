@@ -133,6 +133,11 @@
             regs[ip[1]] = cat;
             NEXT_AT(ip + OP_LEN_ADD);
         }
+        double da, db;
+        if (inline_prim_to_f64(a, &da) && inline_prim_to_f64(b, &db)) {
+            regs[ip[1]] = f64_to_u64(da + db);
+            NEXT_AT(ip + OP_LEN_ADD);
+        }
         PREP_SLOW();
         uint64_t r = ibex_slow_add(vm, a, b);
         CHECK_SLOW_STATUS();

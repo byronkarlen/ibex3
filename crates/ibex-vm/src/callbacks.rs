@@ -270,23 +270,36 @@ impl Default for BoundFnFastTable {
 impl BoundFnFastTable {
     #[inline]
     pub(crate) fn from_cb(cb: &BoundCallback) -> crate::abi::BoundFnFast {
-        if let BoundCallback::BoundFn {
-            target,
-            this_arg,
-            preset_args,
-        } = cb
-        {
-            let n = preset_args.len();
-            if n <= 2 {
+        match cb {
+            BoundCallback::BoundFn {
+                target,
+                this_arg,
+                preset_args,
+            } => {
+                let n = preset_args.len();
+                if n <= 2 {
+                    return crate::abi::BoundFnFast {
+                        target: target.0,
+                        this_arg: this_arg.0,
+                        arg0: if n >= 1 { preset_args[0].0 } else { 0 },
+                        arg1: if n >= 2 { preset_args[1].0 } else { 0 },
+                        tag: (n as u32) + 1,
+                        pad: 0,
+                    };
+                }
+            }
+            // @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — mirror PromiseResolve into BoundFnFast (tag = 4)
+            BoundCallback::PromiseResolve { promise, .. } => {
                 return crate::abi::BoundFnFast {
-                    target: target.0,
-                    this_arg: this_arg.0,
-                    arg0: if n >= 1 { preset_args[0].0 } else { 0 },
-                    arg1: if n >= 2 { preset_args[1].0 } else { 0 },
-                    tag: (n as u32) + 1,
+                    target: promise.raw() as u64,
+                    this_arg: 0,
+                    arg0: 0,
+                    arg1: 0,
+                    tag: 4,
                     pad: 0,
                 };
             }
+            _ => {}
         }
         crate::abi::BoundFnFast::default()
     }

@@ -1149,6 +1149,7 @@ impl Vm {
                 regexp_ctor_cache,
                 for_in_cache,
                 assign_cache,
+                rest_cache,
                 priv_brand_cache,
                 caches_dirty,
                 obj_to_str_atoms,
@@ -1328,6 +1329,9 @@ impl Vm {
                 if (dirty & 256) != 0 {
                     assign_cache.fill(crate::abi::ObjectAssignEntry::default());
                 }
+                if (dirty & 512) != 0 {
+                    rest_cache.fill(crate::abi::ObjectRestEntry::default());
+                }
                 *caches_dirty = 0;
             }
             *obj_to_str_atoms = [0; 8];
@@ -1469,6 +1473,9 @@ impl Vm {
             }
             if (dirty & 256) != 0 {
                 self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
+            }
+            if (dirty & 512) != 0 {
+                self.rest_cache.fill(crate::abi::ObjectRestEntry::default());
             }
             self.caches_dirty = 0;
         }

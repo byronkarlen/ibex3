@@ -306,6 +306,12 @@
                     NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
                 }
             }
+        } else if (bid == 407u && argc >= 2u && argc <= 4u) {
+            uint64_t rr;
+            if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, &regs[base], argc, &rr), 1)) {
+                regs[dst] = rr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
         } else if (bid == 572u && argc == 3u) {
             uint64_t awr;
             if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {

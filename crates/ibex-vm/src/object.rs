@@ -350,6 +350,7 @@ pub fn put_own_prop_with_attrs(
         let sh = vm.shapes.get_mut(shape_id);
         sh.prop_count = next_count;
         if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
+        crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         return Ok(());
     }

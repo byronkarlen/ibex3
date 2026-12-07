@@ -1262,7 +1262,7 @@ impl<'a> Lower<'_, '_, 'a> {
     /// without violating ES2024 evaluation order.
     ///
     /// @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — pure arg guard for CallProp1/CallProp2
-    fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
+    pub(crate) fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
         match expr.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::StringLiteral(_)

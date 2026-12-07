@@ -1136,5 +1136,20 @@ extern int ibex_try_array_sort_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
     uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res
 ) IBEX_COLD;
+extern int ibex_try_bound_promise_resolve_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t p_off,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_object_rest_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) IBEX_COLD;
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

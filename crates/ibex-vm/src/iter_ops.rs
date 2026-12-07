@@ -645,6 +645,7 @@ pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
         ("some", BuiltinId::ArraySome),
         ("every", BuiltinId::ArrayEvery),
         ("forEach", BuiltinId::ArrayForEach),
+        ("reduce", BuiltinId::ArrayReduce),
     ] {
         let a = vm.roots.atoms.intern(name);
         let fn_val = get_prop_by_atom(vm, ap, a);
@@ -786,28 +787,18 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                     }
                     if !has_digit_key {
                         // Direct raw-SmallValue copy + shape transition (zero unpack/pack/lookup!).
-                        let src_inline_cap = unsafe {
-                            (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap())
-                                as *const ObjectCell))
-                                .header
-                                .aux()
-                        };
+                        let src_inline_cap = unsafe { (*(vm.heap.ptr_to_raw(vm.root_at(saved).as_ptr().unwrap()) as *const ObjectCell)).header.aux() };
                         let dst_ptr = vm.root_at(d_root).as_ptr().unwrap();
-                        let dst_inline_cap = unsafe {
-                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell))
-                                .header
-                                .aux()
-                        };
-                        let mut dst_shape = unsafe {
-                            (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell))
-                                .header
-                                .extra
-                        };
+                        let dst_inline_cap = unsafe { (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell)).header.aux() };
+                        let mut dst_shape = unsafe { (*(vm.heap.ptr_to_raw(dst_ptr) as *const ObjectCell)).header.extra };
                         // @ref LLP 0007.017#25-dense-array-higher-order-methods-faster-objectrest--async--await-microtask-fast-path-fast_pathsrs-array_genericrs-iter_opsrs-promise_es2024rs-promisers-dispatch_fast_extrac — hoist nursery check + defer final shape write
                         let mut dst_now = vm.root_at(d_root).as_ptr().unwrap();
                         let dst_in_nursery = vm.heap.is_nursery(dst_now);
                         let src_ptr0 = vm.root_at(saved).as_ptr().unwrap();
                         let mut deferred_shape = false;
+                        let mut cache_ok = (1..=3).contains(&n_excl) && dst_inline_cap <= 16;
+                        let mut copy_cnt = 0usize;
+                        let mut src_slots = [0u8; 8];
                         for i in (0..klen).rev() {
                             let (atom, desc) = stack_keys[i];
                             if (desc.attrs & PROP_ENUMERABLE) == 0
@@ -821,6 +812,12 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                     vm.shapes.transition_add(dst_shape, atom, PROP_DEFAULT)
                                 && dst_slot < dst_inline_cap as u32
                             {
+                                if cache_ok && copy_cnt < 8 && desc.slot < 256 && dst_slot == copy_cnt as u32 {
+                                    src_slots[copy_cnt] = desc.slot as u8;
+                                    copy_cnt += 1;
+                                } else {
+                                    cache_ok = false;
+                                }
                                 let src_ptr = if deferred_shape {
                                     src_ptr0
                                 } else {
@@ -841,6 +838,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                 deferred_shape = true;
                                 continue;
                             }
+                            cache_ok = false;
                             if deferred_shape {
                                 unsafe {
                                     (*(vm.heap.ptr_to_raw(dst_now) as *mut ObjectCell))
@@ -869,6 +867,12 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                                     .header
                                     .extra = dst_shape;
                             }
+                        }
+                        // @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — populate 64-entry ObjectRest C cache
+                        if cache_ok {
+                            crate::fast_paths_w18::record_object_rest_cache(
+                                vm, saved, n_excl, sh, dst_shape, dst_inline_cap, copy_cnt, src_slots,
+                            );
                         }
                         let out = vm.root_at(d_root);
                         vm.pop_roots(saved);

@@ -763,6 +763,9 @@ static __attribute__((noinline)) int ibex_try_bound_fn_fast(
     const BoundFnFast *bf = &vm->bound_fn_fast[cb_id];
     uint32_t tag = bf->tag;
     if (__builtin_expect(tag == 0u, 0)) return 0;
+    if (tag == 4u) {
+        return ibex_try_bound_promise_resolve_fast(vm, cage, (uint32_t)bf->target, call_args, call_argc, out_native_res);
+    }
     uint32_t n_preset = tag - 1u;
     uint32_t total = n_preset + call_argc;
     if (__builtin_expect(total > 16u || (bf->target & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
@@ -1059,6 +1062,15 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
     } while (0)
 
+/* @ref LLP 0007.022#24-fast-booleannull-tonumber-in-num_binop--op_add--inline-mathminmax-dispatchc-dispatch_arithincc — primitive bool/null/undefined ToNumber */
+static inline int inline_prim_to_f64(uint64_t v, double *out) {
+    if (v < FIRST_TAG_BITS) { *out = u64_to_f64(v); return 1; }
+    if (v == ETAG_FALSE || v == ETAG_NULL) { *out = 0.0; return 1; }
+    if (v == ETAG_TRUE) { *out = 1.0; return 1; }
+    if (v == ETAG_UNDEFINED) { *out = NAN; return 1; }
+    return 0;
+}
+
 #define NUM_BINOP(op_id_, expr_) \
     do { \
         uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
@@ -1066,10 +1078,15 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
             regs[ip[1]] = f64_to_u64(expr_); \
         } else { \
-            PREP_SLOW(); \
-            uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
-            CHECK_SLOW_STATUS(); \
-            regs[ip[1]] = _r; \
+            double da, db; \
+            if (__builtin_expect(inline_prim_to_f64(_a, &da) && inline_prim_to_f64(_b, &db), 1)) { \
+                regs[ip[1]] = f64_to_u64(expr_); \
+            } else { \
+                PREP_SLOW(); \
+                uint64_t _r = ibex_slow_num_binop(vm, (op_id_), _a, _b); \
+                CHECK_SLOW_STATUS(); \
+                regs[ip[1]] = _r; \
+            } \
         } \
         NEXT_AT(ip + 4); \
     } while (0)
@@ -1081,10 +1098,15 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
             double da = u64_to_f64(_a); \
             regs[ip[1]] = f64_to_u64(expr_); \
         } else { \
-            PREP_SLOW(); \
-            uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
-            CHECK_SLOW_STATUS(); \
-            regs[ip[1]] = _r; \
+            double da; \
+            if (__builtin_expect(inline_prim_to_f64(_a, &da), 1)) { \
+                regs[ip[1]] = f64_to_u64(expr_); \
+            } else { \
+                PREP_SLOW(); \
+                uint64_t _r = ibex_slow_num_unop(vm, (op_id_), _a); \
+                CHECK_SLOW_STATUS(); \
+                regs[ip[1]] = _r; \
+            } \
         } \
         NEXT_AT(ip + 3); \
     } while (0)
@@ -1349,6 +1371,19 @@ L_call_native_slow: {
                     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                     return vm->status;
                 }
+            } else if ((nbid == 95u || nbid == 96u) && (slow_argc == 2u || slow_argc == 3u)
+                && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS
+                && (slow_argc == 2u || slow_args[2] < FIRST_TAG_BITS)) {
+                /* @ref LLP 0007.022#24-fast-booleannull-tonumber-in-num_binop--op_add--inline-mathminmax-dispatchc-dispatch_arithincc — inline 2/3-arg Math.min/max */
+                uint64_t out = slow_args[0]; double cur = u64_to_f64(out);
+                if (cur != cur) { regs[slow_dst] = CANONICAL_NAN_BITS; NEXT_AT(slow_ret_ip); }
+                for (uint32_t _i = 1u; _i < slow_argc; _i++) {
+                    uint64_t av = slow_args[_i]; double d = u64_to_f64(av);
+                    if (d != d) { regs[slow_dst] = CANONICAL_NAN_BITS; NEXT_AT(slow_ret_ip); }
+                    if (cur == 0.0 && d == 0.0) { out = (nbid == 95u) ? (out | av) : (out & av); cur = u64_to_f64(out); }
+                    else if ((nbid == 95u) ? (d < cur) : (d > cur)) { out = av; cur = d; }
+                }
+                regs[slow_dst] = out; NEXT_AT(slow_ret_ip);
             } else if (__builtin_expect(nbid != 459u, 1)) {
                 uint64_t nres = ETAG_UNDEFINED;
                 if (ibex_try_call_native_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres)) {
