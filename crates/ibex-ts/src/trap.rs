@@ -118,7 +118,7 @@ impl IbxTrapCode {
 pub const IBX_SEAM_ABI_VERSION: u32 = 2;
 
 /// Emitter version string folded into cryptographic bundle hashes (`LLP 0017.004`, `LLP 0017.005`, `LLP 0017.006`).
-pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.10.10";
+pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.10.11";
 
 /// Logical recursion depth cap enforced identically in C11 and JS/`.ibc` (`IBX_TRAP_STACK`).
 pub const IBX_MAX_RECURSION_DEPTH: u32 = 256;

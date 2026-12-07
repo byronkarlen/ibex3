@@ -1345,12 +1345,17 @@ pub(crate) fn emit_standalone_main(
                 .find(|f| f.name == "main" && f.params.is_empty())
         });
 
-    out.push_str("#include <inttypes.h>\n#include <time.h>\n\n");
-    out.push_str("static double ibx_now_ms(void) {\n");
-    out.push_str("    struct timespec ts;\n");
-    out.push_str("    timespec_get(&ts, TIME_UTC);\n");
-    out.push_str("    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;\n");
-    out.push_str("}\n\n");
+    out.push_str("#include <inttypes.h>\n");
+    if entry.is_some() {
+        out.push_str("#include <time.h>\n\n");
+        out.push_str("static inline double ibx_now_ms(void) {\n");
+        out.push_str("    struct timespec ts;\n");
+        out.push_str("    timespec_get(&ts, TIME_UTC);\n");
+        out.push_str("    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;\n");
+        out.push_str("}\n\n");
+    } else {
+        out.push('\n');
+    }
 
     let _ = writeln!(out, "int main(int argc, char **argv) {{");
     let _ = writeln!(out, "    int warmup = 0, runs = 0;");
@@ -1366,6 +1371,7 @@ pub(crate) fn emit_standalone_main(
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    const char *trap_msg = NULL;");
     let _ = writeln!(out, "    uint32_t st = IBX_OK;");
+    let _ = writeln!(out, "    (void)warmup; (void)runs; (void)trap_msg; (void)st;");
     if module_needs_init_globals(module) {
         let pfx = if opts.symbol_prefix.is_empty() {
             "ibx_"

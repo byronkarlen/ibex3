@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use ibex_ts::{
     CEmitOptions, ContractMode, Diagnostic, FalsifyOptions, JsEmitOptions, ModuleTheoremLock,
     SelfAuditOptions, Severity, analyze_spec_strength, apply_diagnostic_fixes,
-    check_and_certify_path, check_and_certify_path_with_entry_src,
+    bundle_output_paths, check_and_certify_path, check_and_certify_path_with_entry_src,
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
     check_theorem_lock, compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c,
     emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs,
@@ -29,15 +29,32 @@ struct PathKey {
 
 impl PathKey {
     fn of(p: &Path) -> Self {
-        let norm = if let Ok(c) = std::fs::canonicalize(p) {
-            c
-        } else {
-            let parent = p
+        let mut cur = p.to_path_buf();
+        let norm = 'resolve: {
+            for _ in 0..16 {
+                if let Ok(c) = std::fs::canonicalize(&cur) {
+                    break 'resolve c;
+                }
+                if let Ok(target) = std::fs::read_link(&cur) {
+                    let parent = cur
+                        .parent()
+                        .filter(|par| !par.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."));
+                    cur = if target.is_absolute() {
+                        target
+                    } else {
+                        parent.join(target)
+                    };
+                    continue;
+                }
+                break;
+            }
+            let parent = cur
                 .parent()
                 .filter(|par| !par.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            match p.file_name() {
+            match cur.file_name() {
                 Some(name) => base.join(name),
                 None => base,
             }
@@ -51,7 +68,7 @@ impl PathKey {
         #[cfg(unix)]
         let dev_ino = {
             use std::os::unix::fs::MetadataExt as _;
-            std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+            std::fs::metadata(&cur).ok().map(|m| (m.dev(), m.ino()))
         };
         Self {
             norm,
@@ -876,19 +893,61 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // Prevent any output path from overwriting a transitively imported `.ibx.ts` source file!
-    if !seen_outputs.is_empty() {
-        let mut imported_keys: Vec<(String, PathKey)> = Vec::new();
-        for f in &checked.report.functions {
-            if !f.file.is_empty() && !f.file.starts_with('<') {
-                let p = Path::new(&f.file);
-                if p.exists() && !imported_keys.iter().any(|(prev, _)| prev == &f.file) {
-                    imported_keys.push((f.file.clone(), PathKey::of(p)));
+    // Expand `--bundle` child output paths and prevent ANY output (including bundle children)
+    // from colliding with another output, the input file, `--spec-lock` baseline, or ANY linked
+    // `.ibx.ts` source file (including constant-only modules with zero functions).
+    let mut expanded_outputs: Vec<(&str, PathBuf, PathKey)> = seen_outputs.clone();
+    if let Some(ref bdir) = bundle_dir {
+        for child in bundle_output_paths(bdir, &stem) {
+            let ck = PathKey::of(&child);
+            let err_msg = if input_key.as_ref().is_some_and(|ik| ik.same_as(&ck)) {
+                Some(format!(
+                    "`--bundle` output `{}` would overwrite the input file",
+                    child.display()
+                ))
+            } else if spec_lock_key.as_ref().is_some_and(|sk| sk.same_as(&ck)) {
+                Some(format!(
+                    "`--bundle` output `{}` would overwrite the `--spec-lock` baseline file",
+                    child.display()
+                ))
+            } else if let Some((prev_flag, _, _)) =
+                expanded_outputs.iter().find(|(fl, _, prev)| *fl != "--bundle" && prev.same_as(&ck))
+            {
+                Some(format!(
+                    "`--bundle` output `{}` collides with `{prev_flag}` output path",
+                    child.display()
+                ))
+            } else {
+                None
+            };
+            if let Some(msg) = err_msg {
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                } else {
+                    eprintln!("ibex3c --ibx: {msg}");
+                }
+                return ExitCode::from(2);
+            }
+            expanded_outputs.push(("--bundle", child, ck));
+        }
+    }
+    if !expanded_outputs.is_empty() {
+        let mut linked_keys: Vec<(String, PathKey)> = Vec::new();
+        for sf in checked
+            .report
+            .source_files
+            .iter()
+            .chain(checked.report.functions.iter().map(|f| &f.file))
+        {
+            if !sf.is_empty() && !sf.starts_with('<') {
+                let p = Path::new(sf);
+                if p.exists() && !linked_keys.iter().any(|(prev, _)| prev == sf) {
+                    linked_keys.push((sf.clone(), PathKey::of(p)));
                 }
             }
         }
-        for (flag, out_p, out_k) in &seen_outputs {
-            if let Some((src_f, _)) = imported_keys.iter().find(|(_, ik)| ik.same_as(out_k)) {
+        for (flag, out_p, out_k) in &expanded_outputs {
+            if let Some((src_f, _)) = linked_keys.iter().find(|(_, ik)| ik.same_as(out_k)) {
                 let msg = format!(
                     "`{flag}` output `{}` would overwrite imported source file `{src_f}`",
                     out_p.display()

@@ -124,6 +124,29 @@ pub fn compile_c_to_static_lib(
     Ok(())
 }
 
+/// Exact list of output file paths that [`emit_bundle_with_package`] writes into `out_dir`.
+pub fn bundle_output_paths(out_dir: &Path, stem: &str) -> Vec<PathBuf> {
+    let clean = sanitize_c_stem(stem);
+    let include_dir = out_dir.join("include").join(&clean);
+    vec![
+        out_dir.join(format!("{clean}.c")),
+        include_dir.join(format!("{clean}.h")),
+        include_dir.join("module.modulemap"),
+        out_dir.join(format!("lib{clean}.a")),
+        out_dir.join(format!("{clean}.rs")),
+        out_dir.join(format!("{clean}_seam.rs")),
+        out_dir.join(format!("{clean}.swift")),
+        out_dir.join(format!("{clean}_jni.c")),
+        out_dir.join(format!("{clean}.kt")),
+        out_dir.join(format!("{clean}.proguard-rules.pro")),
+        out_dir.join(format!("{clean}.mjs")),
+        out_dir.join(format!("{clean}.seam.mjs")),
+        out_dir.join(format!("{clean}.d.ts")),
+        out_dir.join(format!("{clean}.ibc")),
+        out_dir.join(format!("{clean}.cert.json")),
+    ]
+}
+
 /// Emit the complete multi-platform bundle for `checked` into `out_dir` with default JVM package `ibx.<stem>`.
 pub fn emit_bundle(
     checked: &CheckedModule,

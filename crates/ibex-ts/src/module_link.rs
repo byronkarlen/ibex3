@@ -138,6 +138,7 @@ impl LinkedSource {
     /// Remap every `RepairPacket`, `PatchAnchor` (`insertAt`), and `LineFacts` snapshot in `report`
     /// back to its originating `.ibx.ts` file and byte-exact offsets (LLP 0017.007 §4.2).
     pub fn remap_report(&self, report: &mut CertReport) {
+        report.source_files = self.segments.iter().map(|s| s.display_path.clone()).collect();
         self.remap_diagnostics(&mut report.diagnostics);
         for f in &mut report.functions {
             for seg in &self.segments {

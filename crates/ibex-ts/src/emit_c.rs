@@ -1191,6 +1191,7 @@ impl<'a> FnCEmitter<'a> {
         let saved_ptrs_len = self.ptr_aliases.len();
         let saved_slabs_len = self.slab_aliases.len();
 
+        if self.allow_unchecked() {
         for &bref in &cf.cert.hoisted_bufs {
             let be = self.buf_c_expr(bref);
             let restr = if use_restrict && cf.cert.restrict_bufs.contains(&bref) {
@@ -1244,6 +1245,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 _ => {}
             }
+        }
         }
 
         let leaf_hoistable = cf.cert.bounds_eliminated

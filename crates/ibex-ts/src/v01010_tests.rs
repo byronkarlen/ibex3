@@ -453,3 +453,170 @@ export function g(x: u32): u32 { return clamp(x, u32(0), -5); }
         "expected 2 negative-literal IBX1003 errors: {err_cn:?}"
     );
 }
+
+#[test]
+fn v01011_return_readonly_lineage_opacity_casts_and_c11_werror() {
+    // 1. Seat 1 N-A (CRITICAL): Returning a const table (directly, via subarray, multi-hop, or
+    //    param passthrough) and passing it to a mutating callee MUST fail `IBX1040`!
+    let ret_ro_cases = [
+        (
+            "direct_ret_const_table",
+            r#"
+const T = i32Table([1, 2, 3, 4]);
+function get(): Int32Array { return T; }
+function wr(o: InOut<Int32Array>): void { requires(o.length >= 1); o[0] = 99; }
+export function bad(): i32 { wr(get()); return T[0]; }
+"#,
+        ),
+        (
+            "subarray_ret_const_table",
+            r#"
+const T = i32Table([1, 2, 3, 4]);
+function get(): Int32Array { return T.subarray(0, 2); }
+function wr(o: InOut<Int32Array>): void { requires(o.length >= 1); o[0] = 99; }
+export function bad(): i32 { const h = get(); wr(h); return T[0]; }
+"#,
+        ),
+        (
+            "two_hop_ret_const_table",
+            r#"
+const T = i32Table([1, 2, 3, 4]);
+function g1(): Int32Array { return T; }
+function g2(): Int32Array { return g1(); }
+function wr(o: InOut<Int32Array>): void { requires(o.length >= 1); o[0] = 99; }
+export function bad(): i32 { wr(g2()); return T[0]; }
+"#,
+        ),
+        (
+            "param_passthrough_ro",
+            r#"
+const T = i32Table([1, 2, 3, 4]);
+function id(a: In<Int32Array>): Int32Array { return a; }
+function wr(o: InOut<Int32Array>): void { requires(o.length >= 1); o[0] = 99; }
+export function bad(): i32 { wr(id(T)); return T[0]; }
+"#,
+        ),
+    ];
+    for (tag, src) in ret_ro_cases {
+        let err = check_and_certify(&format!("{tag}.ibx.ts"), src, false)
+            .expect_err(&format!("readonly return case `{tag}` MUST fail IBX1040"));
+        assert!(
+            err.iter().any(|d| d.code == "IBX1040"),
+            "case `{tag}` expected IBX1040, got: {err:?}"
+        );
+    }
+
+    // Returned mutable global aliases itself at call sites -> IBX2010!
+    let ret_mglob_alias = r#"
+let G = new Int32Array(4);
+function getG(): Int32Array { return G; }
+function bad2(a: Out<Int32Array>, b: In<Int32Array>): void {
+  requires(a.length >= 1 && b.length >= 1);
+  a[0] = b[0];
+}
+export function top(): void { bad2(getG(), G); }
+"#;
+    let err_rma = check_and_certify("ret_mglob_alias.ibx.ts", ret_mglob_alias, false)
+        .expect_err("passing (getG(), G) MUST fail IBX2010");
+    assert!(err_rma.iter().any(|d| d.code == "IBX2010"), "{err_rma:?}");
+
+    // Positive control: freshly allocated buffer returned by helper IS writable!
+    let ret_fresh_ok = r#"
+function makeFresh(): Int32Array { return new Int32Array(4); }
+function wr(o: InOut<Int32Array>): void { requires(o.length >= 1); o[0] = 99; }
+function benchMain(): i32 {
+  const b = makeFresh();
+  wr(b);
+  return b[0];
+}
+"#;
+    check_and_certify("ret_fresh_ok.ibx.ts", ret_fresh_ok, false)
+        .expect("freshly allocated buffer returned by helper must remain writable");
+
+    // 2. Seat 1 R1 (MEDIUM): `SwitchInt` non-DBM scrutinee, `f64 | 0`, and `u32` wrapping casts
+    //    MUST downgrade non-refuted packets to `AbstractCounterexample`!
+    let opacity_cases = [
+        (
+            "switch_bitand_scrutinee",
+            r#"
+export function sw(x: i32): i32 {
+  requires(x >= 0 && x <= 10);
+  ensures((r) => r >= 0);
+  switch (x & 7) {
+    case 3: return -1;
+    default: return 0;
+  }
+}
+"#,
+        ),
+        (
+            "f64_to_i32_bitor",
+            r#"
+export function fcast(x: i32): i32 {
+  requires(x >= 0 && x <= 1000);
+  ensures((r) => r < 2000);
+  const z: f64 = f64(x) * 3.0;
+  const w: i32 = z | 0;
+  return w;
+}
+"#,
+        ),
+        (
+            "u32_wrap_cast",
+            r#"
+export function uwrap(x: i32): i32 {
+  requires(x >= -10 && x <= 10);
+  ensures((r) => r >= 0);
+  const z: u32 = x >>> 0;
+  if (z > u32(100)) return -1;
+  return 1;
+}
+"#,
+        ),
+    ];
+    for (tag, src) in opacity_cases {
+        let cm = check_and_certify_with_report(&format!("{tag}.ibx.ts"), src, false).unwrap();
+        let pkt = cm
+            .report
+            .repair_packets
+            .iter()
+            .find(|p| p.kind == "ensures")
+            .unwrap_or_else(|| panic!("expected ensures packet for {tag}"));
+        assert_eq!(
+            pkt.classification,
+            RepairClass::AbstractCounterexample,
+            "case `{tag}` must NOT claim ReachableCounterexample: {pkt:?}"
+        );
+    }
+
+    // 3. Seat 3 #2 (LOW-MED): Default `ContractMode::Erase` C11 (with hoisted loops & default main)
+    //    MUST compile cleanly under `clang -std=c11 -Wall -Wextra -Werror -Wdouble-promotion`!
+    let werror_src = r#"
+export function copyN(dst: Out<Int32Array>, src: In<Int32Array>): void {
+  requires(dst.length >= 4 && src.length >= 4);
+  for (let i: i32 = 0; i < 4; i++) {
+    dst[i] = src[i];
+  }
+}
+"#;
+    let cm_we = check_and_certify("werror_erase.ibx.ts", werror_src, false).unwrap();
+    let c_we = emit_c(&cm_we.module, &CEmitOptions::default());
+    let c_path = unique_tmp("werror_erase").with_extension("c");
+    let bin_path = unique_tmp("werror_erase").with_extension("bin");
+    std::fs::write(&c_path, &c_we).unwrap();
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wdouble-promotion", "-O2"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg("-lm")
+        .output()
+        .expect("run clang -Wall -Wextra -Werror");
+    let _ = std::fs::remove_file(&c_path);
+    let _ = std::fs::remove_file(&bin_path);
+    assert!(
+        cc.status.success(),
+        "default erase-mode C11 MUST pass clang -Wall -Wextra -Werror -Wdouble-promotion:\n{}\n{c_we}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+}

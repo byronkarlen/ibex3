@@ -1031,3 +1031,196 @@ fn stmts_write_param(
     false
 }
 
+pub(crate) fn scan_fn_direct_effects(
+    module: &Module,
+    stmts: &[Stmt],
+    has_non_bit_exact: &mut bool,
+    has_impure_io_or_global: &mut bool,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Print { args, .. } => {
+                *has_impure_io_or_global = true;
+                for a in args {
+                    scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
+                }
+            }
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. } => {
+                scan_expr_effects(module, init, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::IndexAssign {
+                buf, index, value, ..
+            } => {
+                if matches!(buf.kind, ExprKind::Global(_)) {
+                    *has_impure_io_or_global = true;
+                }
+                scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
+                scan_expr_effects(module, index, has_non_bit_exact, has_impure_io_or_global);
+                scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::BinaryWrite {
+                buf, offset, value, ..
+            } => {
+                if matches!(buf.kind, ExprKind::Global(_)) {
+                    *has_impure_io_or_global = true;
+                }
+                scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
+                scan_expr_effects(module, offset, has_non_bit_exact, has_impure_io_or_global);
+                scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, then_body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, else_body, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::While { cond, body, .. } => {
+                scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, body, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::ForCounted(cf) => {
+                scan_expr_effects(module, &cf.init, has_non_bit_exact, has_impure_io_or_global);
+                scan_expr_effects(module, &cf.limit, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, &cf.body, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    scan_fn_direct_effects(module, &a.body, has_non_bit_exact, has_impure_io_or_global);
+                }
+                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::SwitchInt {
+                scrutinee,
+                arms,
+                default_body,
+                ..
+            } => {
+                scan_expr_effects(module, scrutinee, has_non_bit_exact, has_impure_io_or_global);
+                for (_, b) in arms {
+                    scan_fn_direct_effects(module, b, has_non_bit_exact, has_impure_io_or_global);
+                }
+                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
+                scan_expr_effects(module, v, has_non_bit_exact, has_impure_io_or_global);
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Contract { .. } => {}
+        }
+    }
+}
+
+fn scan_expr_effects(
+    module: &Module,
+    e: &Expr,
+    has_non_bit_exact: &mut bool,
+    has_impure_io_or_global: &mut bool,
+) {
+    match &e.kind {
+        ExprKind::Global(g) => {
+            if !module.globals[g.0 as usize].is_const {
+                *has_impure_io_or_global = true;
+            }
+        }
+        ExprKind::Math { op, args } => {
+            if matches!(
+                op,
+                MathOp::Sin | MathOp::Cos | MathOp::Tan | MathOp::Exp | MathOp::Log | MathOp::Pow
+            ) {
+                *has_non_bit_exact = true;
+            }
+            for a in args {
+                scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IndexGet {
+            buf: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabAtField {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::SlabRowRev {
+            slab: left,
+            index: right,
+            ..
+        }
+        | ExprKind::BinaryRead {
+            buf: left,
+            offset: right,
+            ..
+        }
+        | ExprKind::ValueArrayPush {
+            arr: left,
+            value: right,
+        } => {
+            scan_expr_effects(module, left, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, right, has_non_bit_exact, has_impure_io_or_global);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray {
+            initial_cap: arg, ..
+        }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
+            scan_expr_effects(module, arg, has_non_bit_exact, has_impure_io_or_global)
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
+            }
+        }
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray {
+            base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
+        } => {
+            scan_expr_effects(module, base, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, start, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, end, has_non_bit_exact, has_impure_io_or_global);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, then_expr, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, else_expr, has_non_bit_exact, has_impure_io_or_global);
+        }
+        _ => {}
+    }
+}
+

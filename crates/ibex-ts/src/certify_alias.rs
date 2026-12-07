@@ -256,6 +256,131 @@ fn compute_global_roots(module: &Module) -> Vec<RootSet> {
     out
 }
 
+#[derive(Clone, Debug, Default)]
+struct FnRetSummary {
+    fixed: RootSet,
+    ret_params: BTreeSet<usize>,
+    ret_fresh: bool,
+}
+
+impl FnRetSummary {
+    fn score(&self) -> usize {
+        self.fixed.roots.len()
+            + usize::from(self.fixed.unknown)
+            + usize::from(self.fixed.readonly)
+            + self.fixed.subview.rank()
+            + self.ret_params.len()
+            + usize::from(self.ret_fresh)
+    }
+}
+
+fn collect_ret_roots_stmts(
+    stmts: &[Stmt],
+    func: &Function,
+    global_roots: &[RootSet],
+    roots: &BTreeMap<LocalId, RootSet>,
+    mutated: &BTreeSet<LocalId>,
+    ret_summaries: &[FnRetSummary],
+    out: &mut FnRetSummary,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Return { value: Some(v), .. } if v.ty.is_buffer() => {
+                let rs = expr_buf_roots(v, func, global_roots, roots, mutated, ret_summaries);
+                out.fixed.readonly |= rs.readonly;
+                out.fixed.unknown |= rs.unknown;
+                if rs.subview != SubviewState::Whole {
+                    out.fixed.subview = SubviewState::Unknown;
+                }
+                for &r in &rs.roots {
+                    match r {
+                        BufRoot::Param(p) => {
+                            if let Some(p_idx) = func.params.iter().position(|&x| x == p) {
+                                out.ret_params.insert(p_idx);
+                                if func.locals[p.0 as usize].is_readonly {
+                                    out.fixed.readonly = true;
+                                }
+                            } else {
+                                out.fixed.unknown = true;
+                                out.fixed.readonly = true;
+                            }
+                        }
+                        BufRoot::Fresh(_) => out.ret_fresh = true,
+                        BufRoot::ConstGlobal(_) | BufRoot::ConstTable => {
+                            out.fixed.roots.insert(r);
+                            out.fixed.readonly = true;
+                        }
+                        BufRoot::MutGlobal(_) => {
+                            out.fixed.roots.insert(r);
+                        }
+                    }
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_ret_roots_stmts(then_body, func, global_roots, roots, mutated, ret_summaries, out);
+                collect_ret_roots_stmts(else_body, func, global_roots, roots, mutated, ret_summaries, out);
+            }
+            Stmt::While { body, .. } => {
+                collect_ret_roots_stmts(body, func, global_roots, roots, mutated, ret_summaries, out);
+            }
+            Stmt::ForCounted(cf) => {
+                collect_ret_roots_stmts(&cf.body, func, global_roots, roots, mutated, ret_summaries, out);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    collect_ret_roots_stmts(&a.body, func, global_roots, roots, mutated, ret_summaries, out);
+                }
+                collect_ret_roots_stmts(default_body, func, global_roots, roots, mutated, ret_summaries, out);
+            }
+            Stmt::SwitchInt { arms, default_body, .. } => {
+                for (_, b) in arms {
+                    collect_ret_roots_stmts(b, func, global_roots, roots, mutated, ret_summaries, out);
+                }
+                collect_ret_roots_stmts(default_body, func, global_roots, roots, mutated, ret_summaries, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compute_fn_ret_summaries(module: &Module, global_roots: &[RootSet]) -> Vec<FnRetSummary> {
+    let nf = module.functions.len();
+    let mut sums = vec![FnRetSummary::default(); nf];
+    let has_buf_ret = module.functions.iter().any(|f| f.ret_ty.is_buffer());
+    if !has_buf_ret {
+        return sums;
+    }
+    let mut converged = false;
+    for _ in 0..(nf + 3) {
+        let before: usize = sums.iter().map(FnRetSummary::score).sum();
+        for (i, func) in module.functions.iter().enumerate() {
+            if !func.ret_ty.is_buffer() {
+                continue;
+            }
+            let mut mutated = BTreeSet::new();
+            let mut subview_defs = BTreeSet::new();
+            collect_mutated_and_subview_locals(&func.body, false, &mut mutated, &mut subview_defs);
+            let roots = compute_fn_local_roots(func, global_roots, &mutated, &sums);
+            let mut cur = sums[i].clone();
+            collect_ret_roots_stmts(&func.body, func, global_roots, &roots, &mutated, &sums, &mut cur);
+            sums[i] = cur;
+        }
+        let after: usize = sums.iter().map(FnRetSummary::score).sum();
+        if after == before {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        for (i, func) in module.functions.iter().enumerate() {
+            if func.ret_ty.is_buffer() {
+                sums[i].fixed = RootSet::unknown_ro(true);
+            }
+        }
+    }
+    sums
+}
+
 type WrittenTarget = (Option<BufRef>, Ty, RootSet, u32);
 
 #[derive(Clone, Debug)]
@@ -287,6 +412,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
 ) -> ModuleAliasEffects {
     let nf = module.functions.len();
     let global_root_sets = compute_global_roots(module);
+    let ret_summaries = compute_fn_ret_summaries(module, &global_root_sets);
     let mut call_sites: Vec<Vec<CallSiteArgs>> = vec![Vec::new(); nf];
     let mut fn_roots: Vec<BTreeMap<LocalId, BufRoot>> = Vec::with_capacity(nf);
     let mut fn_written_targets: Vec<Vec<WrittenTarget>> = Vec::with_capacity(nf);
@@ -303,6 +429,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
         let root_sets = scan_fn_lineage_and_calls(
             f,
             &global_root_sets,
+            &ret_summaries,
             &mut written_params[i],
             &mut param_forwards[i],
             &mut call_sites[i],
@@ -342,7 +469,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                 );
             }
         }
-        scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut impure[i]);
+        crate::verify_trap::scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut impure[i]);
         collect_spec_calls_stmts(&f.body, &mut spec_calls[i]);
         crate::certify_scan::check_out_param_reads(module, f, &root_sets, diags);
     }
@@ -733,10 +860,51 @@ fn root_sets_disjoint_in_caller(
     true
 }
 
+fn compute_fn_local_roots(
+    func: &Function,
+    global_roots: &[RootSet],
+    mutated: &BTreeSet<LocalId>,
+    ret_summaries: &[FnRetSummary],
+) -> BTreeMap<LocalId, RootSet> {
+    let mut roots: BTreeMap<LocalId, RootSet> = BTreeMap::new();
+    for &pid in &func.params {
+        let decl = &func.locals[pid.0 as usize];
+        if decl.ty.is_buffer() {
+            roots.insert(pid, RootSet::single(BufRoot::Param(pid), decl.is_readonly));
+        }
+    }
+    let max_iters = func.locals.len() + 2;
+    let mut converged = false;
+    let root_score = |m: &BTreeMap<LocalId, RootSet>| -> usize {
+        m.values()
+            .map(|rs| rs.roots.len() + usize::from(rs.unknown) + usize::from(rs.readonly) + rs.subview.rank())
+            .sum()
+    };
+    for _ in 0..max_iters {
+        let before = (roots.len(), root_score(&roots));
+        collect_roots_stmts(func, global_roots, ret_summaries, &func.body, mutated, &mut roots);
+        if (roots.len(), root_score(&roots)) == before {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        for (l, rs) in roots.iter_mut() {
+            if !func.locals[l.0 as usize].is_param {
+                rs.unknown = true;
+                rs.readonly = true;
+                rs.subview = SubviewState::Unknown;
+            }
+        }
+    }
+    roots
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_fn_lineage_and_calls(
     func: &Function,
     global_roots: &[RootSet],
+    ret_summaries: &[FnRetSummary],
     written_params: &mut [bool],
     param_forwards: &mut Vec<(usize, FnId, usize)>,
     call_sites: &mut Vec<CallSiteArgs>,
@@ -750,40 +918,11 @@ fn scan_fn_lineage_and_calls(
     collect_mutated_and_subview_locals(&func.body, false, &mut mutated, &mut subview_defs);
     subview_defs.retain(|l| !mutated.contains(l));
 
-    let mut roots: BTreeMap<LocalId, RootSet> = BTreeMap::new();
-    for &pid in &func.params {
-        let decl = &func.locals[pid.0 as usize];
-        if decl.ty.is_buffer() {
-            roots.insert(pid, RootSet::single(BufRoot::Param(pid), decl.is_readonly));
-        }
-    }
-    // Iterate root collection to fixed point over loops/reassignments; fail closed to `unknown` if not converged!
-    let max_iters = func.locals.len() + 2;
-    let mut converged = false;
-    let root_score = |m: &BTreeMap<LocalId, RootSet>| -> usize {
-        m.values()
-            .map(|rs| rs.roots.len() + usize::from(rs.unknown) + usize::from(rs.readonly) + rs.subview.rank())
-            .sum()
-    };
-    for _ in 0..max_iters {
-        let before = (roots.len(), root_score(&roots));
-        collect_roots_stmts(func, global_roots, &func.body, &mutated, &mut roots);
-        if (roots.len(), root_score(&roots)) == before {
-            converged = true;
-            break;
-        }
-    }
-    if !converged {
-        for (l, rs) in roots.iter_mut() {
-            if !func.locals[l.0 as usize].is_param {
-                rs.unknown = true;
-                rs.subview = SubviewState::Unknown;
-            }
-        }
-    }
+    let roots = compute_fn_local_roots(func, global_roots, &mutated, ret_summaries);
     let mut sctx = AliasScanCtx {
         func,
         global_roots,
+        ret_summaries,
         roots: &roots,
         mutated: &mutated,
         subview_defs: &subview_defs,
@@ -805,6 +944,7 @@ fn expr_buf_roots(
     global_roots: &[RootSet],
     roots: &BTreeMap<LocalId, RootSet>,
     mutated: &BTreeSet<LocalId>,
+    ret_summaries: &[FnRetSummary],
 ) -> RootSet {
     if !e.ty.is_buffer() {
         return RootSet::default();
@@ -817,7 +957,7 @@ fn expr_buf_roots(
                 out.readonly |= decl_ro;
                 out
             } else {
-                RootSet::unknown_ro(decl_ro)
+                RootSet::unknown_ro(true)
             }
         }
         ExprKind::Global(g) => global_roots
@@ -827,12 +967,45 @@ fn expr_buf_roots(
         ExprKind::ConstTable(_) | ExprKind::BytesLit(_) => {
             RootSet::single(BufRoot::ConstTable, true)
         }
-        ExprKind::OpenSlab { bytes, .. } => expr_buf_roots(bytes, func, global_roots, roots, mutated),
-        ExprKind::StrSlice { base, .. } => expr_buf_roots(base, func, global_roots, roots, mutated),
+        ExprKind::NewTypedArray { .. } | ExprKind::NewValueArray { .. } => {
+            RootSet::single(BufRoot::Fresh(LocalId(0x8000_0000 | e.span)), false)
+        }
+        ExprKind::Call { callee, args } => {
+            let Some(sum) = ret_summaries.get(callee.0 as usize) else {
+                return RootSet::unknown_ro(true);
+            };
+            let mut out = sum.fixed.clone();
+            out.subview = SubviewState::Unknown;
+            if sum.ret_fresh {
+                out.union_with(&RootSet::single(
+                    BufRoot::Fresh(LocalId(0x8000_0000 | e.span)),
+                    false,
+                ));
+            }
+            for &p_idx in &sum.ret_params {
+                if let Some(arg) = args.get(p_idx) {
+                    let ars = expr_buf_roots(arg, func, global_roots, roots, mutated, ret_summaries);
+                    out.union_with(&ars);
+                } else {
+                    out.unknown = true;
+                    out.readonly = true;
+                }
+            }
+            if out.roots.is_empty() && !out.unknown {
+                return RootSet::unknown_ro(true);
+            }
+            out
+        }
+        ExprKind::OpenSlab { bytes, .. } => {
+            expr_buf_roots(bytes, func, global_roots, roots, mutated, ret_summaries)
+        }
+        ExprKind::StrSlice { base, .. } => {
+            expr_buf_roots(base, func, global_roots, roots, mutated, ret_summaries)
+        }
         ExprKind::Subarray {
             base, start, end, ..
         } => {
-            let mut rs = expr_buf_roots(base, func, global_roots, roots, mutated);
+            let mut rs = expr_buf_roots(base, func, global_roots, roots, mutated, ret_summaries);
             if rs.unique_root().is_some() && rs.subview == SubviewState::Whole {
                 rs.subview = SubviewState::Known(slice_pt_of(start, mutated), slice_pt_of(end, mutated));
             } else {
@@ -840,24 +1013,28 @@ fn expr_buf_roots(
             }
             rs
         }
-        ExprKind::SlabAtField { slab, .. } => expr_buf_roots(slab, func, global_roots, roots, mutated),
+        ExprKind::SlabAtField { slab, .. } => {
+            expr_buf_roots(slab, func, global_roots, roots, mutated, ret_summaries)
+        }
         ExprKind::Ternary {
             then_expr,
             else_expr,
             ..
         } => {
-            let mut out = expr_buf_roots(then_expr, func, global_roots, roots, mutated);
-            let rhs = expr_buf_roots(else_expr, func, global_roots, roots, mutated);
+            let mut out = expr_buf_roots(then_expr, func, global_roots, roots, mutated, ret_summaries);
+            let rhs = expr_buf_roots(else_expr, func, global_roots, roots, mutated, ret_summaries);
             out.union_with(&rhs);
             out
         }
-        _ => RootSet::unknown_ro(false),
+        // Fail closed on any unknown buffer-producing expression (e.g. callback call): both unknown and readonly!
+        _ => RootSet::unknown_ro(true),
     }
 }
 
 fn collect_roots_stmts(
     func: &Function,
     global_roots: &[RootSet],
+    ret_summaries: &[FnRetSummary],
     stmts: &[Stmt],
     mutated: &BTreeSet<LocalId>,
     roots: &mut BTreeMap<LocalId, RootSet>,
@@ -875,7 +1052,7 @@ fn collect_roots_stmts(
                     } else if matches!(init.kind, ExprKind::ConstTable(_) | ExprKind::BytesLit(_)) {
                         RootSet::single(BufRoot::ConstTable, true)
                     } else {
-                        expr_buf_roots(init, func, global_roots, roots, mutated)
+                        expr_buf_roots(init, func, global_roots, roots, mutated, ret_summaries)
                     };
                     rs.readonly |= decl.is_readonly;
                     roots.entry(*local).or_default().union_with(&rs);
@@ -890,7 +1067,7 @@ fn collect_roots_stmts(
                     ) {
                         RootSet::single(BufRoot::Fresh(*local), decl.is_readonly)
                     } else {
-                        expr_buf_roots(value, func, global_roots, roots, mutated)
+                        expr_buf_roots(value, func, global_roots, roots, mutated, ret_summaries)
                     };
                     rs.readonly |= decl.is_readonly;
                     roots.entry(*local).or_default().union_with(&rs);
@@ -901,26 +1078,30 @@ fn collect_roots_stmts(
                 else_body,
                 ..
             } => {
-                collect_roots_stmts(func, global_roots, then_body, mutated, roots);
-                collect_roots_stmts(func, global_roots, else_body, mutated, roots);
+                collect_roots_stmts(func, global_roots, ret_summaries, then_body, mutated, roots);
+                collect_roots_stmts(func, global_roots, ret_summaries, else_body, mutated, roots);
             }
-            Stmt::While { body, .. } => collect_roots_stmts(func, global_roots, body, mutated, roots),
-            Stmt::ForCounted(cf) => collect_roots_stmts(func, global_roots, &cf.body, mutated, roots),
+            Stmt::While { body, .. } => {
+                collect_roots_stmts(func, global_roots, ret_summaries, body, mutated, roots)
+            }
+            Stmt::ForCounted(cf) => {
+                collect_roots_stmts(func, global_roots, ret_summaries, &cf.body, mutated, roots)
+            }
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
                 for a in arms {
-                    collect_roots_stmts(func, global_roots, &a.body, mutated, roots);
+                    collect_roots_stmts(func, global_roots, ret_summaries, &a.body, mutated, roots);
                 }
-                collect_roots_stmts(func, global_roots, default_body, mutated, roots);
+                collect_roots_stmts(func, global_roots, ret_summaries, default_body, mutated, roots);
             }
             Stmt::SwitchInt {
                 arms, default_body, ..
             } => {
                 for (_, b) in arms {
-                    collect_roots_stmts(func, global_roots, b, mutated, roots);
+                    collect_roots_stmts(func, global_roots, ret_summaries, b, mutated, roots);
                 }
-                collect_roots_stmts(func, global_roots, default_body, mutated, roots);
+                collect_roots_stmts(func, global_roots, ret_summaries, default_body, mutated, roots);
             }
             _ => {}
         }
@@ -930,6 +1111,7 @@ fn collect_roots_stmts(
 struct AliasScanCtx<'a> {
     func: &'a Function,
     global_roots: &'a [RootSet],
+    ret_summaries: &'a [FnRetSummary],
     roots: &'a BTreeMap<LocalId, RootSet>,
     mutated: &'a BTreeSet<LocalId>,
     subview_defs: &'a BTreeSet<LocalId>,
@@ -1003,7 +1185,7 @@ impl<'a> AliasScanCtx<'a> {
     }
 
     fn check_write(&mut self, buf: &Expr, span: u32) {
-        let rs = expr_buf_roots(buf, self.func, self.global_roots, self.roots, self.mutated);
+        let rs = expr_buf_roots(buf, self.func, self.global_roots, self.roots, self.mutated, self.ret_summaries);
         if rs.readonly {
             self.alias_write_spans.push((span, "IBX1040"));
         }
@@ -1064,7 +1246,7 @@ impl<'a> AliasScanCtx<'a> {
             ExprKind::Call { callee, args } => {
                 let mut site_args = Vec::with_capacity(args.len());
                 for (arg_idx, a) in args.iter().enumerate() {
-                    let rs = expr_buf_roots(a, self.func, self.global_roots, self.roots, self.mutated);
+                    let rs = expr_buf_roots(a, self.func, self.global_roots, self.roots, self.mutated, self.ret_summaries);
                     for &r in &rs.roots {
                         if let BufRoot::Param(p) = r
                             && let Some(p_idx) = self.func.params.iter().position(|&x| x == p)
@@ -1249,199 +1431,6 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
             for a in args {
                 collect_spec_calls_expr(a, out);
             }
-        }
-        _ => {}
-    }
-}
-
-fn scan_fn_direct_effects(
-    module: &Module,
-    stmts: &[Stmt],
-    has_non_bit_exact: &mut bool,
-    has_impure_io_or_global: &mut bool,
-) {
-    for s in stmts {
-        match s {
-            Stmt::Print { args, .. } => {
-                *has_impure_io_or_global = true;
-                for a in args {
-                    scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
-                }
-            }
-            Stmt::Let { init, .. }
-            | Stmt::Assign { value: init, .. }
-            | Stmt::ExprStmt { expr: init, .. } => {
-                scan_expr_effects(module, init, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::IndexAssign {
-                buf, index, value, ..
-            } => {
-                if matches!(buf.kind, ExprKind::Global(_)) {
-                    *has_impure_io_or_global = true;
-                }
-                scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
-                scan_expr_effects(module, index, has_non_bit_exact, has_impure_io_or_global);
-                scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
-                if matches!(buf.kind, ExprKind::Global(_)) {
-                    *has_impure_io_or_global = true;
-                }
-                scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
-                scan_expr_effects(module, offset, has_non_bit_exact, has_impure_io_or_global);
-                scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, then_body, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, else_body, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::While { cond, body, .. } => {
-                scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, body, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::ForCounted(cf) => {
-                scan_expr_effects(module, &cf.init, has_non_bit_exact, has_impure_io_or_global);
-                scan_expr_effects(module, &cf.limit, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, &cf.body, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    scan_fn_direct_effects(module, &a.body, has_non_bit_exact, has_impure_io_or_global);
-                }
-                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                scan_expr_effects(module, scrutinee, has_non_bit_exact, has_impure_io_or_global);
-                for (_, b) in arms {
-                    scan_fn_direct_effects(module, b, has_non_bit_exact, has_impure_io_or_global);
-                }
-                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
-                scan_expr_effects(module, v, has_non_bit_exact, has_impure_io_or_global);
-            }
-            Stmt::Return { value: None, .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. }
-            | Stmt::Contract { .. } => {}
-        }
-    }
-}
-
-fn scan_expr_effects(
-    module: &Module,
-    e: &Expr,
-    has_non_bit_exact: &mut bool,
-    has_impure_io_or_global: &mut bool,
-) {
-    match &e.kind {
-        ExprKind::Global(g) => {
-            if !module.globals[g.0 as usize].is_const {
-                *has_impure_io_or_global = true;
-            }
-        }
-        ExprKind::Math { op, args } => {
-            if matches!(
-                op,
-                MathOp::Sin | MathOp::Cos | MathOp::Tan | MathOp::Exp | MathOp::Log | MathOp::Pow
-            ) {
-                *has_non_bit_exact = true;
-            }
-            for a in args {
-                scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
-            }
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        }
-        | ExprKind::ValueArrayPush {
-            arr: left,
-            value: right,
-        } => {
-            scan_expr_effects(module, left, has_non_bit_exact, has_impure_io_or_global);
-            scan_expr_effects(module, right, has_non_bit_exact, has_impure_io_or_global);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
-        | ExprKind::ValueArrayPop { arr: arg }
-        | ExprKind::ValueArrayClear { arr: arg }
-        | ExprKind::RangedCheck { expr: arg, .. } => {
-            scan_expr_effects(module, arg, has_non_bit_exact, has_impure_io_or_global)
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
-            }
-        }
-        ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray {
-            base, start, end, ..
-        }
-        | ExprKind::Clamp {
-            val: base,
-            lo: start,
-            hi: end,
-            ..
-        } => {
-            scan_expr_effects(module, base, has_non_bit_exact, has_impure_io_or_global);
-            scan_expr_effects(module, start, has_non_bit_exact, has_impure_io_or_global);
-            scan_expr_effects(module, end, has_non_bit_exact, has_impure_io_or_global);
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
-            scan_expr_effects(module, then_expr, has_non_bit_exact, has_impure_io_or_global);
-            scan_expr_effects(module, else_expr, has_non_bit_exact, has_impure_io_or_global);
         }
         _ => {}
     }

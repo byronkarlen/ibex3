@@ -63,7 +63,8 @@ pub use diag::{
     format_diagnostics_json,
 };
 pub use emit_bundle::{
-    BundleManifest, compile_c_to_static_lib, emit_bundle, emit_bundle_with_package,
+    BundleManifest, bundle_output_paths, compile_c_to_static_lib, emit_bundle,
+    emit_bundle_with_package,
 };
 pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_to_binary, emit_h, emit_h_named};

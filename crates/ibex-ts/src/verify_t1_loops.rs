@@ -1366,11 +1366,12 @@ pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
                 is_dbm_atom(left) && is_dbm_const(right)
             }
             ExprKind::Bin { op: BinOp::BitOr, left, right }
-                if matches!(right.kind, ExprKind::LitI32(0)) =>
+                if matches!(right.kind, ExprKind::LitI32(0)) && left.ty.is_int() =>
             {
                 is_dbm_atom(left)
             }
-            ExprKind::Cast { arg, .. } | ExprKind::RangedCheck { expr: arg, .. } => is_dbm_atom(arg),
+            ExprKind::Cast { arg, .. } if arg.ty == e.ty => is_dbm_atom(arg),
+            ExprKind::RangedCheck { expr: arg, .. } => is_dbm_atom(arg),
             _ => false,
         }
     }
@@ -1412,8 +1413,9 @@ pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
                 arms.iter().any(|a| body_has_opaque_branch(&a.body))
                     || body_has_opaque_branch(default_body)
             }
-            Stmt::SwitchInt { arms, default_body, .. } => {
-                arms.iter().any(|(_, b)| body_has_opaque_branch(b))
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                !is_dbm_atom(scrutinee)
+                    || arms.iter().any(|(_, b)| body_has_opaque_branch(b))
                     || body_has_opaque_branch(default_body)
             }
             _ => false,

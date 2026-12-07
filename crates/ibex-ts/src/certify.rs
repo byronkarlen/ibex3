@@ -62,6 +62,7 @@ pub struct FnCertEntry {
 #[derive(Clone, Debug)]
 pub struct CertReport {
     pub filename: String,
+    pub source_files: Vec<String>,
     pub certified_ok: bool,
     pub functions: Vec<FnCertEntry>,
     pub obligations: Vec<ObligationRecord>,
@@ -678,6 +679,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     let certified_ok = !diags.has_errors();
     CertReport {
         filename: module.filename.clone(),
+        source_files: vec![module.filename.clone()],
         certified_ok,
         functions: fn_entries,
         obligations: t1.obligations,
