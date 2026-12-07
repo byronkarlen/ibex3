@@ -252,6 +252,17 @@ fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
 ///
 /// Returns `1` and writes `*out_ret` on fast-path completion, or returns `0` immediately
 /// with zero side effects (rolling back any speculative nursery bump) so the caller falls
+/// True iff `fa` is emitted with `IBEX_AOT_FL_INLINE` (`static always_inline`), making it safe
+/// to define in a shared multi-shard header without duplicate strong symbols.
+pub fn is_always_inline_leaf(fa: &FuncAnalysis) -> bool {
+    let has_new_obj = fa
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
+    let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
+    fa.meta.code_len <= 24 && !has_new_obj && !has_put
+}
+
 /// through to the standard `CallFrame` path.
 pub fn emit_fast_leaf_helper(
     out: &mut String,
@@ -267,7 +278,7 @@ pub fn emit_fast_leaf_helper(
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
     let has_put = fa.insts.iter().any(|i| matches!(i.op, DecodedOp::PutById { .. }));
     let has_alloc = has_new_obj || has_put;
-    let always_inline = fa.meta.code_len <= 24 && !has_new_obj && !has_put;
+    let always_inline = is_always_inline_leaf(fa);
     let fn_attr = if always_inline {
         "IBEX_AOT_FL_INLINE"
     } else {

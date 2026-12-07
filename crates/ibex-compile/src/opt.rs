@@ -283,7 +283,11 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Fx
             if matches!(declaration.kind(), AstKind::VariableDeclaration(d) if d.kind == VariableDeclarationKind::Var) {
                 let parent = nodes.parent_kind(declaration.id());
                 let dominated_span = match parent {
-                    AstKind::FunctionBody(_) | AstKind::Program(_) => None,
+                    AstKind::FunctionBody(_) | AstKind::Program(_)
+                        if !analysis.captured.contains(&symbol) =>
+                    {
+                        None
+                    }
                     AstKind::ForStatement(f)
                         if f.init.as_ref().is_some_and(|i| i.span() == declaration.kind().span())
                             && !analysis.captured.contains(&symbol) =>
@@ -332,14 +336,17 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Fx
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::VariableDeclarator(d) => {
-                    if let BindingPattern::BindingIdentifier(id) = &d.id
-                        && let Some(symbol) = id.symbol_id.get()
-                        && !d
-                            .init
-                            .as_ref()
-                            .is_some_and(|e| is_number(e, analysis, &numbers))
-                    {
-                        invalid.insert(symbol);
+                    if let BindingPattern::BindingIdentifier(id) = &d.id {
+                        if let Some(symbol) = id.symbol_id.get()
+                            && !d
+                                .init
+                                .as_ref()
+                                .is_some_and(|e| is_number(e, analysis, &numbers))
+                        {
+                            invalid.insert(symbol);
+                        }
+                    } else {
+                        collect_binding_symbols(&d.id, &mut invalid);
                     }
                 }
                 AstKind::AssignmentExpression(e) => {
@@ -389,6 +396,35 @@ pub(crate) fn number_locals(analysis: &Analysis<'_>, nodes: &AstNodes<'_>) -> Fx
     numbers
 }
 
+fn collect_binding_symbols(pat: &BindingPattern<'_>, out: &mut FxHashSet<SymbolId>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            if let Some(sym) = id.symbol_id.get() {
+                out.insert(sym);
+            }
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_symbols(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_symbols(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_binding_symbols(elem, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_symbols(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            collect_binding_symbols(&ap.left, out);
+        }
+    }
+}
+
 pub(crate) fn is_number(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
@@ -416,10 +452,17 @@ fn number_expression(
         Expression::TSTypeAssertion(e) => number(&e.expression),
         Expression::TSNonNullExpression(e) => number(&e.expression),
         Expression::TSInstantiationExpression(e) => number(&e.expression),
-        Expression::UnaryExpression(e) => matches!(e.operator.as_str(), "+" | "-" | "~"),
+        Expression::UnaryExpression(e) => match e.operator.as_str() {
+            "+" => true,
+            "-" | "~" => number(&e.argument),
+            _ => false,
+        },
         Expression::BinaryExpression(e) => match e.operator.as_str() {
             "+" => number(&e.left) && number(&e.right),
-            "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" | ">>>" => true,
+            ">>>" => true,
+            "-" | "*" | "/" | "%" | "**" | "&" | "|" | "^" | "<<" | ">>" => {
+                number(&e.left) || number(&e.right)
+            }
             _ => false,
         },
         Expression::ConditionalExpression(e) => number(&e.consequent) && number(&e.alternate),
@@ -450,16 +493,21 @@ fn number_expression(
             };
             let mut callee_numbers = numbers.clone();
             if let Some(params) = analysis.functions[function as usize].params() {
+                let mut saw_spread = false;
                 for (index, param) in params.items.iter().enumerate() {
+                    if matches!(call.arguments.get(index), Some(oxc_ast::ast::Argument::SpreadElement(_))) {
+                        saw_spread = true;
+                    }
                     if let BindingPattern::BindingIdentifier(id) = &param.pattern
                         && let Some(symbol) = id.symbol_id.get()
                     {
                         callee_numbers.remove(&symbol);
-                        if call
-                            .arguments
-                            .get(index)
-                            .and_then(|a| a.as_expression())
-                            .is_some_and(number)
+                        if !saw_spread
+                            && call
+                                .arguments
+                                .get(index)
+                                .and_then(|a| a.as_expression())
+                                .is_some_and(number)
                             && param.initializer.is_none()
                         {
                             callee_numbers.insert(symbol);

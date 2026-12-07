@@ -798,6 +798,73 @@ impl<'a> ModuleView<'a> {
         Some(f64::from_bits(u64::from_le_bytes(b.try_into().ok()?)))
     }
 
+    /// Zero-allocation structural and string-id bounds validation for an object template.
+    pub fn validate_obj_template(&self, id: u16) -> Result<(), &'static str> {
+        if (id as u32) >= self.header.num_obj_tmpls {
+            return Err("obj_tmpls.entry");
+        }
+        let dir = (self.header.obj_tmpls_off as usize)
+            .checked_add((id as usize) * 4)
+            .ok_or("obj_tmpls.entry")?;
+        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4).ok_or("obj_tmpls.entry")?).ok_or("obj_tmpls.entry")?, 0) as usize;
+        let count = rd_u16(self.bytes.get(off..off.checked_add(2).ok_or("obj_tmpls.entry")?).ok_or("obj_tmpls.entry")?, 0) as usize;
+        let end = off.checked_add(2).and_then(|p| p.checked_add(count.checked_mul(13)?)).ok_or("obj_tmpls.entry")?;
+        if end > self.bytes.len() {
+            return Err("obj_tmpls.entry");
+        }
+        let mut pos = off + 2;
+        let ns = self.header.num_strings;
+        for _ in 0..count {
+            if rd_u32(self.bytes, pos) >= ns {
+                return Err("obj_tmpls.key");
+            }
+            pos += 4;
+            let tag = self.bytes[pos];
+            match tag {
+                0..=3 => {}
+                4 => {
+                    if rd_u32(self.bytes, pos + 1) >= ns {
+                        return Err("obj_tmpls.str");
+                    }
+                }
+                _ => return Err("obj_tmpls.entry"),
+            }
+            pos += 9;
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation structural and string-id bounds validation for an array template.
+    pub fn validate_arr_template(&self, id: u16) -> Result<(), &'static str> {
+        if (id as u32) >= self.header.num_arr_tmpls {
+            return Err("arr_tmpls.entry");
+        }
+        let dir = (self.header.arr_tmpls_off as usize)
+            .checked_add((id as usize) * 4)
+            .ok_or("arr_tmpls.entry")?;
+        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4).ok_or("arr_tmpls.entry")?).ok_or("arr_tmpls.entry")?, 0) as usize;
+        let count = rd_u32(self.bytes.get(off..off.checked_add(4).ok_or("arr_tmpls.entry")?).ok_or("arr_tmpls.entry")?, 0) as usize;
+        let end = off.checked_add(4).and_then(|p| p.checked_add(count.checked_mul(9)?)).ok_or("arr_tmpls.entry")?;
+        if end > self.bytes.len() {
+            return Err("arr_tmpls.entry");
+        }
+        let mut pos = off + 4;
+        let ns = self.header.num_strings;
+        for _ in 0..count {
+            match self.bytes[pos] {
+                0..=3 => {}
+                4 => {
+                    if rd_u32(self.bytes, pos + 1) >= ns {
+                        return Err("arr_tmpls.str");
+                    }
+                }
+                _ => return Err("arr_tmpls.entry"),
+            }
+            pos += 9;
+        }
+        Ok(())
+    }
+
     pub fn obj_template(&self, id: u16) -> Option<Vec<(u32, LiteralConst)>> {
         if (id as u32) >= self.header.num_obj_tmpls {
             return None;

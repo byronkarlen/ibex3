@@ -276,6 +276,7 @@ pub(crate) fn assign_cache_precheck(
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
+        || crate::es2024_ops::boxed_string_indices(vm, tgt_val).is_some()
     {
         return None;
     }
@@ -757,7 +758,7 @@ pub(crate) fn record_proxy_get_handler_shape(vm: &mut Vm, handler: Value, trap: 
     let a_get = vm.wk.get;
     if let Some(desc) = vm.shapes.lookup(sh, a_get)
         && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
-        && desc.slot < h_hdr.aux() as u32
+        && desc.slot < 0x10000
     {
         for k in 0..4 {
             if vm.state.proxy_get_shapes[k] == 0 {
@@ -906,16 +907,18 @@ pub(crate) fn fast_get_by_val_symbol(
                 let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CollectionCell);
                 (c.proto, c.props)
             };
-            let expected = if hdr.kind() == Some(CellKind::Map) {
-                vm.roots.intrinsics.map_proto
-            } else {
-                vm.roots.intrinsics.set_proto
-            };
-            if props.is_null() && proto == expected {
+            let expected = if hdr.kind() == Some(CellKind::Map) { vm.roots.intrinsics.map_proto } else { vm.roots.intrinsics.set_proto };
+            if props.is_null() && !proto.is_null() && (proto == expected || proto.raw() < 0x3fff_ff00) {
                 let mut tmp = crate::abi::Pic4::default();
                 let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
-                    record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
+                    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — Map/Set subclass synthetic mega_get
+                    let mut e = tmp.entries[0];
+                    if proto == expected { record_mega_get_key_impl(vm, ktag, e); }
+                    else if matches!(e.kind_epoch & 0xff, crate::abi::PIC_PROTO_INLINE | crate::abi::PIC_PROTO_OVERFLOW | crate::abi::PIC_ABSENT) {
+                        e.shape_id = 0xC000_0000u32 | proto.raw();
+                        record_mega_get_key_impl(vm, ktag, e);
+                    }
                 }
                 return Some(res.raw());
             }
@@ -1274,6 +1277,7 @@ pub(crate) fn record_by_val_put(
 #[inline]
 pub(crate) fn record_by_val_get_from_pic(
     vm: &mut Vm,
+    obj_ptr: HeapPtr32,
     sh: u32,
     key_ptr: HeapPtr32,
     atom: u32,
@@ -1285,10 +1289,9 @@ pub(crate) fn record_by_val_get_from_pic(
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {
                     record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
                 }
-            } else if (vm.shapes.is_frozen(sh) || vm.shapes.is_non_extensible(sh))
-                && (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT
-            {
-                record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+            } else {
+                // @ref LLP 0007.022#22-extensible-dict-pic_absent-in-by_val_get-with-o1-bucket-invalidation-pic_cachers-objectrs-descriptorrs — extensible/frozen dict PIC_ABSENT
+                crate::fast_paths_w18::try_record_dict_absent_by_val(vm, obj_ptr, sh, key_ptr, atom);
             }
         }
         return;
@@ -1433,12 +1436,12 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         let mut tmp = crate::abi::Pic4::default();
         let res = crate::object::get_prop_result(vm, target, atom, Some(&mut tmp));
         if res.is_ok() && vm.shapes.proto_epoch == epoch_before {
-            record_by_val_get_from_pic(vm, sh, key_ptr, atom, tmp.entries[0]);
+            record_by_val_get_from_pic(vm, ptr, sh, key_ptr, atom, tmp.entries[0]);
         }
         return Some(res);
     }
     // target != recv: fast-path non-accessor own / plain-proto-chain / absent reads (receiver unused).
-    if crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some() {
+    if crate::es2024_ops::boxed_string_key(vm, target, atom).is_some() {
         return None;
     }
     if let Some(desc) = vm.shapes.lookup(sh, atom) {
@@ -1462,7 +1465,7 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         }
         let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const ibex_heap::CellHeader) };
         if chdr.kind() != Some(ibex_heap::CellKind::Object)
-            || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some()
+            || crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom).is_some()
         {
             return None;
         }

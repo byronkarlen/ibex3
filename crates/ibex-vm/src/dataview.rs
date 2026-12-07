@@ -328,8 +328,13 @@ fn alloc_dataview_opt(
     let obj_ptr = scope.get_ptr(h_obj);
     put_own_prop_unchecked(scope.vm(), obj_ptr, a_len, len_v)?;
     let out = scope.get_ptr(h_obj);
-    scope.vm().state.dataview_shape_id =
-        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(out) as *const CellHeader)).extra };
+    // @ref LLP 0007.023#21-flag_dataview-1--12-on-cellkindobject--c-arraybufferisview331-cellrs-dispatch_abih-dataviewrs-dispatch_fast_w16c — stamp permanent DataView flag
+    let sh = unsafe {
+        let hdr = &mut *(scope.vm().heap.ptr_to_raw(out) as *mut CellHeader);
+        hdr.meta |= ibex_heap::FLAG_DATAVIEW;
+        hdr.extra
+    };
+    scope.vm().state.dataview_shape_id = sh;
     Ok(out)
 }
 

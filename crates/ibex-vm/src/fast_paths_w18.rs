@@ -155,6 +155,168 @@ pub(crate) fn warm_set_add_slot(vm: &mut Vm, a_add: u32) {
     }
 }
 
+/// Record `PIC_ABSENT` in `by_val_get` for an own-absent key on a dictionary `ObjectCell`.
+///
+/// Extensible dicts only cache pure-ASCII non-rope keys `<= 64` bytes so `invalidate_dict_by_val_absent`
+/// hashes to the exact same 2-way bucket from `atom` bytes alone.
+///
+/// @ref LLP 0007.022#22-extensible-dict-pic_absent-in-by_val_get-with-o1-bucket-invalidation-pic_cachers-objectrs-descriptorrs — dict PIC_ABSENT recording
+#[inline]
+pub(crate) fn try_record_dict_absent_by_val(
+    vm: &mut Vm,
+    obj_ptr: HeapPtr32,
+    sh: u32,
+    key_ptr: HeapPtr32,
+    atom: u32,
+) {
+    let proto = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ibex_heap::ObjectCell)).proto };
+    let absent = if proto.is_null() {
+        true
+    } else if proto == vm.roots.intrinsics.object_proto {
+        let op_c = unsafe { &*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell) };
+        op_c.proto.is_null() && vm.shapes.lookup(op_c.header.extra, atom).is_none()
+    } else {
+        false
+    };
+    if !absent {
+        return;
+    }
+    if vm.shapes.is_frozen(sh) || vm.shapes.is_non_extensible(sh) {
+        crate::pic_cache::record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+        return;
+    }
+    let khdr = unsafe { *(vm.heap.ptr_to_raw(key_ptr) as *const CellHeader) };
+    if !matches!(
+        khdr.kind(),
+        Some(CellKind::StringInline | CellKind::StringSlice | CellKind::StringExternal)
+    ) {
+        return;
+    }
+    let (raw, is_two_byte, _, _) = unsafe { crate::string::string_parts(&vm.heap, key_ptr) };
+    if !is_two_byte && raw.len() <= 64 && raw.is_ascii() {
+        crate::pic_cache::record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+    }
+}
+
+/// O(1) 2-way bucket invalidation in `vm.by_val_get` when a new property is inserted into a dict shape.
+///
+/// @ref LLP 0007.022#22-extensible-dict-pic_absent-in-by_val_get-with-o1-bucket-invalidation-pic_cachers-objectrs-descriptorrs — O(1) dict PIC_ABSENT invalidation
+#[inline]
+pub(crate) fn invalidate_dict_by_val_absent(vm: &mut Vm, shape_id: u32, atom: u32) {
+    let bytes = vm.roots.atoms.get_str(atom).as_bytes();
+    if bytes.len() <= 64 && bytes.is_ascii() {
+        let kh = crate::string::fnv1a_bytes(bytes);
+        let base = (((shape_id.wrapping_mul(2654435761)) ^ (kh.wrapping_mul(40503))) & 4094) as usize;
+        if vm.by_val_get[base].shape_id == shape_id {
+            vm.by_val_get[base] = crate::abi::ByValEntry::default();
+        }
+        if vm.by_val_get[base + 1].shape_id == shape_id {
+            vm.by_val_get[base + 1] = crate::abi::ByValEntry::default();
+        }
+    }
+}
+
+/// Populate the 64-entry direct-mapped C `ObjectRest(407)` shape-transition cache.
+///
+/// @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — record ObjectRestEntry
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn record_object_rest_cache(
+    vm: &mut Vm,
+    saved: usize,
+    n_excl: usize,
+    src_shape: u32,
+    out_shape: u32,
+    out_icap: u16,
+    copy_cnt: usize,
+    src_slots: [u8; 8],
+) {
+    let mut excl = [0u32; 3];
+    for (ei, slot) in excl.iter_mut().enumerate().take(n_excl) {
+        let kv = vm.root_at(saved + 1 + ei);
+        if kv.is_string() {
+            *slot = kv.as_ptr().unwrap().raw();
+        } else {
+            return;
+        }
+    }
+    let idx = (((src_shape.wrapping_mul(2654435761))
+        ^ (excl[0].wrapping_mul(40503))
+        ^ ((n_excl as u32).wrapping_mul(2246822519)))
+        & 63) as usize;
+    vm.rest_cache[idx] = crate::abi::ObjectRestEntry {
+        src_shape,
+        out_shape,
+        excl,
+        out_icap,
+        excl_cnt: n_excl as u8,
+        copy_cnt: copy_cnt as u8,
+        src_slots,
+    };
+    vm.caches_dirty |= 512;
+}
+
+/// Populate the 64-entry direct-mapped C `SetGeneratorProto(503)` cache.
+///
+/// @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — record GenProtoEntry
+#[inline]
+pub(crate) fn record_gen_proto_cache(
+    vm: &mut Vm,
+    callee: Value,
+    iter_ptr: HeapPtr32,
+    old_iter_shape: u32,
+    old_iter_proto: HeapPtr32,
+    target_proto: HeapPtr32,
+) {
+    if old_iter_shape == 0
+        || old_iter_proto != vm.roots.intrinsics.object_proto
+        || target_proto.is_null()
+        || vm.shapes.is_proto(old_iter_shape)
+        || !callee.is_object()
+    {
+        return;
+    }
+    let iter_hdr = unsafe { *(vm.heap.ptr_to_raw(iter_ptr) as *const CellHeader) };
+    let new_iter_shape = iter_hdr.extra;
+    if iter_hdr.kind() != Some(CellKind::Object) || new_iter_shape == old_iter_shape {
+        return;
+    }
+    let callee_ptr = callee.as_ptr().unwrap();
+    let chdr = unsafe { *(vm.heap.ptr_to_raw(callee_ptr) as *const CellHeader) };
+    if chdr.kind() != Some(CellKind::Closure) {
+        return;
+    }
+    let cprops = unsafe { (*(vm.heap.ptr_to_raw(callee_ptr) as *const ibex_heap::ClosureCell)).props };
+    if cprops.is_null() {
+        return;
+    }
+    let phdr = unsafe { *(vm.heap.ptr_to_raw(cprops) as *const CellHeader) };
+    if phdr.kind() != Some(CellKind::Object) {
+        return;
+    }
+    let props_shape = phdr.extra;
+    let Some(desc) = vm.shapes.lookup(props_shape, vm.wk.prototype) else {
+        return;
+    };
+    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot >= phdr.aux() as u32 {
+        return;
+    }
+    let pv = crate::object::read_own_slot(vm, cprops, desc.slot);
+    if pv != Value::from_object(target_proto) {
+        return;
+    }
+    let idx = ((props_shape.wrapping_mul(2654435761)) ^ (old_iter_shape.wrapping_mul(40503))) as usize & 63;
+    vm.gen_proto_cache[idx] = crate::abi::GenProtoEntry {
+        props_shape,
+        old_iter_shape,
+        proto_slot: desc.slot,
+        target_proto: target_proto.raw(),
+        new_iter_shape,
+        proto_epoch: vm.shapes.proto_epoch,
+    };
+    vm.caches_dirty |= 1024;
+}
+
 #[cfg(test)]
 mod wave18_tests {
     use crate::{Vm, VmConfig};

@@ -96,6 +96,9 @@ impl Vm {
                 fns.len()
             ));
         }
+        if let Some(m) = self.current_module_mut() {
+            m.preverified = true;
+        }
         for (idx, &f) in fns.iter().enumerate() {
             if let Some(aot_fn) = f {
                 self.bind_preverified_aot_func(idx as u32, aot_fn)?;

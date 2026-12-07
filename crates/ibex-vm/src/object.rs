@@ -346,10 +346,11 @@ pub fn put_own_prop_with_attrs(
     if vm.shapes.is_dict(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot.checked_add(1).ok_or(OutOfMemory)?;
+        write_own_slot(vm, obj_ptr, slot, val)?;
         let sh = vm.shapes.get_mut(shape_id);
         sh.prop_count = next_count;
         if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
-        write_own_slot(vm, obj_ptr, slot, val)?;
+        crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         return Ok(());
     }
@@ -797,8 +798,10 @@ pub(crate) fn lookup_proto_chain(
                 }
                 return Ok(read_own_slot(vm, cur, desc.slot));
             }
-            if let Some((Some(s), idx)) = crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
-                return crate::es2024_ops::boxed_string_get_index(vm, s, idx);
+            match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
+                Some((Some(s), idx)) => return crate::es2024_ops::boxed_string_get_index(vm, s, idx),
+                Some((None, _)) => all_objects = false,
+                None => {}
             }
             if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
                 let p = prototype_of(vm, receiver);
@@ -946,8 +949,11 @@ pub fn put_prop_with_ic(
                 return Ok(());
             }
 
-            if crate::es2024_ops::boxed_string_atom(vm, receiver, atom).is_some() {
-                return Err(vm.make_type_error("cannot assign to read-only property"));
+            let mut can_pic_add = true;
+            match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
+                Some((Some(_), _)) => return Err(vm.make_type_error("cannot assign to read-only property")),
+                Some((None, _)) => can_pic_add = false,
+                None => {}
             }
 
             // Walk prototype chain for inherited accessors or `Object.prototype.__proto__` setter.
@@ -985,8 +991,10 @@ pub fn put_prop_with_ic(
                             }
                             break;
                         }
-                        if crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some() {
-                            return Err(vm.make_type_error("cannot assign to read-only property"));
+                        match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
+                            Some((Some(_), _)) => return Err(vm.make_type_error("cannot assign to read-only property")),
+                            Some((None, _)) => can_pic_add = false,
+                            None => {}
                         }
                         if atom == vm.wk.proto_key && cur == vm.roots.intrinsics.object_proto {
                             if val.is_null() {
@@ -1101,7 +1109,7 @@ pub fn put_prop_with_ic(
                 if is_proto {
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();
-                } else if atom != vm.wk.proto_key
+                } else if can_pic_add && atom != vm.wk.proto_key
                     && let Some(p) = pic
                 {
                     let kind = if slot < inline_cap {

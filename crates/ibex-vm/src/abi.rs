@@ -179,16 +179,27 @@ impl CapFastEntry {
     };
 }
 
-/// 24-byte C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
-/// 2=anchored first-ASCII reject, 3=single ASCII literal byte).
+/// 32-byte (64-bit) C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
+/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 9=anchored ASCII literal set).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 pub struct RegExpFastEntry {
     pub mask_lo: u64,
     pub mask_hi: u64,
     pub kind: u32,
     pub aux: u32,
+    pub lit_ptr: *const u8,
 }
+
+impl Default for RegExpFastEntry {
+    fn default() -> Self {
+        Self { mask_lo: 0, mask_hi: 0, kind: 0, aux: 0, lit_ptr: core::ptr::null() }
+    }
+}
+
+// SAFETY: `lit_ptr` either is null or points to immutable `Arc<[u8]>` bytes owned by `RegExpCache`.
+unsafe impl Send for RegExpFastEntry {}
+unsafe impl Sync for RegExpFastEntry {}
 
 /// 24-byte direct-mapped cache entry for C fast-path `RegExp(patStr, flagsStr)` literal allocation.
 #[repr(C)]
@@ -412,6 +423,35 @@ impl Default for CallFrame {
     }
 }
 
+/// Flat C-side `ObjectRest(407)` shape-transition cache entry (32 bytes, cleared on GC / proto_epoch).
+///
+/// @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — ObjectRestEntry ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ObjectRestEntry {
+    pub src_shape: u32,
+    pub out_shape: u32,
+    pub excl: [u32; 3],
+    pub out_icap: u16,
+    pub excl_cnt: u8,
+    pub copy_cnt: u8,
+    pub src_slots: [u8; 8],
+}
+
+/// Flat C-side `SetGeneratorProto(503)` cache entry (24 bytes, cleared on GC / proto_epoch).
+///
+/// @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — GenProtoEntry ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GenProtoEntry {
+    pub props_shape: u32,
+    pub old_iter_shape: u32,
+    pub proto_slot: u32,
+    pub target_proto: u32,
+    pub new_iter_shape: u32,
+    pub proto_epoch: u32,
+}
+
 /// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)` (16 bytes).
 ///
 /// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — CMicrotaskJob ABI
@@ -625,6 +665,13 @@ pub struct VmState {
     pub c_microtasks: *mut CMicrotaskJob,
     pub c_microtasks_len: u32,
     pub c_microtasks_cap: u32,
+    /// 4-entry cache mapping Proxy handler `shape_id` -> `"set"` trap slot (inline or overflow).
+    pub proxy_set_shapes: [u32; 4],
+    pub proxy_set_slots: [u32; 4],
+    /// 64-entry direct-mapped C shape-transition cache for `ObjectRest(407)` (`LLP 0007.022` §2.3).
+    pub rest_cache: *mut ObjectRestEntry,
+    /// 64-entry direct-mapped C cache for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
+    pub gen_proto_cache: *mut GenProtoEntry,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -676,9 +723,12 @@ const _: () = {
     assert!(core::mem::size_of::<Pic4>() == 64);
     assert!(core::mem::size_of::<ByValEntry>() == 16);
     assert!(core::mem::size_of::<MegaGetEntry>() == 24);
-    assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
+    assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
+    assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
     #[cfg(target_pointer_width = "64")]
     {

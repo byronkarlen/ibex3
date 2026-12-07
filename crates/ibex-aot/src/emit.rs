@@ -129,7 +129,7 @@ impl EmitCtx<'_> {
             let _ = write!(out, "{out_d} = u64_to_f64(r{reg});");
             return;
         }
-        let _ = write!(out, "if (__builtin_expect(r{reg} < FIRST_TAG_BITS, 1)) {{ {out_d} = u64_to_f64(r{reg}); }} else {{ uint64_t _tnv = r{reg}; ");
+        let _ = write!(out, "if (__builtin_expect(!inline_prim_to_f64(r{reg}, &{out_d}), 0)) {{ uint64_t _tnv = r{reg}; ");
         self.spill(out, live, pc);
         let _ = write!(out, " {out_d} = ibex_slow_to_number(vm, _tnv); ");
         self.check_slow(out, inst_idx, pc, live);
@@ -443,18 +443,7 @@ fn emit_inst(
         }
 
         DecodedOp::Add { dst, a, b } => {
-            if ctx.num_plan.is_num(inst_idx, a) && ctx.num_plan.is_num(inst_idx, b) {
-                let _ = writeln!(out, "    r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
-                return;
-            }
-            let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
-            let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
-            let _ = writeln!(out, "    }} else {{ uint64_t _cat;");
-            let _ = writeln!(out, "        if (inline_short_ascii_concat(vm, cage, r{a}, r{b}, &_cat)) {{ r{dst} = _cat; }}");
-            let _ = write!(out, "        else {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_add(vm, r{a}, r{b});"), &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }}");
-            let _ = writeln!(out, "    }}");
+            crate::num_opt::emit_add_op(out, ctx, inst_idx, pc, dst, a, b, live_after);
         }
         DecodedOp::AddN { dst, a, b } => {
             emit_num_binop(out, ctx, inst_idx, pc, dst, a, b, 0, "_da + _db", live_after);
@@ -1139,7 +1128,7 @@ fn emit_compact_call_site(
     let _ = write!(out, "      ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, "\n      if (_is_nat) {{");
-    let _ = writeln!(out, "          _cret = ibex_slow_call_native(vm, _cv, _tv, {arg_ptr}, {argc}u);");
+    let _ = writeln!(out, "          _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, {arg_ptr}, {argc}u);");
     let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }}");
     let _ = writeln!(out, "      }} else {{");
     let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
@@ -1321,7 +1310,7 @@ fn emit_call(
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " SAVE_BUDGET();");
-    let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u);");
+    let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u);");
     let _ = write!(out, "          budget = vm->fuel_budget_left; ");
     ctx.check_slow(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
@@ -1484,11 +1473,11 @@ fn emit_direct_call(
     ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " SAVE_BUDGET();");
     if argc == 0 {
-        let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, _tv, NULL, 0u);");
+        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, NULL, 0u);");
     } else {
         let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         let _ = writeln!(out, "          uint64_t _ab[{argc}] = {{ {} }};", vals.join(", "));
-        let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, _tv, _ab, {argc}u);");
+        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, _ab, {argc}u);");
     }
     let _ = write!(out, "          budget = vm->fuel_budget_left; ");
     ctx.check_slow(out, inst_idx, pc, live_after);

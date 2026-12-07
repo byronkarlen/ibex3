@@ -518,7 +518,13 @@ pub fn regexp_builtin_exec(
         .inspect_err(|_| vm.pop_roots(saved))?;
     let re_live = vm.root_at(saved).as_ptr().unwrap();
     let write_li = |vm: &mut Vm, re_p: HeapPtr32, new_li: f64| -> Result<(), Value> {
-        let p_null = unsafe { (*(vm.heap.ptr_to_raw(re_p) as *const RegExpCell)).props.is_null() };
+        let (p_null, frozen) = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(re_p) as *const RegExpCell);
+            (c.props.is_null(), c.header.is_frozen_cell())
+        };
+        if frozen {
+            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        }
         if p_null {
             set_regexp_last_index(vm, re_p, Value::from_f64(new_li))
                 .map_err(|_| vm.make_range_error("Out of memory"))
@@ -592,24 +598,26 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         }
     };
     vm.push_root(Value::from_string(str_ptr));
-    let re_val = vm.root_at(saved);
-    let fast = is_regexp(vm, re_val)
-        && crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm)
+    let t_live = vm.root_at(saved);
+    let fast = is_regexp(vm, t_live)
         && {
-            let p = re_val.as_ptr().unwrap();
+            let p = t_live.as_ptr().unwrap();
             let c = unsafe { &*(vm.heap.ptr_to_raw(p) as *const RegExpCell) };
-            c.props.is_null()
+            !c.header.is_frozen_cell()
+                && c.props.is_null()
                 && c.last_index.as_smi().is_some()
                 && c.proto == vm.roots.intrinsics.regexp_proto
-        };
+        }
+        && crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm);
     if !fast {
-        let str_live = vm.root_at(saved + 1);
-        let m = crate::regexp_es2024::regexp_exec(vm, re_val, str_live)
+        let t_live = vm.root_at(saved);
+        let s_live = vm.root_at(saved + 1);
+        let m = crate::regexp_es2024::regexp_exec(vm, t_live, s_live)
             .inspect_err(|_| vm.pop_roots(saved))?;
         vm.pop_roots(saved);
         return Ok(Value::from_bool(!m.is_null()));
     }
-    let re_ptr = re_val.as_ptr().unwrap();
+    let re_ptr = vm.root_at(saved).as_ptr().unwrap();
     let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
     let (compiled_id, cflags) = unsafe {
         let cell = &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell);
@@ -769,6 +777,10 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
         }
     };
     let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+    if unsafe { (*(vm.heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+    }
     set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     if flat.is_empty() {
@@ -960,6 +972,10 @@ pub fn string_replace_regexp(
             }
         };
         let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+        if unsafe { (*(vm.heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        }
         let new_li = m_opt.as_ref().map_or(0, |m| m.end);
         set_regexp_last_index(vm, re_live, Value::from_f64(new_li as f64))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -994,6 +1010,10 @@ pub fn string_replace_regexp(
     };
     if global {
         let re_live = vm.root_at(saved + 1).as_ptr().unwrap();
+        if unsafe { (*(vm.heap.ptr_to_raw(re_live) as *const RegExpCell)).header.is_frozen_cell() } {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        }
         set_regexp_last_index(vm, re_live, Value::from_f64(0.0))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
     }

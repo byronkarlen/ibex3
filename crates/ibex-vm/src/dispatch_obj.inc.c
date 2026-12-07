@@ -251,6 +251,13 @@
                         NEXT_AT(ip + OP_LEN_PUT_BY_ID);
                     }
                 }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                uint16_t kid = rd_u16(ip + 3);
+                if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
+                    slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
+                    slow_abuf[0] = vv; slow_ret_ip = ip + OP_LEN_PUT_BY_ID; slow_argc = OP_LEN_PUT_BY_ID;
+                    goto L_call_proxy_set_slow;
+                }
             }
         }
     L_put_by_id_slow:
@@ -483,6 +490,10 @@
                 if (be != NULL && inline_by_val_put_apply(vm, cage, (uint32_t)ov, obj, meta, be, vv)) {
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                 }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
+                slow_ret_ip = ip + OP_LEN_PUT_BY_VAL; slow_argc = OP_LEN_PUT_BY_VAL;
+                goto L_call_proxy_set_slow;
             }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {
             uint32_t obj_off = (uint32_t)ov;
@@ -499,6 +510,10 @@
                 if (ibex_try_put_arr_str_idx(vm, cage, obj, meta, kv, vv)) {
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                 }
+            } else if ((meta & 0xffu) == CELL_PROXY) {
+                slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
+                slow_ret_ip = ip + OP_LEN_PUT_BY_VAL; slow_argc = OP_LEN_PUT_BY_VAL;
+                goto L_call_proxy_set_slow;
             }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & ETAG_MASK) == ETAG_SYMBOL)) {
             uint32_t sym_id = (uint32_t)kv;
@@ -511,6 +526,10 @@
                     if (inline_mega_put_key(vm, cage, obj_off, obj, meta, (uint32_t)(ohdr >> 32), sym_id | 0x80000000u, vv)) {
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                     }
+                } else if ((meta & 0xffu) == CELL_PROXY) {
+                    slow_this = ov; slow_callee = kv; slow_abuf[0] = vv;
+                    slow_ret_ip = ip + OP_LEN_PUT_BY_VAL; slow_argc = OP_LEN_PUT_BY_VAL;
+                    goto L_call_proxy_set_slow;
                 }
             }
         }

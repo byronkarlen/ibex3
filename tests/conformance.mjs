@@ -1193,6 +1193,125 @@ console.log([
   mutVisited.join(','), throwLog.join(','), caughtMsg,
   holeyOut, speciesOk, rxMatches.join(';'), allocChurn.length, repRes, w19Sum
 ].join(' | '));` },
+  { name: '73_wave21_proxy_set_sort_regex_callprop_verify', src: `"use strict";
+// 1. C Proxy get/set trampolines (overflow handler slots, int/str/sym keys, falsy throw, invariant, GC)
+const sym = Symbol('w21');
+const target = { a: 1, b: 2 };
+const log = [];
+const handler = {
+  p0: 0, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5,
+  get(t, k) { return k === sym ? 777 : t[k]; },
+  set(t, k, v) {
+    if (k === 'deny') return false;
+    if (k === 'deny0') return 0;
+    if (k === 'denyStr') return '';
+    if (k === 'boom') throw new RangeError('set_boom');
+    if (k === 'truthyObj') { t[k] = v; return {}; }
+    t[k] = v;
+    log.push(String(k) + '=' + v);
+    return true;
+  },
+};
+const px = new Proxy(target, handler);
+for (let i = 0; i < 6; i++) {
+  px.a = px.a + 1;
+  px['b'] = px['b'] + i;
+}
+px[0] = 42;
+px[12] = 99;
+px[sym] = 123;
+px.truthyObj = 55;
+const errs = [];
+for (const k of ['deny', 'deny0', 'denyStr', 'boom']) {
+  try { px[k] = 1; errs.push('no'); } catch (e) { errs.push(e.name); }
+}
+// Non-configurable read-only target invariant
+const frozenT = {};
+Object.defineProperty(frozenT, 'ro', { value: 10, writable: false, configurable: false });
+const pxRo = new Proxy(frozenT, handler);
+let roErr = 'none';
+try { pxRo.ro = 20; } catch (e) { roErr = e.name; }
+// Array target proxy
+const arrT = [10, 20, 30];
+const pxArr = new Proxy(arrT, handler);
+pxArr[1] = 25;
+// Revoked proxy
+const { proxy: revPx, revoke } = Proxy.revocable({ x: 1 }, handler);
+revPx.x = 2;
+revoke();
+let revErr = 'none';
+try { revPx.x = 3; } catch (e) { revErr = e.name; }
+// Object.getPrototypeOf across cell kinds
+const protosOk = [
+  Object.getPrototypeOf({}) === Object.prototype,
+  Object.getPrototypeOf([]) === Array.prototype,
+  Object.getPrototypeOf(() => {}) === Function.prototype,
+  Object.getPrototypeOf(new Map()) === Map.prototype,
+  Object.getPrototypeOf(new Set()) === Set.prototype,
+  Object.getPrototypeOf(/a/) === RegExp.prototype,
+  Object.getPrototypeOf(Promise.resolve(1)) === Promise.prototype,
+].every(Boolean);
+
+// 2. C Array.prototype.sort trampoline (stability >32 elems, PackedDouble, GC churn, NaN/str cmp, holes, default ASCII)
+const stab = [];
+for (let i = 0; i < 40; i++) stab.push({ k: (i * 7) % 5, idx: i });
+stab.sort((a, b) => a.k - b.k);
+let stabOk = true;
+for (let i = 1; i < stab.length; i++) {
+  if (stab[i].k < stab[i - 1].k || (stab[i].k === stab[i - 1].k && stab[i].idx < stab[i - 1].idx)) stabOk = false;
+}
+const dbl = [3.5, -1.25, 0.0, 2.5, -4.5, 1.5, 2.5, -0.5, 9.25, -2.75, 4.0, 0.5, 1.0, -3.0, 6.5, 5.5, -1.0, 8.0];
+dbl.sort((a, b) => a - b);
+// Comparator returning strings / NaN + GC allocation inside comparator
+const gcSort = Array.from({ length: 24 }, (_, i) => ({ v: (24 - i) % 9, tag: 't' + i }));
+gcSort.sort((a, b) => {
+  const s = ('x'.repeat(30) + a.tag).slice(0, 10);
+  if (a.v === b.v) return NaN;
+  return a.v > b.v ? '1' : '-1';
+});
+// Comparator throwing mid-sort
+let sortThrow = 'none';
+try { [5, 3, 1, 4, 2].sort((a, b) => { if (a === 1 || b === 1) throw new TypeError('sboom'); return a - b; }); }
+catch (e) { sortThrow = e.name + ':' + e.message; }
+// Holes & undefined bailout
+const holeSort = [3, undefined, 1, , 2];
+holeSort.sort((a, b) => a - b);
+// Default ASCII string sort (>32 elements for both insertion + merge sort)
+const words = [];
+for (let i = 0; i < 40; i++) words.push('w' + String((i * 19 + 7) % 40).padStart(2, '0'));
+words.sort();
+let wordsOk = true;
+for (let i = 1; i < words.length; i++) if (words[i] < words[i - 1]) wordsOk = false;
+// Mixed/UTF-16 default sort bails cleanly
+const mixed = ['b', 10, 'a', 'é', 2];
+mixed.sort();
+
+// 3. C RegExp AnchoredLiteralSet (kind == 9)
+const kw = /^(?:a|break|case|catch|continue|default|do|else|for|function|if|in|new|return|switch|this|throw|try|typeof|var|void|while|const|class|super)$/;
+const kwRes = [
+  kw.test('a'), kw.test('if'), kw.test('function'), kw.test('super'),
+  kw.test(''), kw.test('fx'), kw.test('returnx'), kw.test('breaking'),
+  kw.test('if\\u00e9'), kw.test('supercalifragilistic'),
+  kw.exec('continue')[0], kw.exec('nope') === null,
+].join(',');
+
+// 4. Inline OP_CALL_PROP1 String.prototype.charCodeAt
+const asc = 'Hello, Wave21!';
+const uni = 'A😀Z';
+const ccRes = [
+  asc.charCodeAt(0), asc.charCodeAt(13),
+  Number.isNaN(asc.charCodeAt(-1)), Number.isNaN(asc.charCodeAt(99)),
+  asc.charCodeAt(1.9), uni.charCodeAt(1), uni.charCodeAt(2),
+].join(',');
+
+console.log([
+  target.a, target.b, target[0], target[12], target[sym], target.truthyObj,
+  px[sym], arrT[1], errs.join(','), roErr, revErr, protosOk,
+  stabOk, dbl.slice(0, 4).join(','), dbl.slice(-3).join(','),
+  gcSort.map(o => o.v).slice(0, 6).join(','), sortThrow,
+  holeSort.map(v => v === undefined ? 'U' : v).join(','), (4 in holeSort),
+  wordsOk, words[0], words[39], mixed.join(','), kwRes, ccRes
+].join(' | '));` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

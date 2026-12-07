@@ -34,19 +34,23 @@ pub fn invoke_bound_callback(
     // @ref LLP 0007.018#25-async-promise-resolver-fast-path-promise_es2024rs-promisers-builtinsrs-dispatch_fast_w16c — zero-clone fast dispatch for PromiseResolve/PromiseReject
     match vm.roots.bound_callbacks.get(cb_id as usize) {
         Some(&BoundCallback::PromiseResolve { promise, settled_id }) => {
-            if vm.roots.promise_settled[settled_id as usize] {
+            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const ibex_heap::CellHeader) };
+            if vm.roots.promise_settled[settled_id as usize] || p_hdr.aux() != crate::promise::PROMISE_PENDING {
                 return Ok(Value::UNDEFINED);
             }
             vm.roots.promise_settled[settled_id as usize] = true;
+            unsafe { (*(vm.heap.ptr_to_raw(promise) as *mut ibex_heap::CellHeader)).meta |= 0x2000; }
             let val = args.first().copied().unwrap_or(Value::UNDEFINED);
             resolve_promise(vm, promise, val).map_err(|_| vm.make_range_error("Out of memory"))?;
             return Ok(Value::UNDEFINED);
         }
         Some(&BoundCallback::PromiseReject { promise, settled_id }) => {
-            if vm.roots.promise_settled[settled_id as usize] {
+            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const ibex_heap::CellHeader) };
+            if vm.roots.promise_settled[settled_id as usize] || p_hdr.aux() != crate::promise::PROMISE_PENDING {
                 return Ok(Value::UNDEFINED);
             }
             vm.roots.promise_settled[settled_id as usize] = true;
+            unsafe { (*(vm.heap.ptr_to_raw(promise) as *mut ibex_heap::CellHeader)).meta |= 0x2000; }
             let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
             settle_promise(vm, promise, PROMISE_REJECTED, reason)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;

@@ -231,48 +231,14 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
     for oid in 0..header.num_obj_tmpls {
         let oid16 = u16::try_from(oid)
             .map_err(|_| VerifyError::new("obj_tmpls.count", "num_obj_tmpls exceeds u16::MAX"))?;
-        let Some(entries) = view.obj_template(oid16) else {
-            return Err(VerifyError::new(
-                "obj_tmpls.entry",
-                format!("object template {oid} out of bounds"),
-            ));
-        };
-        for (key_id, val) in entries {
-            if key_id >= header.num_strings {
-                return Err(VerifyError::new(
-                    "obj_tmpls.key",
-                    format!("object template {oid} key string {key_id} out of bounds"),
-                ));
-            }
-            if let crate::format::LiteralConst::Str(sid) = val
-                && sid >= header.num_strings
-            {
-                return Err(VerifyError::new(
-                    "obj_tmpls.str",
-                    format!("object template {oid} value string {sid} out of bounds"),
-                ));
-            }
-        }
+        view.validate_obj_template(oid16)
+            .map_err(|kind| VerifyError::new(kind, format!("object template {oid} invalid")))?;
     }
     for aid in 0..header.num_arr_tmpls {
         let aid16 = u16::try_from(aid)
             .map_err(|_| VerifyError::new("arr_tmpls.count", "num_arr_tmpls exceeds u16::MAX"))?;
-        let Some(elems) = view.arr_template(aid16) else {
-            return Err(VerifyError::new(
-                "arr_tmpls.entry",
-                format!("array template {aid} out of bounds"),
-            ));
-        };
-        for val in elems {
-            if let crate::format::LiteralConst::Str(sid) = val
-                && sid >= header.num_strings
-            {
-                return Err(VerifyError::new(
-                    "arr_tmpls.str",
-                    format!("array template {aid} value string {sid} out of bounds"),
-                ));
-            }
-        }
+        view.validate_arr_template(aid16)
+            .map_err(|kind| VerifyError::new(kind, format!("array template {aid} invalid")))?;
     }
 
     Ok(view)
@@ -761,10 +727,12 @@ fn verify_heap_operands(
         return Ok(());
     }
     let mut child_demands: HashMap<u32, UpvalDemands> = HashMap::new();
+    let mut scratch = AnalyzeScratch::default();
     if !decoded.closure_targets.is_empty() {
         // Discover reachable uncached closure targets that declare upvalues and compute their
-        // upvalue-kind demands to a monotone fixpoint.
+        // upvalue-kind demands to a monotone fixpoint using a bottom-up dependency worklist.
         let mut target_decoded: HashMap<u32, DecodedFunction> = HashMap::new();
+        let mut dependents: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut reaches_root = false;
         let mut queue: VecDeque<u32> = VecDeque::new();
         for &tid in &decoded.closure_targets {
@@ -772,10 +740,7 @@ fn verify_heap_operands(
                 reaches_root = true;
                 continue;
             }
-            if !module
-                .function_meta(tid)
-                .is_some_and(|m| m.num_upvalues > 0)
-            {
+            if !module.function_meta(tid).is_some_and(|m| m.num_upvalues > 0) {
                 continue;
             }
             if let Some(d) = cache.as_deref().and_then(|c| c.get(tid)) {
@@ -796,58 +761,58 @@ fn verify_heap_operands(
             for &sub in &td.closure_targets {
                 if sub == func_id {
                     reaches_root = true;
-                } else if !target_decoded.contains_key(&sub)
-                    && !child_demands.contains_key(&sub)
-                    && module
-                        .function_meta(sub)
-                        .is_some_and(|m| m.num_upvalues > 0)
-                {
-                    if let Some(d) = cache.as_deref().and_then(|c| c.get(sub)) {
-                        child_demands.insert(sub, d);
-                    } else {
-                        queue.push_back(sub);
+                    dependents.entry(func_id).or_default().push(tid);
+                } else if module.function_meta(sub).is_some_and(|m| m.num_upvalues > 0) {
+                    dependents.entry(sub).or_default().push(tid);
+                    if !target_decoded.contains_key(&sub) && !child_demands.contains_key(&sub) {
+                        if let Some(d) = cache.as_deref().and_then(|c| c.get(sub)) {
+                            child_demands.insert(sub, d);
+                        } else {
+                            queue.push_back(sub);
+                        }
                     }
                 }
             }
             target_decoded.insert(tid, td);
         }
 
-        // Fixed-point propagation of UpvalDemands across newly discovered target functions
-        // (and func_id itself if recursive).
+        // Worklist fixpoint seeded in reverse fn_id order (inner closures first -> 1 pass on DAGs).
         if !target_decoded.is_empty() || (decoded.num_upvalues > 0 && reaches_root) {
             let mut ids: Vec<u32> = target_decoded.keys().copied().collect();
-            ids.sort_unstable();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
             if decoded.num_upvalues > 0 && reaches_root {
                 ids.push(func_id);
             }
-            loop {
-                let mut changed = false;
-                for &id in &ids {
-                    let d = if id == func_id {
-                        decoded
-                    } else {
-                        &target_decoded[&id]
-                    };
-                    let cur = analyze_fn_types(module, id, d, &child_demands, false)?;
-                    let prev = child_demands.get(&id).copied().unwrap_or_default();
-                    let next = prev.union(cur);
-                    if !next.cell.bitand(next.value).is_empty() {
-                        return Err(VerifyError::new(
-                            "inst.upval_type",
-                            format!("fn {id}: upvalue demanded as both cell and value"),
-                        ));
-                    }
-                    if next != prev {
-                        child_demands.insert(id, next);
-                        changed = true;
-                    }
+            let mut wl: VecDeque<u32> = VecDeque::with_capacity(ids.len());
+            let mut in_wl: HashMap<u32, bool> = HashMap::with_capacity(ids.len());
+            for &id in &ids {
+                wl.push_back(id);
+                in_wl.insert(id, true);
+            }
+            while let Some(id) = wl.pop_front() {
+                in_wl.insert(id, false);
+                let d = if id == func_id { decoded } else { &target_decoded[&id] };
+                let cur = analyze_fn_types(module, id, d, &child_demands, false, &mut scratch)?;
+                let prev = child_demands.get(&id).copied().unwrap_or_default();
+                let next = prev.union(cur);
+                if !next.cell.bitand(next.value).is_empty() {
+                    return Err(VerifyError::new(
+                        "inst.upval_type",
+                        format!("fn {id}: upvalue demanded as both cell and value"),
+                    ));
                 }
-                if !changed {
-                    break;
+                if next != prev {
+                    child_demands.insert(id, next);
+                    if let Some(deps) = dependents.get(&id) {
+                        for &dep in deps {
+                            if !in_wl.get(&dep).copied().unwrap_or(false) {
+                                in_wl.insert(dep, true);
+                                wl.push_back(dep);
+                            }
+                        }
+                    }
                 }
             }
-            // When the subgraph does not depend on `func_id`, every discovered target's
-            // converged UpvalDemands is self-contained and exact for future callers.
             if !reaches_root
                 && let Some(c) = cache.as_deref_mut()
             {
@@ -858,7 +823,7 @@ fn verify_heap_operands(
         }
     }
 
-    let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true)?;
+    let my_demands = analyze_fn_types(module, func_id, decoded, &child_demands, true, &mut scratch)?;
     if decoded.num_upvalues > 0
         && let Some(c) = cache
     {
@@ -867,13 +832,27 @@ fn verify_heap_operands(
     Ok(())
 }
 
-struct RegState {
-    regs: Vec<RegType>,
+#[derive(Default)]
+struct AnalyzeScratch {
+    leader_states: Vec<RegType>,
+    leader_non_any: Vec<[u64; 4]>,
+    leader_visited: Vec<bool>,
+    in_worklist: Vec<bool>,
+    worklist: VecDeque<usize>,
+    state_regs: Vec<RegType>,
+}
+
+struct RegState<'a> {
+    regs: &'a mut [RegType],
     non_any: [u64; 4],
 }
 
-impl RegState {
-    fn new(nr: usize) -> Self { Self { regs: vec![RegType::Any; nr], non_any: [0; 4] } }
+impl<'a> RegState<'a> {
+    fn reset(buf: &'a mut Vec<RegType>, nr: usize) -> Self {
+        buf.clear();
+        buf.resize(nr, RegType::Any);
+        Self { regs: buf.as_mut_slice(), non_any: [0; 4] }
+    }
     #[inline(always)]
     fn get(&self, r: usize) -> RegType { self.regs[r] }
     #[inline(always)]
@@ -900,6 +879,7 @@ fn analyze_fn_types(
     decoded: &DecodedFunction,
     child_demands: &HashMap<u32, UpvalDemands>,
     enforce_complete: bool,
+    scratch: &mut AnalyzeScratch,
 ) -> Result<UpvalDemands, VerifyError> {
     if !decoded.needs_type_analysis {
         return Ok(UpvalDemands::default());
@@ -914,16 +894,28 @@ fn analyze_fn_types(
     let n_insts = decoded.inst_pcs.len();
     let nr = decoded.num_regs;
     let nl = decoded.num_leaders;
-    let mut leader_states: Vec<RegType> = vec![RegType::Any; nl * nr];
-    let mut leader_non_any: Vec<[u64; 4]> = vec![[0; 4]; nl];
-    let mut leader_visited: Vec<bool> = vec![false; nl];
-    let mut in_worklist: Vec<bool> = vec![false; nl];
-    leader_visited[0] = true;
-    in_worklist[0] = true;
-    let mut worklist = VecDeque::with_capacity(nl.min(32));
+    let single_block = nl <= 1 && decoded.handlers.is_empty();
+    let leader_states = &mut scratch.leader_states;
+    let leader_non_any = &mut scratch.leader_non_any;
+    let leader_visited = &mut scratch.leader_visited;
+    let in_worklist = &mut scratch.in_worklist;
+    let worklist = &mut scratch.worklist;
+    worklist.clear();
+    if !single_block {
+        leader_states.clear();
+        leader_states.resize(nl * nr, RegType::Any);
+        leader_non_any.clear();
+        leader_non_any.resize(nl, [0; 4]);
+        leader_visited.clear();
+        leader_visited.resize(nl, false);
+        in_worklist.clear();
+        in_worklist.resize(nl, false);
+        leader_visited[0] = true;
+        in_worklist[0] = true;
+    }
     worklist.push_back(0usize);
     let mut my_demands = UpvalDemands::default();
-    let mut state = RegState::new(nr);
+    let mut state = RegState::reset(&mut scratch.state_regs, nr);
 
     let join_into = |target_idx: usize,
                      incoming: &RegState,
@@ -975,10 +967,12 @@ fn analyze_fn_types(
     };
 
     while let Some(mut idx) = worklist.pop_front() {
-        let lid = decoded.leader_id[idx] as usize;
-        in_worklist[lid] = false;
-        let base = lid * nr;
-        state.load_from(&leader_states[base..base + nr], leader_non_any[lid]);
+        if !single_block {
+            let lid = decoded.leader_id[idx] as usize;
+            in_worklist[lid] = false;
+            let base = lid * nr;
+            state.load_from(&leader_states[base..base + nr], leader_non_any[lid]);
+        }
         loop {
             let pc = decoded.inst_pcs[idx] as usize;
             let op = Opcode::from_u8(code[pc]).unwrap();
@@ -996,11 +990,11 @@ fn analyze_fn_types(
                         join_into(
                             hidx,
                             &state,
-                            &mut leader_states,
-                            &mut leader_non_any,
-                            &mut leader_visited,
-                            &mut in_worklist,
-                            &mut worklist,
+                            leader_states,
+                            leader_non_any,
+                            leader_visited,
+                            in_worklist,
+                            worklist,
                         );
                         state.set(exc_reg as usize, prev);
                     }
@@ -1453,11 +1447,11 @@ fn analyze_fn_types(
                 join_into(
                     tidx,
                     &state,
-                    &mut leader_states,
-                    &mut leader_non_any,
-                    &mut leader_visited,
-                    &mut in_worklist,
-                    &mut worklist,
+                    leader_states,
+                    leader_non_any,
+                    leader_visited,
+                    in_worklist,
+                    worklist,
                 );
             }
             if falls_through && idx + 1 < n_insts {
@@ -1466,11 +1460,11 @@ fn analyze_fn_types(
                     join_into(
                         next_idx,
                         &state,
-                        &mut leader_states,
-                        &mut leader_non_any,
-                        &mut leader_visited,
-                        &mut in_worklist,
-                        &mut worklist,
+                        leader_states,
+                        leader_non_any,
+                        leader_visited,
+                        in_worklist,
+                        worklist,
                     );
                     break;
                 }

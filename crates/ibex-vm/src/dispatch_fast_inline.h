@@ -194,7 +194,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
 ) {
     const uint8_t *nf = cage + (uint32_t)cv;
     uint64_t nhdr; memcpy(&nhdr, nf, 8);
-    if (__builtin_expect((uint32_t)(nhdr >> 32) == 7u, 1)) {
+    uint32_t bid = (uint32_t)(nhdr >> 32);
+    if (__builtin_expect(bid == 7u, 1)) {
         uint32_t slot; memcpy(&slot, nf + 12, 4);
         if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
             const CapFastEntry *e = &vm->cap_fast_entries[slot];
@@ -217,6 +218,18 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_2(
                 }
             }
         }
+    } else if ((bid == 95u || bid == 96u) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS)) {
+        /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 2-arg Math.min/max */
+        double x = u64_to_f64(a0), y = u64_to_f64(a1);
+        if (__builtin_expect((x == x) & (y == y), 1)) {
+            double r = (bid == 95u)
+                ? ((x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y)
+                : ((x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y);
+            *out_res = f64_to_u64(r);
+            return 1;
+        }
+        *out_res = f64_to_u64(NAN);
+        return 1;
     }
     uint64_t ca[2] = { a0, a1 };
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 2u, out_res);
@@ -227,7 +240,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
 ) {
     const uint8_t *nf = cage + (uint32_t)cv;
     uint64_t nhdr; memcpy(&nhdr, nf, 8);
-    if (__builtin_expect((uint32_t)(nhdr >> 32) == 7u, 1)) {
+    uint32_t bid = (uint32_t)(nhdr >> 32);
+    if (__builtin_expect(bid == 7u, 1)) {
         uint32_t slot; memcpy(&slot, nf + 12, 4);
         if (__builtin_expect(slot < vm->num_cap_fast, 1)) {
             const CapFastEntry *e = &vm->cap_fast_entries[slot];
@@ -250,6 +264,23 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_3(
                 }
             }
         }
+    } else if ((bid == 95u || bid == 96u) && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS) & (a2 < FIRST_TAG_BITS)) {
+        /* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — inline AOT 3-arg Math.min/max */
+        double x = u64_to_f64(a0), y = u64_to_f64(a1), z = u64_to_f64(a2);
+        if (__builtin_expect((x == x) & (y == y) & (z == z), 1)) {
+            double r;
+            if (bid == 95u) {
+                r = (x < y || (x == 0.0 && y == 0.0 && signbit(x))) ? x : y;
+                r = (r < z || (r == 0.0 && z == 0.0 && signbit(r))) ? r : z;
+            } else {
+                r = (x > y || (x == 0.0 && y == 0.0 && !signbit(x))) ? x : y;
+                r = (r > z || (r == 0.0 && z == 0.0 && !signbit(r))) ? r : z;
+            }
+            *out_res = f64_to_u64(r);
+            return 1;
+        }
+        *out_res = f64_to_u64(NAN);
+        return 1;
     }
     uint64_t ca[3] = { a0, a1, a2 };
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 3u, out_res);
@@ -1128,5 +1159,45 @@ extern int ibex_try_ta_fill_byte_fast(
     uint32_t argc,
     uint64_t *out_res
 ) IBEX_COLD;
+extern int ibex_try_proxy_set_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
+    uint64_t proxy_v, uint64_t key_v, uint64_t val_v, uint32_t *io_budget
+) IBEX_COLD;
+extern int ibex_try_array_sort_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip,
+    uint64_t arr_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_bound_promise_resolve_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t p_off,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_object_rest_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_set_generator_proto_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t iter_v,
+    uint64_t callee_v,
+    uint64_t *out_res
+) IBEX_COLD;
+
+/* @ref LLP 0007.022#24-fast-booleannull-tonumber-in-num_binop--op_add--inline-mathminmax-dispatchc-dispatch_arithincc — shared primitive bool/null/undefined ToNumber */
+/* @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — shared with ibex-aot */
+static inline int inline_prim_to_f64(uint64_t v, double *out) {
+    if (v < FIRST_TAG_BITS) { *out = u64_to_f64(v); return 1; }
+    if (v == ETAG_FALSE || v == ETAG_NULL) { *out = 0.0; return 1; }
+    if (v == ETAG_TRUE) { *out = 1.0; return 1; }
+    if (v == ETAG_UNDEFINED) { *out = NAN; return 1; }
+    return 0;
+}
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

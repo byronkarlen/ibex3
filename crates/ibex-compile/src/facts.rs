@@ -792,7 +792,10 @@ impl<'a> Facts<'a> {
                     safe = false;
                     break;
                 }
-                let gp = nodes.parent_node(parent.id());
+                let mut gp = nodes.parent_node(parent.id());
+                while matches!(gp.kind(), AstKind::ParenthesizedExpression(_)) {
+                    gp = nodes.parent_node(gp.id());
+                }
                 match gp.kind() {
                     AstKind::CallExpression(c) if c.callee.span() == m.span => {
                         safe = false;
@@ -807,6 +810,15 @@ impl<'a> Facts<'a> {
                         break;
                     }
                     AstKind::ForOfStatement(f) if contains(f.left.span(), m.span) => {
+                        safe = false;
+                        break;
+                    }
+                    AstKind::ArrayAssignmentTarget(_)
+                    | AstKind::ObjectAssignmentTarget(_)
+                    | AstKind::AssignmentTargetPropertyIdentifier(_)
+                    | AstKind::AssignmentTargetPropertyProperty(_)
+                    | AstKind::AssignmentTargetRest(_)
+                    | AstKind::AssignmentTargetWithDefault(_) => {
                         safe = false;
                         break;
                     }
@@ -835,6 +847,18 @@ impl<'a> Facts<'a> {
                                 nodes.parent_kind(n.id()),
                                 AstKind::NewExpression(_)
                             ))
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    matches!(
+                        m.property.name.as_str(),
+                        "__defineGetter__" | "__defineSetter__" | "__proto__"
+                    )
+                }
+                AstKind::StringLiteral(s) => {
+                    matches!(
+                        s.value.as_str(),
+                        Some("__defineGetter__" | "__defineSetter__" | "__proto__")
+                    )
                 }
                 _ => false,
             });
@@ -869,16 +893,57 @@ impl<'a> Facts<'a> {
                             reads_safe = false;
                             break;
                         }
-                        let gp = nodes.parent_node(parent.id());
+                        let mut gp = nodes.parent_node(parent.id());
+                        while matches!(gp.kind(), AstKind::ParenthesizedExpression(_)) {
+                            gp = nodes.parent_node(gp.id());
+                        }
                         let ok = match gp.kind() {
                             AstKind::StaticMemberExpression(sm) if sm.object.span() == m.span => {
-                                !matches!(nodes.parent_kind(gp.id()), AstKind::CallExpression(c) if c.callee.span() == sm.span)
-                                    && !matches!(nodes.parent_kind(gp.id()), AstKind::AssignmentExpression(a) if contains(a.left.span(), sm.span))
-                                    && !matches!(nodes.parent_kind(gp.id()), AstKind::UnaryExpression(u) if u.operator.as_str() == "delete")
+                                let mut ggp = nodes.parent_node(gp.id());
+                                while matches!(ggp.kind(), AstKind::ParenthesizedExpression(_)) {
+                                    ggp = nodes.parent_node(ggp.id());
+                                }
+                                !matches!(ggp.kind(), AstKind::CallExpression(c) if c.callee.span() == sm.span)
+                                    && !matches!(ggp.kind(), AstKind::AssignmentExpression(a) if contains(a.left.span(), sm.span))
+                                    && !matches!(ggp.kind(), AstKind::UnaryExpression(u) if u.operator.as_str() == "delete")
+                                    && !matches!(
+                                        ggp.kind(),
+                                        AstKind::ForInStatement(_)
+                                            | AstKind::ForOfStatement(_)
+                                            | AstKind::ArrayAssignmentTarget(_)
+                                            | AstKind::ObjectAssignmentTarget(_)
+                                            | AstKind::AssignmentTargetPropertyIdentifier(_)
+                                            | AstKind::AssignmentTargetPropertyProperty(_)
+                                            | AstKind::AssignmentTargetRest(_)
+                                            | AstKind::AssignmentTargetWithDefault(_)
+                                    )
                             }
                             AstKind::CallExpression(c) => {
-                                matches!(&c.callee, Expression::Identifier(cid)
-                                    if analysis.symbol(cid).is_some_and(|cs| self.inline.contains_key(&cs)))
+                                if let Expression::Identifier(cid) = &c.callee
+                                    && let Some(cs) = analysis.symbol(cid)
+                                    && let Some(&fn_id) = self.inline.get(&cs)
+                                    && self.returns[fn_id as usize].is_some()
+                                    && let Some(params) = analysis.functions[fn_id as usize].params()
+                                    && let Some(arg_idx) = c.arguments.iter().position(|a| {
+                                        a.as_expression()
+                                            .is_some_and(|ae| contains(ae.span(), m.span))
+                                    })
+                                    && !c.arguments[..=arg_idx]
+                                        .iter()
+                                        .any(|a| matches!(a, Argument::SpreadElement(_)))
+                                    && let Some(param) = params.items.get(arg_idx)
+                                    && let BindingPattern::BindingIdentifier(pid) = &param.pattern
+                                    && let Some(psym) = pid.symbol_id.get()
+                                {
+                                    analysis.writes[&psym].is_empty()
+                                        && analysis.scoping.get_resolved_references(psym).all(|pr| {
+                                            let pn = nodes.get_node(pr.node_id());
+                                            let pp = nodes.parent_node(pn.id());
+                                            matches!(pp.kind(), AstKind::StaticMemberExpression(sm) if sm.object.span() == pn.kind().span())
+                                        })
+                                } else {
+                                    false
+                                }
                             }
                             _ => false,
                         };
@@ -1144,7 +1209,11 @@ fn inline_stmts_cost(
                         return None;
                     };
                     let sym = id.symbol_id.get()?;
-                    if analysis.captured.contains(&sym) || analysis.needs_tdz(sym) {
+                    if allowed.contains(&sym)
+                        || analysis.captured.contains(&sym)
+                        || analysis.needs_tdz(sym)
+                        || !analysis.scoping.symbol_redeclarations(sym).is_empty()
+                    {
                         return None;
                     }
                     if let Some(init) = d.init.as_ref() {

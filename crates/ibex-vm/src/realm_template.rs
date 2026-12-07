@@ -1080,6 +1080,7 @@ impl Vm {
                     arr_tmpl_doubles: arr_doubles,
                     verify_cache: ibex_bc::VerifyCache::new(verified.len()),
                     verified,
+                    preverified: false,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
                 });
@@ -1148,6 +1149,8 @@ impl Vm {
                 regexp_ctor_cache,
                 for_in_cache,
                 assign_cache,
+                rest_cache,
+                gen_proto_cache,
                 priv_brand_cache,
                 caches_dirty,
                 obj_to_str_atoms,
@@ -1327,6 +1330,8 @@ impl Vm {
                 if (dirty & 256) != 0 {
                     assign_cache.fill(crate::abi::ObjectAssignEntry::default());
                 }
+                if (dirty & 512) != 0 { rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+                if (dirty & 1024) != 0 { gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
                 *caches_dirty = 0;
             }
             *obj_to_str_atoms = [0; 8];
@@ -1381,6 +1386,7 @@ impl Vm {
         self.state.null_proto_shape_id = 0;
         self.state.obj_len_shapes = [0; 4];
         self.state.proxy_get_shapes = [0; 4];
+        self.state.proxy_set_shapes = [0; 4];
         self.state.regexp_replace_valid_epoch = 0;
         self.state.promise_clean_epoch = 0;
         self.state.set_proto_shape = 0;
@@ -1460,6 +1466,7 @@ impl Vm {
             }
             if (dirty & 64) != 0 {
                 self.state.proxy_get_shapes = [0; 4];
+                self.state.proxy_set_shapes = [0; 4];
             }
             if (dirty & 128) != 0 {
                 self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
@@ -1467,6 +1474,8 @@ impl Vm {
             if (dirty & 256) != 0 {
                 self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
             }
+            if (dirty & 512) != 0 { self.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+            if (dirty & 1024) != 0 { self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
             self.caches_dirty = 0;
         }
     }

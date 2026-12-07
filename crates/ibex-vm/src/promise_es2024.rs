@@ -216,6 +216,33 @@ pub(crate) fn is_non_thenable_plain_object(vm: &Vm, val: Value) -> bool {
     }
 }
 
+/// Cached wrapper around [`is_non_thenable_plain_object`]: records verified non-dict plain
+/// `ObjectCell` shapes in `by_val_get` under sentinel key `0xFFFF_FFFD` (`PIC_ABSENT`) for C fast paths.
+///
+/// @ref LLP 0007.022#21-pure-c-promiseresolve-boundcallback160--plain-object-awaitpromisethen572-callbacksrs-promisers-promise_es2024rs-dispatch_fast_w16c-dispatch_fast_w18c — non-thenable plain object shape sentinel
+#[inline]
+pub(crate) fn is_non_thenable_plain_object_and_cache(vm: &mut Vm, val: Value) -> bool {
+    if !is_non_thenable_plain_object(vm, val) {
+        return false;
+    }
+    if let Some(ptr) = val.as_ptr() {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
+        if hdr.kind() == Some(ibex_heap::CellKind::Object)
+            && hdr.extra != 0
+            && !vm.shapes.is_dict(hdr.extra)
+        {
+            crate::pic_cache::record_by_val_get_raw(
+                vm,
+                hdr.extra,
+                0xFFFF_FFFD,
+                crate::abi::PIC_ABSENT << 24,
+                0,
+            );
+        }
+    }
+    true
+}
+
 /// Allocate a freshly fulfilled `PromiseCell` for a known-non-thenable value
 /// without creating resolver closures or invoking JS callbacks.
 #[inline]
@@ -1114,7 +1141,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let on_ful = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let on_rej = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-    if !val.is_object() || is_non_thenable_plain_object(vm, val) {
+    if !val.is_object() || is_non_thenable_plain_object_and_cache(vm, val) {
         let cb = if is_callable(vm, on_ful) {
             on_ful
         } else {

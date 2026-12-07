@@ -104,28 +104,35 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             .unwrap_or(true);
         if want_compile {
             let fa = analyze::analyze_function(&view, id)?;
+            let fn_name_raw = view
+                .string_entry(fa.meta.name_str)
+                .filter(|se| !se.is_two_byte)
+                .map(|se| se.raw);
+            let is_module_glue = matches!(
+                fn_name_raw,
+                Some(
+                    b"<ibex-module-graph>"
+                        | b"<mod_run_dep>"
+                        | b"<mod_import_lazy>"
+                        | b"<mod_resolve_ns>"
+                )
+            );
             let skip_cold_boilerplate = opts.compile_mask.is_none()
-                && nf > 32
-                && !fa.has_loops
-                && (id == view.header.entry_func
-                    || view
-                        .string_entry(fa.meta.name_str)
-                        .filter(|se| !se.is_two_byte)
-                        .is_some_and(|se| {
-                            matches!(
-                                se.raw,
-                                b"<ibex-module-graph>"
-                                    | b"<mod_run_dep>"
-                                    | b"<mod_import_lazy>"
-                                    | b"<mod_resolve_ns>"
-                                    | b"<script>"
-                                    | b"__toESM"
-                                    | b"__commonJS"
-                                    | b"__export"
-                                    | b"__copyProps"
-                                    | b"__reExport"
-                            )
-                        }));
+                && ((nf > 16 && is_module_glue)
+                    || (nf > 32
+                        && !fa.has_loops
+                        && (id == view.header.entry_func
+                            || matches!(
+                                fn_name_raw,
+                                Some(
+                                    b"<script>"
+                                        | b"__toESM"
+                                        | b"__commonJS"
+                                        | b"__export"
+                                        | b"__copyProps"
+                                        | b"__reExport"
+                                )
+                            ))));
             if !skip_cold_boilerplate && analyze::is_aot_eligible(&fa) {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
@@ -580,7 +587,16 @@ fn compile_aot_sharded(
             let _ = writeln!(hdr, "extern __attribute__((visibility(\"hidden\"))) int32_t {prefix}_fn_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);");
         }
     }
-    let inline_set: std::collections::BTreeSet<u32> = prep.inline_leaves.iter().copied().collect();
+    let inline_set: std::collections::BTreeSet<u32> = prep
+        .inline_leaves
+        .iter()
+        .copied()
+        .filter(|&lid| {
+            prep.analyses[lid as usize]
+                .as_ref()
+                .is_some_and(fast_leaf::is_always_inline_leaf)
+        })
+        .collect();
     if has_dispatch_leaves {
         let max_leaf = prep.dispatch_leaves.iter().copied().max().unwrap_or(0) + 1;
         let nwords = (max_leaf as usize).div_ceil(64);
@@ -595,7 +611,7 @@ fn compile_aot_sharded(
         }
     }
     emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves);
-    for &lid in &prep.inline_leaves {
+    for &lid in &inline_set {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
         }
@@ -628,8 +644,8 @@ fn compile_aot_sharded(
 
     // 3. Partition compiled functions into K contiguous `fn_id` ranges balanced by bytecode size
     //    (preserves class/parser I-cache locality while parallelizing `clang -c`).
-    let max_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let n_shards = (prep.compiled_fns.len() / 48).clamp(2, max_threads);
+    let max_threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let n_shards = (prep.compiled_fns.len() / 48).clamp(1, max_threads);
     let ordered_fns: Vec<&analyze::FuncAnalysis> = prep.analyses.iter().flatten().collect();
     let total_weight: u64 = ordered_fns.iter().map(|fa| (fa.meta.code_len as u64).max(16)).sum();
     let target_per_shard = total_weight.div_ceil(n_shards as u64).max(1);
@@ -746,7 +762,10 @@ pub fn compile_aot_binary_with_emit(
             "cannot locate libibex_aot_rt.a (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
 
-    if prep.compiled_fns.len() > 64 && opts.emit_c_path.is_none() {
+    if prep.compiled_fns.len() > 64
+        && opts.emit_c_path.is_none()
+        && std::thread::available_parallelism().map_or(4, |n| n.get()) > 1
+    {
         return compile_aot_sharded(ibc_bytes, &prep, output, &rt_lib, opts, emit_opts);
     }
 

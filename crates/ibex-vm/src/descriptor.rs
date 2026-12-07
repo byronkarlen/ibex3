@@ -406,6 +406,7 @@ pub(crate) fn add_own_prop_with_attrs(
                 map.insert(atom, PropDesc { slot, attrs });
             }
         }
+        crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
     } else if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
@@ -835,7 +836,7 @@ pub fn builtin_define_property(
                 } else if was_dict {
                     vm.sync_epoch_and_caches();
                 }
-            } else if is_proto && new_is_acc {
+            } else if is_proto {
                 vm.shapes.bump_proto_epoch();
                 vm.sync_epoch_and_caches();
             }

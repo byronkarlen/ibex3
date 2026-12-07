@@ -1168,6 +1168,7 @@ pub(crate) fn build_regexp_fast_entry_ext(
                 mask_hi: m[1],
                 kind: 8,
                 aux: ((a as u32) << 16) | ((b as u32) << 8) | bail,
+                lit_ptr: core::ptr::null(),
             };
         }
     }

@@ -180,6 +180,9 @@ pub struct LoadedModule {
     pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub verify_cache: VerifyCache,
+    /// True only when an AOT standalone binary has passed compile-time whole-module
+    /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
+    pub preverified: bool,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
     /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
@@ -397,6 +400,7 @@ impl Vm {
             arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
             verify_cache: VerifyCache::new(nf),
+            preverified: false,
             entry_func,
             declared_caps,
         });
@@ -439,8 +443,10 @@ impl Vm {
             bytes: &m.bytes,
             header: m.header,
         };
-        verify_function_cached(&view, fn_id, &mut m.verify_cache)
-            .map_err(|e| VmError::Verify(e.to_string()))?;
+        if !m.preverified {
+            verify_function_cached(&view, fn_id, &mut m.verify_cache)
+                .map_err(|e| VmError::Verify(e.to_string()))?;
+        }
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
@@ -483,6 +489,7 @@ impl Vm {
         }
         m.funcs[idx].code = code.as_ptr();
         m.funcs[idx].aot_fn = Some(aot_fn);
+        m.verified[idx] = true;
         Ok(())
     }
 
@@ -1250,7 +1257,8 @@ pub(crate) fn fast_get_by_val_i16(
 
 #[inline]
 fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new_shape_id: u32) {
-    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 1022) as usize;
+    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — 4K 2-way mask alignment
+    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 4094) as usize;
     let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
     vm.caches_dirty |= 2;
     let e0 = vm.by_val_put[base];

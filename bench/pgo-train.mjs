@@ -247,6 +247,71 @@ function benchMain() {
   };
 }
 
+function wave21HotPathsWorkload() {
+  const src = `
+class SubMap extends Map {
+  bump(k, v) { const prev = this.get(k) || 0; this.set(k, prev + v); return prev + v; }
+}
+function benchMain() {
+  let acc = 0;
+  // 1. OP_CALL_PROP1/2 (charCodeAt, slice, Map subclass, TypedArray.fill(byte))
+  const text = "function return const class import export default switch while break continue ";
+  const kw = /^(?:break|case|catch|continue|default|do|else|export|finally|for|function|if|import|in|new|return|switch|this|throw|try|typeof|var|void|while|const|class|extends|super)$/;
+  const words = ["break", "foo", "return", "bar", "const", "baz", "function", "qux", "class", "alpha"];
+  const sm = new SubMap();
+  const u8 = new Uint8Array(64);
+  for (let r = 0; r < 200; r++) {
+    u8.fill((r & 31) + 1);
+    acc += u8[0] + u8[63];
+    for (let i = 0; i < text.length; i++) acc += text.charCodeAt(i);
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (kw.test(w)) acc += sm.bump(w, w.length);
+    }
+    acc += text.slice(0, 8).length;
+  }
+
+  // 2. Proxy get/set trampoline (inline & overflow handler slots)
+  const target = { a: 1, b: 2, c: 3 };
+  const handler = {
+    h0: 0, h1: 1, h2: 2, h3: 3, h4: 4,
+    get(t, p) { return t[p]; },
+    set(t, p, v) { t[p] = v; return true; },
+  };
+  const px = new Proxy(target, handler);
+  for (let i = 0; i < 400; i++) {
+    px.a = px.a + 1;
+    px.b = px.b + (i & 3);
+    acc += px.a + px.b;
+  }
+
+  // 3. C Array HOF trampoline + Array.prototype.sort (comparator & default ASCII)
+  const items = [];
+  for (let i = 0; i < 64; i++) items.push({ id: i, score: ((i * 37) % 61) + 1 });
+  const cmp = (a, b) => b.score - a.score;
+  const mul = (o) => o.score * 2;
+  const filt = (o) => o.score > 20;
+  const sum = (a, x) => a + x;
+  for (let r = 0; r < 40; r++) {
+    const copy = items.slice();
+    copy.sort(cmp);
+    acc += copy[0].score + copy[63].score;
+    acc += copy.filter(filt).map(mul).reduce(sum, 0);
+    const strs = ["delta", "alpha", "charlie", "bravo", "echo", "foxtrot"];
+    strs.sort();
+    acc += strs[0].charCodeAt(0);
+  }
+  return acc;
+}
+`;
+  return {
+    id: 'wave21-hot-paths',
+    kind: 'exec',
+    src,
+    expected: '2464388',
+  };
+}
+
 export function wrapTraining(w) {
   if (w.kind === 'boot') {
     return `${w.src}\nprint("OK " + benchMain());\n`;
@@ -321,6 +386,7 @@ export function runTraining({ bin, compiler, cacheDir = null, workloads = null, 
     tsFeatureMixWorkload(),
     realWorldHotPathsWorkload(),
     wave19CodecRegexKeysWorkload(),
+    wave21HotPathsWorkload(),
   ];
   const compilerHash = hashFile(compiler);
   const t0 = Date.now();

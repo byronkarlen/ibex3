@@ -24,6 +24,7 @@ enum HofKind {
     Some,
     Every,
     ForEach,
+    Reduce,
 }
 
 impl HofKind {
@@ -34,6 +35,7 @@ impl HofKind {
             "some" => Some(Self::Some),
             "every" => Some(Self::Every),
             "forEach" => Some(Self::ForEach),
+            "reduce" => Some(Self::Reduce),
             _ => None,
         }
     }
@@ -150,25 +152,51 @@ fn expr_ok(expr: &Expression<'_>) -> bool {
 }
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
-    /// Attempt guarded compiler inlining of `arr.{map,filter,some,every,forEach}(inlineCb)`.
+    /// Attempt guarded compiler inlining of `arr.{map,filter,some,every,forEach,reduce}(inlineCb[, init])`.
     ///
     /// @ref LLP 0007.021#22-guarded-array-hof-compiler-inlining-ibex-compilesrcarray_hof_inliners-exprrs-fast_pathsrs — guarded Array HOF loop lowering
+    /// @ref LLP 0007.022#23-c-objectrest407-shape-transition-cache--guarded-arrayprototypereduce-inlining-abirs-dispatch_abih-vmrs-realm_templaters-iter_opsrs-dispatch_callincc-dispatch_fast_w18c-array_hof_inliners — guarded Array.prototype.reduce(cb, init) inlining
     pub(crate) fn try_inline_array_hof(
         &mut self,
         member: &oxc_ast::ast::StaticMemberExpression<'a>,
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<bool> {
-        if self.boundary.is_some() || arguments.len() != 1 || self.next_reg > 224 {
+        if self.boundary.is_some() || self.next_reg > 224 {
             return Ok(false);
         }
         let Some(kind) = HofKind::from_name(member.property.name.as_str()) else {
             return Ok(false);
         };
+        let is_reduce = kind == HofKind::Reduce;
+        if is_reduce {
+            if arguments.len() != 2 {
+                return Ok(false);
+            }
+            let init_expr = arguments[1].to_expression();
+            let init_pure = self.is_pure_call_prop_arg(init_expr)
+                || matches!(
+                    init_expr.without_parentheses(),
+                    Expression::ObjectExpression(o) if o.properties.is_empty()
+                )
+                || matches!(
+                    init_expr.without_parentheses(),
+                    Expression::ArrayExpression(a) if a.elements.is_empty()
+                );
+            if !init_pure {
+                return Ok(false);
+            }
+        } else if arguments.len() != 1 {
+            return Ok(false);
+        }
+        let max_params = if is_reduce { 3 } else { 2 };
         let cb_expr = arguments[0].to_expression();
         let (params, body_expr) = match cb_expr.without_parentheses() {
             Expression::ArrowFunctionExpression(arrow) => {
-                if arrow.r#async || arrow.params.rest.is_some() || arrow.params.items.len() > 2 {
+                if arrow.r#async
+                    || arrow.params.rest.is_some()
+                    || arrow.params.items.len() > max_params
+                {
                     return Ok(false);
                 }
                 let expr = match &arrow.body {
@@ -187,7 +215,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                     || f.generator
                     || f.id.is_some()
                     || f.params.rest.is_some()
-                    || f.params.items.len() > 2
+                    || f.params.items.len() > max_params
                 {
                     return Ok(false);
                 }
@@ -201,7 +229,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             _ => return Ok(false),
         };
-        let mut param_syms: [Option<SymbolId>; 2] = [None, None];
+        let mut param_syms: [Option<SymbolId>; 3] = [None, None, None];
         for (i, item) in params.items.iter().enumerate() {
             if item.initializer.is_some() {
                 return Ok(false);
@@ -255,6 +283,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             HofKind::Some => self.emit(Opcode::LoadFalse, &[dst]),
             HofKind::Every => self.emit(Opcode::LoadTrue, &[dst]),
             HofKind::ForEach => self.emit(Opcode::LoadUndef, &[dst]),
+            HofKind::Reduce => self.expr_into(arguments[1].to_expression(), dst)?,
         }
         let body_lbl = self.ir.label();
         let next_lbl = self.ir.label();
@@ -265,13 +294,26 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let elem_reg = self.alloc()?;
         self.emit(Opcode::GetByVal, &[elem_reg, arr_reg, idx_reg]);
         let saved_numbers = self.numbers.clone();
-        let mut saved_bindings = Vec::with_capacity(2);
-        if let Some(esym) = param_syms[0] {
-            saved_bindings.push((esym, self.bindings.insert(esym, elem_reg)));
-        }
-        if let Some(isym) = param_syms[1] {
-            self.numbers.insert(isym);
-            saved_bindings.push((isym, self.bindings.insert(isym, idx_reg)));
+        let mut saved_bindings = Vec::with_capacity(3);
+        if is_reduce {
+            if let Some(asym) = param_syms[0] {
+                saved_bindings.push((asym, self.bindings.insert(asym, dst)));
+            }
+            if let Some(esym) = param_syms[1] {
+                saved_bindings.push((esym, self.bindings.insert(esym, elem_reg)));
+            }
+            if let Some(isym) = param_syms[2] {
+                self.numbers.insert(isym);
+                saved_bindings.push((isym, self.bindings.insert(isym, idx_reg)));
+            }
+        } else {
+            if let Some(esym) = param_syms[0] {
+                saved_bindings.push((esym, self.bindings.insert(esym, elem_reg)));
+            }
+            if let Some(isym) = param_syms[1] {
+                self.numbers.insert(isym);
+                saved_bindings.push((isym, self.bindings.insert(isym, idx_reg)));
+            }
         }
         let val_reg = self.alloc()?;
         self.expr_into(body_expr, val_reg)?;
@@ -302,18 +344,28 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.ir.jump(end_lbl);
             }
             HofKind::ForEach => {}
+            HofKind::Reduce => self.mov(dst, val_reg),
         }
         self.ir.bind(next_lbl);
         self.ir.branch(Opcode::IncAndJLessN, &[idx_reg, len_reg], body_lbl);
         self.ir.jump(end_lbl);
 
-        // Cold fallback: standard `arr.<method>(cb)` call (allocates closure ONLY on fallback).
+        // Cold fallback: standard `arr.<method>(cb[, init])` call (allocates closure ONLY on fallback).
         self.ir.bind(slow_lbl);
-        let base = self.alloc_n(3)?;
-        self.get_id(base, arr_reg, member.property.name.as_str())?;
-        self.mov(base + 1, arr_reg);
-        self.expr_into(cb_expr, base + 2)?;
-        self.emit(Opcode::Call, &[dst, base, 1]);
+        if is_reduce {
+            let base = self.alloc_n(4)?;
+            self.get_id(base, arr_reg, member.property.name.as_str())?;
+            self.mov(base + 1, arr_reg);
+            self.expr_into(cb_expr, base + 2)?;
+            self.expr_into(arguments[1].to_expression(), base + 3)?;
+            self.emit(Opcode::Call, &[dst, base, 2]);
+        } else {
+            let base = self.alloc_n(3)?;
+            self.get_id(base, arr_reg, member.property.name.as_str())?;
+            self.mov(base + 1, arr_reg);
+            self.expr_into(cb_expr, base + 2)?;
+            self.emit(Opcode::Call, &[dst, base, 1]);
+        }
 
         self.ir.bind(end_lbl);
         self.release(mark);

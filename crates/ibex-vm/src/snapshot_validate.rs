@@ -424,7 +424,10 @@ fn validate_snapshot_image(
                 .kind()
                 .ok_or_else(|| VmError::Verify("unknown IBS0 CellKind".into()))?;
             let flags = hdr.flags();
-            if (flags & (FLAG_FORWARDED | FLAG_HOST_ARENA | FLAG_REMEMBERED)) != 0 {
+            // Bit 12 is FLAG_DATAVIEW on ObjectCell and FLAG_HOST_ARENA on StringExternal/ArrayBuffer.
+            if (flags & (FLAG_FORWARDED | FLAG_REMEMBERED)) != 0
+                || ((flags & FLAG_HOST_ARENA) != 0 && kind != CellKind::Object)
+            {
                 return Err(VmError::Verify("illegal IBS0 cell flags".into()));
             }
             // Bit 15 is FLAG_WEAK_ENTRIES on SmallValueArray and FLAG_PROMISE_UNHANDLED on Promise.

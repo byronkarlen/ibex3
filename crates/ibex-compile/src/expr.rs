@@ -62,7 +62,12 @@ impl<'a> Lower<'_, '_, 'a> {
                 {
                     self.numbers.insert(symbol);
                 }
-                if let Some(shape) = self.expr_plain_shape(arg_expr) {
+                let single_expr_inline =
+                    self.analysis.facts.returns[function as usize].is_some();
+                if single_expr_inline
+                    && self.analysis.writes[&symbol].is_empty()
+                    && let Some(shape) = self.expr_plain_shape(arg_expr)
+                {
                     saved_plain.push((symbol, self.plain_object_bindings.insert(symbol, shape)));
                 } else if let Some(prev) = self.plain_object_bindings.remove(&symbol) {
                     saved_plain.push((symbol, Some(prev)));
@@ -97,9 +102,12 @@ impl<'a> Lower<'_, '_, 'a> {
                                     && opt::is_number(init, self.analysis, &self.numbers)
                                 {
                                     self.numbers.insert(sym);
+                                } else {
+                                    self.numbers.remove(&sym);
                                 }
                             } else {
                                 self.emit(Opcode::LoadUndef, &[reg]);
+                                self.numbers.remove(&sym);
                             }
                             saved_bindings.push((sym, self.bindings.insert(sym, reg)));
                         }
@@ -1147,13 +1155,16 @@ impl<'a> Lower<'_, '_, 'a> {
                 && !(self.boundary.is_some()
                     && crate::boundary_check::has_checked_ts_wrapper(&e.object))
                 && let Some(arg_expr) = arguments[0].as_expression()
+                && self.is_pure_call_prop_arg(arg_expr)
                 && let Expression::RegExpLiteral(r) = crate::ts::unwrap_parens_and_ts(&e.object)
             {
+                let pat_str = r.regex.pattern.text.as_str();
                 let flags_str = r.regex.flags.to_string();
+                crate::regexp_validate::validate_regexp_literal(pat_str, &flags_str)?;
                 if !flags_str.contains('g') && !flags_str.contains('y') {
                     let mark = self.mark();
                     let pat = self.alloc()?;
-                    self.string(pat, r.regex.pattern.text.as_str());
+                    self.string(pat, pat_str);
                     let flg = self.alloc()?;
                     self.string(flg, &flags_str);
                     let inp = self.expr(arg_expr)?;
@@ -1353,7 +1364,7 @@ impl<'a> Lower<'_, '_, 'a> {
     /// without violating ES2024 evaluation order.
     ///
     /// @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — pure arg guard for CallProp1/CallProp2
-    fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
+    pub(crate) fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
         match expr.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::StringLiteral(_)
