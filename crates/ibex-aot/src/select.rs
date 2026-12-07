@@ -190,6 +190,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::AddN { .. }
                     | DecodedOp::SubN { .. }
                     | DecodedOp::MulN { .. }
+                    | DecodedOp::DivN { .. }
                     | DecodedOp::AddI8N { .. }
                     | DecodedOp::BitAndI8N { .. }
                     | DecodedOp::BitAndU16N { .. }
@@ -199,6 +200,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::BitAnd { .. }
                     | DecodedOp::BitOr { .. }
                     | DecodedOp::BitXor { .. }
+                    | DecodedOp::BitNot { .. }
                     | DecodedOp::Shl { .. }
                     | DecodedOp::Shr { .. }
                     | DecodedOp::UShr { .. }
@@ -1005,7 +1007,9 @@ pub fn plan_selective_aot(
     let mut final_mask = candidate_mask;
     let mut final_measured = measured_cand.clone();
 
-    if let Some(cap) = budget_bytes {
+    if let Some(cap) = budget_bytes
+        && measured_cand.total_text_bytes > cap
+    {
         // Rank candidates hottest-first (weight desc, fn_id asc) and greedily pack functions
         // that fit within `cap`, skipping oversized functions instead of aborting the prefix.
         let mut ranked: Vec<usize> = (0..nf).filter(|&i| final_mask[i]).collect();

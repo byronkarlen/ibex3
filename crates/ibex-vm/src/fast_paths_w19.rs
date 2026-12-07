@@ -248,4 +248,56 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn object_assign_copies_own_props_from_closures_arrays_and_typed_arrays() {
+        let src = r#"
+            const sym = Symbol("tag");
+            const srcFn = (x) => x + 1;
+            srcFn.create = () => 99;
+            srcFn.outputLen = 32;
+            srcFn[sym] = "sha256";
+            Object.defineProperty(srcFn, "hidden", { value: 123, enumerable: false });
+            Object.defineProperty(srcFn, "computed", {
+                enumerable: true,
+                get() { return this === srcFn ? this.outputLen * 2 : -1; },
+            });
+            Object.freeze(srcFn);
+
+            const dstFn = (x) => x + 2;
+            const outFn = Object.assign(dstFn, srcFn);
+
+            const arr = [10, 20];
+            arr.extra = "yes";
+            arr[sym] = "arrSym";
+            const fromArr = Object.assign({}, arr);
+
+            const ta = new Uint8Array([3, 7]);
+            ta.label = "u8";
+            const fromTa = Object.assign({}, ta);
+
+            globalThis.__out = JSON.stringify({
+                same: outFn === dstFn,
+                callDst: outFn(5),
+                createRes: outFn.create(),
+                outputLen: outFn.outputLen,
+                symVal: outFn[sym],
+                hasHidden: "hidden" in outFn,
+                computed: outFn.computed,
+                fnNameKept: outFn.name === "dstFn",
+                arr0: fromArr[0],
+                arr1: fromArr[1],
+                arrExtra: fromArr.extra,
+                arrSym: fromArr[sym],
+                ta0: fromTa[0],
+                ta1: fromTa[1],
+                taLabel: fromTa.label,
+            });
+        "#;
+        let expected = r#"{"same":true,"callDst":7,"createRes":99,"outputLen":32,"symVal":"sha256","hasHidden":false,"computed":64,"fnNameKept":true,"arr0":10,"arr1":20,"arrExtra":"yes","arrSym":"arrSym","ta0":3,"ta1":7,"taLabel":"u8"}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "gc_stress={gc_stress}");
+        }
+    }
 }

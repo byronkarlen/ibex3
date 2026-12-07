@@ -738,7 +738,7 @@ impl Vm {
     #[inline(always)]
     pub fn sync_state_from_heap(&mut self) {
         self.state.nursery_ptr = self.heap.nursery_ptr;
-        if self.heap.is_poisoned() {
+        if self.heap.is_poisoned() || self.heap.remembered_overflow {
             self.state.nursery_end = self.heap.nursery_ptr;
         } else {
             let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());

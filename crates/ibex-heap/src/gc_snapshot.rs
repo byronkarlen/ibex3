@@ -372,6 +372,7 @@ impl Heap {
         self.nursery_ptr = self.nursery_start;
         self.remembered.clear();
         self.remembered_charged_bytes = 0;
+        self.remembered_overflow = false;
         self.host_arena = None;
         self.ept.clear_arena();
         self.ept.clear_all_gc();

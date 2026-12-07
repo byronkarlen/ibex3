@@ -654,4 +654,89 @@ mod tests {
             assert_eq!(bytes, &payload[6..70]);
         }
     }
+
+    #[test]
+    fn remember_container_budget_overflow_escalates_to_major_gc() {
+        let cap = 4 * 1024 * 1024;
+        let mut heap = Heap::new(cap).unwrap();
+        heap.gc_stress = false;
+        let mut roots = VecRoots(Vec::new());
+
+        // 1. Live old-gen container.
+        let live_old = heap.alloc_gc(object_size(2), &mut roots).unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(live_old) as *mut ObjectCell;
+            (*p).header = CellHeader::new(CellKind::Object, 0, 2, 7);
+            (*p).overflow = HeapPtr32::NULL;
+            (*p).proto = HeapPtr32::NULL;
+            let slots = (p as *mut u8).add(16) as *mut SmallValue;
+            *slots.add(0) = SmallValue::UNDEFINED;
+            *slots.add(1) = SmallValue::UNDEFINED;
+        }
+        roots.0.push(Value::from_object(live_old));
+
+        // 2. Allocate large old-gen chunks directly (`> nursery_size / 4`) so they sit in old-gen
+        //    unrooted (reclaimable garbage) until < 256 KiB remain under `max_heap_bytes`, then run
+        //    a minor GC to promote `live_old` and empty `remembered` (cap 0, charged 0).
+        let big_bytes = 256 * 1024;
+        while cap.saturating_sub(heap.charged_bytes()) > big_bytes + 64 * 1024 {
+            let chunk = heap.alloc_gc(string_inline_size(big_bytes), &mut roots).unwrap();
+            assert!(!heap.is_nursery(chunk));
+            unsafe {
+                let s = heap.ptr_to_raw(chunk) as *mut StringInlineCell;
+                (*s).header = CellHeader::new(CellKind::StringInline, 0, 0, big_bytes as u32);
+                (*s).hash = 0;
+                (*s).byte_len = big_bytes as u32;
+            }
+        }
+        heap.collect_minor(&mut roots).unwrap();
+        let live_old = roots.0[0].as_ptr().unwrap();
+        assert!(!heap.is_nursery(live_old));
+
+        // Top up nursery so remaining headroom is < 1024 bytes (cannot charge a 256-entry remembered vec).
+        let n_live = heap.alloc_gc(16, &mut roots).unwrap();
+        assert!(heap.is_nursery(n_live));
+        unsafe {
+            let b = heap.ptr_to_raw(n_live) as *mut BoxedDoubleCell;
+            (*b).header = CellHeader::new(CellKind::BoxedDouble, 0, 0, 0);
+            (*b).value = 42.25;
+            let p = heap.ptr_to_raw(live_old) as *mut ObjectCell;
+            let slots = (p as *mut u8).add(16) as *mut SmallValue;
+            *slots.add(0) = SmallValue::from_boxed_double(n_live);
+        }
+        while cap.saturating_sub(heap.charged_bytes()) >= 512 {
+            let pad_bytes = 240;
+            let pad = heap.try_alloc_nursery(string_inline_size(pad_bytes)).unwrap();
+            unsafe {
+                let s = heap.ptr_to_raw(pad) as *mut StringInlineCell;
+                (*s).header = CellHeader::new(CellKind::StringInline, 0, 0, pad_bytes as u32);
+                (*s).hash = 0;
+                (*s).byte_len = pad_bytes as u32;
+            }
+        }
+        assert!(cap.saturating_sub(heap.charged_bytes()) < 1024);
+
+        // 3. Write barrier cannot charge 1024 B for `remembered`: must flag overflow instead of OOM.
+        heap.write_barrier_ptr(live_old, n_live);
+        assert!(heap.remembered_overflow, "must flag remembered_overflow when aux charge fails");
+        assert!(!heap.is_poisoned(), "remember_container must not poison heap before major GC");
+        assert!(heap.try_alloc_nursery(16).is_none(), "nursery fast path must yield to GC on overflow");
+
+        // 4. Next allocation triggers major GC, reclaims dead old-gen garbage, and preserves `n_live`!
+        let major_before = heap.major_gcs;
+        let fresh = heap.alloc_gc(16, &mut roots).unwrap();
+        assert!(!fresh.is_null());
+        assert_eq!(heap.major_gcs, major_before + 1);
+        assert!(!heap.remembered_overflow);
+        assert!(!heap.is_poisoned());
+        let old_now = roots.0[0].as_ptr().unwrap();
+        unsafe {
+            let p = heap.ptr_to_raw(old_now) as *const ObjectCell;
+            let slots = (p as *const u8).add(16) as *const SmallValue;
+            let child = (*slots.add(0)).as_ptr().unwrap();
+            let b = heap.ptr_to_raw(child) as *const BoxedDoubleCell;
+            assert_eq!((*b).header.kind(), Some(CellKind::BoxedDouble));
+            assert_eq!((*b).value, 42.25);
+        }
+    }
 }

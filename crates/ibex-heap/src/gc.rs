@@ -60,6 +60,7 @@ pub struct Heap {
     /// Remembered old-gen cell offsets that may point into the nursery.
     remembered: Vec<u32>,
     remembered_charged_bytes: usize,
+    pub remembered_overflow: bool,
     /// External payloads tracked against the realm byte cap + O(1) slot freelist.
     pub(crate) externals: Vec<ExternalPayload>,
     pub(crate) external_free: Vec<u32>,
@@ -142,6 +143,7 @@ impl Heap {
             old_limit: old_a_start + old_space_size,
             remembered: Vec::with_capacity(256),
             remembered_charged_bytes: 0,
+            remembered_overflow: false,
             externals: Vec::new(),
             external_free: Vec::new(),
             external_gc_threshold: 4096,
@@ -373,7 +375,7 @@ impl Heap {
 
     #[inline(always)]
     pub fn remember_container(&mut self, container: HeapPtr32) {
-        if self.is_poisoned() {
+        if self.is_poisoned() || self.remembered_overflow {
             return;
         }
         unsafe {
@@ -385,7 +387,7 @@ impl Heap {
                     if next_bytes > self.remembered_charged_bytes {
                         let delta = next_bytes - self.remembered_charged_bytes;
                         if self.charge_aux(delta).is_err() {
-                            self.latch_oom();
+                            self.remembered_overflow = true;
                             return;
                         }
                         self.remembered_charged_bytes = next_bytes;
@@ -418,7 +420,7 @@ impl Heap {
     /// Fast-path nursery bump allocation. Returns `None` if nursery is full (caller must collect).
     #[inline(always)]
     pub fn try_alloc_nursery(&mut self, size: usize) -> Option<HeapPtr32> {
-        if self.is_poisoned() || self.gc_stress {
+        if self.is_poisoned() || self.gc_stress || self.remembered_overflow {
             return None;
         }
         let size = align8(size) as u32;
@@ -581,6 +583,9 @@ impl Heap {
             return Err(OutOfMemory);
         }
         let t0 = Instant::now();
+        if self.remembered_overflow {
+            return self.collect_major_inner(roots, false, t0).map(|_| ());
+        }
         let scan_start = self.old_ptr;
         let mut oom = false;
 
@@ -800,6 +805,7 @@ impl Heap {
             }
         }
         self.remembered.clear();
+        self.remembered_overflow = false;
         for ext in &mut self.externals {
             ext.marked = false;
         }

@@ -55,8 +55,11 @@ fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_off: u32) {
     let vm = unsafe { vm_from_state(state) };
+    vm.sync_heap_from_state();
     vm.heap.remember_container(HeapPtr32::new(container_off));
-    if vm.heap.is_poisoned() {
+    if vm.heap.remembered_overflow {
+        vm.state.nursery_end = vm.state.nursery_ptr;
+    } else if vm.heap.is_poisoned() {
         vm.state.status = DISPATCH_OOM;
     }
 }
