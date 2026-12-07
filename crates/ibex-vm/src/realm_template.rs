@@ -933,13 +933,15 @@ impl Vm {
                                 if sh != 0 {
                                     let kind = e.kind_epoch & 0xff;
                                     let reclaimed_recv = sh >= base_shapes && sh < 0xFFFF_FF00;
-                                    let reclaimed_add = kind == crate::abi::PIC_ADD_INLINE
+                                    let reclaimed_add = (kind == crate::abi::PIC_ADD_INLINE
+                                        || kind == crate::abi::PIC_ADD_OVERFLOW)
                                         && e.aux_u32 >= base_shapes;
                                     let non_snapshot_holder = matches!(
                                         kind,
                                         crate::abi::PIC_PROTO_INLINE
                                             | crate::abi::PIC_PROTO_OVERFLOW
                                             | crate::abi::PIC_PROTO_GETTER
+                                            | crate::abi::PIC_PROTO_SETTER
                                     ) && !((e.aux_u32 >= 8 && e.aux_u32 < tmpl_end)
                                         || (e.aux_u32 >= old_start && e.aux_u32 < old_end));
                                     if reclaimed_recv || reclaimed_add || non_snapshot_holder {
@@ -1378,6 +1380,8 @@ impl Vm {
         self.state.obj_len_shapes = [0; 4];
         self.state.proxy_get_shapes = [0; 4];
         self.state.regexp_replace_valid_epoch = 0;
+        self.state.promise_clean_epoch = 0;
+        self.state.set_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
         self.state.args_shapes = [0; 9];

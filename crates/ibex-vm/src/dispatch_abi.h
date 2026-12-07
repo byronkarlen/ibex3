@@ -102,7 +102,9 @@
 #define PIC_AB_BYTE_LEN     15u
 #define PIC_ARRAY_LEN_PUT   16u
 #define PIC_ADD_OVERFLOW    17u
-
+#define PIC_OWN_SETTER      18u
+#define PIC_PROTO_SETTER    19u
+#define CALL_FRAME_SUPER_FLAG 0x40000000u
 #define SYNTH_SHAPE_STRING  0xffffff01u
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
 #define SYNTH_SHAPE_MAP     0xffffff03u
@@ -374,7 +376,7 @@ struct VmState {
     MegaGetEntry *mega_put;
     RegExpCtorEntry *regexp_ctor_cache;
     uint32_t regexp_replace_valid_epoch;
-    uint32_t pad3;
+    uint32_t promise_clean_epoch;
     uint32_t proxy_get_shapes[4];
     uint32_t proxy_get_slots[4];
     ForInCacheEntry *for_in_cache;
@@ -383,12 +385,12 @@ struct VmState {
     uint32_t args_iter_sv;
     uint32_t args_callee_sv;
     uint32_t args_shapes[9];
-    uint32_t pad4;
+    uint32_t set_proto_shape;
     uint8_t *str_append_base;
     uint32_t str_append_ext_id, str_append_ept_handle, str_append_used, str_append_cap;
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
-    const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, pad5;
+    const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)

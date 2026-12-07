@@ -1324,7 +1324,7 @@ pub(crate) fn record_by_val_put_from_pic(
     sh: u32,
     key_ptr: HeapPtr32,
     atom: u32,
-    inline_cap: u32,
+    _inline_cap: u32,
     e: crate::abi::PicEntry,
 ) {
     if vm.shapes.is_dict(sh) {
@@ -1333,26 +1333,24 @@ pub(crate) fn record_by_val_put_from_pic(
             && let Some(desc) = vm.shapes.lookup(sh, atom)
             && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
             && (desc.attrs & crate::shape::PROP_WRITABLE) != 0
+            && desc.slot <= 0x007f_ffff
         {
-            if desc.slot < inline_cap {
-                record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
-            } else {
-                let ov_slot = desc.slot - inline_cap;
-                if ov_slot <= 0x00ff_ffff {
-                    record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_OVERFLOW << 24) | ov_slot, 0);
-                }
-            }
+            record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
         }
         return;
     }
     let kind = e.kind_epoch & 0xff;
-    if e.shape_id == sh
-        && (kind == crate::abi::PIC_OWN_INLINE
-            || kind == crate::abi::PIC_ADD_INLINE
-            || kind == crate::abi::PIC_ADD_OVERFLOW
-            || kind == crate::abi::PIC_OWN_OVERFLOW)
-    {
-        record_by_val_put(vm, sh, key_ptr, (kind << 24) | (e.slot & 0x00ff_ffff), e.aux_u32);
+    if e.shape_id == sh {
+        if kind == crate::abi::PIC_OWN_INLINE || kind == crate::abi::PIC_OWN_OVERFLOW {
+            let rsl = if kind == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
+            if rsl <= 0x007f_ffff {
+                record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | rsl, 0);
+            }
+        } else if (kind == crate::abi::PIC_ADD_INLINE || kind == crate::abi::PIC_ADD_OVERFLOW)
+            && e.slot <= 0x007f_ffff
+        {
+            record_by_val_put(vm, sh, key_ptr, (kind << 24) | e.slot, e.aux_u32);
+        }
     }
 }
 

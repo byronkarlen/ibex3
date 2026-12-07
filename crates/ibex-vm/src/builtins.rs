@@ -954,6 +954,17 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                 if is_proto {
                     scope.vm().shapes.bump_proto_epoch();
                     scope.vm().sync_epoch_and_caches();
+                } else if scope.get(h_key).is_string() && desc.slot <= 0x007f_ffff {
+                    let key_ptr = scope.get(h_key).as_ptr().unwrap();
+                    let vm_mut = scope.vm();
+                    // @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — cache PROP_DEFAULT overwrite in by_val_put using absolute slot (bit 23)
+                    crate::pic_cache::record_by_val_put(
+                        vm_mut,
+                        shape_id,
+                        key_ptr,
+                        (crate::abi::PIC_OWN_INLINE << 24) | 0x0080_0000 | desc.slot,
+                        0,
+                    );
                 }
                 return Ok(scope.get(h_obj));
             }
@@ -979,15 +990,20 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                 let key_ptr = scope.get(h_key).as_ptr().unwrap();
                 let new_sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const ibex_heap::ObjectCell)).header.extra };
                 if let Some(desc) = scope.vm_ref().shapes.lookup(new_sh, atom)
-                    && desc.slot < icap
+                    && desc.slot < 255
                     && !scope.vm_ref().shapes.is_dict(new_sh)
                 {
+                    let kind = if desc.slot < icap {
+                        crate::abi::PIC_ADD_INLINE
+                    } else {
+                        crate::abi::PIC_ADD_OVERFLOW
+                    };
                     let vm_mut = scope.vm();
                     crate::pic_cache::record_by_val_put(
                         vm_mut,
                         shape_id,
                         key_ptr,
-                        (crate::abi::PIC_ADD_INLINE << 24) | (desc.slot & 0x00ff_ffff),
+                        (kind << 24) | (desc.slot & 0x007f_ffff),
                         new_sh,
                     );
                 }

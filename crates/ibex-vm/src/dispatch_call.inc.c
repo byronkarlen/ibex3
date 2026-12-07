@@ -231,6 +231,11 @@
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
                 }
+                if (argc == 1u && nbid == 220u
+                    && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                }
             }
         }
         PREP_SLOW(); vm->fuel_budget_left = budget;
@@ -300,6 +305,12 @@
                     regs[dst] = br;
                     NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
                 }
+            }
+        } else if (bid == 572u && argc == 3u) {
+            uint64_t awr;
+            if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {
+                regs[dst] = awr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
         } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 411u || bid == 250u) {
             uint64_t br;

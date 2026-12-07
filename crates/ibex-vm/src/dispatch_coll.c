@@ -261,6 +261,8 @@ int ibex_try_call_coll_fast(
                                     if (buckets[ins_pos] == SV_EMPTY) { uint32_t nu = hused + 1u; memcpy(ht + 12, &nu, 4); }
                                     buckets[ins_pos] = (elen << 3) | STAG_SMI;
                                     *out_res = slow_this; return 1;
+                                } else if (ibex_try_coll_grow_and_insert_fast(vm, cage, col_off, is_map, key_sv, val_sv, khash)) {
+                                    *out_res = slow_this; return 1;
                                 }
                             }
                         }
@@ -290,6 +292,8 @@ int ibex_try_call_coll_fast(
                                 if (is_map) { eslots[elen + 1u] = val_sv; check_write_barrier(vm, cage, ent_off, val_sv); }
                                 uint32_t nelen = elen + stride, nlive = clive + 1u;
                                 memcpy(ent + 8, &nelen, 4); memcpy(col + 4, &nlive, 4);
+                                *out_res = slow_this; return 1;
+                            } else if (ibex_try_coll_grow_and_insert_fast(vm, cage, col_off, is_map, key_sv, val_sv, 0u)) {
                                 *out_res = slow_this; return 1;
                             }
                         }
@@ -969,18 +973,46 @@ int ibex_try_call_builtin_extra(
         uint8_t *obj = cage + obj_off;
         uint64_t ohdr; memcpy(&ohdr, obj, 8);
         uint32_t meta = (uint32_t)ohdr;
-        if ((meta & 0xffu) == CELL_OBJECT) {
+        if ((meta & (0xffu | FLAG_FROZEN)) == CELL_OBJECT) {
             uint32_t sh = (uint32_t)(ohdr >> 32), kptr = (uint32_t)args[1];
             const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
             if (be != NULL) {
-                uint32_t sk = be->slot_kind, slot = sk & 0x00ffffffu, sv;
-                if ((sk >> 24) == PIC_ADD_INLINE && slot < (meta >> 16)
+                uint32_t sk = be->slot_kind, bkind = sk >> 24, slot = sk & 0x007fffffu, sv;
+                uint32_t icap = meta >> 16;
+                if (bkind == PIC_ADD_INLINE && slot < icap
                     && try_pack_sv_fast(vm, cage, args[2], &sv)) {
                     memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
                     memcpy(obj + 4, &be->new_shape_id, 4);
                     check_write_barrier(vm, cage, obj_off, sv);
                     *out_val = args[0];
                     return 1;
+                }
+                if (bkind == PIC_ADD_OVERFLOW
+                    && ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, slot, be->new_shape_id, args[2])) {
+                    *out_val = args[0];
+                    return 1;
+                }
+                if (bkind == PIC_OWN_INLINE && (sk & 0x00800000u) != 0u
+                    && (meta & FLAG_OBJ_NON_CONFIG) == 0u) {
+                    if (slot < icap && try_pack_sv_fast(vm, cage, args[2], &sv)) {
+                        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+                        check_write_barrier(vm, cage, obj_off, sv);
+                        *out_val = args[0];
+                        return 1;
+                    }
+                    if (slot >= icap) {
+                        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+                        if (ov_off != 0u) {
+                            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+                            uint32_t ov_idx = slot - icap;
+                            if (ov_idx < ov_len && try_pack_sv_fast(vm, cage, args[2], &sv)) {
+                                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
+                                check_write_barrier(vm, cage, ov_off, sv);
+                                *out_val = args[0];
+                                return 1;
+                            }
+                        }
+                    }
                 }
             }
         }

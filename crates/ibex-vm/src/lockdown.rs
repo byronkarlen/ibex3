@@ -399,6 +399,8 @@ impl Vm {
         self.state.proxy_get_shapes = [0; 4];
         self.state.proxy_get_slots = [0; 4];
         self.state.regexp_replace_valid_epoch = 0;
+        self.state.promise_clean_epoch = 0;
+        self.state.set_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
     }

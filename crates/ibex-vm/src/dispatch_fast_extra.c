@@ -683,7 +683,7 @@ int ibex_try_array_append_dense_array(
     if (__builtin_expect(dprops != 0u || dproto != vm->array_proto
                          || sprops != 0u || sproto != vm->array_proto, 0)) return 0;
     if (slen == 0u) { *out_len = dlen; return 1; }
-    if (slen > 64u || src_st == 0u) return 0;
+    if (slen > 256u || src_st == 0u) return 0;
     uint32_t dek = dmeta >> 16, sek = smeta >> 16;
     const uint8_t *sst = cage + src_st;
     uint32_t sst_len; memcpy(&sst_len, sst + 8, 4);
@@ -714,7 +714,7 @@ int ibex_try_array_append_dense_array(
                 return 1;
             }
         }
-        if (!vm->gc_stress && nlen <= 128u) {
+        if (!vm->gc_stress && nlen <= 256u) {
             uint32_t ncap = 8u;
             while (ncap < nlen) ncap <<= 1;
             uint32_t st_sz = (16u + ncap * 4u + 7u) & ~7u;
@@ -746,6 +746,37 @@ int ibex_try_array_append_dense_array(
                 return 1;
             }
         }
+    } else if (dek == 0u && dlen == 0u && (sek == 1u || sek == 2u) && dst_off != src_off) {
+        /* @ref LLP 0007.020#22-spread-arrayappenditerable411--functionprototypeapply132-dispatch_fast_extrac-dispatchc-dispatch_fast_w18c — empty PackedDouble dst transitioned to PackedValues */
+        const uint32_t *ss = (const uint32_t *)(sst + 16);
+        if (sek == 2u) {
+            for (uint32_t i = 0u; i < slen; i++) {
+                if (ss[i] == SV_EMPTY) return 0;
+            }
+        }
+        if (!vm->gc_stress && slen <= 128u) {
+            uint32_t ncap = 8u;
+            while (ncap < slen) ncap <<= 1;
+            uint32_t st_sz = (16u + ncap * 4u + 7u) & ~7u;
+            if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= st_sz) {
+                uint32_t np = vm->nursery_ptr;
+                vm->nursery_ptr = np + st_sz;
+                uint8_t *nst = cage + np;
+                uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)ncap << 32);
+                uint32_t zero = 0u;
+                memcpy(nst, &sw0, 8); memcpy(nst + 8, &slen, 4); memcpy(nst + 12, &zero, 4);
+                uint32_t *nds = (uint32_t *)(nst + 16);
+                memcpy(nds, ss, (size_t)slen * 4u);
+                for (uint32_t i = slen; i < ncap; i++) nds[i] = SV_EMPTY;
+                uint32_t nmeta = (dmeta & 0x0000ffffu) | (1u << 16);
+                memcpy(dst, &nmeta, 4);
+                memcpy(dst + 4, &slen, 4);
+                memcpy(dst + 12, &np, 4);
+                if (dst_off < vm->nursery_start) check_write_barrier(vm, cage, dst_off, np);
+                *out_len = slen;
+                return 1;
+            }
+        }
     } else if (dek == 0u && sek == 0u && dst_off != src_off) {
         const double *ss = (const double *)(sst + 16);
         if (dst_st != 0u) {
@@ -756,6 +787,36 @@ int ibex_try_array_append_dense_array(
                 memcpy(dst_s + 16 + (size_t)dlen * 8u, ss, (size_t)slen * 8u);
                 memcpy(dst_s + 8, &nlen, 4);
                 memcpy(dst + 4, &nlen, 4);
+                *out_len = nlen;
+                return 1;
+            }
+        }
+        if (!vm->gc_stress && nlen <= 256u) {
+            uint32_t ncap = 8u;
+            while (ncap < nlen) ncap <<= 1;
+            uint32_t st_sz = (16u + ncap * 8u + 7u) & ~7u;
+            if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= st_sz) {
+                uint32_t old_slen = 0u;
+                const double *old_ds = NULL;
+                if (dst_st != 0u) {
+                    memcpy(&old_slen, cage + dst_st + 8, 4);
+                    if (old_slen < dlen) return 0;
+                    old_ds = (const double *)(cage + dst_st + 16);
+                } else if (dlen != 0u) {
+                    return 0;
+                }
+                uint32_t np = vm->nursery_ptr;
+                vm->nursery_ptr = np + st_sz;
+                uint8_t *nst = cage + np;
+                uint64_t dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)ncap << 32);
+                uint32_t zero = 0u;
+                memcpy(nst, &dw0, 8); memcpy(nst + 8, &nlen, 4); memcpy(nst + 12, &zero, 4);
+                double *nds = (double *)(nst + 16);
+                if (dlen > 0u) memcpy(nds, old_ds, (size_t)dlen * 8u);
+                memcpy(nds + dlen, ss, (size_t)slen * 8u);
+                memcpy(dst + 12, &np, 4);
+                memcpy(dst + 4, &nlen, 4);
+                if (dst_off < vm->nursery_start) check_write_barrier(vm, cage, dst_off, np);
                 *out_len = nlen;
                 return 1;
             }

@@ -688,25 +688,33 @@ static inline int inline_by_val_put_apply(
     const ByValEntry *be,
     uint64_t vv
 ) {
-    uint32_t sk = be->slot_kind, slot = sk & 0x00ffffffu, bkind = sk >> 24, sv;
+    uint32_t sk = be->slot_kind, slot = sk & 0x007fffffu, bkind = sk >> 24, sv;
     uint32_t icap = meta >> 16;
-    if (__builtin_expect(bkind != PIC_OWN_OVERFLOW && slot < icap, 1)) {
+    if (__builtin_expect(bkind == PIC_OWN_INLINE, 1)) {
         if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
-        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
-        if (bkind == PIC_ADD_INLINE) memcpy(obj + 4, &be->new_shape_id, 4);
-        check_write_barrier(vm, cage, obj_off, sv);
-        return 1;
-    }
-    if (bkind == PIC_OWN_OVERFLOW) {
+        if (__builtin_expect(slot < icap, 1)) {
+            memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+            check_write_barrier(vm, cage, obj_off, sv);
+            return 1;
+        }
         uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
         if (ov_off != 0u) {
             uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (slot < ov_len && try_pack_sv_fast(vm, cage, vv, &sv)) {
-                memcpy(cage + ov_off + 16 + (size_t)slot * 4u, &sv, 4);
+            uint32_t ov_idx = slot - icap;
+            if (ov_idx < ov_len) {
+                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
                 check_write_barrier(vm, cage, ov_off, sv);
                 return 1;
             }
         }
+        return 0;
+    }
+    if (bkind == PIC_ADD_INLINE && slot < icap) {
+        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
+        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+        memcpy(obj + 4, &be->new_shape_id, 4);
+        check_write_barrier(vm, cage, obj_off, sv);
+        return 1;
     }
     if (bkind == PIC_ADD_OVERFLOW) {
         return ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, slot, be->new_shape_id, vv);
@@ -1060,5 +1068,56 @@ IBEX_ALWAYS_INLINE int inline_try_reflect_get_fast(
     const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, sh, kp);
     return (be != NULL) ? inline_by_val_get_read(cage, o, meta >> 16, be, out_val) : 0;
 }
+
+/* Wave 18 out-of-line C fast paths (`dispatch_fast_w18.c`). */
+extern int ibex_try_setter_entry(
+    const VmState *vm,
+    const uint8_t *cage,
+    const uint8_t *obj,
+    const PicEntry *e,
+    uint64_t *out_setter
+) IBEX_COLD;
+extern int ibex_try_push_setter_frame(
+    VmState *vm,
+    const uint8_t *cage,
+    CallFrame *fp,
+    uint64_t *regs,
+    Pic4 *ics,
+    const uint8_t *ret_ip,
+    uint64_t setter_v,
+    uint64_t this_v,
+    uint64_t arg_v,
+    CallFrame **out_nxt,
+    const uint8_t **out_code
+) IBEX_COLD;
+extern int ibex_try_apply_from_char_code_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t target,
+    uint64_t arg_list,
+    uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_await_promise_pending_fast(
+    VmState *vm,
+    uint8_t *cage,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_val
+) IBEX_COLD;
+extern int ibex_try_coll_grow_and_insert_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint32_t col_off,
+    uint32_t is_map,
+    uint32_t key_sv,
+    uint32_t val_sv,
+    uint32_t khash
+) IBEX_COLD;
+extern int ibex_try_new_set_from_array_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t arg0,
+    uint64_t *out_res
+) IBEX_COLD;
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

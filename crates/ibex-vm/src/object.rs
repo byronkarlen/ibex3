@@ -900,6 +900,11 @@ pub fn put_prop_with_ic(
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
+                    if atom != vm.wk.proto_key && !hdr.has_immutable_proto() {
+                        crate::fast_paths_w18::try_record_setter_pic(
+                            vm, shape_id, None, desc.slot, slot_val, pic,
+                        );
+                    }
                     return crate::descriptor::invoke_setter(vm, receiver, slot_val, val);
                 }
                 if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) {
@@ -943,6 +948,19 @@ pub fn put_prop_with_ic(
                         if let Some(desc) = vm.shapes.lookup(chdr.extra, atom) {
                             if (desc.attrs & PROP_ACCESSOR) != 0 {
                                 let slot_val = read_own_slot(vm, cur, desc.slot);
+                                if atom != vm.wk.proto_key
+                                    && !hdr.has_immutable_proto()
+                                    && !vm.shapes.is_dict(chdr.extra)
+                                {
+                                    crate::fast_paths_w18::try_record_setter_pic(
+                                        vm,
+                                        shape_id,
+                                        Some(cur),
+                                        desc.slot,
+                                        slot_val,
+                                        pic,
+                                    );
+                                }
                                 return crate::descriptor::invoke_setter(
                                     vm, receiver, slot_val, val,
                                 );

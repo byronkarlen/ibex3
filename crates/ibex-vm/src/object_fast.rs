@@ -242,7 +242,11 @@ pub(crate) fn is_promise_combinator_clean(vm: &mut Vm) -> bool {
         return false;
     }
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, read_own_slot(vm, pc_props, spec_sl));
-    is_nf(vm, getter, BuiltinId::ReturnThisSpecies)
+    let ok = is_nf(vm, getter, BuiltinId::ReturnThisSpecies);
+    if ok {
+        vm.state.promise_clean_epoch = ep;
+    }
+    ok
 }
 
 #[cold]

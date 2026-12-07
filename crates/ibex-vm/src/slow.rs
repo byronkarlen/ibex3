@@ -27,7 +27,7 @@ pub use crate::aot_rt::{
 };
 
 #[inline(always)]
-unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
+pub(crate) unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
     let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
     vm.heap.nursery_ptr = vm.state.nursery_ptr;
     if vm.heap.gc_stress {

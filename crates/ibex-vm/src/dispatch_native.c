@@ -194,6 +194,16 @@ int ibex_try_call_native_fast(
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == 68u && slow_argc == 1u) {
         if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;
+    } else if ((bid == 38u || bid == 43u || bid == 44u) && slow_argc >= 1u
+        && (slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
+        /* @ref LLP 0007.020#25-mapset212-nursery-growth-new-setarray-unicode-class-stringsplit68-gvalpval--arraymap39-dispatch_collc-dispatch_fast_w18c-dispatch_callincc-dispatch_nativec-regexp_fastrs-regexp_es2024rs-fast_pathsrs — 0-length C fast path for Array.prototype.{forEach,some,every} */
+        uint64_t ahdr; memcpy(&ahdr, cage + (uint32_t)slow_this, 8);
+        uint8_t ck; memcpy(&ck, cage + (uint32_t)slow_args[0], 1);
+        if (((uint32_t)ahdr & 0xffu) == CELL_ARRAY && (uint32_t)(ahdr >> 32) == 0u
+            && (ck == CELL_CLOSURE || ck == CELL_NATIVE_FN)) {
+            *out_res = (bid == 43u) ? ETAG_FALSE : ((bid == 44u) ? ETAG_TRUE : ETAG_UNDEFINED);
+            return 1;
+        }
     } else if (bid == 82u) {
         /* Number.isFinite(x) inline C fast path */
         uint32_t ok = 0u;

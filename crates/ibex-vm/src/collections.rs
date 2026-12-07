@@ -1078,6 +1078,9 @@ fn populate_collection_es2024(
         }));
     }
     let h_adder = scope.root(adder);
+    if !is_map {
+        crate::fast_paths_w18::warm_set_add_slot(scope.vm(), a_adder);
+    }
 
     let a_sym_iter = scope.vm().roots.atoms.intern_symbol(SYM_ITERATOR);
     let iv = scope.get(h_init);

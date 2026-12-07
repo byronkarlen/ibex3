@@ -1167,9 +1167,6 @@ fn extract_atom_ascii_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
             Some((m, true))
         }
         Ast::Class(cls) => {
-            if !cls.unicode_props.is_empty() {
-                return None;
-            }
             let mut m = [0u64; 2];
             for b in 0..128u8 {
                 if cls.matches(b as u16, icase) {
@@ -1179,7 +1176,8 @@ fn extract_atom_ascii_mask(ast: &Ast, icase: bool) -> Option<([u64; 2], bool)> {
             let bail = cls.negated
                 || cls.specials != 0
                 || !cls.ranges.is_empty()
-                || !cls.astral_ranges.is_empty();
+                || !cls.astral_ranges.is_empty()
+                || !cls.unicode_props.is_empty();
             Some((m, bail))
         }
         Ast::Seq(items) => {

@@ -646,7 +646,10 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
         if ((ameta & 0xffu) == CELL_ARRAY) {
             uint32_t st_off, aprops; memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-            if (aprops != 0u || alen > 16u) return 0;
+            if (aprops != 0u) return 0;
+            if (alen > 16u) {
+                return ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res) ? 2 : 0;
+            }
             if (alen > 0u) {
                 if (st_off == 0u) return 0;
                 const uint8_t *st = cage + st_off;
@@ -1176,6 +1179,28 @@ L_call_getter_slow: {
     uint64_t gr = ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]]);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = gr;
+    NEXT_AT(slow_ret_ip);
+}
+L_call_setter_slow: {
+    /* @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — direct C frame push for closure setters */
+    CallFrame *snxt = NULL; const uint8_t *scode = NULL;
+    if (__builtin_expect(ibex_try_push_setter_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_callee, slow_this, slow_abuf[0], &snxt, &scode), 1)) {
+        FuncExecMeta *sfm = &vm->funcs[snxt->fn_id];
+        if (__builtin_expect(sfm->aot_fn != NULL, 0)) {
+            slow_aot_fn = sfm->aot_fn; slow_aot_nxt = snxt; slow_aot_code = scode;
+            goto L_call_aot_slow;
+        }
+        fp = snxt; regs = snxt->regs; ics = sfm->ics;
+        if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
+        NEXT_AT(scode);
+    }
+    PREP_SLOW(); vm->fuel_budget_left = budget;
+    int32_t serr = ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], rd_u16(ip + 3), &ics[ip[5]]);
+    cage = vm->cage_base; budget = vm->fuel_budget_left;
+    if (__builtin_expect(serr != 0, 0)) {
+        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+        return vm->status;
+    }
     NEXT_AT(slow_ret_ip);
 }
 L_call_proxy_get_slow: {

@@ -226,6 +226,14 @@
                     if (ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, aux_u32, vv)) {
                         NEXT_AT(ip + OP_LEN_PUT_BY_ID);
                     }
+                } else if (kind == PIC_OWN_SETTER || kind == PIC_PROTO_SETTER) {
+                    /* @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — setter PIC dispatch */
+                    uint64_t sv_fn = ETAG_UNDEFINED;
+                    if (__builtin_expect(ibex_try_setter_entry(vm, cage, obj, e, &sv_fn), 1)) {
+                        slow_callee = sv_fn; slow_this = ov; slow_abuf[0] = vv;
+                        slow_ret_ip = ip + OP_LEN_PUT_BY_ID;
+                        goto L_call_setter_slow;
+                    }
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY) {
                 if (ibex_try_put_arr_len(cage, obj, ohdr, ics[ip[5]].entries, vv)) {

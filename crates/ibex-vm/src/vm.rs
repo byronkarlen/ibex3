@@ -354,7 +354,7 @@ impl Vm {
             mega_put: mega_put.as_mut_ptr(),
             regexp_ctor_cache: regexp_ctor_cache.as_mut_ptr(),
             regexp_replace_valid_epoch: 0,
-            pad3: 0,
+            promise_clean_epoch: 0,
             proxy_get_shapes: [0; 4],
             proxy_get_slots: [0; 4],
             for_in_cache: for_in_cache.as_mut_ptr(),
@@ -362,12 +362,12 @@ impl Vm {
             args_cache_epoch: 0,
             args_iter_sv: 0,
             args_callee_sv: 0,
-            args_shapes: [0; 9], pad4: 0,
+            args_shapes: [0; 9], set_proto_shape: 0,
             str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
             assign_cache: assign_cache.as_mut_ptr(),
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
-            bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, pad5: 0,
+            bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);

@@ -559,10 +559,8 @@ pub fn builtin_promise_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value>
     }
     let mut scope = vm.root_scope();
     let h_exec = scope.root(executor);
-    let p = alloc_promise(scope.vm()).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let (p, res_fn, rej_fn) = crate::fast_paths_w18::alloc_promise_with_resolvers(scope.vm())?;
     let h_p = scope.root(Value::from_object(p));
-    let (res_fn, rej_fn) =
-        make_resolver_pair(scope.vm(), p).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_res = scope.root(res_fn);
     let h_rej = scope.root(rej_fn);
     let exec_live = scope.get(h_exec);

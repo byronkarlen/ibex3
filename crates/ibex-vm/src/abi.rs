@@ -25,6 +25,8 @@ pub const PIC_TA_BUFFER: u32 = 14;
 pub const PIC_AB_BYTE_LEN: u32 = 15;
 pub const PIC_ARRAY_LEN_PUT: u32 = 16;
 pub const PIC_ADD_OVERFLOW: u32 = 17;
+pub const PIC_OWN_SETTER: u32 = 18;
+pub const PIC_PROTO_SETTER: u32 = 19;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
@@ -566,7 +568,8 @@ pub struct VmState {
     pub regexp_ctor_cache: *mut RegExpCtorEntry,
     /// Cached `proto_epoch` where `RegExp.prototype` (`Symbol.replace`/`exec`/`global`/`unicode`) is unmodified.
     pub regexp_replace_valid_epoch: u32,
-    pub pad3: u32,
+    /// Cached `proto_epoch` where `Promise.prototype.constructor === %Promise%` & `then` is clean.
+    pub promise_clean_epoch: u32,
     /// 4-entry cache mapping Proxy handler `shape_id` -> inline `"get"` trap slot for C-frame Proxy `[[Get]]`.
     pub proxy_get_shapes: [u32; 4],
     pub proxy_get_slots: [u32; 4],
@@ -579,7 +582,8 @@ pub struct VmState {
     pub args_iter_sv: u32,
     pub args_callee_sv: u32,
     pub args_shapes: [u32; 9],
-    pub pad4: u32,
+    /// Cached `Set.prototype` shape ID + inline slot for live `Set.prototype.add` check in C `new Set(arr)`.
+    pub set_proto_shape: u32,
     /// Active mutable external-string tail-append tip cache (`LLP 0007.015` §2.3).
     pub str_append_base: *mut u8,
     pub str_append_ext_id: u32,
@@ -594,7 +598,7 @@ pub struct VmState {
     /// Flat mirror of `BoundCallback::BoundFn` entries synced after every registration / GC.
     pub bound_fn_fast: *const BoundFnFast,
     pub num_bound_fn_fast: u32,
-    pub pad5: u32,
+    pub set_add_slot: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
