@@ -20,6 +20,89 @@ pub fn detect_counted_loops(
     }
 
     for (inc_idx, inst) in insts.iter().enumerate() {
+        // Pattern 1b: top-tested `for (let i = 0; i < obj.length; i++) acc += obj[i]` loop:
+        //   GetLength rb, obj
+        //   JLess/JLessN ra, rb, -> body_pc
+        //   Jmp/Jmp32 -> exit_pc
+        //   body_pc: GetByVal elem, obj, ra
+        //   Add/AddN acc, acc, elem
+        //   AddI8N ra, ra, 1
+        //   Jmp/Jmp32 -> loop_top
+        if let DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } = inst.op
+            && target < inst.pc
+            && let Some(&top_idx) = pc_to_idx.get(&target)
+            && inc_idx >= top_idx + 5
+        {
+            let full = &insts[top_idx..inc_idx];
+            if let DecodedOp::GetLength { dst: rb, obj: len_obj } = full[0].op
+                && let DecodedOp::JLess { a: ra, b: rb2, target: body_pc }
+                | DecodedOp::JLessN { a: ra, b: rb2, target: body_pc } = full[1].op
+                && rb2 == rb
+                && body_pc == full[3].pc
+                && let DecodedOp::Jmp { target: exit_pc } | DecodedOp::Jmp32 { target: exit_pc } =
+                    full[2].op
+                && pc_to_idx.contains_key(&exit_pc)
+                && let DecodedOp::AddI8N { dst: ra3, src: ra4, imm: 1 } = full[full.len() - 1].op
+                && ra3 == ra
+                && ra4 == ra
+                && ra != rb
+                && len_obj != ra
+                && len_obj != rb
+                && label_pcs.range((target + 1)..=inst.pc).all(|&p| p == body_pc)
+            {
+                let inner = &full[3..full.len() - 1];
+                if inner.len() == 2
+                    && let DecodedOp::GetByVal { dst: elem, obj: obj2, key: ra2 } = inner[0].op
+                    && obj2 == len_obj
+                    && ra2 == ra
+                    && let DecodedOp::Add { dst: acc, a, b } | DecodedOp::AddN { dst: acc, a, b } =
+                        inner[1].op
+                    && ((a == acc && b == elem) || (a == elem && b == acc))
+                    && len_obj != acc
+                    && len_obj != elem
+                    && acc != ra
+                    && acc != rb
+                    && acc != elem
+                    && ra != elem
+                {
+                    label_pcs.insert(exit_pc);
+                    out.insert(
+                        target,
+                        CountedLoop::Uint8Sum {
+                            loop_top: target,
+                            after_pc: exit_pc,
+                            obj: len_obj,
+                            ra,
+                            rb,
+                            acc,
+                            elem,
+                            top_tested: true,
+                        },
+                    );
+                    continue;
+                }
+                if let Some(tnl) = analyze_typed_numeric_loop(
+                    inner,
+                    target,
+                    inc_idx,
+                    exit_pc,
+                    ra,
+                    rb,
+                    true,
+                    false,
+                    Some(len_obj),
+                ) {
+                    label_pcs.insert(exit_pc);
+                    for bi in inner {
+                        if matches!(bi.op, DecodedOp::GetByVal { .. } | DecodedOp::PutByVal { .. }) {
+                            label_pcs.insert(bi.pc);
+                        }
+                    }
+                    out.insert(target, tnl);
+                    continue;
+                }
+            }
+        }
         let (ra, rb, target, inc_at_backedge, is_le) = match inst.op {
             DecodedOp::IncAndJLessN { ra, rb, target } => (ra, rb, target, true, false),
             DecodedOp::JLessN { a, b, target } => (a, b, target, false, false),
@@ -33,12 +116,29 @@ pub fn detect_counted_loops(
             continue;
         };
         let after_pc = inst.pc + inst.len;
-        // Require no internal jump/handler target inside (target ..= inst.pc].
-        if label_pcs.range((target + 1)..=inst.pc).next().is_some() {
-            continue;
-        }
         let body = &insts[top_idx..inc_idx];
         if body.is_empty() {
+            continue;
+        }
+        // Check for hoisted 1-byte string `charCodeAt(i)` loops (which may have an internal
+        // conditional skip jumping directly to `inst.pc`, e.g. `if (s.charCodeAt(i) === 10) c++`).
+        if inc_at_backedge {
+            let has_non_inc_label = label_pcs.range((target + 1)..inst.pc).next().is_some();
+            if let Some(sbl) = crate::loop_opt_str::analyze_string_byte_loop(
+                body,
+                target,
+                inst.pc,
+                after_pc,
+                ra,
+                rb,
+                has_non_inc_label,
+            ) {
+                out.insert(target, sbl);
+                continue;
+            }
+        }
+        // Require no internal jump/handler target inside (target ..= inst.pc].
+        if label_pcs.range((target + 1)..=inst.pc).next().is_some() {
             continue;
         }
 
@@ -74,6 +174,7 @@ pub fn detect_counted_loops(
                         rb,
                         acc,
                         elem,
+                        top_tested: false,
                     },
                 );
                 continue;
@@ -91,12 +192,21 @@ pub fn detect_counted_loops(
                 out.insert(target, dar);
                 continue;
             }
+
+            // Pattern 3b: Single-block counted loop calling an invariant pure-numeric leaf
+            // (`Call0..3` or `CallProp0`, e.g. `m-call0`, `m-call1`, `m-call3`, `m-call-method`).
+            if let Some(cll) =
+                crate::loop_opt_call::analyze_call_leaf_loop(body, target, inc_idx, ra, rb)
+            {
+                out.insert(target, cll);
+                continue;
+            }
         }
 
         // Pattern 4: TypedArray / PackedDoubles read+write unboxed numeric/bitwise loop
         // (supports IncAndJLessN, JLessN, and JLeN backedges + arbitrary numeric indices).
         if let Some(tnl) =
-            analyze_typed_numeric_loop(body, target, inc_idx, after_pc, ra, rb, inc_at_backedge, is_le)
+            analyze_typed_numeric_loop(body, target, inc_idx, after_pc, ra, rb, inc_at_backedge, is_le, None)
         {
             label_pcs.insert(after_pc);
             for bi in body {
@@ -394,8 +504,9 @@ fn analyze_typed_numeric_loop(
     rb: u8,
     inc_at_backedge: bool,
     is_le: bool,
+    top_tested_len_obj: Option<u8>,
 ) -> Option<CountedLoop> {
-    if body.len() > 64 {
+    if body.is_empty() || body.len() > 64 {
         return None;
     }
     let mut arr_map: BTreeMap<u8, bool> = BTreeMap::new();
@@ -413,6 +524,9 @@ fn analyze_typed_numeric_loop(
             }
             _ => {}
         }
+    }
+    if let Some(len_obj) = top_tested_len_obj {
+        arr_map.entry(len_obj).or_insert(false);
     }
     if arr_map.is_empty() || arr_map.len() > 4 || arr_map.contains_key(&ra) || arr_map.contains_key(&rb) {
         return None;
@@ -437,8 +551,54 @@ fn analyze_typed_numeric_loop(
         true
     };
 
-    for inst in body {
+    let mut math_calls: Vec<crate::analyze::HoistedMathCall> = Vec::new();
+    let mut pending_math: BTreeMap<u8, (u16, u16, u16)> = BTreeMap::new();
+    let mut idx = 0usize;
+    while idx < body.len() {
+        let inst = &body[idx];
         match inst.op {
+            DecodedOp::GetGlobalById { dst: r_m, ic: ic_g, .. } if idx + 1 < body.len() => {
+                if let DecodedOp::GetById { dst: r_fn, obj, atom: atom_p, ic: ic_p } = body[idx + 1].op
+                    && obj == r_m
+                    && r_m == r_fn.wrapping_add(1)
+                    && !arr_map.contains_key(&r_m)
+                    && !arr_map.contains_key(&r_fn)
+                    && r_m != ra
+                    && (top_tested_len_obj.is_some() || r_m != rb)
+                    && r_fn != ra
+                    && (top_tested_len_obj.is_some() || r_fn != rb)
+                {
+                    pending_math.insert(r_fn, (u16::from(ic_g), u16::from(ic_p), atom_p));
+                    idx += 2;
+                    continue;
+                }
+                return None;
+            }
+            DecodedOp::Call { dst, base, argc } if argc == 1 || argc == 2 => {
+                let (ic_g, ic_p, atom_p) = pending_math.remove(&base)?;
+                let arg0 = base.wrapping_add(2);
+                if !note_read(arg0, &arr_map, &written, &mut live_in, &mut all_nums) {
+                    return None;
+                }
+                if argc == 2 {
+                    let arg1 = base.wrapping_add(3);
+                    if !note_read(arg1, &arr_map, &written, &mut live_in, &mut all_nums) {
+                        return None;
+                    }
+                }
+                if !note_write(dst, &arr_map, &mut written, &mut all_nums) {
+                    return None;
+                }
+                math_calls.push(crate::analyze::HoistedMathCall {
+                    call_pc: inst.pc,
+                    ic_g,
+                    ic_p,
+                    atom_p,
+                    base,
+                    dst,
+                    argc,
+                });
+            }
             DecodedOp::GetByVal { dst, obj: _, key } => {
                 if !note_read(key, &arr_map, &written, &mut live_in, &mut all_nums)
                     || !note_write(dst, &arr_map, &mut written, &mut all_nums)
@@ -506,15 +666,24 @@ fn analyze_typed_numeric_loop(
             }
             _ => return None,
         }
+        idx += 1;
+    }
+    if !pending_math.is_empty() {
+        return None;
     }
 
+    if top_tested_len_obj.is_some() && live_in.contains(&rb) {
+        return None;
+    }
     live_in.insert(ra);
-    live_in.insert(rb);
+    if top_tested_len_obj.is_none() {
+        live_in.insert(rb);
+        all_nums.insert(rb);
+    }
     if inc_at_backedge {
         written.insert(ra);
     }
     all_nums.insert(ra);
-    all_nums.insert(rb);
 
     Some(CountedLoop::TypedNumericLoop {
         loop_top,
@@ -524,10 +693,12 @@ fn analyze_typed_numeric_loop(
         rb,
         inc_at_backedge,
         is_le,
+        top_tested_len_obj,
         arr_regs: arr_map.into_iter().collect(),
         live_in_nums: live_in.into_iter().collect(),
         written_nums: written.into_iter().collect(),
         all_num_regs: all_nums.into_iter().collect(),
+        math_calls,
     })
 }
 
@@ -543,6 +714,7 @@ pub fn emit_counted_loop(
     nregs: usize,
     frame_backed: bool,
     prefix: &str,
+    num_leaves: &[(u32, u16, Option<u64>)],
 ) {
     match *cl {
         CountedLoop::Uint8Sum {
@@ -553,8 +725,9 @@ pub fn emit_counted_loop(
             rb,
             acc,
             elem,
+            top_tested,
         } => {
-            emit_uint8_sum_loop(
+            crate::loop_opt_typed::emit_typed_sum_loop(
                 out,
                 loop_top,
                 after_pc,
@@ -563,6 +736,7 @@ pub fn emit_counted_loop(
                 rb,
                 acc,
                 elem,
+                top_tested,
                 live_at_loop_top,
                 nregs,
                 frame_backed,
@@ -639,14 +813,20 @@ pub fn emit_counted_loop(
             rb,
             inc_at_backedge,
             is_le,
+            top_tested_len_obj,
             ref arr_regs,
             ref live_in_nums,
             ref written_nums,
             ref all_num_regs,
+            ref math_calls,
         } => {
             let top_idx = insts.iter().position(|i| i.pc == loop_top).unwrap();
-            let body = &insts[top_idx..back_idx];
-            emit_typed_numeric_loop(
+            let body = if top_tested_len_obj.is_some() {
+                &insts[(top_idx + 3)..(back_idx - 1)]
+            } else {
+                &insts[top_idx..back_idx]
+            };
+            crate::loop_opt_typed::emit_typed_numeric_loop(
                 out,
                 view,
                 body,
@@ -656,188 +836,70 @@ pub fn emit_counted_loop(
                 rb,
                 inc_at_backedge,
                 is_le,
+                top_tested_len_obj,
                 arr_regs,
                 live_in_nums,
                 written_nums,
                 all_num_regs,
+                math_calls,
                 live_at_loop_top,
                 nregs,
                 frame_backed,
                 prefix,
             );
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_typed_numeric_loop(
-    out: &mut String,
-    view: &ModuleView<'_>,
-    body: &[Inst],
-    loop_top: usize,
-    after_pc: usize,
-    ra: u8,
-    rb: u8,
-    inc_at_backedge: bool,
-    is_le: bool,
-    arr_regs: &[(u8, bool)],
-    live_in_nums: &[u8],
-    written_nums: &[u8],
-    all_num_regs: &[u8],
-    live_at_loop_top: RegSet,
-    nregs: usize,
-    frame_backed: bool,
-    prefix: &str,
-) {
-    let live_in_set: BTreeSet<u8> = live_in_nums.iter().copied().collect();
-    let mut all_checks: Vec<String> = live_in_nums
-        .iter()
-        .map(|r| format!("(r{r} < FIRST_TAG_BITS)"))
-        .collect();
-    all_checks.extend(
-        arr_regs
-            .iter()
-            .map(|(a, _)| format!("((r{a} & PTAG_MASK) == PTAG_OBJECT)")),
-    );
-    let _ = writeln!(out, "    if (__builtin_expect({}, 1)) {{", all_checks.join(" & "));
-    let _ = writeln!(out, "        int _tnl_ok = 1;");
-    for &(a, is_wr) in arr_regs {
-        let ptr_ty = if is_wr { "uint8_t *" } else { "const uint8_t *" };
-        let resolve_fn = if is_wr {
-            "ept_resolve_typed_array_rw"
-        } else {
-            "ept_resolve_typed_array_ro"
-        };
-        let _ = writeln!(out, "        {ptr_ty}_tdp_{a} = NULL; uint32_t _tlen_{a} = 0u; uint16_t _ttk_{a} = 0xffffu;");
-        let _ = writeln!(out, "        {{ uint8_t *_ao = cage + (uint32_t)r{a}; uint32_t _am, _al; memcpy(&_am, _ao, 4); memcpy(&_al, _ao + 4, 4); uint32_t _ak = _am & 0xffu;");
-        let frozen_chk = if is_wr { " && (_am & FLAG_FROZEN) == 0u" } else { "" };
-        let tk_ok = if is_wr {
-            "(_tk == 0u || _tk == 4u || _tk == 5u || _tk == 6u || _tk == 8u)"
-        } else {
-            "(_tk == 0u || _tk == 2u || _tk == 4u || _tk == 5u || _tk == 6u || _tk == 8u)"
-        };
-        let _ = writeln!(out, "          if (_ak == CELL_TYPED_ARRAY && (_am & FLAG_TA_AUTO_LEN) == 0u{frozen_chk}) {{");
-        let _ = writeln!(out, "              uint32_t _abo, _av; {ptr_ty}_dp; memcpy(&_abo, _ao + 8, 4); uint16_t _tk = (uint16_t)(_am >> 16);");
-        let _ = writeln!(out, "              if (_abo != 0u && {tk_ok} && {resolve_fn}(vm, _ao, &_dp, &_av)) {{ const uint8_t *_ab = cage + _abo; uint32_t _abm; memcpy(&_abm, _ab, 4); if ((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _es = (_tk == 0u || _tk == 2u) ? 1u : (_tk == 4u ? 2u : (_tk == 8u ? 8u : 4u)); uint32_t _maxe = _av / _es; _tdp_{a} = _dp; _tlen_{a} = _al < _maxe ? _al : _maxe; _ttk_{a} = _tk; }} else _tnl_ok = 0; }} else _tnl_ok = 0;");
-        let _ = writeln!(out, "          }} else if (_ak == CELL_ARRAY && (_am >> 16) == 0u{frozen_chk}) {{");
-        let _ = writeln!(out, "              uint32_t _po, _st; memcpy(&_po, _ao + 16, 4); memcpy(&_st, _ao + 12, 4);");
-        let _ = writeln!(out, "              if (_po == 0u && _st != 0u) {{ uint32_t _dl; memcpy(&_dl, cage + _st + 8, 4); _tdp_{a} = cage + _st + 16; _tlen_{a} = _dl < _al ? _dl : _al; _ttk_{a} = 255u; }} else _tnl_ok = 0;");
-        let _ = writeln!(out, "          }} else _tnl_ok = 0; }}");
-    }
-    let _ = writeln!(out, "        if (__builtin_expect(_tnl_ok, 1)) {{");
-    for &r in all_num_regs {
-        if live_in_set.contains(&r) {
-            let _ = writeln!(out, "            double _d{r} = u64_to_f64(r{r});");
-        } else {
-            let _ = writeln!(out, "            double _d{r} = 0.0;");
+        CountedLoop::CallLeafLoop {
+            loop_top,
+            inc_idx,
+            ra,
+            rb,
+            call,
+            ref live_in_nums,
+            ref carried_nums,
+            ref all_num_regs,
+        } => {
+            crate::loop_opt_call::emit_call_leaf_loop(
+                out,
+                view,
+                insts,
+                loop_top,
+                inc_idx,
+                ra,
+                rb,
+                call,
+                live_in_nums,
+                carried_nums,
+                all_num_regs,
+                live_at_loop_top,
+                prefix,
+                num_leaves,
+            );
         }
-    }
-    let _ = writeln!(out, "            uint32_t _it_done = 0u;");
-    let _ = writeln!(out, "            for (;;) {{");
-    let mut written_so_far = BTreeSet::new();
-    let mut has_top_bail = false;
-    for inst in body {
-        match inst.op {
-            DecodedOp::GetByVal { dst, obj, key } => {
-                let pc = inst.pc;
-                let _ = writeln!(out, "                {{ double _kd = _d{key}; int32_t _si = (_kd >= 0.0 && _kd <= 2147483647.0) ? (int32_t)_kd : -1;");
-                let _ = writeln!(out, "                  if (__builtin_expect(_si < 0 || (double)_si != _kd || (uint32_t)_si >= _tlen_{obj}, 0)) {{");
-                for &r in written_nums {
-                    if live_in_set.contains(&r) || written_so_far.contains(&r) {
-                        let _ = writeln!(out, "                      r{r} = f64_to_u64(_d{r});");
-                    } else {
-                        let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
-                    }
-                }
-                if pc == loop_top {
-                    has_top_bail = true;
-                    let _ = writeln!(out, "                      goto L_tnl_bail_{loop_top};");
-                } else {
-                    let _ = writeln!(out, "                      goto L_pc_{pc};");
-                }
-                let _ = writeln!(out, "                  }}");
-                let _ = writeln!(out, "                  uint32_t _ix = (uint32_t)_si;");
-                let _ = writeln!(out, "                  if (_ttk_{obj} == 6u) {{ uint32_t _uv; memcpy(&_uv, _tdp_{obj} + (size_t)_ix * 4u, 4); _d{dst} = (double)_uv; }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 0u || _ttk_{obj} == 2u) {{ _d{dst} = (double)_tdp_{obj}[_ix]; }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ memcpy(&_d{dst}, _tdp_{obj} + (size_t)_ix * 8u, 8); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 5u) {{ int32_t _iv; memcpy(&_iv, _tdp_{obj} + (size_t)_ix * 4u, 4); _d{dst} = (double)_iv; }}");
-                let _ = writeln!(out, "                  else {{ uint16_t _uv; memcpy(&_uv, _tdp_{obj} + (size_t)_ix * 2u, 2); _d{dst} = (double)_uv; }} }}");
-                written_so_far.insert(dst);
-            }
-            DecodedOp::PutByVal { obj, key, val } => {
-                let pc = inst.pc;
-                let _ = writeln!(out, "                {{ double _kd = _d{key}; int32_t _si = (_kd >= 0.0 && _kd <= 2147483647.0) ? (int32_t)_kd : -1;");
-                let _ = writeln!(out, "                  if (__builtin_expect(_si < 0 || (double)_si != _kd || (uint32_t)_si >= _tlen_{obj}, 0)) {{");
-                for &r in written_nums {
-                    if live_in_set.contains(&r) || written_so_far.contains(&r) {
-                        let _ = writeln!(out, "                      r{r} = f64_to_u64(_d{r});");
-                    } else {
-                        let _ = writeln!(out, "                      if (_it_done) r{r} = f64_to_u64(_d{r});");
-                    }
-                }
-                if pc == loop_top {
-                    has_top_bail = true;
-                    let _ = writeln!(out, "                      goto L_tnl_bail_{loop_top};");
-                } else {
-                    let _ = writeln!(out, "                      goto L_pc_{pc};");
-                }
-                let _ = writeln!(out, "                  }}");
-                let _ = writeln!(out, "                  uint32_t _ix = (uint32_t)_si;");
-                let _ = writeln!(out, "                  if (_ttk_{obj} == 6u) {{ uint32_t _uv = (uint32_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_uv, 4); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 0u) {{ _tdp_{obj}[_ix] = (uint8_t)js_to_i32(_d{val}); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 8u || _ttk_{obj} == 255u) {{ double _dv = _d{val}; memcpy(_tdp_{obj} + (size_t)_ix * 8u, &_dv, 8); }}");
-                let _ = writeln!(out, "                  else if (_ttk_{obj} == 5u) {{ int32_t _iv = js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 4u, &_iv, 4); }}");
-                let _ = writeln!(out, "                  else {{ uint16_t _uv = (uint16_t)js_to_i32(_d{val}); memcpy(_tdp_{obj} + (size_t)_ix * 2u, &_uv, 2); }} }}");
-            }
-            _ => {
-                emit_unboxed_body(out, view, core::slice::from_ref(inst), None, "                ");
-                let (_, defs) = crate::analyze::op_use_def(inst.op, 256);
-                for r in defs.iter() {
-                    written_so_far.insert(r);
-                }
-            }
+        CountedLoop::StringByteLoop {
+            loop_top,
+            ra,
+            rb,
+            str_reg,
+            acc,
+            ic,
+            kind,
+            ..
+        } => {
+            crate::loop_opt_str::emit_string_byte_loop(
+                out,
+                loop_top,
+                ra,
+                rb,
+                str_reg,
+                acc,
+                ic,
+                kind,
+                live_at_loop_top,
+                nregs,
+                frame_backed,
+                prefix,
+            );
         }
-    }
-    if inc_at_backedge {
-        let _ = writeln!(out, "                _d{ra} += 1.0;");
-    }
-    let cmp = if is_le { "<=" } else { "<" };
-    let _ = writeln!(out, "                if (__builtin_expect(_d{ra} {cmp} _d{rb}, 1)) {{");
-    let _ = writeln!(out, "                    _it_done = 1u;");
-    let _ = writeln!(out, "                    if (__builtin_expect(--budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                        vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
-    let _ = writeln!(out, "                        budget = ibex_slow_budget(vm);");
-    let _ = writeln!(out, "                        if (__builtin_expect(budget == 0u, 0)) {{");
-    for &r in written_nums {
-        let _ = writeln!(out, "                            r{r} = f64_to_u64(_d{r});");
-    }
-    emit_live_spill_line(
-        out,
-        "                            ",
-        live_at_loop_top,
-        loop_top,
-        nregs,
-        frame_backed,
-        prefix,
-    );
-    let _ = writeln!(out, "                            vm->paused_regs = fp->regs;");
-    let _ = writeln!(out, "                            vm->paused_ics = fm->ics;");
-    let _ = writeln!(out, "                            vm->fuel_budget_left = 0u;");
-    let _ = writeln!(out, "                            return DISPATCH_BUDGET;");
-    let _ = writeln!(out, "                        }}");
-    let _ = writeln!(out, "                    }}");
-    let _ = writeln!(out, "                    continue;");
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "                break;");
-    let _ = writeln!(out, "            }}");
-    for &r in written_nums {
-        let _ = writeln!(out, "            r{r} = f64_to_u64(_d{r});");
-    }
-    let _ = writeln!(out, "            goto L_pc_{after_pc};");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    if has_top_bail {
-        let _ = writeln!(out, "L_tnl_bail_{loop_top}: ;");
     }
 }
 
@@ -1101,7 +1163,7 @@ fn emit_dense_array_read_loop(
     let _ = writeln!(out, "    }}");
 }
 
-fn emit_live_spill_line(
+pub(crate) fn emit_live_spill_line(
     out: &mut String,
     ind: &str,
     regs: RegSet,
@@ -1118,90 +1180,6 @@ fn emit_live_spill_line(
     }
     crate::emit::emit_clear_dead(out, "_sr", nregs, regs, prefix);
     let _ = writeln!(out, "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; }}");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_uint8_sum_loop(
-    out: &mut String,
-    loop_top: usize,
-    after_pc: usize,
-    obj: u8,
-    ra: u8,
-    rb: u8,
-    acc: u8,
-    elem: u8,
-    live_at_loop_top: RegSet,
-    nregs: usize,
-    frame_backed: bool,
-    prefix: &str,
-) {
-    let _ = writeln!(
-        out,
-        "    if (__builtin_expect((r{ra} < FIRST_TAG_BITS) & (r{rb} < FIRST_TAG_BITS) & (r{acc} < FIRST_TAG_BITS) & ((r{obj} & PTAG_MASK) == PTAG_OBJECT), 1)) {{"
-    );
-    let _ = writeln!(out, "        uint8_t *_o = cage + (uint32_t)r{obj};");
-    let _ = writeln!(out, "        uint32_t _meta; memcpy(&_meta, _o, 4);");
-    let _ = writeln!(
-        out,
-        "        if (__builtin_expect((_meta & (0xffu | FLAG_TA_AUTO_LEN)) == CELL_TYPED_ARRAY && (_meta >> 16) == 0u, 1)) {{"
-    );
-    let _ = writeln!(out, "            uint32_t _ab, _ta_h; memcpy(&_ab, _o + 8, 4); memcpy(&_ta_h, _o + 24, 4);");
-    let _ = writeln!(out, "            uint32_t _abm = 0u, _aept = 0u;");
-    let _ = writeln!(out, "            if (_ab != 0u) {{ memcpy(&_abm, cage + _ab, 4); memcpy(&_aept, cage + _ab + 16, 4); }}");
-    let _ = writeln!(out, "            double _di = u64_to_f64(r{ra}), _dlim = u64_to_f64(r{rb}), _acc = u64_to_f64(r{acc});");
-    let _ = writeln!(
-        out,
-        "            if (__builtin_expect((_abm & 0xffu) == CELL_ARRAY_BUFFER && (_abm & FLAG_AB_RESIZABLE) == 0u && _aept != 0u && _aept == _ta_h && _di >= 0.0 && _di <= 2147483647.0 && _dlim >= 0.0 && _dlim <= 2147483647.0 && r{acc} != UINT64_C(0x8000000000000000), 1)) {{"
-    );
-    let _ = writeln!(out, "                uint32_t _i = (uint32_t)_di, _lim = (uint32_t)_dlim, _len;");
-    let _ = writeln!(out, "                memcpy(&_len, _o + 4, 4);");
-    let _ = writeln!(out, "                const uint8_t *_dp; uint32_t _av;");
-    let _ = writeln!(
-        out,
-        "                if (__builtin_expect(budget > 0u && (double)_i == _di && (double)_lim == _dlim && _i < _lim && _lim <= _len && ept_resolve_typed_array_ro(vm, _o, &_dp, &_av) && _lim <= _av && floor(_acc) == _acc && fabs(_acc) + (double)(_lim - _i) * 255.0 <= 9007199254740992.0, 1)) {{"
-    );
-    let _ = writeln!(out, "                    while (_i + 1u < _lim) {{");
-    let _ = writeln!(out, "                        uint32_t _rem = (_lim - 1u) - _i;");
-    let _ = writeln!(out, "                        uint32_t _chunk = _rem < budget ? _rem : budget;");
-    let _ = writeln!(out, "                        uint32_t _end = _i + _chunk;");
-    let _ = writeln!(out, "                        uint64_t _isum = 0;");
-    let _ = writeln!(out, "                        for (uint32_t _k = _i; _k < _end; _k++) _isum += (uint64_t)_dp[_k];");
-    let _ = writeln!(out, "                        _acc += (double)_isum;");
-    let _ = writeln!(out, "                        _i = _end;");
-    let _ = writeln!(out, "                        budget -= _chunk;");
-    let _ = writeln!(out, "                        if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                            vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
-    let _ = writeln!(out, "                            budget = ibex_slow_budget(vm);");
-    let _ = writeln!(out, "                            if (__builtin_expect(budget == 0u, 0)) {{");
-    let _ = writeln!(out, "                                r{acc} = f64_to_u64(_acc);");
-    let _ = writeln!(out, "                                r{ra} = f64_to_u64((double)_i);");
-    let _ = writeln!(out, "                                r{elem} = f64_to_u64((double)_dp[_i - 1u]);");
-    emit_live_spill_line(
-        out,
-        "                                ",
-        live_at_loop_top,
-        loop_top,
-        nregs,
-        frame_backed,
-        prefix,
-    );
-    let _ = writeln!(out, "                                vm->paused_regs = fp->regs;");
-    let _ = writeln!(out, "                                vm->paused_ics = fm->ics;");
-    let _ = writeln!(out, "                                vm->fuel_budget_left = 0u;");
-    let _ = writeln!(out, "                                return DISPATCH_BUDGET;");
-    let _ = writeln!(out, "                            }}");
-    let _ = writeln!(out, "                        }}");
-    let _ = writeln!(out, "                    }}");
-    let _ = writeln!(out, "                    uint8_t _last = _dp[_i];");
-    let _ = writeln!(out, "                    _acc += (double)_last;");
-    let _ = writeln!(out, "                    r{elem} = f64_to_u64((double)_last);");
-    let _ = writeln!(out, "                    r{acc} = f64_to_u64(_acc);");
-    let _ = writeln!(out, "                    r{ra} = f64_to_u64((double)_lim);");
-    let _ = writeln!(out, "                    goto L_pc_{after_pc};");
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1260,6 +1238,26 @@ fn emit_pure_numeric_loop(
             st - 1
         );
         let _ = writeln!(out, "                uint32_t _rem_be = _total - 1u;");
+        if let Some(int_plan) =
+            crate::loop_opt_int::analyze_int_pure_loop(view, body, ra, rb, live_in, written)
+        {
+            crate::loop_opt_int::emit_int_pure_fast_path(
+                out,
+                view,
+                body,
+                &int_plan,
+                loop_top,
+                after_pc,
+                ra,
+                live_in,
+                written,
+                all_regs,
+                live_at_loop_top,
+                nregs,
+                frame_backed,
+                prefix,
+            );
+        }
         let _ = writeln!(out, "                while (_rem_be > 0u) {{");
         let _ = writeln!(out, "                    uint32_t _chunk = _rem_be < budget ? _rem_be : budget;");
         let _ = writeln!(out, "                    for (uint32_t _c = 0; _c < _chunk; _c++) {{");
@@ -1350,7 +1348,7 @@ fn d_ref(r: u8, int_ra: Option<u8>) -> String {
     }
 }
 
-fn emit_unboxed_body(
+pub(crate) fn emit_unboxed_body(
     out: &mut String,
     view: &ModuleView<'_>,
     body: &[Inst],
@@ -1409,8 +1407,14 @@ fn emit_unboxed_body(
                 }
             }
             DecodedOp::BitAndI8N { dst, src, imm } => {
-                let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };
-                let _ = writeln!(out, "{ind}_d{dst} = (double)({s} & (int32_t)({imm}));");
+                if Some(src) == int_ra {
+                    let _ = writeln!(out, "{ind}_d{dst} = (double)(_ic & (int32_t)({imm}));");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ind}_d{dst} = (double)(js_to_i32(_d{src}) & (int32_t)({imm}));"
+                    );
+                }
             }
             DecodedOp::BitAndU16N { dst, src, imm } => {
                 let s = if Some(src) == int_ra { "_ic".to_owned() } else { format!("js_to_i32(_d{src})") };

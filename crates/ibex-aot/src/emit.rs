@@ -54,6 +54,8 @@ pub struct ModuleCallHints<'a> {
     pub compiled_fns: &'a BTreeSet<u32>,
     pub dispatch_leaf_set: &'a BTreeSet<u32>,
     pub unique_fn_by_name: &'a BTreeMap<&'a [u8], u32>,
+    pub num_leaves: &'a [(u32, u16, Option<u64>)],
+    pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
 }
 
 pub(crate) struct EmitCtx<'a> {
@@ -308,6 +310,10 @@ pub fn emit_function(
         ta_plan,
     };
 
+    if let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
+        crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
+    }
+
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
@@ -321,7 +327,7 @@ pub fn emit_function(
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if let Some(cl) = fa.counted_loops.get(&pc) {
-            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
+            emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves);
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
     }

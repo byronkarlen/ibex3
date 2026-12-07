@@ -286,6 +286,17 @@ impl ModuleBuilder {
         idx
     }
 
+    pub fn obj_template_entries(&self, idx: u16) -> Option<&[(u32, LiteralConst)]> {
+        self.obj_tmpls.get(idx as usize).map(Vec::as_slice)
+    }
+
+    pub fn is_proto_key_str(&self, str_id: u32) -> bool {
+        matches!(
+            self.strings.get(str_id as usize),
+            Some(PoolString::Ascii(s)) if s == "__proto__"
+        )
+    }
+
     pub fn add_arr_template(&mut self, entries: Vec<LiteralConst>) -> u16 {
         let idx = self.arr_tmpls.len() as u16;
         self.arr_tmpls.push(entries);

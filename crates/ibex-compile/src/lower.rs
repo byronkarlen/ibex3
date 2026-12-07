@@ -423,9 +423,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
-        let (code, handlers, lines) =
-            self.ir
-                .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
+        let (code, handlers, lines) = self.ir.finish_with_module(
+            self.local_top,
+            self.num_params,
+            &mut self.max_regs,
+            line_index,
+            Some(self.module),
+        )?;
         let fn_flags = crate::class_scope::compute_fn_flags(
             unit,
             self.analysis.ctor_class.contains_key(&self.id),

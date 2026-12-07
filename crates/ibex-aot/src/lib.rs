@@ -8,13 +8,21 @@
 
 pub mod analyze;
 pub mod dataview_opt;
+pub mod direct_call;
 pub mod emit;
 pub mod emit_ic;
 pub mod fast_leaf;
 pub mod loop_opt;
+pub mod loop_opt_call;
+pub mod loop_opt_int;
+mod loop_opt_str;
+mod loop_opt_typed;
 pub mod num_opt;
+pub mod report;
 pub mod select;
 pub mod ta_opt;
+
+pub use report::{AotFuncReport, AotLoopEntry, AotModuleReport, analyze_module_report};
 
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
@@ -83,6 +91,8 @@ struct PreparedModule<'a> {
     dispatch_leaf_set: std::collections::BTreeSet<u32>,
     compiled_fns: std::collections::BTreeSet<u32>,
     unique_fn_by_name: std::collections::BTreeMap<&'a [u8], u32>,
+    num_leaves: Vec<(u32, u16, Option<u64>)>,
+    numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
 }
 
 fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<PreparedModule<'a>, String> {
@@ -96,6 +106,8 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     let mut compiled = Vec::with_capacity(nf as usize);
     let mut analyses = Vec::with_capacity(nf as usize);
     let mut fast_leaves = Vec::new();
+    let mut num_leaves: Vec<(u32, u16, Option<u64>)> = Vec::new();
+    let mut numeric_twins: Vec<Option<direct_call::NumericTwinInfo>> = Vec::with_capacity(nf as usize);
     for id in 0..nf {
         let want_compile = opts
             .compile_mask
@@ -137,13 +149,20 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
                 }
+                if loop_opt_call::is_pure_numeric_leaf(&fa) {
+                    let ib = loop_opt_call::pure_numeric_leaf_int_bound(&view, &fa);
+                    num_leaves.push((id, fa.meta.num_params, ib));
+                }
+                numeric_twins.push(direct_call::analyze_numeric_twin(&fa));
                 compiled.push(true);
                 analyses.push(Some(fa));
             } else {
+                numeric_twins.push(None);
                 compiled.push(false);
                 analyses.push(None);
             }
         } else {
+            numeric_twins.push(None);
             compiled.push(false);
             analyses.push(None);
         }
@@ -204,6 +223,8 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
         dispatch_leaf_set,
         compiled_fns,
         unique_fn_by_name,
+        num_leaves,
+        numeric_twins,
     })
 }
 
@@ -321,8 +342,27 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         let _ = writeln!(out, "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
         let _ = writeln!(out, "static int {prefix}_try_fast_leaf_call(VmState *vm, uint8_t *cage, const CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);");
     }
+    if prep.numeric_twins.iter().any(|t| t.is_some()) {
+        direct_call::emit_numeric_twin_ctx_typedef(&mut out, prefix);
+    }
+    for twin in prep.numeric_twins.iter().flatten() {
+        direct_call::emit_numeric_twin_decl(&mut out, twin, prefix);
+    }
     out.push('\n');
     emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves);
+    for &(lid, _, ib) in &prep.num_leaves {
+        if let Some(fa) = prep.analyses[lid as usize].as_ref() {
+            loop_opt_call::emit_pure_numeric_leaf(&mut out, &prep.view, fa, prefix);
+            if ib.is_some() {
+                loop_opt_call::emit_pure_int_leaf(&mut out, &prep.view, fa, prefix);
+            }
+        }
+    }
+    for twin in prep.numeric_twins.iter().flatten() {
+        if let Some(fa) = prep.analyses[twin.fn_id as usize].as_ref() {
+            direct_call::emit_numeric_twin_fn(&mut out, &prep.view, fa, twin, prefix);
+        }
+    }
     for &lid in &prep.dispatch_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             fast_leaf::emit_fast_leaf_helper(&mut out, &prep.view, fa, prefix);
@@ -335,6 +375,8 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        num_leaves: &prep.num_leaves,
+        numeric_twins: &prep.numeric_twins,
     };
     for fa in prep.analyses.iter().flatten() {
         emit::emit_function(&mut out, &prep.view, fa, prefix, &prep.inline_leaves, has_dispatch_leaves, &call_hints);
@@ -353,6 +395,12 @@ pub struct CompileAotOptions {
     pub ubsan: bool,
     /// Compiler binary (defaults to `clang`).
     pub cc: Option<String>,
+    /// Optional target CPU (`-mcpu=<cpu>` on arm64, `-march=<cpu>` on x86-64).
+    pub target_cpu: Option<String>,
+    /// Optimize standalone AOT binary for size (`-Os`, prefer `release-size` runtime, strip output).
+    ///
+    /// @ref LLP 0021.003#2-settled-scope-reduced-option-1a — release-size AOT runtime option
+    pub optimize_size: bool,
 }
 
 /// Prefer `pgo-release/libibex_aot_rt.a` over `release/libibex_aot_rt.a` only when it exists and
@@ -493,9 +541,17 @@ fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     // @ref LLP 0007.024#22--o2-default-aot-optimization-level-cratesibex-aotsrclibrs — -O2 beats -O3 on speed, .text size, and compile time
     // UBSan verification builds compile at -O0 to avoid quadratic RAGreedy/UBSan compile blowup.
     cmd.arg("-std=gnu11")
-        .arg(if opts.ubsan { "-O0" } else { "-O2" })
+        .arg(if opts.ubsan {
+            "-O0"
+        } else if opts.optimize_size {
+            "-Os"
+        } else {
+            "-O2"
+        })
         .arg("-ffp-contract=off")
         .arg("-fno-fast-math")
+        .arg("-fno-unwind-tables")
+        .arg("-fno-asynchronous-unwind-tables")
         .arg("-ffunction-sections")
         .arg("-fdata-sections")
         .arg("-Wall")
@@ -508,6 +564,12 @@ fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     if opts.ubsan {
         cmd.arg("-fsanitize=undefined")
             .arg("-fsanitize-trap=undefined");
+    }
+    if let Some(ref cpu) = opts.target_cpu {
+        #[cfg(target_arch = "aarch64")]
+        cmd.arg(format!("-mcpu={cpu}"));
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        cmd.arg(format!("-march={cpu}"));
     }
 }
 
@@ -609,7 +671,18 @@ fn compile_aot_sharded(
             }
         }
     }
+    if prep.numeric_twins.iter().any(|t| t.is_some()) {
+        direct_call::emit_numeric_twin_ctx_typedef(&mut hdr, prefix);
+    }
     emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves);
+    for &(lid, _, ib) in &prep.num_leaves {
+        if let Some(fa) = prep.analyses[lid as usize].as_ref() {
+            loop_opt_call::emit_pure_numeric_leaf(&mut hdr, &prep.view, fa, prefix);
+            if ib.is_some() {
+                loop_opt_call::emit_pure_int_leaf(&mut hdr, &prep.view, fa, prefix);
+            }
+        }
+    }
     for &lid in &inline_set {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             fast_leaf::emit_fast_leaf_helper(&mut hdr, &prep.view, fa, prefix);
@@ -664,6 +737,8 @@ fn compile_aot_sharded(
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         unique_fn_by_name: &prep.unique_fn_by_name,
+        num_leaves: &prep.num_leaves,
+        numeric_twins: &prep.numeric_twins,
     };
     for (si, fns) in buckets.into_iter().enumerate() {
         if fns.is_empty() {
@@ -671,6 +746,12 @@ fn compile_aot_sharded(
         }
         let mut sc = String::with_capacity(64 * 1024);
         let _ = writeln!(sc, "#include \"ibex_aot_shared.h\"\n");
+        for fa in &fns {
+            if let Some(Some(twin)) = prep.numeric_twins.get(fa.fn_id as usize) {
+                direct_call::emit_numeric_twin_decl(&mut sc, twin, prefix);
+                direct_call::emit_numeric_twin_fn(&mut sc, &prep.view, fa, twin, prefix);
+            }
+        }
         for fa in fns {
             emit::emit_function(&mut sc, &prep.view, fa, prefix, &prep.inline_leaves, has_dispatch_leaves, &call_hints);
         }

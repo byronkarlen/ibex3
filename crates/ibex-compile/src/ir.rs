@@ -7,7 +7,7 @@ use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 use crate::{CompileError, Result, debug_info::{LineIndex, build_line_table}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Label(usize);
+pub(crate) struct Label(pub(crate) usize);
 
 #[derive(Clone)]
 pub(crate) enum Instruction {
@@ -35,8 +35,8 @@ pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
     pub(crate) spans: Vec<Option<u32>>,
     pub(crate) current_span: Option<u32>,
-    labels: usize,
-    handlers: Vec<(Label, Label, Label, u8)>,
+    pub(crate) labels: usize,
+    pub(crate) handlers: Vec<(Label, Label, Label, u8)>,
     /// Instruction index of proven-pure `GetById` -> whether the own data property value is provably primitive.
     pub(crate) pure_prop_reads: crate::pool::FxHashMap<usize, bool>,
     pub(crate) private_cells: Registers,
@@ -108,11 +108,22 @@ impl Ir {
     }
 
     pub fn finish(
+        self,
+        temp_start: u16,
+        num_params: u16,
+        max_regs: &mut u16,
+        line_index: &LineIndex<'_>,
+    ) -> Result<(Vec<u8>, Vec<ExceptionHandler>, Vec<LineEntry>)> {
+        self.finish_with_module(temp_start, num_params, max_regs, line_index, None)
+    }
+
+    pub fn finish_with_module(
         mut self,
         temp_start: u16,
         num_params: u16,
         max_regs: &mut u16,
         line_index: &LineIndex<'_>,
+        module: Option<&mut ibex_bc::ModuleBuilder>,
     ) -> Result<(Vec<u8>, Vec<ExceptionHandler>, Vec<LineEntry>)> {
         if self.pure_prop_reads.len() >= 2 {
             crate::opt::property_cse(&mut self, max_regs);
@@ -120,6 +131,10 @@ impl Ir {
         let private_cells = self.private_cells;
         crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
         self.forward_moves(temp_start);
+        if let Some(module) = module {
+            crate::opt::scalar_replace_dead_literals(&mut self, module, max_regs);
+            self.forward_moves(temp_start);
+        }
         crate::opt::peephole(&mut self, temp_start);
         self.remove_fallthrough_jumps();
         *max_regs = self.compute_max_regs(num_params);

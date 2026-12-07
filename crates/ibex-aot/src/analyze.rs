@@ -154,7 +154,8 @@ pub struct Inst {
 
 #[derive(Clone, Debug)]
 pub enum CountedLoop {
-    /// `for (; i < lim; i++) acc += ta[i]` on a `Uint8Array` (or `PackedDouble` array).
+    /// `for (; i < lim; i++) acc += ta[i]` on a `TypedArray` or `PackedDouble` array
+    /// (both bottom-tested `IncAndJLessN` and top-tested `GetLength` + `JLess` forms).
     Uint8Sum {
         loop_top: usize,
         after_pc: usize,
@@ -163,6 +164,7 @@ pub enum CountedLoop {
         rb: u8,
         acc: u8,
         elem: u8,
+        top_tested: bool,
     },
     /// Pure single-block numeric loop ending in `IncAndJLessN ra, rb, -> loop_top`.
     PureNumeric {
@@ -203,11 +205,71 @@ pub enum CountedLoop {
         rb: u8,
         inc_at_backedge: bool,
         is_le: bool,
+        /// `Some(len_obj)` for top-tested `GetLength rb, len_obj; JLess ra, rb; Jmp exit; ...; AddI8N ra, ra, 1; Jmp top`.
+        top_tested_len_obj: Option<u8>,
         /// `(arr_reg, is_written)` pairs for all invariant array/TypedArray operands.
         arr_regs: Vec<(u8, bool)>,
         live_in_nums: Vec<u8>,
         written_nums: Vec<u8>,
         all_num_regs: Vec<u8>,
+        /// Hoisted pure `Math.*` calls inside the loop body (resolved via preheader PIC checks).
+        math_calls: Vec<HoistedMathCall>,
+    },
+    /// Single-block counted loop invoking 1 invariant `Call0..3` or `CallProp0` pure numeric leaf
+    /// (`m-call0`, `m-call1`, `m-call3`, `m-call-method`) with hoisted preheader closure/PIC dispatch.
+    ///
+    /// @ref LLP 0021.000#22-counted-loop-call03--callprop0-pure-leaf-inlining-cratesibex-aotsrcloop_opt_callrs — CallLeafLoop
+    CallLeafLoop {
+        loop_top: usize,
+        inc_idx: usize,
+        ra: u8,
+        rb: u8,
+        call: crate::loop_opt_call::LoopLeafCallSite,
+        live_in_nums: Vec<u8>,
+        carried_nums: Vec<u8>,
+        all_num_regs: Vec<u8>,
+    },
+    /// Hoisted 1-byte string `charCodeAt(i)` counted loop (byte-match counter, 32-bit polynomial
+    /// hash, or 32-bit byte reduction).
+    StringByteLoop {
+        loop_top: usize,
+        after_pc: usize,
+        ra: u8,
+        rb: u8,
+        str_reg: u8,
+        acc: u8,
+        atom: u16,
+        ic: u16,
+        kind: StringByteKind,
+    },
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct HoistedMathCall {
+    pub call_pc: usize,
+    pub ic_g: u16,
+    pub ic_p: u16,
+    pub atom_p: u16,
+    pub base: u8,
+    pub dst: u8,
+    pub argc: u8,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum StringByteKind {
+    CountMatch {
+        needle: u8,
+        match_eq: bool,
+        delta: i8,
+    },
+    PolyHash32 {
+        mult: i32,
+    },
+    Reduce32 {
+        op: char,
+    },
+    CopyToTypedArray {
+        dst_arr: u8,
     },
 }
 

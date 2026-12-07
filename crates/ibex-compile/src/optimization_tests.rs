@@ -140,8 +140,8 @@ fn dot_inlines_and_cses_to_three_property_reads() {
     );
     // Standalone `dot(o)` receives an arbitrary object (may have getters / Proxy / valueOf) so all 6 reads remain.
     assert_eq!(count(&code(&bytes, "dot"), Opcode::GetById), 6);
-    // Inlined `dot({x:2,y:3,z:4})` proves own numeric data properties so CSE reduces to 3 reads.
-    assert_eq!(count(&code(&bytes, "benchMain"), Opcode::GetById), 3);
+    // Inlined non-escaping object literal `dot({x:2,y:3,z:4})` scalar-replaces to 0 GetById reads.
+    assert_eq!(count(&code(&bytes, "benchMain"), Opcode::GetById), 0);
     assert_eq!(call_count(&code(&bytes, "benchMain")), 0);
     assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 26.0);
     assert_eq!(
@@ -169,11 +169,16 @@ fn property_cse_respects_observable_getters_and_valueof_mutations() {
         "function f(){const o={x:1};const t={valueOf(){o.x=10;return 1;}};return (o.x+t)+o.x;}",
     );
     assert_eq!(count(&code(&bytes3, "f"), Opcode::GetById), 2);
-    // Proven unescaped local plain data object with numeric values DOES CSE cleanly to 3 reads.
+    // Proven unescaped local plain data object with numeric values scalar-replaces to 0 reads.
     let bytes4 = compile(
         "function f(){const o={x:2,y:3,z:4};return o.x*o.y+o.y*o.z+o.z*o.x;}",
     );
-    assert_eq!(count(&code(&bytes4, "f"), Opcode::GetById), 3);
+    assert_eq!(count(&code(&bytes4, "f"), Opcode::GetById), 0);
+    // Multi-block unescaped plain data object cannot be scalar-replaced intrablock, so CSE reduces 6 reads to 3.
+    let bytes5 = compile(
+        "function f(c){const o={x:2,y:3,z:4};if(c){return o.x*o.y+o.y*o.z+o.z*o.x;}return 0;}",
+    );
+    assert_eq!(count(&code(&bytes5, "f"), Opcode::GetById), 3);
 }
 
 #[test]
@@ -546,4 +551,35 @@ fn counted_le_loop_fusion_and_readonly_captured_array_hoist() {
     let bench = code(&hoisted, "benchMain");
     assert!(count(&bench, Opcode::IncAndJLessN) >= 1);
     assert_eq!(count(&bench, Opcode::LoadCell), 1, "ARR LoadCell must be hoisted out of loop");
+}
+
+#[test]
+fn bottom_up_leaf_inlining_and_dead_literal_scalar_replacement() {
+    let chain = compile(
+        "function h(x){return (x&7)+1;} function g(x){return h(x)+h(x+1);} function f(x){return g(x)+(x&1);} function benchMain(){let s=0;for(let i=0;i<100;i++)s+=f(i);return s;}",
+    );
+    let bench = code(&chain, "benchMain");
+    assert_eq!(call_count(&bench), 0, "f->g->h should inline completely");
+    assert_number(
+        "function h(x){return (x&7)+1;} function g(x){return h(x)+h(x+1);} function f(x){return g(x)+(x&1);} let s=0;for(let i=0;i<16;i++)s+=f(i);return s;",
+        152.0,
+    );
+
+    let vec3 = compile(
+        "function dot(a,b){return a.x*b.x+a.y*b.y+a.z*b.z;} function benchMain(){let s=0;for(let i=0;i<100;i++){const a={x:i&7,y:1,z:2};const b={x:0,y:2,z:0};s+=dot(a,b);}return s;}",
+    );
+    let vbench = code(&vec3, "benchMain");
+    assert_eq!(count(&vbench, Opcode::NewObjectWithBuffer), 0);
+    assert_eq!(count(&vbench, Opcode::PutOwnBySlot), 0);
+    assert_eq!(count(&vbench, Opcode::GetById), 0);
+    assert_eq!(call_count(&vbench), 0);
+    assert_number(
+        "function dot(a,b){return a.x*b.x+a.y*b.y+a.z*b.z;} let s=0;for(let i=0;i<100;i++){const a={x:i&7,y:1,z:2};const b={x:1,y:2,z:3};s+=dot(a,b);}return s;",
+        1142.0,
+    );
+
+    let esc = compile(
+        "function benchMain(){let last=null,s=0;for(let i=0;i<10;i++){const o={a:i&1,b:1};if(o!==last)s+=o.a;last=o;}return s;}",
+    );
+    assert_eq!(count(&code(&esc, "benchMain"), Opcode::NewObjectWithBuffer), 1);
 }

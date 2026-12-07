@@ -298,7 +298,22 @@ fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
     compile_with_report(source, opts).map(|(bytes, _)| bytes)
 }
 
+fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
+    if !source.starts_with("#!") {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let rest = match source.find('\n') {
+        Some(nl) => &source[nl..],
+        None => "",
+    };
+    let mut out = String::with_capacity(rest.len());
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, BoundaryReport)> {
+    let stripped = strip_shebang(source);
+    let source = stripped.as_ref();
     opts.check_cancelled(CancelPoint::Entry)?;
     limits::check_source_limits_with_offset(
         source,

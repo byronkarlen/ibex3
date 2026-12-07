@@ -248,10 +248,12 @@ impl<'a> Facts<'a> {
                 .collect::<Option<FxHashSet<_>>>();
             let Some(params) = params else { continue };
             if let Some(body) = facts.returns[id as usize] {
-                if leaf_cost(body, analysis, &params, None).is_some_and(|cost| cost <= 24) {
+                if let Some(cost) = leaf_cost(body, analysis, &params, None, None)
+                    && cost <= 24
+                {
                     facts.inline.insert(symbol, id);
                     facts.inline_owner.insert(symbol, same_owner_only.then_some(decl_owner));
-                } else if leaf_cost(body, analysis, &params, Some(decl_owner))
+                } else if leaf_cost(body, analysis, &params, Some(decl_owner), None)
                     .is_some_and(|cost| cost <= 24)
                 {
                     facts.inline.insert(symbol, id);
@@ -263,6 +265,77 @@ impl<'a> Facts<'a> {
                 facts.inline_stmts[id as usize] = Some(stmts);
                 facts.inline.insert(symbol, id);
                 facts.inline_owner.insert(symbol, same_owner_only.then_some(decl_owner));
+            }
+        }
+        // @ref LLP 0021.004#31-bottom-up-factsinline-cratesibex-compilesrcfactsrs--exprrs — bottom-up acyclic leaf inlining
+        let mut root_inline_candidates = Vec::new();
+        let mut inline_costs: FxHashMap<SymbolId, usize> = FxHashMap::default();
+        for (&symbol, &id) in &facts.callables {
+            if analysis.scoping.symbol_scope_id(symbol) != analysis.scoping.root_scope_id() {
+                continue;
+            }
+            if !analysis.writes[&symbol].is_empty() {
+                continue;
+            }
+            let Unit::Function(f) = analysis.functions[id as usize] else {
+                continue;
+            };
+            if f.r#type != FunctionType::FunctionDeclaration
+                || f.params.rest.is_some()
+                || f.r#async
+                || f.generator
+            {
+                continue;
+            }
+            let Some(params) = f
+                .params
+                .items
+                .iter()
+                .map(|p| {
+                    if p.initializer.is_some() {
+                        return None;
+                    }
+                    let BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                        return None;
+                    };
+                    id.symbol_id.get()
+                })
+                .collect::<Option<FxHashSet<_>>>()
+            else {
+                continue;
+            };
+            if let Some(body) = facts.returns[id as usize] {
+                if let Some(cost) = leaf_cost(body, analysis, &params, None, None)
+                    && cost <= 32
+                {
+                    inline_costs.insert(symbol, cost);
+                    facts.inline.insert(symbol, id);
+                    facts.inline_owner.entry(symbol).or_insert(None);
+                } else {
+                    root_inline_candidates.push((symbol, id, params, body));
+                }
+            }
+        }
+        root_inline_candidates.sort_by_key(|&(_, id, _, _)| id);
+        for _round in 0..4 {
+            let mut newly_accepted = Vec::new();
+            for &(symbol, id, ref params, body) in &root_inline_candidates {
+                if inline_costs.contains_key(&symbol) {
+                    continue;
+                }
+                if let Some(cost) = leaf_cost(body, analysis, params, None, Some(&inline_costs))
+                    && cost <= 32
+                {
+                    newly_accepted.push((symbol, id, cost));
+                }
+            }
+            if newly_accepted.is_empty() {
+                break;
+            }
+            for (symbol, id, cost) in newly_accepted {
+                inline_costs.insert(symbol, cost);
+                facts.inline.insert(symbol, id);
+                facts.inline_owner.entry(symbol).or_insert(None);
             }
         }
         facts.immutable_captures(analysis, nodes, &declarations);
@@ -673,7 +746,7 @@ impl<'a> Facts<'a> {
                         })
                         .collect::<FxHashSet<_>>();
                     if self.returns[*function as usize]
-                        .is_some_and(|body| leaf_cost(body, analysis, &params, None).is_some())
+                        .is_some_and(|body| leaf_cost(body, analysis, &params, None, None).is_some())
                     {
                         self.methods.insert((symbol, key), *function);
                     }
@@ -1153,6 +1226,7 @@ fn leaf_cost(
     analysis: &Analysis<'_>,
     params: &FxHashSet<SymbolId>,
     outer_owner: Option<u16>,
+    inline_costs: Option<&FxHashMap<SymbolId, usize>>,
 ) -> Option<usize> {
     Some(match e.without_parentheses() {
         Expression::Identifier(id)
@@ -1173,18 +1247,36 @@ fn leaf_cost(
         | Expression::NullLiteral(_)
         | Expression::StringLiteral(_) => 1,
         Expression::BinaryExpression(e) if e.operator.as_str() != "**" => {
-            1 + leaf_cost(&e.left, analysis, params, outer_owner)?
-                + leaf_cost(&e.right, analysis, params, outer_owner)?
+            1 + leaf_cost(&e.left, analysis, params, outer_owner, inline_costs)?
+                + leaf_cost(&e.right, analysis, params, outer_owner, inline_costs)?
         }
         Expression::UnaryExpression(e) if e.operator.as_str() != "delete" => {
-            1 + leaf_cost(&e.argument, analysis, params, outer_owner)?
+            1 + leaf_cost(&e.argument, analysis, params, outer_owner, inline_costs)?
         }
         Expression::StaticMemberExpression(e) => {
-            1 + leaf_cost(&e.object, analysis, params, outer_owner)?
+            1 + leaf_cost(&e.object, analysis, params, outer_owner, inline_costs)?
         }
         Expression::ComputedMemberExpression(e) => {
-            1 + leaf_cost(&e.object, analysis, params, outer_owner)?
-                + leaf_cost(&e.expression, analysis, params, outer_owner)?
+            1 + leaf_cost(&e.object, analysis, params, outer_owner, inline_costs)?
+                + leaf_cost(&e.expression, analysis, params, outer_owner, inline_costs)?
+        }
+        Expression::CallExpression(call) if !call.optional && inline_costs.is_some() => {
+            let ic = inline_costs.unwrap();
+            let Expression::Identifier(callee_id) = call.callee.without_parentheses() else {
+                return None;
+            };
+            let callee_sym = analysis.symbol(callee_id)?;
+            let &callee_cost = ic.get(&callee_sym)?;
+            let mut total = 1usize.checked_add(callee_cost)?;
+            for arg in &call.arguments {
+                if matches!(arg, Argument::SpreadElement(_)) {
+                    return None;
+                }
+                let arg_cost =
+                    leaf_cost(arg.to_expression(), analysis, params, outer_owner, inline_costs)?;
+                total = total.checked_add(arg_cost)?;
+            }
+            total
         }
         _ => return None,
     })
@@ -1217,7 +1309,7 @@ fn inline_stmts_cost(
                         return None;
                     }
                     if let Some(init) = d.init.as_ref() {
-                        total += 1 + leaf_cost(init, analysis, &allowed, None)?;
+                        total += 1 + leaf_cost(init, analysis, &allowed, None, None)?;
                     } else {
                         total += 1;
                     }
@@ -1243,19 +1335,19 @@ fn inline_stmts_cost(
                         1
                     }
                     AssignmentTarget::ComputedMemberExpression(m) => {
-                        1 + leaf_cost(&m.object, analysis, &allowed, None)?
-                            + leaf_cost(&m.expression, analysis, &allowed, None)?
+                        1 + leaf_cost(&m.object, analysis, &allowed, None, None)?
+                            + leaf_cost(&m.expression, analysis, &allowed, None, None)?
                     }
                     AssignmentTarget::StaticMemberExpression(m) => {
-                        1 + leaf_cost(&m.object, analysis, &allowed, None)?
+                        1 + leaf_cost(&m.object, analysis, &allowed, None, None)?
                     }
                     _ => return None,
                 };
-                total += lhs_cost + leaf_cost(&a.right, analysis, &allowed, None)?;
+                total += lhs_cost + leaf_cost(&a.right, analysis, &allowed, None, None)?;
             }
             Statement::ReturnStatement(r) if is_last => {
                 if let Some(arg) = r.argument.as_ref() {
-                    total += 1 + leaf_cost(arg, analysis, &allowed, None)?;
+                    total += 1 + leaf_cost(arg, analysis, &allowed, None, None)?;
                 }
             }
             _ => return None,
