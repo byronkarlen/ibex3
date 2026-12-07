@@ -211,6 +211,15 @@ struct ParsedUnit {
 
 /// Link `entry_path` and all transitive relative `.ibx.ts` imports into a [`LinkedSource`].
 pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnostic>> {
+    link_module_path_with_entry_src(entry_path, None)
+}
+
+/// Same as [`link_module_path`], with an optional in-memory override source for the entry file
+/// (used by multi-file `--fix-dry-run`).
+pub fn link_module_path_with_entry_src(
+    entry_path: &Path,
+    entry_override: Option<&str>,
+) -> Result<LinkedSource, Vec<Diagnostic>> {
     let canonical_entry = std::fs::canonicalize(entry_path).map_err(|e| {
         vec![Diagnostic {
             code: "IBX0002",
@@ -231,6 +240,7 @@ pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnosti
         order: Vec::new(),
         exports_by_file: HashMap::default(),
         diags: Vec::new(),
+        entry_override: entry_override.map(str::to_owned),
     };
     state.visit(&canonical_entry, entry_path, true);
     if !state.diags.is_empty() {
@@ -285,6 +295,7 @@ struct LinkState {
     order: Vec<ParsedUnit>,
     exports_by_file: HashMap<PathBuf, HashMap<String, ExportKind>>,
     diags: Vec<Diagnostic>,
+    entry_override: Option<String>,
 }
 
 impl LinkState {
@@ -293,19 +304,24 @@ impl LinkState {
             return;
         }
         let display = display_path.display().to_string();
-        let Ok(src) = std::fs::read_to_string(canonical) else {
-            self.diags.push(Diagnostic {
-                code: "IBX0002",
-                severity: crate::diag::Severity::Error,
-                file: display,
-                line: 1,
-                col: 1,
-                message: format!("Failed to read `{}`", canonical.display()),
-                why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
-                fix_hint: "Verify the relative import path.".into(),
-                edits: Vec::new(),
-            });
-            return;
+        let src = if is_entry && let Some(ref ov) = self.entry_override {
+            ov.clone()
+        } else {
+            let Ok(s) = std::fs::read_to_string(canonical) else {
+                self.diags.push(Diagnostic {
+                    code: "IBX0002",
+                    severity: crate::diag::Severity::Error,
+                    file: display,
+                    line: 1,
+                    col: 1,
+                    message: format!("Failed to read `{}`", canonical.display()),
+                    why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
+                    fix_hint: "Verify the relative import path.".into(),
+                    edits: Vec::new(),
+                });
+                return;
+            };
+            s
         };
 
         self.visiting.push(canonical.to_path_buf());

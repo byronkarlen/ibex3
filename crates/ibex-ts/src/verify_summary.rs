@@ -1290,6 +1290,7 @@ fn prove_diff_measure_decreases(
         union_field_var: vmap.union_field_var.clone(),
         struct_field_ranges: vmap.struct_field_ranges.clone(),
         global_ranges: vmap.global_ranges.clone(),
+        global_va_len_vars: vmap.global_va_len_vars.clone(),
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         names: ext_names,

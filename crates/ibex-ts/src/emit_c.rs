@@ -82,6 +82,7 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
             owned_va_ptrs: Vec::new(),
+            va_temp_slots: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -300,6 +301,7 @@ fn emit_fn_prototypes(
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
             owned_va_ptrs: Vec::new(),
+            va_temp_slots: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -337,6 +339,7 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) old_snapshots: Vec<(usize, String)>,
     pub(crate) old_param_snaps: Vec<(LocalId, String)>,
     pub(crate) owned_va_ptrs: Vec<LocalId>,
+    pub(crate) va_temp_slots: Vec<(usize, Ty)>,
     pub(crate) in_old_eval: bool,
     pub(crate) cur_result_var: Option<String>,
     pub(crate) while_measures: Vec<(String, String)>,
@@ -403,8 +406,9 @@ impl<'a> FnCEmitter<'a> {
                 (!l.is_param && matches!(l.ty, Ty::ValueArray(_))).then_some(LocalId(idx as u32))
             })
             .collect();
-        if !targets.is_empty() || !owned_vas.is_empty() {
-            self.emit_impl_fn_with_old_snaps(&targets, &owned_vas, req_prefix);
+        let va_temps = crate::emit_c_old::collect_unnamed_va_temps(self.func);
+        if !targets.is_empty() || !owned_vas.is_empty() || !va_temps.is_empty() {
+            self.emit_impl_fn_with_old_snaps(&targets, &owned_vas, &va_temps, req_prefix);
             return;
         }
         let is_rec = self.is_fn_recursive(self.func.id);
@@ -765,8 +769,19 @@ impl<'a> FnCEmitter<'a> {
             }
             Stmt::Assign { local, value, .. } => {
                 let rhs = self.eval_expr(value);
-                self.write_indent();
-                let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
+                if self.owned_va_ptrs.contains(local) {
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}",
+                        local.0
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
+                } else {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "l_{} = {rhs};", local.0);
+                }
             }
             Stmt::IndexAssign {
                 buf,

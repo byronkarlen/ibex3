@@ -9,13 +9,14 @@ use std::process::ExitCode;
 
 use ibex_ts::{
     CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, ModuleTheoremLock, SelfAuditOptions,
-    analyze_spec_strength, apply_diagnostic_fixes, check_and_certify, check_and_certify_path,
-    check_and_certify_path_with_report, check_and_certify_with_report,
-    check_embeddable_module, check_theorem_lock, compile_c_to_binary, compile_to_ibc,
-    emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
-    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
-    format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
-    format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem, self_audit_module,
+    analyze_spec_strength, apply_diagnostic_fixes, check_and_certify_path,
+    check_and_certify_path_with_entry_src, check_and_certify_path_with_report,
+    check_and_certify_with_report, check_embeddable_module, check_theorem_lock,
+    compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named,
+    emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift,
+    falsify_module, format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
+    format_facts_at_file_line_json, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
+    self_audit_module,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -93,6 +94,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     eprintln!("ibex3c --ibx: --spec-lock requires a baseline .ibx.ts path");
                     return ExitCode::from(2);
                 };
+                if v.to_string_lossy().starts_with('-') {
+                    eprintln!(
+                        "ibex3c --ibx: --spec-lock requires a baseline .ibx.ts path (got flag `{}`)",
+                        v.to_string_lossy()
+                    );
+                    return ExitCode::from(2);
+                }
                 spec_lock_baseline = Some(PathBuf::from(v));
             }
             "--facts-at" => {
@@ -332,8 +340,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         let mut total_edits = 0usize;
         for _ in 0..4 {
             let res = if fix_dry_run {
-                let vname = filename.clone().unwrap_or_else(|| raw_str.clone());
-                check_and_certify(&vname, &src, certify_strict)
+                check_and_certify_path_with_entry_src(&input_path, Some(&src), certify_strict)
+                    .map_err(|(d, _)| d)
             } else {
                 check_and_certify_path(&input_path, certify_strict)
             };
@@ -342,7 +350,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 Err(diags) => {
                     let entry_diags: Vec<_> = diags
                         .into_iter()
-                        .filter(|d| fix_dry_run || d.file == canon_str || d.file == raw_str)
+                        .filter(|d| d.file == canon_str || d.file == raw_str)
                         .collect();
                     let (next, applied) = apply_diagnostic_fixes(&src, &entry_diags);
                     if applied == 0 {
@@ -380,99 +388,106 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     } else {
         check_and_certify_path_with_report(&input_path, certify_strict)
     };
+    let json_stdout_active = certify_json || diagnostics_json || run_explain;
     let checked = match checked {
         Ok(c) => c,
         Err((diags, maybe_report)) => {
-            if run_explain {
-                let packets_json = match &maybe_report {
-                    Some(rep) => format_repair_packets_json(&rep.repair_packets),
-                    None => "{\"repairPackets\":[]}".to_owned(),
-                };
+            if json_stdout_active {
+                let mut parts: Vec<String> = Vec::new();
                 if diagnostics_json || certify_json {
                     let dj = format_diagnostics_json(&diags);
-                    // Merge into one valid JSON object on stdout when both JSON modes are requested.
-                    let dj_inner = dj
-                        .strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or("\"ok\":false,\"diagnostics\":[]");
-                    let packets_inner = packets_json
-                        .strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .unwrap_or("\"repairPackets\":[]");
-                    println!("{{{dj_inner},{packets_inner}}}");
+                    if let Some(inner) = strip_json_braces_and_ok(&dj) {
+                        parts.push(inner.to_owned());
+                    }
                 } else {
                     eprintln!("{}", format_diagnostics_human(&diags));
-                    println!("{packets_json}");
                 }
-            } else if diagnostics_json || certify_json {
-                println!("{}", format_diagnostics_json(&diags));
+                if run_explain {
+                    let pj = match &maybe_report {
+                        Some(rep) => format_repair_packets_json(&rep.repair_packets),
+                        None => "{\"repairPackets\":[]}".to_owned(),
+                    };
+                    if let Some(inner) = strip_json_braces_and_ok(&pj) {
+                        parts.push(inner.to_owned());
+                    }
+                }
+                if let Some((ref ff, line)) = facts_at_spec {
+                    let fj = match &maybe_report {
+                        Some(rep) => format_facts_at_file_line_json(&rep.line_facts, ff.as_deref(), line),
+                        None => format!("{{\"requestedLine\":{line},\"found\":false,\"facts\":[]}}"),
+                    };
+                    parts.push(format!("\"factsAt\":{fj}"));
+                }
+                println!("{{\"ok\":false,{}}}", parts.join(","));
             } else {
                 eprintln!("{}", format_diagnostics_human(&diags));
-            }
-            if let Some((ref ff, line)) = facts_at_spec
-                && let Some(ref rep) = maybe_report
-            {
-                let text = format_facts_at_file_line(&rep.line_facts, ff.as_deref(), line);
-                if run_explain || diagnostics_json || certify_json {
-                    eprint!("{text}");
-                } else {
-                    print!("{text}");
+                if let Some((ref ff, line)) = facts_at_spec
+                    && let Some(ref rep) = maybe_report
+                {
+                    print!("{}", format_facts_at_file_line(&rep.line_facts, ff.as_deref(), line));
                 }
             }
             return ExitCode::from(1);
         }
     };
 
-    let json_stdout_active =
-        (certify && (certify_json || diagnostics_json)) || run_explain || ((run_falsify || run_verify) && (certify_json || diagnostics_json));
     let mut json_parts: Vec<String> = Vec::new();
-    let mut exit_fail = false;
+    let mut overall_ok = true;
+    let mut has_diagnostics_field = false;
 
     if certify {
-        if certify_json || diagnostics_json {
+        if json_stdout_active && (certify_json || diagnostics_json) {
             let cj = checked.report.format_json();
-            if let Some(inner) = cj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            if let Some(inner) = strip_json_braces_and_ok(&cj)
+                && !inner.is_empty()
+            {
                 json_parts.push(inner.to_owned());
             }
-        } else if json_stdout_active {
-            eprint!("{}", checked.report.format_human());
-        } else {
+        } else if !json_stdout_active {
             print!("{}", checked.report.format_human());
+        } else {
+            eprint!("{}", checked.report.format_human());
         }
+    }
+    if diagnostics_json {
+        json_parts.push("\"diagnostics\":[]".to_owned());
+        has_diagnostics_field = true;
     }
     if run_explain {
         let pj = format_repair_packets_json(&checked.report.repair_packets);
-        if let Some(inner) = pj.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if let Some(inner) = strip_json_braces_and_ok(&pj)
+            && !inner.is_empty()
+        {
             json_parts.push(inner.to_owned());
-        }
-        if diagnostics_json && !certify {
-            json_parts.insert(0, "\"ok\":true,\"diagnostics\":[]".to_owned());
         }
     }
 
     if let Some((ref ff, line)) = facts_at_spec {
-        let text = format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line);
         if json_stdout_active {
-            eprint!("{text}");
+            let fj = format_facts_at_file_line_json(&checked.report.line_facts, ff.as_deref(), line);
+            json_parts.push(format!("\"factsAt\":{fj}"));
         } else {
-            print!("{text}");
+            print!("{}", format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line));
         }
     }
 
     if run_self_audit {
         match self_audit_module(&checked, &SelfAuditOptions::default()) {
             Ok(ar) => {
+                if !ar.ok {
+                    overall_ok = false;
+                }
                 if json_stdout_active {
-                    eprint!("{}", ar.format_human());
+                    json_parts.push(format!("\"selfAudit\":{}", ar.format_json()));
                 } else {
                     print!("{}", ar.format_human());
-                }
-                if !ar.ok {
-                    exit_fail = true;
                 }
             }
             Err(e) => {
                 eprintln!("ibex3c --ibx --self-audit: {e}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                }
                 return ExitCode::from(2);
             }
         }
@@ -485,21 +500,30 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 let cur_lock = ModuleTheoremLock::from_checked(&checked);
                 let lrep = check_theorem_lock(&base_lock, &cur_lock);
                 if !lrep.ok {
-                    if json_stdout_active {
-                        json_parts.push(format!("\"specLock\":{}", format_diagnostics_json(&lrep.diagnostics)));
-                    } else if certify_json || diagnostics_json {
-                        println!("{}", format_diagnostics_json(&lrep.diagnostics));
+                    overall_ok = false;
+                }
+                if json_stdout_active {
+                    if lrep.ok {
+                        json_parts.push("\"specLock\":{\"ok\":true,\"diagnostics\":[]}".to_owned());
                     } else {
-                        eprintln!("{}", format_diagnostics_human(&lrep.diagnostics));
+                        json_parts.push(format!(
+                            "\"specLock\":{}",
+                            format_diagnostics_json(&lrep.diagnostics)
+                        ));
                     }
-                    exit_fail = true;
+                } else if !lrep.ok {
+                    eprintln!("{}", format_diagnostics_human(&lrep.diagnostics));
                 }
             }
             Err(diags) => {
-                eprintln!(
+                let msg = format!(
                     "ibex3c --ibx --spec-lock baseline failed:\n{}",
                     format_diagnostics_human(&diags)
                 );
+                eprintln!("{msg}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                }
                 return ExitCode::from(2);
             }
         }
@@ -509,13 +533,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         match analyze_spec_strength(&checked) {
             Ok(srep) => {
                 if json_stdout_active {
-                    eprint!("{}", srep.format_human());
+                    json_parts.push(format!("\"specStrength\":{}", srep.format_json()));
                 } else {
                     print!("{}", srep.format_human());
                 }
             }
             Err(e) => {
                 eprintln!("ibex3c --ibx --spec-strength: {e}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                }
                 return ExitCode::from(2);
             }
         }
@@ -524,37 +551,29 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     if run_falsify || run_verify {
         match falsify_module(&checked, &FalsifyOptions::default()) {
             Ok(frep) => {
-                if certify_json || diagnostics_json {
-                    if json_parts.is_empty() {
-                        let fj = frep.format_json();
-                        if let Some(inner) = fj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                            json_parts.push(inner.to_owned());
-                        }
-                    } else {
-                        json_parts.push(format!("\"falsify\":{}", frep.format_json().trim()));
-                    }
-                } else if run_falsify || !frep.findings.is_empty() {
-                    if json_stdout_active {
-                        eprint!("{}", frep.format_human());
-                    } else {
-                        print!("{}", frep.format_human());
-                    }
-                }
                 if !frep.ok {
-                    exit_fail = true;
+                    overall_ok = false;
+                }
+                if json_stdout_active {
+                    json_parts.push(format!("\"falsify\":{}", frep.format_json().trim()));
+                } else if run_falsify || !frep.findings.is_empty() {
+                    print!("{}", frep.format_human());
                 }
             }
             Err(e) => {
                 eprintln!("ibex3c --ibx --falsify: {e}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                }
                 return ExitCode::from(1);
             }
         }
     }
 
-    if !json_parts.is_empty() {
-        println!("{{{}}}", json_parts.join(","));
-    }
-    if exit_fail {
+    if !overall_ok {
+        if json_stdout_active {
+            emit_cli_json(false, &json_parts);
+        }
         return ExitCode::from(1);
     }
 
@@ -587,6 +606,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         || emit_seam_rs_path.is_some();
     if wants_embed && let Err(e) = check_embeddable_module(&checked.module, &checked.report) {
         eprintln!("ibex3c --ibx: {e}");
+        if json_stdout_active {
+            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+        }
         return ExitCode::from(1);
     }
 
@@ -674,10 +696,16 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         && let Err(e) = emit_bundle_with_package(&checked, &stem, &eff_pkg, dir, &c_opts)
     {
         eprintln!("ibex3c --ibx: bundle failed: {e}");
+        if json_stdout_active {
+            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &format!("bundle failed: {e}"));
+        }
         return ExitCode::from(1);
     }
 
     let Some(out_path) = output else {
+        if json_stdout_active {
+            emit_cli_json(true, &json_parts);
+        }
         return ExitCode::SUCCESS;
     };
 
@@ -694,6 +722,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             let c_src = emit_c(&checked.module, &c_opts);
             if let Err(e) = compile_c_to_binary(&c_src, &out_path, &c_opts) {
                 eprintln!("ibex3c --ibx: {e}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                }
                 return ExitCode::from(1);
             }
         }
@@ -709,8 +740,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             );
             if out_path == Path::new("-") {
                 print!("{js}");
+                return ExitCode::SUCCESS;
             } else if let Err(e) = std::fs::write(&out_path, js) {
-                eprintln!("ibex3c --ibx: failed to write {}: {e}", out_path.display());
+                let msg = format!("failed to write {}: {e}", out_path.display());
+                eprintln!("ibex3c --ibx: {msg}");
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                }
                 return ExitCode::from(2);
             }
         }
@@ -718,16 +754,77 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             match compile_to_ibc(&checked.module, runner) {
                 Ok(ibc) => {
                     if let Err(e) = std::fs::write(&out_path, ibc) {
-                        eprintln!("ibex3c --ibx: failed to write {}: {e}", out_path.display());
+                        let msg = format!("failed to write {}: {e}", out_path.display());
+                        eprintln!("ibex3c --ibx: {msg}");
+                        if json_stdout_active {
+                            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                        }
                         return ExitCode::from(2);
                     }
                 }
                 Err(e) => {
-                    eprintln!("ibex3c --ibx: .ibc compile failed: {e}");
+                    let msg = format!(".ibc compile failed: {e}");
+                    eprintln!("ibex3c --ibx: {msg}");
+                    if json_stdout_active {
+                        emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                    }
                     return ExitCode::from(1);
                 }
             }
         }
     }
+    if json_stdout_active {
+        emit_cli_json(true, &json_parts);
+    }
     ExitCode::SUCCESS
+}
+
+fn strip_json_braces_and_ok(s: &str) -> Option<&str> {
+    let inner = s.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    if let Some(rest) = inner.strip_prefix("\"ok\":true,") {
+        Some(rest)
+    } else if let Some(rest) = inner.strip_prefix("\"ok\":false,") {
+        Some(rest)
+    } else if inner == "\"ok\":true" || inner == "\"ok\":false" {
+        Some("")
+    } else {
+        Some(inner)
+    }
+}
+
+fn emit_cli_json(ok: bool, parts: &[String]) {
+    if parts.is_empty() {
+        println!("{{\"ok\":{ok}}}");
+    } else {
+        println!("{{\"ok\":{ok},{}}}", parts.join(","));
+    }
+}
+
+fn emit_cli_json_error(parts: &mut Vec<String>, has_diagnostics_field: bool, err: &str) {
+    if !has_diagnostics_field {
+        parts.push("\"diagnostics\":[]".to_owned());
+    }
+    parts.push(format!("\"error\":{}", json_quote(err)));
+    emit_cli_json(false, parts);
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

@@ -110,11 +110,131 @@ pub(crate) fn sim_step_stmt(
 }
 
 impl<'a> FnVerifier<'a> {
+    pub(crate) fn exec_switch_union(
+        &mut self,
+        scrutinee: LocalId,
+        arms: &mut [UnionSwitchArm],
+        default_body: &mut [Stmt],
+        state: Dbm,
+    ) -> FlowOut {
+        let n = self.vmap.n();
+        let mut normal = Dbm::bottom(n);
+        let breaks = Dbm::bottom(n);
+        let mut continues = Dbm::bottom(n);
+        let mut returns = Vec::new();
+        let base_facts = self.facts.clone();
+        let mut merged_facts: Option<LinFactStore> = None;
+        let prev_in_block = self.cur_stmt_in_block;
+        self.cur_stmt_in_block = false;
+        for a in arms {
+            let mut arm_s = state.clone();
+            if let Some(&tv) = self.vmap.union_tag_var.get(&scrutinee) {
+                arm_s.add_range(tv, a.tag as i128, a.tag as i128);
+            }
+            self.facts = base_facts.clone();
+            let o = self.exec_stmts(&mut a.body, arm_s);
+            let arm_exit = o.normal.join(&o.breaks);
+            if !arm_exit.is_bottom() {
+                merged_facts = Some(match merged_facts {
+                    Some(prev) => prev.intersect(&self.facts),
+                    None => self.facts.clone(),
+                });
+            }
+            normal = join_preserving_union_arms(&normal, &arm_exit, self.vmap);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        if !default_body.is_empty() {
+            self.facts = base_facts.clone();
+            let o = self.exec_stmts(default_body, state);
+            let arm_exit = o.normal.join(&o.breaks);
+            if !arm_exit.is_bottom() {
+                merged_facts = Some(match merged_facts {
+                    Some(prev) => prev.intersect(&self.facts),
+                    None => self.facts.clone(),
+                });
+            }
+            normal = normal.join(&arm_exit);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        self.cur_stmt_in_block = prev_in_block;
+        self.facts = merged_facts.unwrap_or(base_facts);
+        FlowOut {
+            normal,
+            breaks,
+            continues,
+            returns,
+        }
+    }
+
+    pub(crate) fn exec_switch_int(
+        &mut self,
+        scrutinee: &mut Expr,
+        arms: &mut [(i32, Vec<Stmt>)],
+        default_body: &mut [Stmt],
+        mut state: Dbm,
+    ) -> FlowOut {
+        let n = self.vmap.n();
+        self.check_expr(scrutinee, &mut state);
+        let s_lin = eval_lin_expr(scrutinee, &state, self.vmap);
+        let mut normal = Dbm::bottom(n);
+        let mut continues = Dbm::bottom(n);
+        let mut returns = Vec::new();
+        let base_facts = self.facts.clone();
+        let mut merged_facts: Option<LinFactStore> = None;
+        let prev_in_block = self.cur_stmt_in_block;
+        self.cur_stmt_in_block = false;
+        for (tag, body) in arms {
+            let mut arm_s = state.clone();
+            if let Some(lv) = s_lin
+                && lv.var != 0
+            {
+                let target = (*tag as i128) - lv.off;
+                arm_s.add_range(lv.var, target, target);
+            }
+            self.facts = base_facts.clone();
+            let o = self.exec_stmts(body, arm_s);
+            let arm_exit = o.normal.join(&o.breaks);
+            if !arm_exit.is_bottom() {
+                merged_facts = Some(match merged_facts {
+                    Some(prev) => prev.intersect(&self.facts),
+                    None => self.facts.clone(),
+                });
+            }
+            normal = normal.join(&arm_exit);
+            continues = continues.join(&o.continues);
+            returns.extend(o.returns);
+        }
+        self.facts = base_facts.clone();
+        let o_def = if default_body.is_empty() {
+            FlowOut::normal(state)
+        } else {
+            self.exec_stmts(default_body, state)
+        };
+        let def_exit = o_def.normal.join(&o_def.breaks);
+        if !def_exit.is_bottom() {
+            merged_facts = Some(match merged_facts {
+                Some(prev) => prev.intersect(&self.facts),
+                None => self.facts.clone(),
+            });
+        }
+        self.cur_stmt_in_block = prev_in_block;
+        self.facts = merged_facts.unwrap_or(base_facts);
+        normal = normal.join(&def_exit);
+        continues = continues.join(&o_def.continues);
+        returns.extend(o_def.returns);
+        FlowOut {
+            normal,
+            breaks: Dbm::bottom(n),
+            continues,
+            returns,
+        }
+    }
+
     pub(crate) fn exec_counted_for(&mut self, cf: &mut CountedFor, mut entry: Dbm) -> FlowOut {
-        self.check_expr(&mut cf.init, &entry);
-        self.check_expr(&mut cf.limit, &entry);
-        havoc_push_effects(&mut entry, &cf.init, self.vmap);
-        havoc_push_effects(&mut entry, &cf.limit, self.vmap);
+        self.check_expr(&mut cf.init, &mut entry);
+        self.check_expr(&mut cf.limit, &mut entry);
         apply_assign(&mut entry, cf.iv, &cf.init, self.vmap);
 
         let raw_lim_lin = eval_lin_expr(&cf.limit, &entry, self.vmap);
@@ -267,6 +387,9 @@ impl<'a> FnVerifier<'a> {
             collect_assigned_locals(&cf.body, &mut modified);
             for l in modified {
                 forget_local_dbm(&mut fallback, l, self.vmap);
+            }
+            if crate::verify_v010::stmts_touch_global_va(&cf.body) {
+                crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -444,7 +567,7 @@ impl<'a> FnVerifier<'a> {
                 };
                 let mut cond_st = st.clone();
                 havoc_push_effects(&mut cond_st, cond, vmap);
-                let b_in = refine_cond(&cond_st, cond, true, vmap);
+                let b_in = crate::verify_v010::refine_cond_after_havoc(&cond_st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);
                 out.normal = out.normal.join(&out.continues);
                 out
@@ -490,6 +613,11 @@ impl<'a> FnVerifier<'a> {
             collect_pushed_locals_expr(cond, &mut modified);
             for l in modified {
                 forget_local_dbm(&mut fallback, l, self.vmap);
+            }
+            if crate::verify_v010::stmts_touch_global_va(body)
+                || crate::verify_v010::expr_touches_global_va(cond)
+            {
+                crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
             }
             fallback
         };
@@ -587,13 +715,19 @@ impl<'a> FnVerifier<'a> {
         for l in &loop_mod_locals {
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
         }
+        if crate::verify_v010::stmts_touch_global_va(body)
+            || crate::verify_v010::expr_touches_global_va(cond)
+        {
+            for &glv in &self.vmap.global_va_len_vars {
+                loop_mod_vars.insert(glv);
+            }
+        }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
         self.facts = loop_inv_facts.clone();
-        self.check_expr(cond, &safe_inv);
         let mut cond_post = safe_inv.clone();
-        havoc_push_effects(&mut cond_post, cond, self.vmap);
-        let body_in = refine_cond(&cond_post, cond, true, self.vmap);
+        self.check_expr(cond, &mut cond_post);
+        let body_in = crate::verify_v010::refine_cond_after_havoc(&cond_post, cond, true, self.vmap);
         self.facts.refine_cond(cond, true, &body_in, self.vmap);
         let prev_in_loop = self.in_loop;
         let prev_in_block = self.cur_stmt_in_block;
@@ -607,7 +741,8 @@ impl<'a> FnVerifier<'a> {
         self.loop_body_open_brace_end = prev_loop_brace;
         self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
-        let exit_normal = refine_cond(&safe_inv, cond, false, self.vmap).join(&body_out.breaks);
+        let exit_normal = crate::verify_v010::refine_cond_after_havoc(&cond_post, cond, false, self.vmap)
+            .join(&body_out.breaks);
         FlowOut {
             normal: exit_normal,
             breaks: Dbm::bottom(self.vmap.n()),
@@ -689,10 +824,15 @@ impl FnVarMap {
                 }
             }
         }
+        let mut global_va_len_vars = Vec::new();
         for (gi, g) in module.globals.iter().enumerate() {
             if g.ty.is_buffer() && names.len() < MAX_DBM_VARS {
-                len_var.insert(BufRef::Global(GlobalId(gi as u32)), names.len());
+                let v = names.len();
+                len_var.insert(BufRef::Global(GlobalId(gi as u32)), v);
                 names.push(format!("{}.length", g.name));
+                if matches!(g.ty, Ty::ValueArray(_)) {
+                    global_va_len_vars.push(v);
+                }
             }
         }
         let mut old_locals = BTreeSet::new();
@@ -747,6 +887,7 @@ impl FnVarMap {
             union_field_var,
             struct_field_ranges,
             global_ranges,
+            global_va_len_vars,
             local_struct_id,
             result_var,
             names,

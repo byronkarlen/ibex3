@@ -158,6 +158,7 @@ impl Checker {
                     self.expect_type(lhs_ty, rhs.ty, a.span.start, "assignment");
                     rhs
                 };
+                self.check_va_assign_ownership(lid, lhs_ty, &value, a.span.start, ctx);
                 ctx.narrowed.remove(&lid);
                 out.push(Stmt::Assign {
                     local: lid,

@@ -69,6 +69,7 @@ pub(crate) fn run_no_requires_ranged_closure(
                 ret_brand_alias: ret_alias,
                 ret_is_branded: f.ret_brand.is_some(),
                 req_allowed_idents: &req_idents,
+                requires_exprs: &[],
                 fn_body_open_brace_end: f.body_open_brace_end,
             };
             let mut tmp_pkts = Vec::new();
@@ -376,32 +377,146 @@ pub(crate) fn check_checked_brand_expr(
     }
 }
 
+pub(crate) fn havoc_va_expr_direct(
+    state: &mut Dbm,
+    arr: &Expr,
+    vmap: &FnVarMap,
+    exact_zero: bool,
+) {
+    let lv_opt = match arr.kind {
+        ExprKind::Local(l) => vmap.len_var.get(&BufRef::Local(l)).copied(),
+        ExprKind::Global(g) => vmap.len_var.get(&BufRef::Global(g)).copied(),
+        _ => None,
+    };
+    if let Some(lv) = lv_opt {
+        if exact_zero {
+            state.assign_const(lv, 0);
+        } else {
+            state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+        }
+    }
+}
+
+pub(crate) fn havoc_all_global_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
+    for &lv in &vmap.global_va_len_vars {
+        state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+}
+
+pub(crate) fn refine_cond_after_havoc(
+    state: &Dbm,
+    cond: &Expr,
+    want_true: bool,
+    vmap: &FnVarMap,
+) -> Dbm {
+    let mut refined = crate::verify_t1_eval::refine_cond(state, cond, want_true, vmap);
+    havoc_push_effects(&mut refined, cond, vmap);
+    refined
+}
+
+pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::CallParam { .. } => true,
+        ExprKind::ValueArrayPush { arr, value } => {
+            matches!(arr.kind, ExprKind::Global(_))
+                || expr_touches_global_va(arr)
+                || expr_touches_global_va(value)
+        }
+        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+            matches!(arr.kind, ExprKind::Global(_)) || expr_touches_global_va(arr)
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            expr_touches_global_va(left) || expr_touches_global_va(right)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::Old(arg) => expr_touches_global_va(arg),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            expr_touches_global_va(cond)
+                || expr_touches_global_va(then_expr)
+                || expr_touches_global_va(else_expr)
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_touches_global_va),
+        _ => false,
+    }
+}
+
+pub(crate) fn stmts_touch_global_va(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Let { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::ExprStmt { expr: init, .. }
+        | Stmt::Fail { code: init, .. }
+        | Stmt::Contract { cond: init, .. } => expr_touches_global_va(init),
+        Stmt::Print { args, .. } => args.iter().any(expr_touches_global_va),
+        Stmt::Return { value: Some(v), .. } => expr_touches_global_va(v),
+        Stmt::IndexAssign { buf, index, value, .. }
+        | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            expr_touches_global_va(buf)
+                || expr_touches_global_va(index)
+                || expr_touches_global_va(value)
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            expr_touches_global_va(cond)
+                || stmts_touch_global_va(then_body)
+                || stmts_touch_global_va(else_body)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_touches_global_va(cond) || stmts_touch_global_va(body)
+        }
+        Stmt::ForCounted(cf) => {
+            expr_touches_global_va(&cf.init)
+                || expr_touches_global_va(&cf.limit)
+                || stmts_touch_global_va(&cf.body)
+        }
+        Stmt::SwitchUnion { arms, default_body, .. } => {
+            arms.iter().any(|a| stmts_touch_global_va(&a.body))
+                || stmts_touch_global_va(default_body)
+        }
+        Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            expr_touches_global_va(scrutinee)
+                || arms.iter().any(|(_, b)| stmts_touch_global_va(b))
+                || stmts_touch_global_va(default_body)
+        }
+        Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => false,
+    })
+}
+
 pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
     match &e.kind {
         ExprKind::ValueArrayPush { arr, value } => {
             havoc_push_effects(state, arr, vmap);
             havoc_push_effects(state, value, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
-            }
+            havoc_va_expr_direct(state, arr, vmap, false);
         }
         ExprKind::ValueArrayPop { arr } => {
             havoc_push_effects(state, arr, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
-            }
+            havoc_va_expr_direct(state, arr, vmap, false);
         }
         ExprKind::ValueArrayClear { arr } => {
             havoc_push_effects(state, arr, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_const(lv, 0);
-            }
+            havoc_va_expr_direct(state, arr, vmap, true);
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
@@ -431,16 +546,14 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
         }
-        ExprKind::Call { args, .. } => {
+        ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } => {
             for a in args {
-                if matches!(a.ty, Ty::ValueArray(_))
-                    && let ExprKind::Local(l) = a.kind
-                    && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-                {
-                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                if matches!(a.ty, Ty::ValueArray(_)) {
+                    havoc_va_expr_direct(state, a, vmap, false);
                 }
                 havoc_push_effects(state, a, vmap);
             }
+            havoc_all_global_va_lens(state, vmap);
         }
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -500,6 +613,12 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
                 }
                 collect_assigned_locals(default_body, out);
             }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    collect_pushed_locals_expr(a, out);
+                }
+            }
+            Stmt::Fail { code, .. } => collect_pushed_locals_expr(code, out),
             Stmt::Return { value: Some(v), .. } => collect_pushed_locals_expr(v, out),
             _ => {}
         }

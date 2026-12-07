@@ -105,6 +105,7 @@ pub(crate) struct FnPacketMeta<'a> {
     pub ret_brand_alias: Option<&'a str>,
     pub ret_is_branded: bool,
     pub req_allowed_idents: &'a BTreeSet<String>,
+    pub requires_exprs: &'a [Expr],
     pub fn_body_open_brace_end: u32,
 }
 
@@ -147,6 +148,7 @@ pub(crate) struct PacketBuildCtx<'a> {
     pub req_anchor: Option<PatchAnchor>,
     pub inv_anchor: Option<PatchAnchor>,
     pub req_allowed_idents: Option<&'a BTreeSet<String>>,
+    pub requires_exprs: &'a [Expr],
     pub override_vertex: Option<&'a [i128]>,
     pub goal_check: Option<GoalCheck<'a>>,
     pub allow_code_patches: bool,
@@ -601,14 +603,33 @@ pub(crate) fn build_repair_packet(
         } else if !vertex_satisfies_lin_facts(vals, ctx.facts) {
             RepairClass::AbstractCounterexample
         } else {
-            match ctx.goal_check.map(|gc| gc.is_violated(vals, vmap)) {
-                Some(Some(true)) | None => RepairClass::ReachableCounterexample,
-                Some(Some(false)) => {
-                    // Spurious abstract vertex concretely satisfies the goal; do not report a false CTI!
-                    vertex.clear();
-                    RepairClass::AbstractCounterexample
+            let mut req_falsified = false;
+            let mut req_opaque = false;
+            for req in ctx.requires_exprs {
+                match crate::repair_cti::eval_cond_at_vertex(req, vals, vmap) {
+                    Some(true) => {}
+                    Some(false) => {
+                        req_falsified = true;
+                        break;
+                    }
+                    None => req_opaque = true,
                 }
-                Some(None) => RepairClass::AbstractCounterexample,
+            }
+            if req_falsified {
+                vertex.clear();
+                RepairClass::AbstractCounterexample
+            } else if req_opaque {
+                RepairClass::AbstractCounterexample
+            } else {
+                match ctx.goal_check.map(|gc| gc.is_violated(vals, vmap)) {
+                    Some(Some(true)) | None => RepairClass::ReachableCounterexample,
+                    Some(Some(false)) => {
+                        // Spurious abstract vertex concretely satisfies the goal; do not report a false CTI!
+                        vertex.clear();
+                        RepairClass::AbstractCounterexample
+                    }
+                    Some(None) => RepairClass::AbstractCounterexample,
+                }
             }
         }
     } else {
@@ -785,6 +806,7 @@ impl<'a> FnVerifier<'a> {
             req_anchor,
             inv_anchor,
             req_allowed_idents: self.packet_meta.map(|m| m.req_allowed_idents),
+            requires_exprs: self.packet_meta.map_or(&[], |m| m.requires_exprs),
             override_vertex,
             goal_check,
             allow_code_patches,
@@ -1075,6 +1097,21 @@ impl<'a> FnVerifier<'a> {
         let prev_in_block = self.cur_stmt_in_block;
         self.cur_stmt_in_block = false;
         for (e_cond, e_span, e_label) in ensures_list {
+            for (ret_dbm, ret_lin, ret_iv) in all_exits {
+                let mut bound = ret_dbm.clone();
+                if let Some(rv) = self.vmap.result_var {
+                    if let Some(lv) = *ret_lin {
+                        if lv.var == 0 {
+                            bound.assign_const(rv, lv.off);
+                        } else {
+                            bound.assign_var_plus_const(rv, lv.var, lv.off);
+                        }
+                    } else if let Some((lo, hi)) = *ret_iv {
+                        bound.assign_interval(rv, Some(lo), Some(hi));
+                    }
+                }
+                crate::verify_ranged::check_ranged_in_contract(self, e_cond, &bound);
+            }
             let (line, col) = self.diags.line_col(*e_span);
             let failing_exit = all_exits.iter().find(|(ret_dbm, ret_lin, ret_iv)| {
                 !check_ensures_cond(ret_dbm, e_cond, *ret_lin, *ret_iv, self.vmap)
@@ -1211,12 +1248,11 @@ pub fn format_facts_at_line(snapshots: &[LineFacts], target_line: u32) -> String
     format_facts_at_file_line(snapshots, None, target_line)
 }
 
-/// Format verified facts matching an optional file suffix and target line (`--facts-at file.ibx.ts:42`).
-pub fn format_facts_at_file_line(
-    snapshots: &[LineFacts],
+fn find_facts_at_file_line<'a>(
+    snapshots: &'a [LineFacts],
     file_filter: Option<&str>,
     target_line: u32,
-) -> String {
+) -> Option<&'a LineFacts> {
     let mut best: Option<&LineFacts> = None;
     for s in snapshots {
         if let Some(ff) = file_filter
@@ -1226,14 +1262,25 @@ pub fn format_facts_at_file_line(
             continue;
         }
         if s.line == target_line {
-            best = Some(s);
-            break;
+            return Some(s);
         }
-        if s.line <= target_line && best.is_none_or(|b| s.line >= b.line) {
+        if s.line < target_line
+            && target_line - s.line <= 5
+            && best.is_none_or(|b| s.line >= b.line)
+        {
             best = Some(s);
         }
     }
-    let Some(snap) = best else {
+    best
+}
+
+/// Format verified facts matching an optional file suffix and target line (`--facts-at file.ibx.ts:42`).
+pub fn format_facts_at_file_line(
+    snapshots: &[LineFacts],
+    file_filter: Option<&str>,
+    target_line: u32,
+) -> String {
+    let Some(snap) = find_facts_at_file_line(snapshots, file_filter, target_line) else {
         return format!("No verified DBM facts recorded near line {target_line}.\n");
     };
     let mut out = format!(
@@ -1247,6 +1294,32 @@ pub fn format_facts_at_file_line(
             let _ = writeln!(out, "  • {f}");
         }
     }
+    out
+}
+
+/// Format `--facts-at` lookup as a single JSON object (embedded inside unified CLI JSON output).
+pub fn format_facts_at_file_line_json(
+    snapshots: &[LineFacts],
+    file_filter: Option<&str>,
+    target_line: u32,
+) -> String {
+    let Some(snap) = find_facts_at_file_line(snapshots, file_filter, target_line) else {
+        return format!(
+            "{{\"requestedLine\":{target_line},\"found\":false,\"facts\":[]}}"
+        );
+    };
+    let mut out = format!("{{\"requestedLine\":{target_line},\"found\":true,\"file\":");
+    push_json_str(&mut out, &snap.file);
+    let _ = write!(out, ",\"line\":{},\"fn\":", snap.line);
+    push_json_str(&mut out, &snap.fn_name);
+    out.push_str(",\"facts\":[");
+    for (i, f) in snap.facts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, f);
+    }
+    out.push_str("]}");
     out
 }
 

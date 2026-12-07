@@ -709,7 +709,7 @@ interface OutBuffer<Elem> {
   readonly length: i32;
   readonly [__ibx_out]: Elem;
   [index: number]: Elem;
-  subarray(start?: i32, end?: i32): OutBuffer<Elem>;
+  subarray(start?: IntIndex, end?: IntIndex): OutBuffer<Elem>;
 }
 
 type In<T> = Readonly<T>;
@@ -722,34 +722,32 @@ type Out<T> = T extends Float64Array | Float32Array
       : T;
 type InOut<T> = T;
 
-declare function brand<B extends Brand<number, string>>(x: B["__ibx_brand__"]["base"]): B;
+type Unbranded<T> = T extends Brand<number, string> ? never : T;
+type ClampReturn<T> = [T] extends [i32]
+  ? [T] extends [f64]
+    ? number
+    : i32
+  : [T] extends [u32]
+    ? u32
+    : [T] extends [i53]
+      ? i53
+      : [T] extends [f64]
+        ? f64
+        : number;
+declare function brand<B extends Brand<number, string>>(
+  x: B["__ibx_brand__"]["base"] & { readonly __ibx_brand__?: B["__ibx_brand__"] },
+): B;
 declare function checkedBrand<B extends Brand<number, string>>(
-  x: B["__ibx_brand__"]["base"],
+  x: B["__ibx_brand__"]["base"] & { readonly __ibx_brand__?: B["__ibx_brand__"] },
   lo: number,
   hi: number,
 ): B;
 declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
-type Unbranded<T> = T extends Brand<number, string> ? never : T;
-declare function clamp<X extends i32, L extends i32, H extends i32>(
+declare function clamp<X extends number, L extends number, H extends number>(
   x: Unbranded<X>,
   lo: Unbranded<L>,
   hi: Unbranded<H>,
-): i32;
-declare function clamp<X extends u32, L extends u32, H extends u32>(
-  x: Unbranded<X>,
-  lo: Unbranded<L>,
-  hi: Unbranded<H>,
-): u32;
-declare function clamp<X extends i53, L extends i53, H extends i53>(
-  x: Unbranded<X>,
-  lo: Unbranded<L>,
-  hi: Unbranded<H>,
-): i53;
-declare function clamp<X extends f64, L extends f64, H extends f64>(
-  x: Unbranded<X>,
-  lo: Unbranded<L>,
-  hi: Unbranded<H>,
-): f64;
+): ClampReturn<X>;
 declare function asBytes(u8: Uint8Array): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
@@ -851,7 +849,7 @@ declare function exists(lo: i32, hi: i32, pred: (i: i32) => boolean): boolean;
 
 /** Compile-time UTF-8 byte literals & zero-allocation UTF-8 byte-slice intrinsics. */
 declare function bytes(literal: string): Bytes;
-declare function strSlice(s: Bytes | Uint8Array, start: i32, end: i32): Bytes;
+declare function strSlice(s: Bytes | Uint8Array, start: IntIndex, end: IntIndex): Bytes;
 declare function strEq(a: Bytes | Uint8Array, b: Bytes | Uint8Array): boolean;
 declare function strStartsWith(s: Bytes | Uint8Array, prefix: Bytes | Uint8Array): boolean;
 declare function strContains(haystack: Bytes | Uint8Array, needle: Bytes | Uint8Array): boolean;

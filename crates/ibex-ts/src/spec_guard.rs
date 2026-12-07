@@ -21,7 +21,7 @@ use crate::diag::{Diagnostic, Severity, push_json_str};
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::ir::*;
 use crate::trap::sha256_hex;
-use crate::types::{ParamMode, TaKind, Ty};
+use crate::types::{FnId, ParamMode, TaKind, Ty};
 
 static SPEC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -261,7 +261,7 @@ pub fn check_theorem_lock(
                     &bf.fn_name,
                     "requires-strengthened",
                     format!(
-                        "Function `{}` added/modified `requires` precondition `{req}`",
+                        "Function `{}` added/modified `requires` precondition `{req}` (may narrow accepted inputs and weaken the locked contract)",
                         bf.fn_name
                     ),
                     &mut violations,
@@ -310,7 +310,7 @@ fn push_lock_viol(
         col: 1,
         message: format!("[THEOREM_WEAKENED] ({kind}) {detail}"),
         why: "The locked contract surface cannot be weakened silently during implementation repair.".to_owned(),
-        fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without weakening `requires`/`ensures`, or explicitly authorize with `--allow-spec-edit`.".to_owned(),
+        fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without altering `requires`/`ensures`, or regenerate the lock baseline if the contract change is intentional.".to_owned(),
         edits: Vec::new(),
     });
     violations.push(LockViolation {
@@ -344,14 +344,197 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
 }
 
 /// Canonical span-free & rename-insensitive expression encoding for theorem hashing
-/// (parameters normalized by positional index `p0`, `p1`, ...!).
+/// (parameters normalized by positional index `p0`, `p1`, ...; exhaustive over all `ExprKind`s
+/// and transitively hashes the bodies of helper functions called from contracts).
 fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(func.id);
+    canonical_expr_rec(e, func, module, &mut visited)
+}
+
+fn canonical_fn_body_hash(
+    callee: FnId,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+) -> String {
+    if !visited.insert(callee) {
+        return "rec".to_owned();
+    }
+    let f = &module.functions[callee.0 as usize];
+    let mut raw = String::new();
+    for s in &f.body {
+        canonical_stmt_rec(s, f, module, visited, &mut raw);
+        raw.push(';');
+    }
+    visited.remove(&callee);
+    let h = sha256_hex(raw.as_bytes());
+    h[..12].to_owned()
+}
+
+fn canonical_stmt_rec(
+    s: &Stmt,
+    func: &Function,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+    out: &mut String,
+) {
+    match s {
+        Stmt::Let { local, init, .. } => {
+            let _ = write!(
+                out,
+                "let l{}={}",
+                local.0,
+                canonical_expr_rec(init, func, module, visited)
+            );
+        }
+        Stmt::Assign { local, value, .. } => {
+            let _ = write!(
+                out,
+                "l{}={}",
+                local.0,
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::IndexAssign { buf, index, value, .. } => {
+            let _ = write!(
+                out,
+                "{}[{}]={}",
+                canonical_expr_rec(buf, func, module, visited),
+                canonical_expr_rec(index, func, module, visited),
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::BinaryWrite { kind, buf, offset, value, .. } => {
+            let _ = write!(
+                out,
+                "w_{kind:?}({},{},{})",
+                canonical_expr_rec(buf, func, module, visited),
+                canonical_expr_rec(offset, func, module, visited),
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
+        Stmt::If { cond, then_body, else_body, .. } => {
+            let _ = write!(out, "if({}){{", canonical_expr_rec(cond, func, module, visited));
+            for st in then_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push_str("}else{");
+            for st in else_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::While { cond, body, .. } => {
+            let _ = write!(out, "while({}){{", canonical_expr_rec(cond, func, module, visited));
+            for st in body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::ForCounted(cf) => {
+            let _ = write!(
+                out,
+                "for(l{}={};{};{}){{",
+                cf.iv.0,
+                canonical_expr_rec(&cf.init, func, module, visited),
+                canonical_expr_rec(&cf.limit, func, module, visited),
+                cf.step
+            );
+            for st in &cf.body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::SwitchUnion { scrutinee, arms, default_body, .. } => {
+            let _ = write!(out, "swu(l{}){{", scrutinee.0);
+            for a in arms {
+                let _ = write!(out, "c{}:", a.tag);
+                for st in &a.body {
+                    canonical_stmt_rec(st, func, module, visited, out);
+                    out.push(';');
+                }
+            }
+            out.push_str("d:");
+            for st in default_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            let _ = write!(out, "swi({}){{", canonical_expr_rec(scrutinee, func, module, visited));
+            for (tag, body) in arms {
+                let _ = write!(out, "c{tag}:");
+                for st in body {
+                    canonical_stmt_rec(st, func, module, visited, out);
+                    out.push(';');
+                }
+            }
+            out.push_str("d:");
+            for st in default_body {
+                canonical_stmt_rec(st, func, module, visited, out);
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Stmt::Return { value, .. } => {
+            out.push_str("ret");
+            if let Some(v) = value {
+                let _ = write!(out, "({})", canonical_expr_rec(v, func, module, visited));
+            }
+        }
+        Stmt::Break { .. } => out.push_str("brk"),
+        Stmt::Continue { .. } => out.push_str("cnt"),
+        Stmt::ExprStmt { expr, .. } => out.push_str(&canonical_expr_rec(expr, func, module, visited)),
+        Stmt::Print { args, .. } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            let _ = write!(out, "print({})", a.join(","));
+        }
+        Stmt::Fail { code, msg, .. } => {
+            let _ = write!(
+                out,
+                "fail({},{msg:?})",
+                canonical_expr_rec(code, func, module, visited)
+            );
+        }
+        Stmt::Contract { kind, cond, .. } => {
+            let _ = write!(
+                out,
+                "ctr_{kind:?}({})",
+                canonical_expr_rec(cond, func, module, visited)
+            );
+        }
+    }
+}
+
+fn canonical_expr_rec(
+    e: &Expr,
+    func: &Function,
+    module: &Module,
+    visited: &mut std::collections::BTreeSet<FnId>,
+) -> String {
     match &e.kind {
         ExprKind::LitI32(v) => format!("i32({v})"),
         ExprKind::LitU32(v) => format!("u32({v})"),
         ExprKind::LitI53(v) => format!("i53({v})"),
         ExprKind::LitF64(v) => format!("f64({:x})", v.to_bits()),
         ExprKind::LitBool(b) => format!("{b}"),
+        ExprKind::BytesLit(b) => {
+            let mut s = String::from("bytes(");
+            for byte in b {
+                let _ = write!(s, "{byte:02x}");
+            }
+            s.push(')');
+            s
+        }
+        ExprKind::ConstTable(data) => format!("const_table({data:?})"),
         ExprKind::Local(l) => {
             if let Some(pi) = func.params.iter().position(|&p| p == *l) {
                 format!("p{pi}")
@@ -360,8 +543,9 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             }
         }
         ExprKind::Global(g) => format!("g:{}", module.globals[g.0 as usize].name),
+        ExprKind::FnRef(fid) => format!("fn:{}", module.functions[fid.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
-        ExprKind::Old(inner) => format!("old({})", canonical_expr(inner, func, module)),
+        ExprKind::Old(inner) => format!("old({})", canonical_expr_rec(inner, func, module, visited)),
         ExprKind::RangedCheck {
             expr,
             lo,
@@ -374,45 +558,115 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             } else {
                 "ranged"
             };
-            format!("{tag}<{lo},{hi}>({})", canonical_expr(expr, func, module))
+            format!("{tag}<{lo},{hi}>({})", canonical_expr_rec(expr, func, module, visited))
         }
         ExprKind::Clamp { val, lo, hi, .. } => format!(
             "clamp({}, {}, {})",
-            canonical_expr(val, func, module),
-            canonical_expr(lo, func, module),
-            canonical_expr(hi, func, module)
+            canonical_expr_rec(val, func, module, visited),
+            canonical_expr_rec(lo, func, module, visited),
+            canonical_expr_rec(hi, func, module, visited)
         ),
-        ExprKind::ValueArrayPop { arr } => format!("{}.pop()", canonical_expr(arr, func, module)),
-        ExprKind::ValueArrayClear { arr } => format!("{}.clear()", canonical_expr(arr, func, module)),
-        ExprKind::LengthGet { buf } => format!("{}.length", canonical_expr(buf, func, module)),
-        ExprKind::Un { op, arg } => format!("({op:?} {})", canonical_expr(arg, func, module)),
-        ExprKind::Cast { to, arg, .. } => format!(
-            "cast<{}>({})",
-            to.display(&module.types),
-            canonical_expr(arg, func, module)
+        ExprKind::ValueArrayPush { arr, value } => format!(
+            "{}.push({})",
+            canonical_expr_rec(arr, func, module, visited),
+            canonical_expr_rec(value, func, module, visited)
+        ),
+        ExprKind::ValueArrayPop { arr } => {
+            format!("{}.pop()", canonical_expr_rec(arr, func, module, visited))
+        }
+        ExprKind::ValueArrayClear { arr } => {
+            format!("{}.clear()", canonical_expr_rec(arr, func, module, visited))
+        }
+        ExprKind::LengthGet { buf } => {
+            format!("{}.length", canonical_expr_rec(buf, func, module, visited))
+        }
+        ExprKind::Un { op, arg } => {
+            format!("({op:?} {})", canonical_expr_rec(arg, func, module, visited))
+        }
+        ExprKind::Cast { to, arg, mode } => format!(
+            "cast<{}:{mode:?}>({})",
+            ty_lock_sig(*to, module),
+            canonical_expr_rec(arg, func, module, visited)
         ),
         ExprKind::Bin { op, left, right } => format!(
             "({} {op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::I53Bin { op, left, right, .. } => format!(
             "({} i53:{op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::IntDiv { op, left, right, .. } => format!(
             "({} {op:?} {})",
-            canonical_expr(left, func, module),
-            canonical_expr(right, func, module)
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
         ),
         ExprKind::IndexGet { buf, index, .. } => format!(
             "{}[{}]",
-            canonical_expr(buf, func, module),
-            canonical_expr(index, func, module)
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(index, func, module, visited)
         ),
+        ExprKind::SlabAtField {
+            slab,
+            struct_id,
+            index,
+            field_idx,
+            ..
+        } => {
+            let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
+            format!(
+                "slab({}[{}].{fname})",
+                canonical_expr_rec(slab, func, module, visited),
+                canonical_expr_rec(index, func, module, visited)
+            )
+        }
+        ExprKind::SlabRowRev { slab, index, .. } => format!(
+            "slab_rev({},{})",
+            canonical_expr_rec(slab, func, module, visited),
+            canonical_expr_rec(index, func, module, visited)
+        ),
+        ExprKind::BinaryRead { kind, buf, offset, .. } => format!(
+            "read_{kind:?}({},{})",
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(offset, func, module, visited)
+        ),
+        ExprKind::OpenSlab { bytes, struct_id } => format!(
+            "openSlab<{}>({})",
+            ty_lock_sig(Ty::Struct(*struct_id), module),
+            canonical_expr_rec(bytes, func, module, visited)
+        ),
+        ExprKind::NewTypedArray { kind, len } => format!(
+            "new_{kind:?}({})",
+            canonical_expr_rec(len, func, module, visited)
+        ),
+        ExprKind::NewValueArray { elem, initial_cap } => format!(
+            "new_va<{}>({})",
+            ty_lock_sig(elem.ty(), module),
+            canonical_expr_rec(initial_cap, func, module, visited)
+        ),
+        ExprKind::StrSlice { base, start, end } => format!(
+            "strSlice({},{},{})",
+            canonical_expr_rec(base, func, module, visited),
+            canonical_expr_rec(start, func, module, visited),
+            canonical_expr_rec(end, func, module, visited)
+        ),
+        ExprKind::Subarray { base, start, end, .. } => format!(
+            "subarray({},{},{})",
+            canonical_expr_rec(base, func, module, visited),
+            canonical_expr_rec(start, func, module, visited),
+            canonical_expr_rec(end, func, module, visited)
+        ),
+        ExprKind::StrOp { op, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("str_{op:?}({})", a.join(","))
+        }
         ExprKind::FieldGet { base, field_idx, .. } => {
-            format!("{}.f{field_idx}", canonical_expr(base, func, module))
+            format!("{}.f{field_idx}", canonical_expr_rec(base, func, module, visited))
         }
         ExprKind::Ternary {
             cond,
@@ -420,9 +674,9 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             else_expr,
         } => format!(
             "({}?{}:{})",
-            canonical_expr(cond, func, module),
-            canonical_expr(then_expr, func, module),
-            canonical_expr(else_expr, func, module)
+            canonical_expr_rec(cond, func, module, visited),
+            canonical_expr_rec(then_expr, func, module, visited),
+            canonical_expr_rec(else_expr, func, module, visited)
         ),
         ExprKind::Quantifier {
             is_forall,
@@ -433,29 +687,65 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
         } => format!(
             "{}({},{},{})",
             if *is_forall { "forall" } else { "exists" },
-            canonical_expr(lo, func, module),
-            canonical_expr(hi, func, module),
-            canonical_expr(body, func, module)
+            canonical_expr_rec(lo, func, module, visited),
+            canonical_expr_rec(hi, func, module, visited),
+            canonical_expr_rec(body, func, module, visited)
         ),
         ExprKind::Call { callee, args } => {
-            let a: Vec<String> = args.iter().map(|x| canonical_expr(x, func, module)).collect();
-            format!("{}({})", module.functions[callee.0 as usize].name, a.join(","))
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            let bh = canonical_fn_body_hash(*callee, module, visited);
+            format!("{}#{bh}({})", module.functions[callee.0 as usize].name, a.join(","))
+        }
+        ExprKind::CallParam { param, args } => {
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("fnparam(l{},[{}])", param.0, a.join(","))
         }
         ExprKind::Math { op, args } => {
-            let a: Vec<String> = args.iter().map(|x| canonical_expr(x, func, module)).collect();
+            let a: Vec<String> = args
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
             format!("Math.{op:?}({})", a.join(","))
         }
-        ExprKind::UnionTag { base, .. } => format!("{}.kind", canonical_expr(base, func, module)),
-        ExprKind::UnionFieldGet { base, struct_id, field_idx, .. } => {
+        ExprKind::UnionTag { base, .. } => {
+            format!("{}.kind", canonical_expr_rec(base, func, module, visited))
+        }
+        ExprKind::UnionFieldGet {
+            base,
+            struct_id,
+            field_idx,
+            ..
+        } => {
             let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
-            format!("{}.{fname}", canonical_expr(base, func, module))
+            format!("{}.{fname}", canonical_expr_rec(base, func, module, visited))
         }
         ExprKind::StructLit { struct_id, fields } => {
             let s = module.types.struct_def(*struct_id);
-            let f: Vec<String> = fields.iter().map(|x| canonical_expr(x, func, module)).collect();
+            let f: Vec<String> = fields
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
             format!("{}{{{}}}", s.name, f.join(","))
         }
-        _ => format!("{:?}", e.ty),
+        ExprKind::UnionLit {
+            union_id,
+            arm_tag,
+            fields,
+            ..
+        } => {
+            let u = module.types.union_def(*union_id);
+            let f: Vec<String> = fields
+                .iter()
+                .map(|x| canonical_expr_rec(x, func, module, visited))
+                .collect();
+            format!("{}#{arm_tag}{{{}}}", u.name, f.join(","))
+        }
     }
 }
 
@@ -468,7 +758,7 @@ fn ty_lock_sig(ty: Ty, module: &Module) -> String {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{}:{}", fld.name, fld.ty.display(&module.types));
+                let _ = write!(out, "{}:{}", fld.name, ty_lock_sig(fld.ty, module));
                 if let Some((lo, hi)) = fld.range {
                     let _ = write!(out, "[{lo}..{hi}]");
                 }
@@ -491,6 +781,8 @@ fn ty_lock_sig(ty: Ty, module: &Module) -> String {
             out.push(')');
             out
         }
+        Ty::SlabView(sid) => format!("SlabView<{}>", ty_lock_sig(Ty::Struct(sid), module)),
+        Ty::ValueArray(elem) => format!("ValueArray<{}>", ty_lock_sig(elem.ty(), module)),
         _ => ty.display(&module.types),
     }
 }
@@ -595,6 +887,51 @@ impl SpecStrengthReport {
                 d.fn_name, d.fraction_pct, d.dominant_return
             );
         }
+        out
+    }
+
+    pub fn format_json(&self) -> String {
+        let mut out = format!(
+            "{{\"elapsedMs\":{},\"perturbationsTested\":{},\"perturbationsKilled\":{},\"mutantsTested\":{},\"mutantsKilled\":{},\"perturbationSurvivors\":[",
+            self.elapsed_ms,
+            self.perturbations_tested,
+            self.perturbations_killed,
+            self.mutants_tested,
+            self.mutants_killed
+        );
+        for (i, p) in self.perturbation_survivors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"fn\":");
+            push_json_str(&mut out, &p.fn_name);
+            out.push_str(",\"perturbation\":");
+            push_json_str(&mut out, &p.perturbation);
+            out.push('}');
+        }
+        out.push_str("],\"mutantSurvivors\":[");
+        for (i, m) in self.mutant_survivors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"fn\":");
+            push_json_str(&mut out, &m.fn_name);
+            let _ = write!(out, ",\"line\":{},\"description\":", m.line);
+            push_json_str(&mut out, &m.description);
+            out.push('}');
+        }
+        out.push_str("],\"degenerateWarnings\":[");
+        for (i, d) in self.degenerate_warnings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"fn\":");
+            push_json_str(&mut out, &d.fn_name);
+            let _ = write!(out, ",\"fractionPct\":{},\"dominantReturn\":", d.fraction_pct);
+            push_json_str(&mut out, &d.dominant_return);
+            out.push('}');
+        }
+        out.push_str("]}");
         out
     }
 }

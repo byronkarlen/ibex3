@@ -74,6 +74,50 @@ impl SelfAuditReport {
         }
         out
     }
+
+    pub fn format_json(&self) -> String {
+        let mut out = format!(
+            "{{\"ok\":{},\"elapsedMs\":{},\"functionsAudited\":{},\"vectorsRun\":{},\"dischargedChecksAudited\":{},\"loopWitnessesChecked\":{},\"violations\":[",
+            self.ok,
+            self.elapsed_ms,
+            self.functions_audited,
+            self.vectors_run,
+            self.discharged_checks_audited,
+            self.loop_witnesses_checked
+        );
+        for (i, v) in self.violations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"fn\":");
+            push_audit_json_str(&mut out, &v.fn_name);
+            out.push_str(",\"kind\":");
+            push_audit_json_str(&mut out, &v.kind);
+            out.push_str(",\"message\":");
+            push_audit_json_str(&mut out, &v.message);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn push_audit_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn count_discharged_in_stmts(stmts: &[Stmt]) -> usize {
@@ -476,6 +520,8 @@ for (const t of __auditTargets) {
       const isSafetyOrProved =
         rc.msg.indexOf("index out of bounds") !== -1 ||
         rc.msg.indexOf("division by zero") !== -1 ||
+        rc.msg.indexOf("modulo by zero") !== -1 ||
+        rc.msg.indexOf("signed division/modulo overflow") !== -1 ||
         rc.msg.indexOf("i53 overflow") !== -1 ||
         rc.msg.indexOf("i32 overflow") !== -1 ||
         rc.msg.indexOf("u32 overflow") !== -1 ||

@@ -149,6 +149,7 @@ pub(crate) fn build_overflow_counter_dbm(
                     return Some(lo_d);
                 }
             } else if ll.var != 0 && rl.var != 0 {
+                let target_hi = thi - ll.off - rl.off + 1;
                 let half = (thi - ll.off - rl.off) / 2 + 1;
                 let mut hi_d = state.clone();
                 hi_d.add_lower(ll.var, half);
@@ -156,12 +157,48 @@ pub(crate) fn build_overflow_counter_dbm(
                 if !hi_d.is_bottom() {
                     return Some(hi_d);
                 }
+                // Asymmetric upper-overflow pin: fix one operand at its feasible upper bound.
+                let (l_lo, l_hi) = state.bounds(ll.var);
+                let (r_lo, r_hi) = state.bounds(rl.var);
+                if let Some(lh) = l_hi {
+                    let mut d = state.clone();
+                    d.add_lower(ll.var, lh);
+                    d.add_lower(rl.var, target_hi.saturating_sub(lh));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                if let Some(rh) = r_hi {
+                    let mut d = state.clone();
+                    d.add_lower(rl.var, rh);
+                    d.add_lower(ll.var, target_hi.saturating_sub(rh));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                let target_lo = tlo - ll.off - rl.off - 1;
                 let half_lo = (tlo - ll.off - rl.off) / 2 - 1;
                 let mut lo_d = state.clone();
                 lo_d.add_upper(ll.var, half_lo);
                 lo_d.add_upper(rl.var, half_lo);
                 if !lo_d.is_bottom() {
                     return Some(lo_d);
+                }
+                if let Some(lo_l) = l_lo {
+                    let mut d = state.clone();
+                    d.add_upper(ll.var, lo_l);
+                    d.add_upper(rl.var, target_lo.saturating_sub(lo_l));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
+                }
+                if let Some(lo_r) = r_lo {
+                    let mut d = state.clone();
+                    d.add_upper(rl.var, lo_r);
+                    d.add_upper(ll.var, target_lo.saturating_sub(lo_r));
+                    if !d.is_bottom() {
+                        return Some(d);
+                    }
                 }
             }
             None

@@ -73,7 +73,7 @@ pub use emit_swift::{emit_modulemap, emit_swift};
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
 pub use repair_packet::{
     LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_file_line,
-    format_facts_at_line, format_repair_packets_json,
+    format_facts_at_file_line_json, format_facts_at_line, format_repair_packets_json,
 };
 pub use self_audit::{SelfAuditOptions, SelfAuditReport, SelfAuditViolation, self_audit_module};
 pub use spec_guard::{
@@ -82,7 +82,7 @@ pub use spec_guard::{
     check_theorem_lock,
 };
 pub use ir::{ContractMode, Module};
-pub use module_link::{LinkedSource, link_module_path};
+pub use module_link::{LinkedSource, link_module_path, link_module_path_with_entry_src};
 pub use trap::{
     IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, check_embeddable_module,
     is_valid_leaf_stem, module_all_exports_bounded_t0, sanitize_c_stem, sha256_bytes, sha256_hex,
@@ -117,7 +117,17 @@ pub fn check_and_certify_path_with_report(
     entry_path: &std::path::Path,
     strict_certify: bool,
 ) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
-    let linked = link_module_path(entry_path).map_err(|d| (d, None))?;
+    check_and_certify_path_with_entry_src(entry_path, None, strict_certify)
+}
+
+/// Same as [`check_and_certify_path_with_report`], optionally overriding the entry file's source
+/// in memory so `--fix-dry-run` works cleanly on multi-file imports without modifying disk.
+pub fn check_and_certify_path_with_entry_src(
+    entry_path: &std::path::Path,
+    entry_override: Option<&str>,
+    strict_certify: bool,
+) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
+    let linked = link_module_path_with_entry_src(entry_path, entry_override).map_err(|d| (d, None))?;
     match check_and_certify_with_report(&linked.entry_name, &linked.combined, strict_certify) {
         Ok(mut cm) => {
             linked.remap_report(&mut cm.report);

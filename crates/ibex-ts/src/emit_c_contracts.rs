@@ -64,6 +64,28 @@ impl<'a> FnCEmitter<'a> {
 
     pub(crate) fn emit_return_with_contracts(&mut self, value: Option<&Expr>) {
         if let Some(v) = value {
+            if matches!(v.ty, Ty::ValueArray(_))
+                && let ExprKind::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &v.kind
+            {
+                let c = self.eval_expr(cond);
+                self.write_indent();
+                let _ = writeln!(self.out, "if ({c}) {{");
+                self.indent += 1;
+                self.emit_return_with_contracts(Some(then_expr));
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("} else {\n");
+                self.indent += 1;
+                self.emit_return_with_contracts(Some(else_expr));
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+                return;
+            }
             let r_val = self.eval_expr(v);
             let rtmp = self.fresh("ret");
             let rty = c_type(&self.module.types, self.func.ret_ty, &self.opts.symbol_prefix);
@@ -76,7 +98,21 @@ impl<'a> FnCEmitter<'a> {
                 && self.owned_va_ptrs.contains(&l)
             {
                 self.write_indent();
-                let _ = writeln!(self.out, "(*l_{0}).ptr = NULL; (*l_{0}).len = 0u; (*l_{0}).cap = 0u;", l.0);
+                let _ = writeln!(
+                    self.out,
+                    "(*l_{0}).ptr = NULL; (*l_{0}).len = 0u; (*l_{0}).cap = 0u;",
+                    l.0
+                );
+            } else if let Some(slot) = self
+                .va_temp_slots
+                .iter()
+                .position(|(addr, _)| *addr == std::ptr::from_ref(v) as usize)
+            {
+                self.write_indent();
+                let _ = writeln!(
+                    self.out,
+                    "(*ibx_vatmp_{slot}).ptr = NULL; (*ibx_vatmp_{slot}).len = 0u; (*ibx_vatmp_{slot}).cap = 0u;"
+                );
             }
         } else {
             self.emit_fn_contract_ensures(None);

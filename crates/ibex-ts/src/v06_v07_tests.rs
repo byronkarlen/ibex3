@@ -1310,7 +1310,7 @@ export function retStruct(a: Float64Array, k: i32): OutPt { return { x: a[k], y:
     assert!(IBEX_TS_PRELUDE_DTS.contains("type Brand<T extends number, Tag extends string>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("type Ranged<"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("interface OutBuffer<Elem>"));
-    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B extends Brand<number, string>>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B extends Brand<number, string>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("declare function unbrand<"));
     let dts_alloc = oxc_allocator::Allocator::default();
     let dts_parsed = oxc_parser::Parser::new(

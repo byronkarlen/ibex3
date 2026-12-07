@@ -1373,7 +1373,7 @@ export function rdI53(a: Int32Array, idx: BigIdx): i32 {
             "stderr should carry human diagnostics:\n{stderr1}"
         );
         assert!(
-            stdout1.trim_start().starts_with("{\"repairPackets\":"),
+            stdout1.trim_start().starts_with('{') && stdout1.contains("\"repairPackets\":"),
             "stdout should be pure JSON repairPackets:\n{stdout1}"
         );
 

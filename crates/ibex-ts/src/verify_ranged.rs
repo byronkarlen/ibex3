@@ -369,6 +369,7 @@ pub(crate) fn verify_globals_ranged(
         union_field_var: Default::default(),
         struct_field_ranges: sfr,
         global_ranges: Default::default(),
+        global_va_len_vars: Vec::new(),
         local_struct_id: Default::default(),
         result_var: None,
         names: vec!["0".to_owned()],
@@ -797,7 +798,51 @@ pub(crate) fn verify_ranged_without_requires(
         loop_body_open_brace_end: None,
         caller_depends_on_requires: false,
     };
-    let _ = verifier.exec_stmts(&mut body_clone, entry_no_req);
+    let out = verifier.exec_stmts(&mut body_clone, entry_no_req);
+    let ensures_list: Vec<Expr> = func
+        .body
+        .iter()
+        .take_while(|s| {
+            matches!(
+                s,
+                Stmt::Contract {
+                    kind: ContractKind::Requires | ContractKind::Ensures,
+                    ..
+                }
+            )
+        })
+        .filter_map(|s| match s {
+            Stmt::Contract {
+                kind: ContractKind::Ensures,
+                cond,
+                ..
+            } => Some(cond.clone()),
+            _ => None,
+        })
+        .collect();
+    if !ensures_list.is_empty() {
+        let mut exits = out.returns;
+        if !out.normal.is_bottom() {
+            exits.push((out.normal, None, None));
+        }
+        for e_cond in &ensures_list {
+            for (ret_dbm, ret_lin, ret_iv) in &exits {
+                let mut bound = ret_dbm.clone();
+                if let Some(rv) = verifier.vmap.result_var {
+                    if let Some(lv) = *ret_lin {
+                        if lv.var == 0 {
+                            bound.assign_const(rv, lv.off);
+                        } else {
+                            bound.assign_var_plus_const(rv, lv.var, lv.off);
+                        }
+                    } else if let Some((lo, hi)) = *ret_iv {
+                        bound.assign_interval(rv, Some(lo), Some(hi));
+                    }
+                }
+                check_ranged_in_contract(&mut verifier, e_cond, &bound);
+            }
+        }
+    }
     body_clone
 }
 

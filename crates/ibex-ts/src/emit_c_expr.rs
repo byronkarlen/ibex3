@@ -169,7 +169,7 @@ impl<'a> FnCEmitter<'a> {
         let v = self.eval_expr(e);
         if later.iter().any(|x| expr_may_trap_or_call(x))
             && !expr_is_pure_atom(e)
-            && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_))
+            && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_) | Ty::ValueArray(_))
         {
             let tmp = self.fresh("lhs");
             let ty = if is_spec_i128(e) {
@@ -488,7 +488,7 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "uint32_t {st} = {sym}({});", evaled.join(", "));
                     self.write_indent();
                     let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                    res
+                    self.maybe_stash_va_temp(e, res)
                 }
             }
             ExprKind::StructLit { struct_id, fields } => {
@@ -930,7 +930,7 @@ impl<'a> FnCEmitter<'a> {
                 );
                 self.write_indent();
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                res
+                self.maybe_stash_va_temp(e, res)
             }
             ExprKind::ValueArrayPush { arr, value } => {
                 let av = self.eval_expr_for_lhs(arr, &[value]);
