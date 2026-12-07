@@ -181,7 +181,27 @@ static inline int normalize_promise_cb_c(const uint8_t *cage, uint64_t v, uint32
     return 1;
 }
 
-/* @ref LLP 0007.020#24-asyncpromise-c-pipeline-dispatch_callincc-dispatchc-dispatch_fast_w18c-promisers-promise_es2024rs-abirs-dispatch_abih — C AwaitPromiseThen(572) for pending plain PromiseCell */
+static inline int normalize_c_microtask_cb(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t raw,
+    uint64_t *out_cb
+) {
+    if ((raw & PTAG_MASK) == PTAG_OBJECT) {
+        uint32_t off = (uint32_t)raw;
+        uint8_t kind = cage[off];
+        if (kind == CELL_CLOSURE || kind == CELL_NATIVE_FN || off == vm->function_proto) {
+            *out_cb = raw;
+            return 1;
+        }
+        if (kind == CELL_PROXY) return 0;
+    }
+    *out_cb = ETAG_UNDEFINED;
+    return 1;
+}
+
+/* @ref LLP 0007.020#24-asyncpromise-c-pipeline-dispatch_callincc-dispatchc-dispatch_fast_w18c-promisers-promise_es2024rs-abirs-dispatch_abih — C AwaitPromiseThen(572) for pending plain PromiseCell
+ * @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — C microtask staging for fulfilled & primitive await */
 int ibex_try_await_promise_pending_fast(
     VmState *vm,
     uint8_t *cage,
@@ -189,17 +209,42 @@ int ibex_try_await_promise_pending_fast(
     uint32_t argc,
     uint64_t *out_val
 ) {
-    if (__builtin_expect(argc != 3u || vm->gc_stress
-        || vm->promise_clean_epoch != vm->proto_epoch
-        || (args[0] & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    if (__builtin_expect(argc != 3u, 0)) return 0;
+    if ((args[0] & PTAG_MASK) != PTAG_OBJECT) {
+        if (__builtin_expect(vm->c_microtasks_len >= vm->c_microtasks_cap, 0)) return 0;
+        uint64_t cb;
+        if (!normalize_c_microtask_cb(vm, cage, args[1], &cb)) return 0;
+        uint32_t idx = vm->c_microtasks_len;
+        vm->c_microtasks[idx].callback = cb;
+        vm->c_microtasks[idx].arg = args[0];
+        vm->c_microtasks_len = idx + 1u;
+        *out_val = ETAG_UNDEFINED;
+        return 1;
+    }
+    if (__builtin_expect(vm->promise_clean_epoch != vm->proto_epoch, 0)) return 0;
     uint32_t p_off = (uint32_t)args[0];
     uint8_t *p = cage + p_off;
     uint32_t meta, p_proto, p_props;
     memcpy(&meta, p, 4);
     memcpy(&p_proto, p + 8, 4);
     memcpy(&p_props, p + 20, 4);
-    if (__builtin_expect((meta & 0xffu) != CELL_PROMISE || (meta >> 16) != 0u
+    if (__builtin_expect((meta & 0xffu) != CELL_PROMISE
         || p_proto != vm->promise_proto || p_props != 0u, 0)) return 0;
+    uint32_t pstate = meta >> 16;
+    if (pstate == 1u) {
+        if (__builtin_expect(vm->c_microtasks_len >= vm->c_microtasks_cap, 0)) return 0;
+        uint64_t cb;
+        if (!normalize_c_microtask_cb(vm, cage, args[1], &cb)) return 0;
+        uint32_t res_sv; memcpy(&res_sv, p + 12, 4);
+        uint64_t res_val = unpack_sv(cage, res_sv);
+        uint32_t idx = vm->c_microtasks_len;
+        vm->c_microtasks[idx].callback = cb;
+        vm->c_microtasks[idx].arg = res_val;
+        vm->c_microtasks_len = idx + 1u;
+        *out_val = ETAG_UNDEFINED;
+        return 1;
+    }
+    if (__builtin_expect(pstate != 0u || vm->gc_stress != 0u, 0)) return 0;
     uint32_t sv_f, sv_r;
     if (!normalize_promise_cb_c(cage, args[1], &sv_f)
         || !normalize_promise_cb_c(cage, args[2], &sv_r)) return 0;
@@ -288,18 +333,18 @@ int ibex_try_coll_grow_and_insert_fast(
     uint32_t clive, ent_off;
     memcpy(&clive, col + 4, 4);
     memcpy(&ent_off, col + 12, 4);
-    if (ent_off == 0u || clive >= 63u) return 0;
+    if (ent_off == 0u || clive >= 255u) return 0;
     uint8_t *ent = cage + ent_off;
     uint32_t ecap, elen;
     memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
     uint32_t stride = is_map ? 2u : 1u;
-    if (elen > ecap || elen > 126u) return 0;
+    if (elen > ecap || elen > 510u) return 0;
     const uint32_t *eslots = (const uint32_t *)(ent + 16);
-    uint32_t live_idx[64], live_hash[64], live_cnt = 0u;
+    uint32_t live_idx[256], live_hash[256], live_cnt = 0u;
     for (uint32_t i = 0u; i + stride <= elen; i += stride) {
         uint32_t sv = eslots[i];
         if (sv == SV_EMPTY) continue;
-        if (live_cnt >= 63u) return 0;
+        if (live_cnt >= 255u) return 0;
         uint32_t h;
         if (!coll_hash_sv_1b_or_num(vm, cage, sv, &h)) return 0;
         live_idx[live_cnt] = i;
@@ -316,12 +361,12 @@ int ibex_try_coll_grow_and_insert_fast(
     if (need_grow_ent) {
         new_ecap = (ecap < 8u) ? 16u : (ecap * 2u);
         while (new_ecap < elen + stride) new_ecap <<= 1;
-        if (new_ecap > 128u) return 0;
+        if (new_ecap > 512u) return 0;
     }
     uint32_t new_live = clive + 1u;
     uint32_t hcap = 8u;
     while (new_live * 4u >= hcap * 3u) hcap <<= 1;
-    if (hcap > 128u) return 0;
+    if (hcap > 512u) return 0;
     uint32_t ent_sz = need_grow_ent ? ((16u + new_ecap * 4u + 7u) & ~7u) : 0u;
     uint32_t ht_sz = (16u + hcap * 4u + 7u) & ~7u;
     uint32_t tot_sz = ent_sz + ht_sz;
@@ -555,6 +600,72 @@ int ibex_try_ta_fill_zero_fast(
     uint64_t fill_bytes = total_bytes - off_bytes;
     if (vm->fuel_remaining_u64 != UINT64_MAX && fill_bytes > 256u) return 0;
     if (fill_bytes > 0u) memset(dp + off_bytes, 0, (size_t)fill_bytes);
+    *out_res = this_v;
+    return 1;
+}
+
+/* @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — C non-zero byte fill for Uint8Array/Int8Array/Uint8ClampedArray */
+int ibex_try_ta_fill_byte_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t this_v,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((this_v & PTAG_MASK) != PTAG_OBJECT || argc < 1u || argc > 3u
+        || args[0] >= FIRST_TAG_BITS, 0)) return 0;
+    const uint8_t *ta = cage + (uint32_t)this_v;
+    uint64_t hdr; memcpy(&hdr, ta, 8);
+    uint32_t meta = (uint32_t)hdr, len = (uint32_t)(hdr >> 32);
+    uint16_t tk = (uint16_t)(meta >> 16);
+    if ((meta & 0xffu) != CELL_TYPED_ARRAY || (meta & FLAG_TA_AUTO_LEN) != 0u || tk > 2u) return 0;
+    uint32_t start = 0u, end = len;
+    if (argc >= 2u && args[1] != ETAG_UNDEFINED) {
+        if (args[1] >= FIRST_TAG_BITS) return 0;
+        double sd = u64_to_f64(args[1]);
+        if (sd != sd) start = 0u;
+        else {
+            double t = isfinite(sd) ? trunc(sd) : sd;
+            if (t < 0.0) { double k = (double)len + t; start = (k <= 0.0) ? 0u : (uint32_t)k; }
+            else start = (t >= (double)len) ? len : (uint32_t)t;
+        }
+    }
+    if (argc == 3u && args[2] != ETAG_UNDEFINED) {
+        if (args[2] >= FIRST_TAG_BITS) return 0;
+        double ed = u64_to_f64(args[2]);
+        if (ed != ed) end = 0u;
+        else {
+            double t = isfinite(ed) ? trunc(ed) : ed;
+            if (t < 0.0) { double k = (double)len + t; end = (k <= 0.0) ? 0u : (uint32_t)k; }
+            else end = (t >= (double)len) ? len : (uint32_t)t;
+        }
+    }
+    uint32_t ab_off; memcpy(&ab_off, ta + 8, 4);
+    if (ab_off == 0u) return 0;
+    uint32_t abm; memcpy(&abm, cage + ab_off, 4);
+    if ((abm & 0xffu) != CELL_ARRAY_BUFFER || (abm & FLAG_AB_RESIZABLE) != 0u) return 0;
+    uint8_t *dp; uint32_t avail;
+    if (!ept_resolve_typed_array_rw(vm, ta, &dp, &avail)) return 0;
+    if (len > avail) return 0;
+    if (start < end) {
+        if (vm->fuel_remaining_u64 != UINT64_MAX && (end - start) > 256u) return 0;
+        double dv = u64_to_f64(args[0]);
+        uint8_t bv;
+        if (tk == 2u) {
+            if (!(dv > 0.0)) bv = 0u;
+            else if (dv >= 255.0) bv = 255u;
+            else {
+                double f = floor(dv), diff = dv - f;
+                int iv = (int)f;
+                if (diff > 0.5 || (diff == 0.5 && (iv & 1) != 0)) iv += 1;
+                bv = (uint8_t)iv;
+            }
+        } else {
+            bv = (uint8_t)js_to_i32(dv);
+        }
+        memset(dp + start, bv, (size_t)(end - start));
+    }
     *out_res = this_v;
     return 1;
 }

@@ -119,6 +119,7 @@ pub enum Opcode {
     In = 0x62,
     BitAndU16N = 0x63,
     CallProp1 = 0x64,
+    CallProp2 = 0x65,
 }
 
 impl Opcode {

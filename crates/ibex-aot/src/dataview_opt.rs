@@ -175,6 +175,7 @@ fn match_dv_calls(view: &ModuleView<'_>, fa: &FuncAnalysis) -> Vec<MatchedDvCall
                 | DecodedOp::Call3 { .. }
                 | DecodedOp::CallProp0 { .. }
                 | DecodedOp::CallProp1 { .. }
+                | DecodedOp::CallProp2 { .. }
                 | DecodedOp::CallBuiltin { .. }
                 | DecodedOp::Construct { .. } => break,
                 _ => {
@@ -309,6 +310,7 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::Call3 { .. }
             | DecodedOp::CallProp0 { .. }
             | DecodedOp::CallProp1 { .. }
+            | DecodedOp::CallProp2 { .. }
             | DecodedOp::Add { .. }
             | DecodedOp::AddN { .. }
             | DecodedOp::Sub { .. }

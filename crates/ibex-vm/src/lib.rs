@@ -34,6 +34,8 @@ pub mod fast_host_str;
 pub mod fast_paths;
 pub mod fast_paths_w17;
 pub mod fast_paths_w18;
+#[cfg(test)]
+mod fast_paths_w19;
 pub mod fuel;
 pub mod host;
 pub mod inspect_fmt;

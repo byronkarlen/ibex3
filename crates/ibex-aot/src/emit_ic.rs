@@ -559,6 +559,7 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
             | DecodedOp::Call3 { .. }
             | DecodedOp::CallProp0 { .. }
             | DecodedOp::CallProp1 { .. }
+            | DecodedOp::CallProp2 { .. }
             | DecodedOp::Construct { .. }
             | DecodedOp::CallBuiltin { .. }
             | DecodedOp::PutById { .. }

@@ -106,6 +106,7 @@ pub struct VmRoots {
     pub pending_exception: Value,
     pub(crate) last_throw_exc: Value,
     pub microtasks: VecDeque<MicrotaskJob>,
+    pub c_microtasks: Box<[crate::abi::CMicrotaskJob; 64]>,
     pub bound_callbacks: Vec<BoundCallback>,
     /// O(1) running host-heap byte footprint of `BoundCallback::BoundFn::preset_args` (`T2` aux budget).
     pub bound_preset_bytes: usize,
@@ -160,8 +161,8 @@ pub struct Vm {
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
     pub state: StateBox,
-    pub by_val_get: Box<[ByValEntry; 1024]>,
-    pub by_val_put: Box<[ByValEntry; 1024]>,
+    pub by_val_get: Box<[ByValEntry; 4096]>,
+    pub by_val_put: Box<[ByValEntry; 4096]>,
     pub mega_get: Box<[crate::abi::MegaGetEntry; 4096]>,
     pub mega_put: Box<[crate::abi::MegaGetEntry; 1024]>,
     pub regexp_ctor_cache: Box<[crate::abi::RegExpCtorEntry; 256]>,
@@ -261,14 +262,16 @@ impl Vm {
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
-        let mut by_val_get = Box::new([ByValEntry::default(); 1024]);
-        let mut by_val_put = Box::new([ByValEntry::default(); 1024]);
+        let mut by_val_get = Box::new([ByValEntry::default(); 4096]);
+        let mut by_val_put = Box::new([ByValEntry::default(); 4096]);
         let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 4096]);
         let mut mega_put = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
         let mut regexp_ctor_cache = Box::new([crate::abi::RegExpCtorEntry::default(); 256]);
         let mut for_in_cache = Box::new([crate::abi::ForInCacheEntry::default(); 64]);
         let mut assign_cache = Box::new([crate::abi::ObjectAssignEntry::default(); 64]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
+        let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); 64]);
+        let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { 64 } else { 0 };
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
 
@@ -355,20 +358,16 @@ impl Vm {
             regexp_ctor_cache: regexp_ctor_cache.as_mut_ptr(),
             regexp_replace_valid_epoch: 0,
             promise_clean_epoch: 0,
-            proxy_get_shapes: [0; 4],
-            proxy_get_slots: [0; 4],
-            for_in_cache: for_in_cache.as_mut_ptr(),
-            for_in_clean_epoch: 0,
-            args_cache_epoch: 0,
-            args_iter_sv: 0,
-            args_callee_sv: 0,
+            proxy_get_shapes: [0; 4], proxy_get_slots: [0; 4],
+            for_in_cache: for_in_cache.as_mut_ptr(), for_in_clean_epoch: 0,
+            args_cache_epoch: 0, args_iter_sv: 0, args_callee_sv: 0,
             args_shapes: [0; 9], set_proto_shape: 0,
             str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
             assign_cache: assign_cache.as_mut_ptr(),
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
-            bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0,
-            join_active: 0, pad5: 0,
+            bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0, join_active: 0, pad5: 0,
+            c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -388,7 +387,7 @@ impl Vm {
                 obj_tmpl_slots: Vec::new(),
                 pending_exception: Value::UNDEFINED,
                 last_throw_exc: Value::UNDEFINED,
-                microtasks: VecDeque::new(),
+                microtasks: VecDeque::new(), c_microtasks,
                 bound_callbacks: Vec::new(),
                 bound_preset_bytes: 0,
                 promise_settled: Vec::new(),
@@ -1049,8 +1048,7 @@ impl Vm {
     /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Vm::clear_weak_refs()
     pub fn clear_weak_refs(&mut self) -> Result<usize, VmError> {
         if self.is_module_paused_or_active()
-            || self.state.pad0 != crate::fuel::TURN_IDLE
-            || !self.roots.microtasks.is_empty()
+            || self.state.pad0 != crate::fuel::TURN_IDLE || self.has_pending_microtasks()
         {
             return Err(VmError::Internal(
                 "cannot clear WeakRefs while JS execution or microtasks are pending".into(),
@@ -1098,7 +1096,7 @@ impl Vm {
                 }
                 // Non-resumable `run_module`: abandon paused continuation so `active_frames` returns to 0
                 // and subsequent `reset_from_template` / `checkpoint` / `eval` calls see a clean VM.
-                self.roots.microtasks.clear();
+                self.clear_all_microtasks();
                 self.clear_paused_turn();
                 Err(VmError::BudgetExceeded)
             }

@@ -449,6 +449,29 @@
         goto L_call_native_slow;
     }
 
+    OP_LABEL(OP_CALL_PROP2, call_prop2) {
+        /* @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — fused 2-arg property method call */
+        uint8_t dst = ip[1], a0_r = ip[3], a1_r = ip[4];
+        uint64_t ov = regs[ip[2]], a0 = regs[a0_r], a1 = regs[a1_r], callee_v = ETAG_UNDEFINED;
+        if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[ip[7]], &callee_v), 0)) {
+            if (!(ics[ip[7]].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, rd_u16(ip + 5), &callee_v))) {
+                PREP_SLOW();
+                uint64_t ov_tmp = ov;
+                callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, rd_u16(ip + 5), &ics[ip[7]]);
+                ov = ov_tmp;
+                CHECK_SLOW_STATUS();
+                a0 = regs[a0_r]; a1 = regs[a1_r];
+            }
+        }
+        TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP2, dst, OP_LEN_CALL_PROP2, 2u, 0, {
+            new_regs[0] = a0; new_regs[1] = a1;
+            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
+        });
+        slow_callee = callee_v; slow_this = ov;
+        slow_abuf[0] = a0; slow_abuf[1] = a1; slow_args = slow_abuf; slow_argc = 2u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_PROP2;
+        goto L_call_native_slow;
+    }
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
         uint64_t r;
         if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {

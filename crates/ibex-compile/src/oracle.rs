@@ -783,6 +783,13 @@ impl<'a> Oracle<'a> {
                         let callee = Self::get(&obj, &self.string(atom as u32));
                         Some((dst, self.call(callee, obj, &[arg0])?))
                     }
+                    CallProp2 { dst, obj, a0, a1, atom, .. } => {
+                        let obj = r(obj);
+                        let arg0 = r(a0);
+                        let arg1 = r(a1);
+                        let callee = Self::get(&obj, &self.string(atom as u32));
+                        Some((dst, self.call(callee, obj, &[arg0, arg1])?))
+                    }
                     NewRestArray { dst, start } => {
                         let start = start as usize;
                         let tail = if start < args.len() {

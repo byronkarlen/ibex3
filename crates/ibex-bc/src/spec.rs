@@ -319,10 +319,11 @@ pub const OPCODE_SPECS: &[OpcodeSpec] = &[
     spec(Opcode::ShrI8, 0x26, "ShrI8", "SHR_I8", "L_shr_i8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U8, 3)], F_THROW_GC),
     spec(Opcode::UShrI8, 0x27, "UShrI8", "USHR_I8", "L_ushr_i8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U8, 3)], F_THROW_GC),
     spec(Opcode::BitAndU16N, 0x63, "BitAndU16N", "BIT_AND_U16_N", "L_bit_and_u16_n", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("src", OperandKind::RegSrc, 2), opnd("imm", OperandKind::U16, 3)], F_THROW_GC),
-    // Fused small-int strict-equality branches & 1-arg property call (0x3A..0x3B, 0x64)
+    // Fused small-int strict-equality branches & 1/2-arg property calls (0x3A..0x3B, 0x64..0x65)
     spec(Opcode::JStrictEqI8, 0x3A, "JStrictEqI8", "JSTRICT_EQ_I8", "L_jstrict_eq_i8", 5, &[opnd("a", OperandKind::RegSrc, 1), opnd("imm", OperandKind::I8, 2), opnd("rel", OperandKind::Rel16, 3)], F_FUEL),
     spec(Opcode::JStrictNeqI8, 0x3B, "JStrictNeqI8", "JSTRICT_NEQ_I8", "L_jstrict_neq_i8", 5, &[opnd("a", OperandKind::RegSrc, 1), opnd("imm", OperandKind::I8, 2), opnd("rel", OperandKind::Rel16, 3)], F_FUEL),
     spec(Opcode::CallProp1, 0x64, "CallProp1", "CALL_PROP1", "L_call_prop1", 7, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("atom", OperandKind::AtomU16, 4), opnd("ic", OperandKind::IcU8, 6)], F_FUEL_THROW_GC.call_width(1)),
+    spec(Opcode::CallProp2, 0x65, "CallProp2", "CALL_PROP2", "L_call_prop2", 8, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("a0", OperandKind::RegSrc, 3), opnd("a1", OperandKind::RegSrc, 4), opnd("atom", OperandKind::AtomU16, 5), opnd("ic", OperandKind::IcU8, 7)], F_FUEL_THROW_GC.call_width(2)),
 ];
 
 /// Exhaustive index mapping guaranteeing at compile time that every `Opcode`
@@ -424,6 +425,7 @@ const fn opcode_spec_index(op: Opcode) -> usize {
         Opcode::JStrictEqI8 => 92,
         Opcode::JStrictNeqI8 => 93,
         Opcode::CallProp1 => 94,
+        Opcode::CallProp2 => 95,
     }
 }
 
@@ -447,7 +449,7 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
         table[s.byte as usize] = Some(s);
         i += 1;
     }
-    assert!(OPCODE_SPECS.len() == 95, "Update OPCODE_SPECS count when adding/removing opcodes");
+    assert!(OPCODE_SPECS.len() == 96, "Update OPCODE_SPECS count when adding/removing opcodes");
     table
 }
 

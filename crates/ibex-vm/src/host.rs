@@ -1039,7 +1039,7 @@ impl Vm {
     ///
     /// @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — clear_pending_microtasks
     pub fn clear_pending_microtasks(&mut self) {
-        self.roots.microtasks.clear();
+        self.clear_all_microtasks();
     }
 
     /// Deterministically detach an `ArrayBuffer` (zeroing its `byteLength`, clearing `data_ptr`,

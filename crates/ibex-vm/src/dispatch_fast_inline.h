@@ -600,7 +600,7 @@ static inline uint32_t inline_by_val_str_slot(
     } else {
         kh = (kptr >> 3) ^ kptr;
     }
-    return ((sh * 2654435761u) ^ (kh * 40503u)) & 1023u;
+    return ((sh * 2654435761u) ^ (kh * 40503u)) & 4095u;
 }
 
 static inline int inline_by_val_str_eq(
@@ -628,7 +628,7 @@ static inline const ByValEntry *inline_by_val_lookup_2way(
     uint32_t sh,
     uint32_t kptr
 ) {
-    uint32_t base = inline_by_val_str_slot(vm, cage, sh, kptr) & 1022u;
+    uint32_t base = inline_by_val_str_slot(vm, cage, sh, kptr) & 4094u;
     const ByValEntry *be = &table[base];
     if (__builtin_expect(be->shape_id == sh && inline_by_val_str_eq(vm, cage, be->key_str, kptr), 1)) return be;
     be++;
@@ -671,7 +671,7 @@ static inline const ByValEntry *inline_by_val_lookup_raw_2way(
     uint32_t sh,
     uint32_t key_raw
 ) {
-    uint32_t base = ((sh * 2654435761u) ^ (((key_raw >> 3) ^ key_raw) * 40503u)) & 1022u;
+    uint32_t base = ((sh * 2654435761u) ^ (((key_raw >> 3) ^ key_raw) * 40503u)) & 4094u;
     const ByValEntry *be = &table[base];
     if (__builtin_expect(be->shape_id == sh && be->key_str == key_raw, 1)) return be;
     be++;
@@ -1118,6 +1118,14 @@ extern int ibex_try_new_set_from_array_fast(
     VmState *vm,
     uint8_t *cage,
     uint64_t arg0,
+    uint64_t *out_res
+) IBEX_COLD;
+extern int ibex_try_ta_fill_byte_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t this_v,
+    const uint64_t *args,
+    uint32_t argc,
     uint64_t *out_res
 ) IBEX_COLD;
 

@@ -534,7 +534,7 @@ impl Vm {
                 "cannot capture RealmTemplate while JS execution is active or paused".into(),
             ));
         }
-        if !self.roots.microtasks.is_empty() {
+        if self.has_pending_microtasks() {
             return Err(VmError::Internal(
                 "cannot capture RealmTemplate with pending microtasks".into(),
             ));
@@ -1235,6 +1235,7 @@ impl Vm {
                 obj_tmpl_slots: _obj_tmpl_slots_restored,
                 pending_exception,
                 microtasks,
+                c_microtasks,
                 bound_callbacks: _bound_cbs_restored,
                 bound_preset_bytes: _bound_preset_restored,
                 promise_settled: _promise_settled_restored,
@@ -1268,6 +1269,8 @@ impl Vm {
             if microtasks.capacity() > 256 {
                 microtasks.shrink_to(64);
             }
+            c_microtasks.fill(crate::abi::CMicrotaskJob::default());
+            self.state.c_microtasks_len = 0;
             unhandled_rejections.clear();
             *unhandled_rejections_overflow = 0;
             console_state.clear();

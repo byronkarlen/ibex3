@@ -270,6 +270,7 @@ pub fn emit_function(
                     | DecodedOp::Call3 { .. }
                     | DecodedOp::CallProp0 { .. }
                     | DecodedOp::CallProp1 { .. }
+                    | DecodedOp::CallProp2 { .. }
             )
         })
         .count();
@@ -964,12 +965,18 @@ fn emit_inst(
             let hint = resolve_call_hint(ctx, inst_idx, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after, hint);
         }
-        DecodedOp::CallProp0 { dst, obj, atom, ic } | DecodedOp::CallProp1 { dst, obj, atom, ic, .. } => {
+        DecodedOp::CallProp0 { dst, obj, atom, ic }
+        | DecodedOp::CallProp1 { dst, obj, atom, ic, .. }
+        | DecodedOp::CallProp2 { dst, obj, atom, ic, .. } => {
             let prefix = ctx.prefix;
             let hint = ctx.view.string_entry(u32::from(atom)).filter(|se| !se.is_two_byte)
                 .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied());
-            let mut a_buf = [0u8; 1];
-            let args: &[u8] = if let DecodedOp::CallProp1 { a0, .. } = op { a_buf[0] = *a0; &a_buf } else { &[] };
+            let mut a_buf = [0u8; 2];
+            let args: &[u8] = match op {
+                DecodedOp::CallProp1 { a0, .. } => { a_buf[0] = *a0; &a_buf[..1] }
+                DecodedOp::CallProp2 { a0, a1, .. } => { a_buf = [*a0, *a1]; &a_buf }
+                _ => &[],
+            };
             let _ = writeln!(out, "    {{ uint64_t _cp_ov = r{obj}, _cp_cv = ETAG_UNDEFINED;");
             let _ = writeln!(out, "      if (__builtin_expect(!inline_pic_get_obj(vm, cage, _cp_ov, &ics[{ic}u], &_cp_cv) && {prefix}_compact_get_by_id(vm, cage, _cp_ov, {atom}u, &ics[{ic}u], &_cp_cv) != 1, 0)) {{");
             let _ = write!(out, "          "); ctx.spill(out, live_in, pc);

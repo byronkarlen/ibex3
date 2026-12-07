@@ -412,6 +412,25 @@ impl Default for CallFrame {
     }
 }
 
+/// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)` (16 bytes).
+///
+/// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — CMicrotaskJob ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CMicrotaskJob {
+    pub callback: Value,
+    pub arg: Value,
+}
+
+impl Default for CMicrotaskJob {
+    fn default() -> Self {
+        Self {
+            callback: Value::UNDEFINED,
+            arg: Value::UNDEFINED,
+        }
+    }
+}
+
 /// Result status returned from `ibex_dispatch_enter`.
 pub const DISPATCH_OK: i32 = 0;
 pub const DISPATCH_THROW: i32 = 1;
@@ -602,6 +621,10 @@ pub struct VmState {
     /// Non-zero while inside `Array.prototype.join` / `toLocaleString` cycle tracking.
     pub join_active: u32,
     pub pad5: u32,
+    /// Pure-C microtask staging queue for fulfilled/primitive `AwaitPromiseThen(572)` (`LLP 0007.021` §2.5).
+    pub c_microtasks: *mut CMicrotaskJob,
+    pub c_microtasks_len: u32,
+    pub c_microtasks_cap: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -656,6 +679,7 @@ const _: () = {
     assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
+    assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<CapFastEntry>() == 24);

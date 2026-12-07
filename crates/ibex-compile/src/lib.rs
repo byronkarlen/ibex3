@@ -5,6 +5,7 @@
 pub mod admit;
 mod aggregate;
 mod arguments;
+mod array_hof_inline;
 mod async_gen;
 pub mod boundary_check;
 mod boundary_types;

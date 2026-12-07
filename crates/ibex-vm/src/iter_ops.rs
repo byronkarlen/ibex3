@@ -638,6 +638,30 @@ pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
     if !is_builtin_fn(vm, iter_fn, BuiltinId::ArrayValues) {
         return false;
     }
+    // @ref LLP 0007.021#22-guarded-array-hof-compiler-inlining-ibex-compilesrcarray_hof_inliners-exprrs-fast_pathsrs — verify Array.prototype HOFs & Array[Symbol.species] for IsFastArray(408)
+    for (name, bid) in [
+        ("map", BuiltinId::ArrayMap),
+        ("filter", BuiltinId::ArrayFilter),
+        ("some", BuiltinId::ArraySome),
+        ("every", BuiltinId::ArrayEvery),
+        ("forEach", BuiltinId::ArrayForEach),
+    ] {
+        let a = vm.roots.atoms.intern(name);
+        let fn_val = get_prop_by_atom(vm, ap, a);
+        if !is_builtin_fn(vm, fn_val, bid) {
+            return false;
+        }
+    }
+    let a_ctor = vm.roots.atoms.intern("constructor");
+    let ac = Value::from_object(vm.roots.intrinsics.array_ctor);
+    if get_prop_by_atom(vm, ap, a_ctor) != ac {
+        return false;
+    }
+    let a_sp = vm.roots.atoms.intern_symbol(crate::symbol::SYM_SPECIES);
+    let sp = get_prop_by_atom(vm, ac, a_sp);
+    if sp != ac && !sp.is_undefined() {
+        return false;
+    }
     let a_next = vm.roots.atoms.intern("next");
     let a_ret = vm.roots.atoms.intern("return");
     if !vm.roots.intrinsics.array_iter_proto.is_null() {

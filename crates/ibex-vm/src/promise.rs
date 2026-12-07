@@ -400,7 +400,7 @@ pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
         Ok(DrainStepOutcome::Done) => Ok(()),
         Ok(DrainStepOutcome::PausedQueue | DrainStepOutcome::PausedFrame(_))
         | Err(VmError::BudgetExceeded) => {
-            vm.roots.microtasks.clear();
+            vm.clear_all_microtasks();
             Err(VmError::BudgetExceeded)
         }
         Err(e) => Err(e),
@@ -432,7 +432,9 @@ pub(crate) fn drain_microtasks_stepped(
     vm: &mut Vm,
     allow_pause: bool,
 ) -> Result<DrainStepOutcome, VmError> {
-    while !vm.roots.microtasks.is_empty() {
+    loop {
+        if vm.state.c_microtasks_len != 0 { vm.flush_c_microtasks().map_err(|_| VmError::OutOfMemory)?; }
+        if vm.roots.microtasks.is_empty() { break; }
         if allow_pause && vm.pause_pending {
             vm.pause_pending = false;
             return Ok(DrainStepOutcome::PausedQueue);

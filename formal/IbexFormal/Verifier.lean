@@ -49,6 +49,9 @@ inductive Opcode where
   | typeOf
   | addI8N
   | bitAndI8N
+  | shlI8
+  | shrI8
+  | ushrI8
   -- Comparisons (0x28..0x2F)
   | eq
   | neq
@@ -69,6 +72,8 @@ inductive Opcode where
   | jstrictEq
   | jstrictNeq
   | incAndJLessN
+  | jstrictEqI8
+  | jstrictNeqI8
   -- Objects, shapes, arrays & PICs (0x40..0x4F)
   | newObject
   | newObjectWithBuffer
@@ -103,10 +108,13 @@ inductive Opcode where
   | call3
   | callProp0
   | newRestArray
-  -- Exceptions & misc operators (0x60..0x62)
+  -- Exceptions & misc operators (0x60..0x65)
   | throw
   | instanceOf
   | inOp
+  | bitAndU16N
+  | callProp1
+  | callProp2
   deriving DecidableEq, Repr
 
 /-- Exact byte-to-opcode decoding matching `Opcode::from_u8`. -/
@@ -147,6 +155,9 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x22 => some .typeOf
   | 0x23 => some .addI8N
   | 0x24 => some .bitAndI8N
+  | 0x25 => some .shlI8
+  | 0x26 => some .shrI8
+  | 0x27 => some .ushrI8
   | 0x28 => some .eq
   | 0x29 => some .neq
   | 0x2A => some .strictEq
@@ -165,6 +176,8 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x37 => some .jstrictEq
   | 0x38 => some .jstrictNeq
   | 0x39 => some .incAndJLessN
+  | 0x3A => some .jstrictEqI8
+  | 0x3B => some .jstrictNeqI8
   | 0x40 => some .newObject
   | 0x41 => some .newObjectWithBuffer
   | 0x42 => some .getById
@@ -200,6 +213,9 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x60 => some .throw
   | 0x61 => some .instanceOf
   | 0x62 => some .inOp
+  | 0x63 => some .bitAndU16N
+  | 0x64 => some .callProp1
+  | 0x65 => some .callProp2
   | _ => none
 
 /-- Exact encoded byte width (including 1-byte opcode), matching `Opcode::byte_len`. -/
@@ -212,15 +228,18 @@ def Opcode.byteLen : Opcode → Nat
   | .call0 | .newRestArray => 3
   | .loadConstF64 | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN
   | .mod | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr | .addI8N
-  | .bitAndI8N | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
+  | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
   | .jtrue | .jfalse | .newObjectWithBuffer | .getByVal | .putByVal | .newArray
   | .newArrayWithBuffer | .putOwnBySlot | .newObjectWithProto | .deleteByVal
   | .setClosureUpval | .call | .call1 | .construct | .instanceOf | .inOp => 4
   | .jmp32 | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
+  | .jstrictEqI8 | .jstrictNeqI8 | .bitAndU16N
   | .getGlobalById | .putGlobalById | .deleteById | .newClosure
   | .newClosure1 | .call2 => 5
   | .loadI32 | .loadStr | .getById | .putById | .callBuiltin
   | .call3 | .callProp0 => 6
+  | .callProp1 => 7
+  | .callProp2 => 8
 
 /-- Instructions that do not fall through to `pc + op.byteLen`. -/
 def Opcode.isTerminator : Opcode → Bool
@@ -230,7 +249,7 @@ def Opcode.isTerminator : Opcode → Bool
 theorem Opcode.byteLen_pos (op : Opcode) : 0 < op.byteLen := by
   cases op <;> decide
 
-theorem Opcode.byteLen_le_six (op : Opcode) : op.byteLen ≤ 6 := by
+theorem Opcode.byteLen_le_eight (op : Opcode) : op.byteLen ≤ 8 := by
   cases op <;> decide
 
 /-- Register operand layout classification matching `verify_function` in `verify.rs`. -/
@@ -251,11 +270,11 @@ def Opcode.regPattern : Opcode → RegPattern
   | .retUndef | .jmp | .jmp32 => .none
   | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero
   | .loadGlobal | .loadThis | .throw | .loadI8 | .newObject | .loadI32
-  | .loadConstF64 | .loadStr | .jtrue | .jfalse | .newObjectWithBuffer
-  | .newArray | .newArrayWithBuffer | .getGlobalById | .putGlobalById
+  | .loadConstF64 | .loadStr | .jtrue | .jfalse | .jstrictEqI8 | .jstrictNeqI8
+  | .newObjectWithBuffer | .newArray | .newArrayWithBuffer | .getGlobalById | .putGlobalById
   | .newClosure | .getUpval | .newRestArray => .r1
   | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength
-  | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N
+  | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .bitAndU16N
   | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
   | .getById | .putById | .newObjectWithProto | .deleteById
   | .call0 | .callProp0 => .r12
@@ -265,8 +284,8 @@ def Opcode.regPattern : Opcode → RegPattern
   | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr
   | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
   | .getByVal | .putByVal | .deleteByVal | .instanceOf | .inOp
-  | .call1 => .r123
-  | .call2 => .r1234
+  | .call1 | .callProp1 => .r123
+  | .call2 | .callProp2 => .r1234
   | .call3 => .r12345
   | .call | .construct => .callWin
   | .callBuiltin => .builtinWin
@@ -408,7 +427,7 @@ def jumpTarget? (code : Array UInt8) (pc : Nat) (op : Opcode) : Option Int :=
   | .jmp => some ((pc : Int) + readI16 code (pc + 1))
   | .jmp32 => some ((pc : Int) + readI32 code (pc + 1))
   | .jtrue | .jfalse => some ((pc : Int) + readI16 code (pc + 2))
-  | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN =>
+  | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN | .jstrictEqI8 | .jstrictNeqI8 =>
       some ((pc : Int) + readI16 code (pc + 3))
   | _ => none
 

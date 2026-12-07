@@ -155,6 +155,7 @@ function executeIbc(blob, widths) {
           case 0x62:r[a]=r[b] in r[c];break;
           case 0x63:r[a]=r[b]&u16(p+3);break;
           case 0x64:{const o=r[b];r[a]=Reflect.apply(o[strings[u16(p+4)]],o,[r[c]]);break;}
+          case 0x65:{const o=r[b];r[a]=Reflect.apply(o[strings[u16(p+5)]],o,[r[c],r[blob[p+4]]]);break;}
           default:throw Error('unsupported opcode '+op);
         }
         pc=next;

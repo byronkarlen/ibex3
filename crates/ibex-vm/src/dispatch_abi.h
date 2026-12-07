@@ -293,6 +293,7 @@ typedef struct {
 } PrivBrandEntry;
 
 typedef struct { uint64_t target, this_arg, arg0, arg1; uint32_t tag, pad; } BoundFnFast;
+typedef struct { uint64_t callback, arg; } CMicrotaskJob;
 
 struct VmState {
     void *vm_ptr;
@@ -391,7 +392,7 @@ struct VmState {
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
-    uint32_t join_active, pad5;
+    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -407,6 +408,7 @@ _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 _Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
+_Static_assert(sizeof(CMicrotaskJob) == 16, "CMicrotaskJob size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
 _Static_assert(sizeof(CapFastArg) == 16, "CapFastArg size mismatch");
@@ -1211,12 +1213,12 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto == vm->map_proto) synth = SYNTH_SHAPE_MAP;
+            if (props == 0u && proto != 0u) synth = (proto == vm->map_proto) ? SYNTH_SHAPE_MAP : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
         } else if (kind == CELL_SET) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto == vm->set_proto) synth = SYNTH_SHAPE_SET;
+            if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
         } else if (kind == CELL_REGEXP) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);

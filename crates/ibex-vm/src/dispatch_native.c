@@ -1172,7 +1172,7 @@ int ibex_try_call_native_fast(
                     uint32_t osh, opr; memcpy(&osh, o + 4, 4); memcpy(&opr, o + 12, 4);
                     if (opr == vm->object_proto || opr == 0u) {
                         uint32_t kt = 0xfffffffeu;
-                        uint32_t b2 = ((osh * 2654435761u) ^ (((kt >> 3) ^ kt) * 40503u)) & 1022u;
+                        uint32_t b2 = ((osh * 2654435761u) ^ (((kt >> 3) ^ kt) * 40503u)) & 4094u;
                         const ByValEntry *be = &vm->by_val_get[b2];
                         if ((be->shape_id == osh && be->key_str == kt && (be->slot_kind >> 24) == PIC_ABSENT)
                             || (be[1].shape_id == osh && be[1].key_str == kt && (be[1].slot_kind >> 24) == PIC_ABSENT)) {
@@ -1265,8 +1265,9 @@ int ibex_try_call_native_fast(
                 if (ap == 0u) { *out_res = ETAG_FALSE; return 1; }
             }
         }
-    } else if (bid == 154u && (slow_argc == 1u || slow_argc == 2u) && slow_args[0] == 0ull) {
-        if (ibex_try_ta_fill_zero_fast(vm, cage, slow_this, slow_args, slow_argc, out_res)) return 1;
+    } else if (bid == 154u && slow_argc >= 1u && slow_argc <= 3u && slow_args[0] < FIRST_TAG_BITS) {
+        if (slow_argc <= 2u && slow_args[0] == 0ull && ibex_try_ta_fill_zero_fast(vm, cage, slow_this, slow_args, slow_argc, out_res)) return 1;
+        if (ibex_try_ta_fill_byte_fast(vm, cage, slow_this, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == 11u && slow_argc >= 1u) {
         if (ibex_try_call_builtin_extra(vm, cage, 11u, slow_args, slow_argc, out_res)) return 1;
     } else if (bid == 260u) {

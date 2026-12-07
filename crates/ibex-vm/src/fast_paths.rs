@@ -53,7 +53,7 @@ pub(crate) fn record_by_val_put_raw(
 ) {
     let base = ((sh.wrapping_mul(2654435761)
         ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
-        & 1022) as usize;
+        & 4094) as usize;
     vm.caches_dirty |= 2;
     let entry = ByValEntry {
         shape_id: sh,

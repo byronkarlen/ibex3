@@ -96,8 +96,57 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns `true` if either the Rust microtask queue or C staging buffer has pending jobs.
+    #[inline(always)]
+    pub(crate) fn has_pending_microtasks(&self) -> bool {
+        !self.roots.microtasks.is_empty() || self.state.c_microtasks_len != 0
+    }
+
+    /// Purge all pending microtasks across both the Rust queue and C staging buffer.
+    #[inline]
+    pub(crate) fn clear_all_microtasks(&mut self) {
+        self.roots.microtasks.clear();
+        let len = (self.state.c_microtasks_len as usize).min(self.roots.c_microtasks.len());
+        for job in &mut self.roots.c_microtasks[..len] {
+            *job = crate::abi::CMicrotaskJob::default();
+        }
+        self.state.c_microtasks_len = 0;
+    }
+
+    /// Flush all C-staged `AwaitPromiseThen(572)` microtasks into `roots.microtasks` in strict FIFO order.
+    ///
+    /// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — FIFO flush of C microtask staging queue
+    pub(crate) fn flush_c_microtasks(&mut self) -> Result<(), OutOfMemory> {
+        let len = (self.state.c_microtasks_len as usize).min(self.roots.c_microtasks.len());
+        if len == 0 {
+            return Ok(());
+        }
+        self.state.c_microtasks_len = 0;
+        let mut staged = [crate::abi::CMicrotaskJob::default(); 64];
+        staged[..len].copy_from_slice(&self.roots.c_microtasks[..len]);
+        for slot in &mut self.roots.c_microtasks[..len] {
+            *slot = crate::abi::CMicrotaskJob::default();
+        }
+        for job in &staged[..len] {
+            self.enqueue_microtask_raw(MicrotaskJob {
+                callback: job.callback,
+                arg: job.arg,
+                child: ibex_value::HeapPtr32::NULL,
+                is_reject: false,
+            })?;
+        }
+        Ok(())
+    }
+
     /// Cap-checked microtask enqueue charging `VmRoots::microtasks` capacity growth to `Heap::charge_aux`.
     pub fn enqueue_microtask(&mut self, job: MicrotaskJob) -> Result<(), OutOfMemory> {
+        if self.state.c_microtasks_len != 0 {
+            self.flush_c_microtasks()?;
+        }
+        self.enqueue_microtask_raw(job)
+    }
+
+    fn enqueue_microtask_raw(&mut self, job: MicrotaskJob) -> Result<(), OutOfMemory> {
         if self.heap.is_poisoned() {
             self.state.status = DISPATCH_OOM;
             return Err(OutOfMemory);

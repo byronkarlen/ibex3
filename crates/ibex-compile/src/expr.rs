@@ -1111,51 +1111,48 @@ impl<'a> Lower<'_, '_, 'a> {
             return Ok(());
         }
         if !construct && !optional {
+            if !callee_wrapped
+                && let Expression::StaticMemberExpression(e) = callee
+                && self.try_inline_array_hof(e, arguments, dst)?
+            {
+                return Ok(());
+            }
             match callee {
                 Expression::StaticMemberExpression(e)
-                    if !callee_wrapped && arguments.is_empty() && e.property.name != "length" =>
-                {
-                    let mark = self.mark();
-                    let obj = self.expr(&e.object)?;
-                    if let Some(ic) = self.try_ic() {
-                        let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
-                        self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]);
-                    } else {
-                        let callee_reg = self.alloc()?;
-                        self.get_id(callee_reg, obj, e.property.name.as_str())?;
-                        self.call_registers(dst, callee_reg, Some(obj), &[])?;
-                    }
-                    self.release(mark);
-                    return Ok(());
-                }
-                Expression::StaticMemberExpression(e)
                     if !callee_wrapped
-                        && arguments.len() == 1
-                        && !matches!(
-                            e.property.name.as_str(),
-                            "length"
-                                | "getUint8"
-                                | "getInt8"
-                                | "getUint16"
-                                | "getInt16"
-                                | "getUint32"
-                                | "getInt32"
-                                | "getFloat32"
-                                | "getFloat64"
-                        )
-                        && self.is_pure_call_arg(arguments[0].to_expression()) =>
+                        && arguments.len() <= 2
+                        && e.property.name != "length"
+                        && (arguments.is_empty()
+                            || (!is_dataview_method_name(e.property.name.as_str())
+                                && arguments
+                                    .iter()
+                                    .all(|a| self.is_pure_call_prop_arg(a.to_expression())))) =>
                 {
                     let mark = self.mark();
                     let obj = self.expr(&e.object)?;
                     if let Some(ic) = self.try_ic() {
-                        let a0 = self.expr(arguments[0].to_expression())?;
                         let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
-                        self.emit(Opcode::CallProp1, &[dst, obj, a0, a, b, ic]);
+                        match arguments.len() {
+                            0 => self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]),
+                            1 => {
+                                let a0 = self.expr(arguments[0].to_expression())?;
+                                self.emit(Opcode::CallProp1, &[dst, obj, a0, a, b, ic]);
+                            }
+                            2 => {
+                                let a0 = self.expr(arguments[0].to_expression())?;
+                                let a1 = self.expr(arguments[1].to_expression())?;
+                                self.emit(Opcode::CallProp2, &[dst, obj, a0, a1, a, b, ic]);
+                            }
+                            _ => unreachable!(),
+                        }
                     } else {
                         let callee_reg = self.alloc()?;
                         self.get_id(callee_reg, obj, e.property.name.as_str())?;
-                        let a0 = self.expr(arguments[0].to_expression())?;
-                        self.call_registers(dst, callee_reg, Some(obj), &[a0])?;
+                        let mut arg_regs = [0u8; 2];
+                        for (idx, arg) in arguments.iter().enumerate() {
+                            arg_regs[idx] = self.expr(arg.to_expression())?;
+                        }
+                        self.call_registers(dst, callee_reg, Some(obj), &arg_regs[..arguments.len()])?;
                     }
                     self.release(mark);
                     return Ok(());
@@ -1250,9 +1247,11 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// True if evaluating `expr` cannot throw, has no side effects, and cannot observe mutations
-    /// from an accessor getter on `obj.prop`. Allows fusing `GetById` + `Call` into `CallProp1`
+    /// from an accessor getter on `obj.prop`. Allows fusing `GetById` + `Call` into `CallProp1`/`CallProp2`
     /// without violating ES2024 evaluation order.
-    fn is_pure_call_arg(&self, expr: &Expression<'a>) -> bool {
+    ///
+    /// @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — pure arg guard for CallProp1/CallProp2
+    fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
         match expr.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::StringLiteral(_)
@@ -1271,10 +1270,33 @@ impl<'a> Lower<'_, '_, 'a> {
                             && !self.analysis.needs_tdz(symbol)
                             && !self.analysis.module_imports.contains_key(&symbol)
                             && !self.analysis.class_inner_refs.contains_key(&id.span.start)
-                            && self.locals.contains_key(&symbol)
+                            && (self.locals.contains_key(&symbol)
+                                || self.bindings.contains_key(&symbol))
                     })
             }
             _ => false,
         }
     }
+}
+
+fn is_dataview_method_name(name: &str) -> bool {
+    matches!(
+        name,
+        "getUint8"
+            | "getInt8"
+            | "getUint16"
+            | "getInt16"
+            | "getUint32"
+            | "getInt32"
+            | "getFloat32"
+            | "getFloat64"
+            | "setUint8"
+            | "setInt8"
+            | "setUint16"
+            | "setInt16"
+            | "setUint32"
+            | "setInt32"
+            | "setFloat32"
+            | "setFloat64"
+    )
 }

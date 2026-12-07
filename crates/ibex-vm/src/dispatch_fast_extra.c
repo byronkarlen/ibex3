@@ -1206,7 +1206,7 @@ static inline const ByValEntry *by_val_lookup_raw_2way(
     uint32_t key_raw
 ) {
     uint32_t kh = (key_raw >> 3) ^ key_raw;
-    uint32_t base = ((sh * 2654435761u) ^ (kh * 40503u)) & 1022u;
+    uint32_t base = ((sh * 2654435761u) ^ (kh * 40503u)) & 4094u;
     const ByValEntry *be = &table[base];
     if (be->shape_id == sh && be->key_str == key_raw) return be;
     be++;

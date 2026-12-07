@@ -91,7 +91,7 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
     if e.shape_id != 0
         && (e.kind_epoch & 0xff) != crate::abi::PIC_COLL_SIZE
         && (e.shape_id < 0x8000_0000
-            || (e.shape_id & 0xC000_0000) == 0x8000_0000
+            || e.shape_id < 0xFFFF_FF00
             || matches!(
                 e.shape_id,
                 crate::abi::SYNTH_SHAPE_STRING
@@ -1188,12 +1188,12 @@ pub(crate) fn by_val_str_slot(vm: &Vm, sh: u32, key_ptr: HeapPtr32) -> usize {
     } else {
         (kp >> 3) ^ kp
     };
-    ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 1023) as usize
+    ((sh.wrapping_mul(2654435761) ^ kh.wrapping_mul(40503)) & 4095) as usize
 }
 
 #[inline]
 fn insert_by_val_2way(
-    table: &mut [crate::abi::ByValEntry; 1024],
+    table: &mut [crate::abi::ByValEntry; 4096],
     base: usize,
     entry: crate::abi::ByValEntry,
 ) {
@@ -1222,7 +1222,7 @@ pub(crate) fn record_by_val_get(
     slot_kind: u32,
     new_shape_id: u32,
 ) {
-    let base = by_val_str_slot(vm, sh, key_ptr) & 1022;
+    let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 1;
     insert_by_val_2way(
         &mut vm.by_val_get,
@@ -1242,7 +1242,7 @@ pub(crate) fn record_by_val_get_raw(
 ) {
     let base = ((sh.wrapping_mul(2654435761)
         ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503)))
-        & 1022) as usize;
+        & 4094) as usize;
     vm.caches_dirty |= 1;
     insert_by_val_2way(
         &mut vm.by_val_get,
@@ -1260,7 +1260,7 @@ pub(crate) fn record_by_val_put(
     slot_kind: u32,
     new_shape_id: u32,
 ) {
-    let base = by_val_str_slot(vm, sh, key_ptr) & 1022;
+    let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 2;
     insert_by_val_2way(
         &mut vm.by_val_put,
@@ -1280,12 +1280,16 @@ pub(crate) fn record_by_val_get_from_pic(
     e: crate::abi::PicEntry,
 ) {
     if vm.shapes.is_dict(sh) {
-        if atom != vm.wk.proto_key
-            && let Some(desc) = vm.shapes.lookup(sh, atom)
-            && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
-            && desc.slot <= 0x00ff_ffff
-        {
-            record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
+        if atom != vm.wk.proto_key {
+            if let Some(desc) = vm.shapes.lookup(sh, atom) {
+                if (desc.attrs & crate::shape::PROP_ACCESSOR) == 0 && desc.slot <= 0x00ff_ffff {
+                    record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | desc.slot, 0);
+                }
+            } else if (vm.shapes.is_frozen(sh) || vm.shapes.is_non_extensible(sh))
+                && (e.kind_epoch & 0xff) == crate::abi::PIC_ABSENT
+            {
+                record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
+            }
         }
         return;
     }

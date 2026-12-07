@@ -434,13 +434,8 @@ fn verify_function_structure(
     let nr = meta.num_regs as usize;
 
     let chk_reg = |r: u8, pc: usize| -> Result<(), VerifyError> {
-        if !check_reg_in_bounds(r, nr) {
-            Err(VerifyError::new(
-                "inst.reg",
-                format!("fn {func_id} pc {pc}: reg r{r} >= num_regs {nr}"),
-            ))
-        } else {
-            Ok(())
+        if check_reg_in_bounds(r, nr) { Ok(()) } else {
+            Err(VerifyError::new("inst.reg", format!("fn {func_id} pc {pc}: reg r{r} >= num_regs {nr}")))
         }
     };
 
@@ -1376,7 +1371,7 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call2 => {
+                Opcode::Call2 | Opcode::CallProp2 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[4] as usize), &mut my_demands)?;

@@ -345,7 +345,8 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Call2
         | Opcode::Call3
         | Opcode::CallProp0
-        | Opcode::CallProp1 => (true, true, true),
+        | Opcode::CallProp1
+        | Opcode::CallProp2 => (true, true, true),
     }
 }
 
@@ -542,6 +543,12 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         DecodedOp::CallProp1 { dst, obj, a0, .. } => {
             u.insert(obj);
             u.insert(a0);
+            d.insert(dst);
+        }
+        DecodedOp::CallProp2 { dst, obj, a0, a1, .. } => {
+            u.insert(obj);
+            u.insert(a0);
+            u.insert(a1);
             d.insert(dst);
         }
         DecodedOp::PutById { obj, val, .. } | DecodedOp::PutOwnBySlot { obj, val, .. } => {

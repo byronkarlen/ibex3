@@ -707,6 +707,9 @@ pub fn get_prop_result(
             let (synth, size_bid) = match (props.is_null(), hdr.kind()) {
                 (true, Some(CellKind::Map)) if proto == vm.roots.intrinsics.map_proto => (crate::abi::SYNTH_SHAPE_MAP, crate::builtins::BuiltinId::MapSizeGetter),
                 (true, Some(CellKind::Set)) if proto == vm.roots.intrinsics.set_proto => (crate::abi::SYNTH_SHAPE_SET, crate::builtins::BuiltinId::SetSizeGetter),
+                // @ref LLP 0007.021#23-op_put_by_val-overflow-fix-mapset-subclass-synthetic-pics--4k-by_val_get-dispatch_objincc-dispatch_abih-dispatchc-objectrs-pic_cachers-abirs-vmrs — Map/Set subclass per-prototype synthetic shape
+                (true, Some(CellKind::Map)) if !proto.is_null() && proto.raw() < 0x3fff_ff00 => (0xc000_0000 | proto.raw(), crate::builtins::BuiltinId::MapSizeGetter),
+                (true, Some(CellKind::Set)) if !proto.is_null() && proto.raw() < 0x3fff_ff00 => (0xc000_0000 | proto.raw(), crate::builtins::BuiltinId::SetSizeGetter),
                 _ => (0, crate::builtins::BuiltinId::MapSizeGetter),
             };
             if synth != 0
@@ -928,12 +931,14 @@ pub fn put_prop_with_ic(
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
-                if is_proto
-                    && (vm.roots.atoms.symbol_for_atom(atom).is_some()
+                if (is_proto
+                    && (ptr == vm.roots.intrinsics.array_proto
+                        || vm.roots.atoms.symbol_for_atom(atom).is_some()
                         || matches!(
                             vm.roots.atoms.get_str(atom),
                             "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec"
-                        ))
+                        )))
+                    || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
                 {
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();

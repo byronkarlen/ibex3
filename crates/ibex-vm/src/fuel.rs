@@ -428,7 +428,7 @@ impl Vm {
             }
             Ok(RunOutcome::Completed(res)) => self.begin_drain_phase(res),
             Err(VmError::BudgetExceeded) => {
-                self.roots.microtasks.clear();
+                self.clear_all_microtasks();
                 self.clear_overdraw_state();
                 Err(VmError::BudgetExceeded)
             }
@@ -572,7 +572,7 @@ impl Vm {
             }
             Ok(RunOutcome::Completed(res)) => self.begin_drain_phase(res),
             Err(VmError::BudgetExceeded) => {
-                self.roots.microtasks.clear();
+                self.clear_all_microtasks();
                 self.clear_overdraw_state();
                 Err(VmError::BudgetExceeded)
             }
@@ -590,7 +590,7 @@ impl Vm {
         if self.check_deadline() || self.check_interrupt_abort() {
             let reason = self.classify_budget_stop_reason();
             self.record_stop_context(reason);
-            self.roots.microtasks.clear();
+            self.clear_all_microtasks();
             self.clear_paused_turn();
             return Err(VmError::BudgetExceeded);
         }
@@ -632,7 +632,7 @@ impl Vm {
                     if self.timed_out || self.interrupted_abort || self.overdraw_exceeded {
                         let reason = self.classify_budget_stop_reason();
                         self.record_stop_context(reason);
-                        self.roots.microtasks.clear();
+                        self.clear_all_microtasks();
                         self.clear_paused_turn();
                         return Err(VmError::BudgetExceeded);
                     }
@@ -669,7 +669,7 @@ impl Vm {
                             if self.overdraw_exceeded || self.timed_out || self.interrupted_abort {
                                 let reason = self.classify_budget_stop_reason();
                                 self.record_stop_context(reason);
-                                self.roots.microtasks.clear();
+                                self.clear_all_microtasks();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);
                             }
@@ -729,7 +729,7 @@ impl Vm {
                             if self.overdraw_exceeded || self.timed_out || self.interrupted_abort {
                                 let reason = self.classify_budget_stop_reason();
                                 self.record_stop_context(reason);
-                                self.roots.microtasks.clear();
+                                self.clear_all_microtasks();
                                 self.clear_paused_turn();
                                 return Err(VmError::BudgetExceeded);
                             }
@@ -803,7 +803,7 @@ impl Vm {
     }
 
     pub(crate) fn begin_drain_phase(&mut self, res: Value) -> Result<RunOutcome, VmError> {
-        if self.roots.microtasks.is_empty() && !self.pause_pending {
+        if !self.has_pending_microtasks() && !self.pause_pending {
             self.state.pad0 = TURN_IDLE;
             if self.restore_unlimited_after_drain {
                 self.set_fuel_budget(u64::MAX);
@@ -852,7 +852,7 @@ impl Vm {
             }
             Err(e) => {
                 if matches!(e, VmError::BudgetExceeded) {
-                    self.roots.microtasks.clear();
+                    self.clear_all_microtasks();
                 }
                 self.clear_paused_turn();
                 Err(e)
@@ -890,7 +890,7 @@ impl Vm {
         {
             self.record_stop_context(r);
         }
-        self.roots.microtasks.clear();
+        self.clear_all_microtasks();
         self.clear_paused_turn();
     }
 
