@@ -312,6 +312,121 @@ function benchMain() {
   };
 }
 
+function wave22HotPathsWorkload() {
+  const src = `
+class AccMap22 extends Map {
+  add(k, v) { this.set(k, (this.get(k) || 0) + v); }
+}
+function* genPairs(n) {
+  yield n;
+  yield n + 1;
+}
+function benchMain() {
+  let acc = 0;
+
+  // 1. MiniSearch-style bool ToNumber (+diff), 3-arg Math.min/max, str[i] indexing
+  const qa = "javascript_engine_fuzzy";
+  const qb = "typescript_engine_fast";
+  const row = new Int32Array(qb.length + 1);
+  for (let round = 0; round < 30; round++) {
+    for (let j = 0; j <= qb.length; j++) row[j] = j;
+    for (let i = 0; i < qa.length; i++) {
+      let prev = row[0];
+      row[0] = i + 1;
+      const ca = qa[i];
+      for (let j = 0; j < qb.length; j++) {
+        const diff = ca !== qb[j];
+        const next = Math.min(prev + +diff, row[j + 1] + 1, row[j] + 1);
+        prev = row[j + 1];
+        row[j + 1] = next;
+      }
+    }
+    acc += Math.max(row[qb.length], 1, 2);
+  }
+
+  // 2. DataView FLAG_DATAVIEW ArrayBuffer.isView + DataView reads/writes + plain objects
+  const ab = new ArrayBuffer(256);
+  const dv = new DataView(ab);
+  const u8 = new Uint8Array(ab);
+  const plainObj = { a: 1, b: 2, c: 3 };
+  for (let i = 0; i < 64; i++) {
+    dv.setFloat64((i & 31) * 8, i * 1.25, true);
+    if (ArrayBuffer.isView(dv) && ArrayBuffer.isView(u8) && !ArrayBuffer.isView(plainObj)) {
+      acc += dv.getUint32((i & 31) * 8, true) & 255;
+    }
+  }
+
+  // 3. C ObjectRest(407) + guarded Array.reduce/map/filter inlining
+  const propsList = [];
+  for (let i = 0; i < 16; i++) propsList.push({ id: i, key: "k" + i, a: i + 1, b: i + 2, c: i + 3 });
+  for (let r = 0; r < 60; r++) {
+    for (let i = 0; i < propsList.length; i++) {
+      const { id, key, ...rest } = propsList[i];
+      acc += id + key.length + rest.a + rest.b + rest.c;
+    }
+  }
+  const nums = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+  for (let r = 0; r < 80; r++) {
+    acc += nums.reduce((s, x) => s + x, 0);
+  }
+
+  // 4. Extensible-dict PIC_ABSENT + Map subclass [Symbol.iterator] mega_get
+  const dict = Object.create(null);
+  dict.alpha = 10;
+  dict.beta = 20;
+  const am = new AccMap22();
+  am.add("x", 3);
+  am.add("y", 7);
+  const probes = ["alpha", "gamma", "beta", "delta", "epsilon"];
+  for (let r = 0; r < 80; r++) {
+    for (let i = 0; i < probes.length; i++) {
+      const v = dict[probes[i]];
+      if (v !== undefined) acc += v;
+    }
+    for (const [, v] of am) acc += v;
+  }
+
+  // 5. Pure-C SetGeneratorProto(503) + i16 PutByVal/GetByVal on plain Object
+  const idxObj = {};
+  for (let i = 0; i < 60; i++) {
+    for (const v of genPairs(i)) acc += v;
+    idxObj[i] = i * 3;
+    acc += idxObj[i];
+  }
+
+  // 6. Float64Array / Int32Array geometry kernel (Delaunay/RBush style)
+  const coords = new Float64Array(256);
+  for (let i = 0; i < 256; i++) coords[i] = (i * 17.25) % 100.0;
+  let gSum = 0.0;
+  for (let r = 0; r < 30; r++) {
+    for (let i = 0; i < 252; i += 2) {
+      const ax = coords[i], ay = coords[i + 1];
+      const bx = coords[i + 2], by = coords[i + 3];
+      const dx = bx - ax, dy = by - ay;
+      gSum += dx * dx + dy * dy;
+    }
+  }
+  acc += Math.floor(gSum) & 0xffff;
+
+  // 7. Pure-C PromiseResolve (BoundCallback tag=4) + AwaitPromiseThen plain-object staging
+  let pCount = 0;
+  for (let i = 0; i < 120; i++) {
+    const p = new Promise((resolve) => resolve({ v: i }));
+    p.then((o) => { pCount += o.v; });
+  }
+  acc += pCount; // synchronous check; microtasks drain cleanly on module completion
+
+  return acc;
+}
+`;
+  return {
+    id: 'wave22-hot-paths',
+    kind: 'exec',
+    src,
+    expected: '77896',
+  };
+}
+
 export function wrapTraining(w) {
   if (w.kind === 'boot') {
     return `${w.src}\nprint("OK " + benchMain());\n`;
@@ -387,6 +502,7 @@ export function runTraining({ bin, compiler, cacheDir = null, workloads = null, 
     realWorldHotPathsWorkload(),
     wave19CodecRegexKeysWorkload(),
     wave21HotPathsWorkload(),
+    wave22HotPathsWorkload(),
   ];
   const compilerHash = hashFile(compiler);
   const t0 = Date.now();

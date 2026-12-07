@@ -21,8 +21,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const IBEX3C = join(ROOT, 'target/release/ibex3c');
-const IBEX3 = join(ROOT, 'target/release/ibex3');
+const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
+const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
 const CACHE = join(homedir(), '.cache', 'ibex3-real-apps');
 const WORK = join(CACHE, 'work');
 
