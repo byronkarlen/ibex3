@@ -7,14 +7,20 @@ license.workspace = true
 [features]
 default = []
 serde = ["dep:serde"]
+compile = ["dep:ibex-compile"]
 
 [dependencies]
 ibex-value = { path = "../ibex-value" }
 ibex-heap = { path = "../ibex-heap" }
 ibex-vm = { path = "../ibex-vm" }
+ibex-compile = { path = "../ibex-compile", optional = true }
 serde = { version = "1", default-features = false, features = ["alloc"], optional = true }
 
 [dev-dependencies]
 ibex-compile = { path = "../ibex-compile" }
 ibex-web-core = { path = "../ibex-web-core" }
 serde = { version = "1", features = ["derive"] }
+
+[[example]]
+name = "bench_embed"
+required-features = ["compile", "serde"]

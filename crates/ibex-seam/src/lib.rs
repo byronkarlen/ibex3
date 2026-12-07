@@ -9,6 +9,7 @@
 //! @ref LLP 0001#4-contract-and-rust-data-sharing-seam — Contract data-sharing seam
 
 pub mod direct;
+pub mod embed;
 pub mod ffi;
 pub mod frame_buffer;
 pub mod handle;
@@ -19,6 +20,7 @@ mod serde_fast;
 pub mod slab;
 pub mod slab_publish;
 pub mod views;
+pub use embed::{EmbedError, IbexField, IbexHost, IbexRecord};
 pub use direct::{
     BufferOwnership, DetachedBufferScope, DynamicValue, alloc_array_buffer_from_bytes,
     alloc_uint8_array_from_bytes, get_plain_prop, new_plain_array, new_plain_object,
