@@ -187,8 +187,7 @@ typedef struct {
 typedef struct {
     uint64_t mask_lo;
     uint64_t mask_hi;
-    uint32_t kind;
-    uint32_t aux;
+    uint32_t kind, aux; const uint8_t *lit_ptr;
 } RegExpFastEntry;
 
 typedef struct {
@@ -392,7 +391,7 @@ struct VmState {
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
-    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap;
+    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4];
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -402,7 +401,6 @@ _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
 _Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
 _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
-_Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
@@ -410,6 +408,7 @@ _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 _Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
 _Static_assert(sizeof(CMicrotaskJob) == 16, "CMicrotaskJob size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(RegExpFastEntry) == 32, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(CapFastEntry) == 24, "CapFastEntry size mismatch");
 _Static_assert(sizeof(CapFastArg) == 16, "CapFastArg size mismatch");
 _Static_assert(sizeof(FuncExecMeta) == 48, "FuncExecMeta size mismatch");
@@ -470,6 +469,7 @@ extern int32_t ibex_slow_store_cell(VmState *vm, uint64_t cell, uint64_t val) IB
 extern uint32_t ibex_slow_box_double(VmState *vm, double val) IBEX_COLD;
 extern const uint8_t *ibex_slow_verify_fn(VmState *vm, uint32_t fn_id) IBEX_COLD;
 extern uint64_t ibex_slow_call_native(VmState *vm, uint64_t callee, uint64_t this_val, const uint64_t *args, uint32_t argc) IBEX_COLD;
+extern uint64_t ibex_aot_call_native_or_hof(VmState *vm, uint64_t callee, uint64_t this_val, const uint64_t *args, uint32_t argc) IBEX_COLD;
 extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_call_w16_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_put_add_overflow(VmState *vm, uint8_t *cage, uint32_t obj_off, uint8_t *obj, uint32_t icap, uint32_t rsl, uint32_t new_sh, uint64_t vv);

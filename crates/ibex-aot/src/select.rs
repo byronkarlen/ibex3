@@ -218,7 +218,23 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::CallProp2 { .. }
                     | DecodedOp::Construct { .. }
             ) {
-                call_count += 1;
+                let is_inline_leaf_call = match inst.op {
+                    DecodedOp::CallProp1 { atom, .. } | DecodedOp::CallProp2 { atom, .. } => view
+                        .string_entry(u32::from(atom))
+                        .filter(|se| !se.is_two_byte)
+                        .is_some_and(|se| {
+                            matches!(
+                                se.raw,
+                                b"charCodeAt" | b"codePointAt" | b"indexOf" | b"slice" | b"push"
+                            )
+                        }),
+                    _ => false,
+                };
+                if is_inline_leaf_call {
+                    compute += 10;
+                } else {
+                    call_count += 1;
+                }
             }
         }
         let code_len = fa.meta.code_len as u64;
@@ -226,12 +242,12 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         if fa.has_loops {
             if large_module {
                 // On large libraries (>96 fns), 512 KiB cannot cover the whole call graph;
-                // only compile self-contained compute loops to avoid AOT<->interpreter ping-pong.
+                // compile self-contained compute/scanner loops to avoid AOT<->interpreter ping-pong.
                 if !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
                     let s = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
                     base_scores[fn_id] = s;
                     seed_fns.insert(fn_id);
-                } else if call_count == 0 && code_len <= 1024 && density >= 25 {
+                } else if call_count <= 2 && code_len <= 1024 && density >= 25 {
                     let s = 300 + density + ((1024 - code_len) / 4);
                     base_scores[fn_id] = s;
                     seed_fns.insert(fn_id);

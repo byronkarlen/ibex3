@@ -446,7 +446,8 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "            else if (nbid != 459u && argc <= 3u) {{ if (ibex_try_call_native_fast(vm, cage, nbid, tv, args, argc, out_ret)) return DISPATCH_OK; }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    *out_ret = ibex_slow_call_native(vm, cv, tv, args, argc);");
+    let _ = writeln!(out, "    vm->fp = fp; vm->cur_ip = fm->code + pc;");
+    let _ = writeln!(out, "    *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, argc);");
     let _ = writeln!(out, "    return vm->status;");
     let _ = writeln!(out, "}}\n");
     let _ = writeln!(

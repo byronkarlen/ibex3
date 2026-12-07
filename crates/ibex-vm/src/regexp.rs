@@ -437,6 +437,7 @@ pub enum RegExpError {
 pub struct RegExpCache {
     pub programs: Vec<Arc<CompiledRegExp>>,
     pub fast_table: Vec<crate::abi::RegExpFastEntry>,
+    pub packed_lits: Vec<Arc<[u8]>>,
     pub by_key: HashMap<(String, u32), u32>,
     /// Fast FNV-1a bucket index `(hash, flags) -> program ids` avoiding `String` alloc on cache hit.
     pub by_hash: crate::shape::FxHashMap<(u64, u32), Vec<u32>>,
@@ -483,7 +484,7 @@ impl RegExpCache {
             .saturating_add(128);
         let id = self.programs.len() as u32;
         self.fast_table
-            .push(crate::fast_paths::build_regexp_fast_entry_ext(&compiled));
+            .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled, &mut self.packed_lits));
         self.programs.push(compiled.clone());
         self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);

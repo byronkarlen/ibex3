@@ -629,11 +629,15 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
             && (p.entries[3].shape_id != crate::fast_paths::PIC_DICT_SENTINEL_SHAPE || p.entries[2].shape_id != 0)
     });
     let mut tmp_pic = Pic4::default();
+    let was_proxy = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object()).is_some_and(|p| {
+        unsafe { (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).kind() == Some(CellKind::Proxy) }
+    });
     let res = put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref });
     let live_obj = vm.root_at(saved).raw();
     vm.pop_roots(saved);
     match res {
         Ok(()) => {
+            if was_proxy { crate::object_fast::sync_proxy_mod_str_cached(vm, mod_str_id, atom); }
             if is_full { crate::pic_cache::refresh_full_pic_and_mega_put(vm, pic, mod_str_id, tmp_pic.entries[0]); }
             if vm.state.status == DISPATCH_OK { crate::fast_paths::record_dict_put_by_id(vm, live_obj, mod_str_id, atom, pic); }
             0

@@ -758,7 +758,7 @@ pub(crate) fn record_proxy_get_handler_shape(vm: &mut Vm, handler: Value, trap: 
     let a_get = vm.wk.get;
     if let Some(desc) = vm.shapes.lookup(sh, a_get)
         && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
-        && desc.slot < h_hdr.aux() as u32
+        && desc.slot < 0x10000
     {
         for k in 0..4 {
             if vm.state.proxy_get_shapes[k] == 0 {

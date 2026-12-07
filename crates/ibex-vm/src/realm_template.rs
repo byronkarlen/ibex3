@@ -1080,6 +1080,7 @@ impl Vm {
                     arr_tmpl_doubles: arr_doubles,
                     verify_cache: ibex_bc::VerifyCache::new(verified.len()),
                     verified,
+                    preverified: false,
                     entry_func: tm.entry_func,
                     declared_caps: tm.declared_caps.clone(),
                 });
@@ -1381,6 +1382,7 @@ impl Vm {
         self.state.null_proto_shape_id = 0;
         self.state.obj_len_shapes = [0; 4];
         self.state.proxy_get_shapes = [0; 4];
+        self.state.proxy_set_shapes = [0; 4];
         self.state.regexp_replace_valid_epoch = 0;
         self.state.promise_clean_epoch = 0;
         self.state.set_proto_shape = 0;
@@ -1460,6 +1462,7 @@ impl Vm {
             }
             if (dirty & 64) != 0 {
                 self.state.proxy_get_shapes = [0; 4];
+                self.state.proxy_set_shapes = [0; 4];
             }
             if (dirty & 128) != 0 {
                 self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());

@@ -179,16 +179,27 @@ impl CapFastEntry {
     };
 }
 
-/// 24-byte C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
-/// 2=anchored first-ASCII reject, 3=single ASCII literal byte).
+/// 32-byte (64-bit) C-visible RegExp fast-path metadata entry (`kind`: 0=none, 1=single ASCII class,
+/// 2=anchored first-ASCII reject, 3=single ASCII literal byte, ..., 9=anchored ASCII literal set).
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 pub struct RegExpFastEntry {
     pub mask_lo: u64,
     pub mask_hi: u64,
     pub kind: u32,
     pub aux: u32,
+    pub lit_ptr: *const u8,
 }
+
+impl Default for RegExpFastEntry {
+    fn default() -> Self {
+        Self { mask_lo: 0, mask_hi: 0, kind: 0, aux: 0, lit_ptr: core::ptr::null() }
+    }
+}
+
+// SAFETY: `lit_ptr` either is null or points to immutable `Arc<[u8]>` bytes owned by `RegExpCache`.
+unsafe impl Send for RegExpFastEntry {}
+unsafe impl Sync for RegExpFastEntry {}
 
 /// 24-byte direct-mapped cache entry for C fast-path `RegExp(patStr, flagsStr)` literal allocation.
 #[repr(C)]
@@ -625,6 +636,9 @@ pub struct VmState {
     pub c_microtasks: *mut CMicrotaskJob,
     pub c_microtasks_len: u32,
     pub c_microtasks_cap: u32,
+    /// 4-entry cache mapping Proxy handler `shape_id` -> `"set"` trap slot (inline or overflow).
+    pub proxy_set_shapes: [u32; 4],
+    pub proxy_set_slots: [u32; 4],
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -676,7 +690,8 @@ const _: () = {
     assert!(core::mem::size_of::<Pic4>() == 64);
     assert!(core::mem::size_of::<ByValEntry>() == 16);
     assert!(core::mem::size_of::<MegaGetEntry>() == 24);
-    assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
+    #[cfg(target_pointer_width = "64")]
+    assert!(core::mem::size_of::<RegExpFastEntry>() == 32);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);

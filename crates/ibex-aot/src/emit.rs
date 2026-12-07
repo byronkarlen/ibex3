@@ -1139,7 +1139,7 @@ fn emit_compact_call_site(
     let _ = write!(out, "      ");
     ctx.spill(out, live_after, pc);
     let _ = writeln!(out, "\n      if (_is_nat) {{");
-    let _ = writeln!(out, "          _cret = ibex_slow_call_native(vm, _cv, _tv, {arg_ptr}, {argc}u);");
+    let _ = writeln!(out, "          _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, {arg_ptr}, {argc}u);");
     let _ = writeln!(out, "          RELOAD_BUDGET(); if (__builtin_expect(vm->status != DISPATCH_OK, 0)) {{ if (vm->status == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return vm->status; }}");
     let _ = writeln!(out, "      }} else {{");
     let _ = writeln!(out, "          int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
@@ -1321,7 +1321,7 @@ fn emit_call(
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " SAVE_BUDGET();");
-    let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u);");
+    let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u);");
     let _ = write!(out, "          budget = vm->fuel_budget_left; ");
     ctx.check_slow(out, inst_idx, pc, live_after);
     let _ = writeln!(out, " r{dst} = _cret;");
@@ -1484,11 +1484,11 @@ fn emit_direct_call(
     ctx.spill(out, live_in, pc);
     let _ = writeln!(out, " SAVE_BUDGET();");
     if argc == 0 {
-        let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, _tv, NULL, 0u);");
+        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, NULL, 0u);");
     } else {
         let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         let _ = writeln!(out, "          uint64_t _ab[{argc}] = {{ {} }};", vals.join(", "));
-        let _ = writeln!(out, "          uint64_t _cret = ibex_slow_call_native(vm, _cv, _tv, _ab, {argc}u);");
+        let _ = writeln!(out, "          uint64_t _cret = ibex_aot_call_native_or_hof(vm, _cv, _tv, _ab, {argc}u);");
     }
     let _ = write!(out, "          budget = vm->fuel_budget_left; ");
     ctx.check_slow(out, inst_idx, pc, live_after);

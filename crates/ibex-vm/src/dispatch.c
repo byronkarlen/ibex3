@@ -258,8 +258,19 @@ static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
     else if (vm->proxy_get_shapes[1] == hsh) sl = vm->proxy_get_slots[1];
     else if (vm->proxy_get_shapes[2] == hsh) sl = vm->proxy_get_slots[2];
     else if (vm->proxy_get_shapes[3] == hsh) sl = vm->proxy_get_slots[3];
-    if (__builtin_expect(sl >= ((uint32_t)hhdr >> 16), 0)) return 0;
-    uint32_t tsv; memcpy(&tsv, ho + 16 + (size_t)sl * 4u, 4);
+    if (__builtin_expect(sl == 0xffffffffu, 0)) return 0;
+    uint32_t icap = (uint32_t)hhdr >> 16;
+    uint32_t tsv;
+    if (sl < icap) {
+        memcpy(&tsv, ho + 16 + (size_t)sl * 4u, 4);
+    } else {
+        uint32_t ov_off; memcpy(&ov_off, ho + 8, 4);
+        if (__builtin_expect(ov_off == 0u, 0)) return 0;
+        uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+        uint32_t oidx = sl - icap;
+        if (__builtin_expect(oidx >= ov_len, 0)) return 0;
+        memcpy(&tsv, cage + ov_off + 16 + (size_t)oidx * 4u, 4);
+    }
     if (__builtin_expect((tsv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
     uint32_t trap_off = tsv & ~7u;
     uint64_t trap_v = PTAG_OBJECT | (uint64_t)trap_off;
@@ -1240,6 +1251,26 @@ L_call_proxy_get_slow: {
     regs[slow_dst] = pr;
     NEXT_AT(slow_ret_ip);
 }
+L_call_proxy_set_slow: {
+    int pk = ibex_try_proxy_set_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_callee, slow_abuf[0], &budget);
+    cage = vm->cage_base;
+    if (__builtin_expect(pk == 1, 1)) {
+        NEXT_AT(slow_ret_ip);
+    } else if (pk == 2) {
+        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+        return vm->status;
+    }
+    PREP_SLOW(); vm->fuel_budget_left = budget;
+    int32_t pserr = (slow_argc == OP_LEN_PUT_BY_ID)
+        ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], rd_u16(ip + 3), &ics[ip[5]])
+        : ibex_slow_put_by_val(vm, slow_this, slow_callee, slow_abuf[0]);
+    cage = vm->cage_base; budget = vm->fuel_budget_left;
+    if (__builtin_expect(pserr != 0, 0)) {
+        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+        return vm->status;
+    }
+    NEXT_AT(slow_ret_ip);
+}
 L_call_native_slow: {
     if (__builtin_expect((slow_callee & PTAG_MASK) == PTAG_OBJECT, 1)) {
         const uint8_t *nf = cage + (uint32_t)slow_callee;
@@ -1299,10 +1330,22 @@ L_call_native_slow: {
             } else if (__builtin_expect(nbid >= 39u && nbid <= 45u, 0)) {
                 uint64_t hres = ETAG_UNDEFINED;
                 int hk = ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &budget, &hres);
+                cage = vm->cage_base;
                 if (hk == 1) {
                     regs[slow_dst] = hres;
                     NEXT_AT(slow_ret_ip);
                 } else if (hk == 2) {
+                    if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                    return vm->status;
+                }
+            } else if (__builtin_expect(nbid == 50u && slow_argc <= 1u, 0)) {
+                uint64_t sres = ETAG_UNDEFINED;
+                int sk = ibex_try_array_sort_fast(vm, cage, fp, slow_ret_ip, slow_this, slow_args, slow_argc, &budget, &sres);
+                cage = vm->cage_base;
+                if (sk == 1) {
+                    regs[slow_dst] = sres;
+                    NEXT_AT(slow_ret_ip);
+                } else if (sk == 2) {
                     if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
                     return vm->status;
                 }

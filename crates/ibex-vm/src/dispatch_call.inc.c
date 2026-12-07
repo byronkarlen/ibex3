@@ -442,6 +442,22 @@
             new_regs[0] = a0;
             if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
+        if (__builtin_expect(((ov & PTAG_MASK) == PTAG_STRING) & (a0 < FIRST_TAG_BITS) & ((callee_v & PTAG_MASK) == PTAG_OBJECT), 0)) {
+            uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
+            if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == 64u, 1)) {
+                const uint8_t *sc = cage + (uint32_t)ov;
+                uint64_t shdr; memcpy(&shdr, sc, 8);
+                if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
+                    uint32_t slen = (uint32_t)(shdr >> 32);
+                    double di = u64_to_f64(a0);
+                    int32_t ii = (int32_t)di;
+                    if (__builtin_expect((double)ii == di && ii >= 0 && (uint32_t)ii < slen, 1)) {
+                        regs[dst] = f64_to_u64((double)sc[16 + (uint32_t)ii]);
+                        NEXT_AT(ip + OP_LEN_CALL_PROP1);
+                    }
+                }
+            }
+        }
         slow_callee = callee_v; slow_this = ov;
         slow_abuf[0] = a0;
         slow_args = slow_abuf; slow_argc = 1u;

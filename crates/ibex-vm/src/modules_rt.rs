@@ -180,6 +180,9 @@ pub struct LoadedModule {
     pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub verify_cache: VerifyCache,
+    /// True only when an AOT standalone binary has passed compile-time whole-module
+    /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
+    pub preverified: bool,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
     /// Checked by `BuiltinId::HostCapResolve` (`405`) so crafted bytecode cannot resolve undeclared caps.
@@ -397,6 +400,7 @@ impl Vm {
             arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
             verify_cache: VerifyCache::new(nf),
+            preverified: false,
             entry_func,
             declared_caps,
         });
@@ -439,8 +443,10 @@ impl Vm {
             bytes: &m.bytes,
             header: m.header,
         };
-        verify_function_cached(&view, fn_id, &mut m.verify_cache)
-            .map_err(|e| VmError::Verify(e.to_string()))?;
+        if !m.preverified {
+            verify_function_cached(&view, fn_id, &mut m.verify_cache)
+                .map_err(|e| VmError::Verify(e.to_string()))?;
+        }
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
@@ -483,6 +489,7 @@ impl Vm {
         }
         m.funcs[idx].code = code.as_ptr();
         m.funcs[idx].aot_fn = Some(aot_fn);
+        m.verified[idx] = true;
         Ok(())
     }
 

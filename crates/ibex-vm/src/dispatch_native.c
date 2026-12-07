@@ -955,7 +955,7 @@ int ibex_try_call_native_fast(
                 uint32_t smeta; memcpy(&smeta, sc, 4);
                 const uint8_t *sdata; uint32_t slen, sbytes;
                 if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
-                    && (fe->kind == 2u || slen <= 65536u)) {
+                    && (fe->kind == 2u || fe->kind == 9u || slen <= 65536u)) {
                     if (fe->kind == 1u || fe->kind == 6u || fe->kind == 7u) {
                         uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
                         uint32_t bail = fe->aux;
@@ -1047,6 +1047,35 @@ int ibex_try_call_native_fast(
                                 *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
                                 return 1;
                             }
+                        }
+                    } else if (fe->kind == 9u && fe->lit_ptr != NULL) {
+                        uint32_t min_l = fe->aux & 0xffu, max_l = (fe->aux >> 8) & 0xffu;
+                        if (slen < min_l || slen > max_l) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                            return 1;
+                        }
+                        uint8_t ch = sdata[0];
+                        if (ch >= 128u || (((((ch < 64u) ? fe->mask_lo : fe->mask_hi) >> (ch & 63u)) & 1ull) == 0ull)) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                            return 1;
+                        }
+                        const uint8_t *lp = fe->lit_ptr;
+                        int matched = 0;
+                        while (*lp != 0u) {
+                            uint32_t ll = (uint32_t)*lp++;
+                            if (ll == slen && lp[0] == ch && (ll == 1u || memcmp(lp + 1, sdata + 1, ll - 1u) == 0)) {
+                                matched = 1;
+                                break;
+                            }
+                            lp += ll;
+                        }
+                        if (!matched) {
+                            *out_res = (bid == 172u) ? ETAG_FALSE : ETAG_NULL;
+                            return 1;
+                        }
+                        if (bid == 172u) {
+                            *out_res = ETAG_TRUE;
+                            return 1;
                         }
                     }
                 }
@@ -1247,7 +1276,8 @@ int ibex_try_call_native_fast(
             uint32_t pr; memcpy(&pr, o + 12, 4);
             *out_res = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
             return 1;
-        } else if (okind == CELL_ARRAY) {
+        } else if (okind == CELL_ARRAY || okind == CELL_NATIVE_FN
+            || okind == CELL_MAP || okind == CELL_SET || okind == CELL_REGEXP || okind == CELL_PROMISE) {
             uint32_t pr; memcpy(&pr, o + 8, 4);
             *out_res = (pr == 0u) ? ETAG_NULL : (PTAG_OBJECT | (uint64_t)pr);
             return 1;

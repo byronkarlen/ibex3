@@ -64,6 +64,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_fast_extra.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w16.c");
     println!("cargo:rerun-if-changed=src/dispatch_fast_w18.c");
+    println!("cargo:rerun-if-changed=src/dispatch_fast_w21.c");
     println!("cargo:rerun-if-changed=src/dispatch_arith.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_obj.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_call.inc.c");
@@ -93,6 +94,7 @@ fn main() {
     build.file("src/dispatch_fast_extra.c");
     build.file("src/dispatch_fast_w16.c");
     build.file("src/dispatch_fast_w18.c");
+    build.file("src/dispatch_fast_w21.c");
     build.include(&out_dir);
     build.flag_if_supported("-O3");
     build.flag_if_supported("-ffp-contract=off");

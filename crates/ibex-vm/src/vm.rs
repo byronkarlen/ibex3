@@ -368,6 +368,7 @@ impl Vm {
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
             bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0, join_active: 0, pad5: 0,
             c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
+            proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4],
         });
 
         let mut atoms = AtomTable::with_capacity(0);
