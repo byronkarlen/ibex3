@@ -2,12 +2,12 @@
   "schema_version": 1,
   "llp": "LLP 0015",
   "verified_tier": "Phases 0-1 (VM-granularity T1b server containment + verified out-of-cage kernel/verifier core)",
-  "git_sha": "fdbc62b1ed0539542d1042d9c5ba1a4412649f2a",
+  "git_sha": "3cc721c9c6db117b69cb682c716c9239f8a5cc97",
   "dirty_files_at_generation": 0,
-  "generated_utc": "2026-12-07T08:36:40Z",
+  "generated_utc": "2026-12-07T11:46:50Z",
   "tcb_doc": "TCB.md",
   "release_binary_sha256": {
-    "target/release/ibex3": "d6ce9ac04dfeabcf4b69c473a6d97630e9958655f55f9e8c9dae1c7bb3f34645"
+    "target/release/ibex3": "5764b4d7f0d06da221347d9529cafa6da35b4b084899ee6ebc95adee3da1e536"
   },
   "provers": {
     "lean4": "Lean (version 4.34.1, arm64-apple-darwin24.6.0, commit 5045d0056413266e57c625dcd7c365b10e377c52, Release)",
@@ -18,7 +18,7 @@
   "results": {
     "lean4": {
       "status": "passed",
-      "audited_headline_theorems": 20,
+      "audited_headline_theorems": 42,
       "sorry_count": 0,
       "unexpected_axioms": 0,
       "modules": [
@@ -27,7 +27,9 @@
         "formal/IbexFormal/Gc.lean",
         "formal/IbexFormal/CapSec.lean",
         "formal/IbexFormal/ShapePic.lean",
-        "formal/IbexFormal/CoreIsa.lean"
+        "formal/IbexFormal/CoreIsa.lean",
+        "formal/IbexFormal/IbexTsSoundness.lean",
+        "formal/IbexFormal/FarkasChecker.lean"
       ]
     },
     "z3_qf_fpbv": {
