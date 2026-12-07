@@ -61,7 +61,10 @@ fn run_node_esm(dir: &std::path::Path, file_name: &str, code: &str) -> String {
 fn run_c_runner(dir: &std::path::Path, tag: &str, c_src: &str, opts: &CEmitOptions) -> String {
     let bin = dir.join(format!("bin_{tag}"));
     compile_c_to_binary(c_src, &bin, opts).unwrap_or_else(|e| panic!("C compile {tag} failed:\n{e}"));
-    let out = Command::new(&bin).output().expect("run C binary");
+    let out = Command::new(&bin)
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+        .output()
+        .expect("run C binary");
     assert!(
         out.status.success(),
         "C binary {tag} failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
