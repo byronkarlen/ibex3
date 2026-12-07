@@ -56,6 +56,14 @@ impl Checker {
                                 .type_annotation
                                 .as_ref()
                                 .map(|a| self.resolve_type(&a.type_annotation));
+                            let decl_range = d
+                                .type_annotation
+                                .as_ref()
+                                .and_then(|a| self.extract_type_range(&a.type_annotation));
+                            let decl_brand = d
+                                .type_annotation
+                                .as_ref()
+                                .and_then(|a| self.extract_type_brand(&a.type_annotation));
                             // Zero-copy bindable `SlabView` row cursor: `const row = slab.at(i)` or `const row = slab[i]`!
                             if let Some(cursor) = self.try_match_slab_row_expr(init_ast, ctx, out) {
                                 if let Some(dt) = declared {
@@ -73,9 +81,18 @@ impl Checker {
                             }
                             let init = self.check_expr(init_ast, declared, ctx);
                             let ty = declared.unwrap_or(init.ty);
+                            let init_brand = self.infer_expr_brand(&init, ctx);
                             if let Some(dt) = declared {
                                 self.expect_type(dt, init.ty, d.span.start, "variable initializer");
+                                self.expect_brand(
+                                    decl_brand,
+                                    init_brand,
+                                    dt,
+                                    d.span.start,
+                                    "variable initializer",
+                                );
                             }
+                            let eff_brand = if declared.is_some() { decl_brand } else { init_brand };
                             let is_ro = ty.is_buffer() && self.is_readonly_buf(&init, ctx);
                             let lid = ctx.add_local_with_mode(
                                 name,
@@ -86,6 +103,10 @@ impl Checker {
                                 ParamMode::InOut,
                                 is_ro,
                             );
+                            ctx.locals[lid.0 as usize].range = decl_range;
+                            if let Some(b) = eff_brand {
+                                ctx.local_brands.insert(lid, b);
+                            }
                             out.push(Stmt::Let {
                                 local: lid,
                                 init,
@@ -197,6 +218,13 @@ impl Checker {
                 let value = if let Some(arg) = &ret.argument {
                     let e = self.check_expr(arg, Some(ctx.ret_ty), ctx);
                     self.expect_type(ctx.ret_ty, e.ty, ret.span.start, "`return` value");
+                    self.expect_brand(
+                        ctx.ret_brand,
+                        self.infer_expr_brand(&e, ctx),
+                        ctx.ret_ty,
+                        ret.span.start,
+                        "`return` value",
+                    );
                     Some(e)
                 } else {
                     if ctx.ret_ty != Ty::Void && ctx.ret_ty != Ty::Error {
@@ -881,11 +909,11 @@ impl Checker {
                     continue;
                 };
                 let fsym = self.interner.intern(&fname);
-                let Some((fidx, fty)) = self
+                let Some((fidx, fty, fbrand)) = self
                     .types
                     .struct_def(cursor.struct_id)
                     .find_field(fsym)
-                    .map(|(i, f)| (i, f.ty))
+                    .map(|(i, f)| (i, f.ty, f.brand))
                 else {
                     self.diags.error(
                         "IBX1009",
@@ -901,6 +929,9 @@ impl Checker {
                 };
                 let bsym = self.interner.intern(&bind_name);
                 let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
+                if let Some(b) = fbrand {
+                    ctx.local_brands.insert(lid, b);
+                }
                 out.push(Stmt::Let {
                     local: lid,
                     init: Expr {
@@ -991,11 +1022,11 @@ impl Checker {
                 continue;
             };
             let fsym = self.interner.intern(&fname);
-            let Some((fidx, fty)) = self
+            let Some((fidx, fty, fbrand)) = self
                 .types
                 .struct_def(sid)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty))
+                .map(|(i, f)| (i, f.ty, f.brand))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1008,6 +1039,9 @@ impl Checker {
             };
             let bsym = self.interner.intern(&bind_name);
             let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
+            if let Some(b) = fbrand {
+                ctx.local_brands.insert(lid, b);
+            }
             let field_expr = if let Some((uid, tag)) = union_narrow {
                 if fsym == self.kind_sym {
                     Expr {

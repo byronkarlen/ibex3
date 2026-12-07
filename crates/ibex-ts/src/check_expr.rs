@@ -138,6 +138,9 @@ impl Checker {
                     return;
                 };
                 let rhs = self.check_expr(&a.right, Some(lhs_ty), ctx);
+                let lhs_brand = ctx.local_brands.get(&lid).copied();
+                let rhs_brand = self.infer_expr_brand(&rhs, ctx);
+                self.expect_brand(lhs_brand, rhs_brand, lhs_ty, a.span.start, "assignment");
                 let value = if let Some(op) = compound_op {
                     self.check_bin_op(
                         op,
@@ -279,6 +282,10 @@ impl Checker {
             );
             return;
         };
+        if let Some(b) = ctx.local_brands.get(&lid).copied() {
+            self.expect_brand(Some(b), None, ty, u.span.start, "`++`/`--` update");
+            return;
+        }
         if is_const || !ty.is_numeric() {
             self.diags.error(
                 "IBX1008",
@@ -541,6 +548,13 @@ impl Checker {
                 let then_e = self.check_expr(&c.consequent, expected, ctx);
                 let else_e = self.check_expr(&c.alternate, expected.or(Some(then_e.ty)), ctx);
                 self.expect_type(then_e.ty, else_e.ty, c.alternate.span().start, "ternary branches");
+                self.expect_brand(
+                    self.infer_expr_brand(&then_e, ctx),
+                    self.infer_expr_brand(&else_e, ctx),
+                    then_e.ty,
+                    c.alternate.span().start,
+                    "ternary branches",
+                );
                 Expr {
                     ty: then_e.ty,
                     span,
@@ -1047,6 +1061,13 @@ impl Checker {
             }
         }
 
+        if left.ty != Ty::Error && right.ty != Ty::Error {
+            let lb = self.infer_expr_brand(&left, ctx);
+            let rb = self.infer_expr_brand(&right, ctx);
+            if lb != rb {
+                self.expect_brand(lb, rb, left.ty, span, "binary operation");
+            }
+        }
         self.check_bin_op(op, left, right, span, ctx.in_spec)
     }
 

@@ -11,6 +11,9 @@ use oxc_ast::ast::*;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 
+use crate::check_refine::{
+    extract_int_literal_type, extract_str_literal_type, unwrap_value_struct_literal,
+};
 use crate::check_spec::scan_pragmas;
 use crate::diag::{DiagBag, Diagnostic, TextEdit};
 use crate::ir::*;
@@ -88,7 +91,11 @@ pub(crate) struct FnSig {
     pub sym: SymId,
     pub exported: bool,
     pub params: Vec<(String, SymId, Ty, ParamMode, u32)>,
+    pub param_brands: Vec<Option<SymId>>,
+    pub param_ranges: Vec<Option<(i128, i128)>>,
     pub ret_ty: Ty,
+    pub ret_brand: Option<SymId>,
+    pub ret_range: Option<(i128, i128)>,
     pub req: CertReq,
     pub span: u32,
 }
@@ -112,7 +119,10 @@ pub(crate) struct FnCtx {
     pub slab_cursors: Vec<HashMap<SymId, SlabRowCursor>>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
+    pub local_brands: HashMap<LocalId, SymId>,
+    pub explicit_brand_spans: HashMap<u32, Option<SymId>>,
     pub ret_ty: Ty,
+    pub ret_brand: Option<SymId>,
     pub loop_depth: u32,
     pub in_spec: bool,
     pub allow_old: bool,
@@ -130,7 +140,10 @@ impl FnCtx {
             slab_cursors: vec![HashMap::default()],
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
+            local_brands: HashMap::default(),
+            explicit_brand_spans: HashMap::default(),
             ret_ty,
+            ret_brand: None,
             loop_depth: 0,
             in_spec: false,
             allow_old: false,
@@ -185,6 +198,7 @@ impl FnCtx {
             is_param,
             is_readonly,
             param_mode,
+            range: None,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -215,6 +229,11 @@ pub(crate) struct Checker {
     pub type_aliases: HashMap<SymId, Ty>,
     /// Preserved ownership mode for buffer type aliases (e.g. `type Input = In<Int32Array>`).
     pub type_alias_modes: HashMap<SymId, ParamMode>,
+    /// Preserved refinement range for `Ranged<...>` type aliases.
+    pub type_alias_ranges: HashMap<SymId, (i128, i128)>,
+    /// Preserved nominal brand tag for `Brand<T, "Tag">` type aliases.
+    pub type_alias_brands: HashMap<SymId, SymId>,
+    pub global_brands: HashMap<GlobalId, SymId>,
     pub globals: Vec<GlobalDecl>,
     pub global_by_sym: HashMap<SymId, GlobalId>,
     pub fn_sigs: Vec<FnSig>,
@@ -243,6 +262,9 @@ impl Checker {
             types: TypeArena::new(),
             type_aliases: HashMap::default(),
             type_alias_modes: HashMap::default(),
+            type_alias_ranges: HashMap::default(),
+            type_alias_brands: HashMap::default(),
+            global_brands: HashMap::default(),
             globals: Vec::new(),
             global_by_sym: HashMap::default(),
             fn_sigs: Vec::new(),
@@ -280,11 +302,17 @@ impl Checker {
             );
         }
 
-        // Resolve simple scalar/buffer aliases first, preserving declared `In`/`Out`/`InOut` modes!
+        // Resolve simple scalar/buffer aliases first, preserving declared modes, ranges, and brands!
         for (sym, ts_ty, _) in pending_aliases {
             let resolved = self.resolve_type(ts_ty);
             if let Some(explicit_mode) = self.extract_explicit_param_mode(ts_ty) {
                 self.type_alias_modes.insert(sym, explicit_mode);
+            }
+            if let Some(range) = self.extract_type_range(ts_ty) {
+                self.type_alias_ranges.insert(sym, range);
+            }
+            if let Some(brand) = self.extract_type_brand(ts_ty) {
+                self.type_alias_brands.insert(sym, brand);
             }
             self.type_aliases.insert(sym, resolved);
         }
@@ -621,6 +649,8 @@ impl Checker {
                         name: fname,
                         sym: fsym,
                         ty: Ty::I32,
+                        brand: None,
+                        range: None,
                         c_offset: 0,
                         slab_offset: 0,
                     });
@@ -632,6 +662,8 @@ impl Checker {
                         name: fname,
                         sym: fsym,
                         ty: Ty::I32,
+                        brand: None,
+                        range: None,
                         c_offset: 0,
                         slab_offset: 0,
                     });
@@ -639,6 +671,8 @@ impl Checker {
                 }
             }
             let fty = self.resolve_type(&ann.type_annotation);
+            let fbrand = self.extract_type_brand(&ann.type_annotation);
+            let frange = self.extract_type_range(&ann.type_annotation);
             if fty != Ty::Error
                 && !fty.is_pod()
                 && !matches!(fty, Ty::StrSlice | Ty::BytesView)
@@ -656,6 +690,8 @@ impl Checker {
                 name: fname,
                 sym: fsym,
                 ty: fty,
+                brand: fbrand,
+                range: frange,
                 c_offset: 0,
                 slab_offset: 0,
             });
@@ -852,6 +888,8 @@ impl Checker {
                             Ty::Error
                         }
                     }
+                    "Ranged" => self.resolve_ranged_type(r),
+                    "Brand" => self.resolve_brand_type(r),
                     "ValueArray" | "SlabView" => {
                         let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) else {
                             self.diags.error(
@@ -1046,6 +1084,8 @@ impl Checker {
         let name = id.name.to_string();
         let sym = self.interner.intern(&name);
         let mut params = Vec::with_capacity(f.params.items.len());
+        let mut param_brands = Vec::with_capacity(f.params.items.len());
+        let mut param_ranges = Vec::with_capacity(f.params.items.len());
         if f.params.rest.is_some() {
             self.diags.error(
                 "IBX1005",
@@ -1068,11 +1108,13 @@ impl Checker {
             };
             let pname = pid.name.to_string();
             let psym = self.interner.intern(&pname);
-            let (pty, pmode) = match &p.type_annotation {
+            let (pty, pmode, pbrand, prange) = match &p.type_annotation {
                 Some(ann) => {
                     let ty = self.resolve_type(&ann.type_annotation);
                     let mode = self.resolve_param_mode(&ann.type_annotation, ty);
-                    (ty, mode)
+                    let brand = self.extract_type_brand(&ann.type_annotation);
+                    let range = self.extract_type_range(&ann.type_annotation);
+                    (ty, mode, brand, range)
                 }
                 None => {
                     self.diags.error(
@@ -1082,7 +1124,7 @@ impl Checker {
                         "Function boundaries in Ibex TS require explicit types for sound, sub-millisecond checking.",
                         format!("Annotate `{pname}: f64` (or `i32`, `u32`, `Float64Array`, `SlabView<Row>`, etc.)."),
                     );
-                    (Ty::Error, ParamMode::In)
+                    (Ty::Error, ParamMode::In, None, None)
                 }
             };
             if exported && !pty.is_export_param() && !pty.is_flat_pod_struct(&self.types) {
@@ -1098,9 +1140,15 @@ impl Checker {
                 );
             }
             params.push((pname, psym, pty, pmode, p.span.start));
+            param_brands.push(pbrand);
+            param_ranges.push(prange);
         }
-        let ret_ty = match &f.return_type {
-            Some(rt) => self.resolve_type(&rt.type_annotation),
+        let (ret_ty, ret_brand, ret_range) = match &f.return_type {
+            Some(rt) => (
+                self.resolve_type(&rt.type_annotation),
+                self.extract_type_brand(&rt.type_annotation),
+                self.extract_type_range(&rt.type_annotation),
+            ),
             None => {
                 self.diags.error(
                     "IBX1002",
@@ -1109,7 +1157,7 @@ impl Checker {
                     "Explicit return types enable single-pass bidirectional checking and direct C ABI generation.",
                     format!("Add `: f64`, `: i32`, `: void`, etc. to `function {name}(...)`."),
                 );
-                Ty::Error
+                (Ty::Error, None, None)
             }
         };
         if exported && !ret_ty.is_export_return() && !ret_ty.is_flat_pod_struct(&self.types) {
@@ -1143,7 +1191,11 @@ impl Checker {
             sym,
             exported,
             params,
+            param_brands,
+            param_ranges,
             ret_ty,
+            ret_brand,
+            ret_range,
             req,
             span: f.span.start,
         });
@@ -1176,6 +1228,10 @@ impl Checker {
                 .type_annotation
                 .as_ref()
                 .map(|a| self.resolve_type(&a.type_annotation));
+            let declared_brand = d
+                .type_annotation
+                .as_ref()
+                .and_then(|a| self.extract_type_brand(&a.type_annotation));
             let Some(init_ast) = &d.init else {
                 self.diags.error(
                     "IBX1002",
@@ -1191,7 +1247,19 @@ impl Checker {
             let ty = declared_ty.unwrap_or(init.ty);
             if let Some(dt) = declared_ty {
                 self.expect_type(dt, init.ty, d.span.start, "top-level initializer");
+                self.expect_brand(
+                    declared_brand,
+                    self.infer_expr_brand(&init, &dummy),
+                    dt,
+                    d.span.start,
+                    "top-level initializer",
+                );
             }
+            let eff_brand = if declared_ty.is_some() {
+                declared_brand
+            } else {
+                self.infer_expr_brand(&init, &dummy)
+            };
             if !ty.is_scalar()
                 && !matches!(
                     ty,
@@ -1224,6 +1292,9 @@ impl Checker {
             }
             let gid = GlobalId(self.globals.len() as u32);
             self.global_by_sym.insert(sym, gid);
+            if let Some(b) = eff_brand {
+                self.global_brands.insert(gid, b);
+            }
             let is_readonly = matches!(init.kind, ExprKind::ConstTable(_) | ExprKind::BytesLit(_))
                 || matches!(ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_));
             self.globals.push(GlobalDecl {
@@ -1241,11 +1312,18 @@ impl Checker {
 
     fn check_fn_body(&mut self, sig: FnSig, f: &oxc_ast::ast::Function<'_>) -> crate::ir::Function {
         let mut ctx = FnCtx::new(sig.ret_ty);
+        ctx.ret_brand = sig.ret_brand;
         ctx.fn_req = sig.req;
         let mut param_ids = Vec::with_capacity(sig.params.len());
-        for (pname, psym, pty, pmode, _) in &sig.params {
+        for (idx, (pname, psym, pty, pmode, _)) in sig.params.iter().enumerate() {
             let is_ro = *pmode == ParamMode::In && pty.is_buffer();
             let lid = ctx.add_local_with_mode(pname.clone(), *psym, *pty, false, true, *pmode, is_ro);
+            if let Some(r) = sig.param_ranges.get(idx).copied().flatten() {
+                ctx.locals[lid.0 as usize].range = Some(r);
+            }
+            if let Some(b) = sig.param_brands.get(idx).copied().flatten() {
+                ctx.local_brands.insert(lid, b);
+            }
             param_ids.push(lid);
         }
         let mut body = Vec::new();
@@ -1262,6 +1340,7 @@ impl Checker {
             exported: sig.exported,
             params: param_ids,
             ret_ty: sig.ret_ty,
+            ret_range: sig.ret_range,
             locals: ctx.locals,
             body,
             req: ctx.fn_req,
@@ -1317,59 +1396,6 @@ impl Checker {
 
 }
 
-/// Unwrap `Value<{ ... }>`, `Readonly<{ ... }>`, or direct `{ ... }` into its member signatures.
-fn unwrap_value_struct_literal<'a>(ty: &'a TSType<'a>) -> Option<&'a [TSSignature<'a>]> {
-    match ty {
-        TSType::TSParenthesizedType(p) => unwrap_value_struct_literal(&p.type_annotation),
-        TSType::TSTypeLiteral(lit) => Some(&lit.members),
-        TSType::TSTypeReference(r) => {
-            let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                return None;
-            };
-            if matches!(id.name.as_str(), "Value" | "Readonly") {
-                let inner = r.type_arguments.as_ref()?.params.first()?;
-                unwrap_value_struct_literal(inner)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn extract_str_literal_type(ty: &TSType<'_>) -> Option<String> {
-    let TSType::TSLiteralType(lit) = ty else {
-        return None;
-    };
-    match &lit.literal {
-        TSLiteral::StringLiteral(s) => Some(s.value.as_str()?.to_owned()),
-        _ => None,
-    }
-}
-
-fn extract_int_literal_type(ty: &TSType<'_>) -> Option<i32> {
-    let TSType::TSLiteralType(lit) = ty else {
-        return None;
-    };
-    match &lit.literal {
-        TSLiteral::NumericLiteral(n)
-            if n.value.fract() == 0.0 && n.value >= i32::MIN as f64 && n.value <= i32::MAX as f64 =>
-        {
-            Some(n.value as i32)
-        }
-        TSLiteral::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            if let Expression::NumericLiteral(n) = &u.argument {
-                let v = -n.value;
-                if v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 {
-                    return Some(v as i32);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn extract_const_i32_expr(expr: &Expression<'_>) -> Option<i32> {
     match expr {
         Expression::NumericLiteral(n)
@@ -1393,39 +1419,4 @@ pub(crate) fn extract_const_i32_expr(expr: &Expression<'_>) -> Option<i32> {
 
 pub(crate) fn is_integer_literal(expr: &Expression<'_>) -> bool {
     extract_const_i32_expr(expr).is_some()
-}
-
-impl Checker {
-    pub(crate) fn extract_explicit_param_mode(&self, ty: &TSType<'_>) -> Option<ParamMode> {
-        match ty {
-            TSType::TSParenthesizedType(p) => self.extract_explicit_param_mode(&p.type_annotation),
-            TSType::TSTypeReference(r) => {
-                if let TSTypeName::IdentifierReference(id) = &r.type_name {
-                    match id.name.as_str() {
-                        "Readonly" | "In" => Some(ParamMode::In),
-                        "Out" => Some(ParamMode::Out),
-                        "InOut" | "Mut" => Some(ParamMode::InOut),
-                        other => self
-                            .interner
-                            .get(other)
-                            .and_then(|s| self.type_alias_modes.get(&s).copied()),
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn resolve_param_mode(&self, ty: &TSType<'_>, resolved: Ty) -> ParamMode {
-        if let Some(m) = self.extract_explicit_param_mode(ty) {
-            return m;
-        }
-        if matches!(resolved, Ty::TypedArray(_) | Ty::ValueArray(_)) {
-            ParamMode::InOut
-        } else {
-            ParamMode::In
-        }
-    }
 }

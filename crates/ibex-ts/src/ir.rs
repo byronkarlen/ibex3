@@ -94,6 +94,8 @@ pub struct LocalDecl {
     pub is_param: bool,
     pub is_readonly: bool,
     pub param_mode: ParamMode,
+    /// Optional inclusive integer refinement bounds from `Ranged<Lo, Hi>` / `Ranged<T, Lo, Hi>`.
+    pub range: Option<(i128, i128)>,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +118,8 @@ pub struct Function {
     pub exported: bool,
     pub params: Vec<LocalId>,
     pub ret_ty: Ty,
+    /// Optional inclusive integer refinement bounds on the return value (`Ranged<Lo, Hi>`).
+    pub ret_range: Option<(i128, i128)>,
     pub locals: Vec<LocalDecl>,
     pub body: Vec<Stmt>,
     pub req: CertReq,

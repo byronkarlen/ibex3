@@ -270,6 +270,7 @@ fn emit_fn_prototypes(
             exported: false,
             params: Vec::new(),
             ret_ty: Ty::Void,
+            ret_range: None,
             locals: Vec::new(),
             body: Vec::new(),
             req: CertReq::default(),
@@ -488,10 +489,16 @@ impl<'a> FnCEmitter<'a> {
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
                 Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64 => {
+                    if let Some(r) = p.range {
+                        crate::verify_ranged::emit_c_ranged_check(&format!("p_{idx}"), p.ty, r, self.out);
+                    }
                     impl_args.push(format!("p_{idx}"));
                 }
                 Ty::I53 => {
                     let _ = writeln!(self.out, "    int64_t a_{idx} = 0; ibx_st = ibx_i53_check(p_{idx}, &a_{idx}, &ibx_err); if (ibx_st != IBX_OK) {{ if (out_trap_msg) {{ *out_trap_msg = ibx_err; }} return ibx_st; }}");
+                    if let Some(r) = p.range {
+                        crate::verify_ranged::emit_c_ranged_check(&format!("a_{idx}"), Ty::I53, r, self.out);
+                    }
                     impl_args.push(format!("a_{idx}"));
                 }
                 Ty::TypedArray(k) => {
@@ -579,9 +586,17 @@ impl<'a> FnCEmitter<'a> {
                                 }
                                 _ => {}
                             }
+                            if let Some(r) = fld.range {
+                                crate::verify_ranged::emit_c_ranged_check(&format!("a_{idx}.f_{}", fld.name), fld.ty, r, self.out);
+                            }
                         }
                         impl_args.push(format!("a_{idx}"));
                     } else {
+                        for fld in &s.fields {
+                            if let Some(r) = fld.range {
+                                crate::verify_ranged::emit_c_ranged_check(&format!("p_{idx}.f_{}", fld.name), fld.ty, r, self.out);
+                            }
+                        }
                         impl_args.push(format!("p_{idx}"));
                     }
                 }

@@ -33,6 +33,11 @@ pub(crate) fn sim_step_stmts(
     let mut dummy_unp = false;
     let mut sim = FnVerifier {
         fn_name: "",
+        ret_ty: Ty::Void,
+        ret_range: None,
+        local_ranges: &[],
+        local_names: &[],
+        struct_field_ranges: &[],
         vmap,
         diags,
         obligations: &mut dummy_obs,
@@ -67,6 +72,11 @@ pub(crate) fn sim_step_stmt(
     let mut dummy_unp = false;
     let mut sim = FnVerifier {
         fn_name: "",
+        ret_ty: Ty::Void,
+        ret_range: None,
+        local_ranges: &[],
+        local_names: &[],
+        struct_field_ranges: &[],
         vmap,
         diags,
         obligations: &mut dummy_obs,
@@ -166,6 +176,11 @@ impl<'a> FnVerifier<'a> {
                 let mut dummy_unp = false;
                 let mut sim = FnVerifier {
                     fn_name: "",
+                    ret_ty: Ty::Void,
+                    ret_range: None,
+                    local_ranges: &[],
+                    local_names: &[],
+                    struct_field_ranges: &[],
                     vmap,
                     diags,
                     obligations: &mut dummy_obs,
@@ -354,6 +369,11 @@ impl<'a> FnVerifier<'a> {
                 let mut dummy_unp = false;
                 let mut sim = FnVerifier {
                     fn_name: "",
+                    ret_ty: Ty::Void,
+                    ret_range: None,
+                    local_ranges: &[],
+                    local_names: &[],
+                    struct_field_ranges: &[],
                     vmap,
                     diags,
                     obligations: &mut dummy_obs,

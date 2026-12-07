@@ -234,6 +234,9 @@ impl Checker {
         if let Some(spec_e) = self.try_check_spec_expr(c, expected, ctx) {
             return spec_e;
         }
+        if let Some(brand_e) = self.try_check_brand_call(c, cname, ctx) {
+            return brand_e;
+        }
 
         // Scalar conversions: `i32(x)`, `u32(x)`, `i53(x)`, `f64(x)`
         if matches!(cname, "i32" | "u32" | "i53" | "f64") {
@@ -267,6 +270,14 @@ impl Checker {
             };
             let arg = self.check_arg(&c.arguments[0], arg_hint, ctx);
             if arg.ty == to {
+                if self.infer_expr_brand(&arg, ctx).is_some() {
+                    ctx.explicit_brand_spans.insert(span, None);
+                    return Expr {
+                        ty: arg.ty,
+                        span,
+                        kind: arg.kind,
+                    };
+                }
                 return arg;
             }
             if !arg.ty.is_scalar() && arg.ty != Ty::Error {
@@ -539,6 +550,13 @@ impl Checker {
             let expected_ty = sig.params[idx].2;
             let expr = self.check_arg(a, Some(expected_ty), ctx);
             self.expect_type(expected_ty, expr.ty, expr.span, &format!("argument {} of `{cname}`", idx + 1));
+            self.expect_brand(
+                sig.param_brands.get(idx).copied().flatten(),
+                self.infer_expr_brand(&expr, ctx),
+                expected_ty,
+                expr.span,
+                &format!("argument {} of `{cname}`", idx + 1),
+            );
             args.push(expr);
         }
         Expr {
@@ -1023,6 +1041,13 @@ impl Checker {
             if let Some((_, _, expr_ast, _)) = props.iter().rev().find(|(s, _, _, _)| *s == f.sym) {
                 let e = self.check_expr(expr_ast, Some(f.ty), ctx);
                 self.expect_type(f.ty, e.ty, e.span, &format!("field `{}.{}`", sdef.name, f.name));
+                self.expect_brand(
+                    f.brand,
+                    self.infer_expr_brand(&e, ctx),
+                    f.ty,
+                    e.span,
+                    &format!("field `{}.{}`", sdef.name, f.name),
+                );
                 out.push(e);
             } else {
                 out.push(fallback(fidx, f.ty));
@@ -1069,6 +1094,13 @@ impl Checker {
                 }
                 let e = self.check_expr(expr_ast, Some(f.ty), ctx);
                 self.expect_type(f.ty, e.ty, e.span, &format!("field `{}.{}`", sdef.name, f.name));
+                self.expect_brand(
+                    f.brand,
+                    self.infer_expr_brand(&e, ctx),
+                    f.ty,
+                    e.span,
+                    &format!("field `{}.{}`", sdef.name, f.name),
+                );
                 out.push(e);
             } else {
                 self.diags.error(
@@ -1370,7 +1402,7 @@ impl Checker {
         idx
     }
 
-    fn check_arg(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {
+    pub(crate) fn check_arg(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {
         match arg.as_expression() {
             Some(e) => self.check_expr(e, expected, ctx),
             None => {

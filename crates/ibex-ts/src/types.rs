@@ -338,6 +338,10 @@ pub struct FieldDef {
     pub name: String,
     pub sym: SymId,
     pub ty: Ty,
+    /// Optional nominal brand tag (`Brand<T, "Tag">`, erased in codegen).
+    pub brand: Option<SymId>,
+    /// Optional compile-time integer refinement bounds (`Ranged<Lo, Hi>`).
+    pub range: Option<(i128, i128)>,
     /// `#[repr(C)]` byte offset inside the C struct.
     pub c_offset: u32,
     /// `IBSL` v1 byte offset inside a `TypedSlab` row (if slab-eligible).
@@ -658,13 +662,43 @@ const fn align_up(n: u32, align: u32) -> u32 {
 pub const IBEX_TS_PRELUDE_DTS: &str = r#"// Ibex TS (*.ibx.ts) ambient editor prelude (LLP 0017)
 // Note: ibex3c --ibx is the sole soundness & certification oracle.
 
-type i32 = number;
-type u32 = number;
-type i53 = number;
+declare const __ibx_num: unique symbol;
+declare const __ibx_brand: unique symbol;
+declare const __ibx_out: unique symbol;
+
+type i32 = number & { readonly [__ibx_num]?: "i32" };
+type u32 = number & { readonly [__ibx_num]?: "u32" };
+type i53 = number & { readonly [__ibx_num]?: "i53" };
 type f64 = number;
+
+/** Zero-cost nominal brand type (`IBX1045` rejects cross-brand or unbranded mixups). */
+type Brand<T, Tag extends string> = T & { readonly [__ibx_brand]: Tag };
+
+/** Compile-time integer refinement range verified by Tier 1 DBM and enforced at FFI boundaries. */
+type Ranged<TOrLo extends number, LoOrHi extends number, Hi extends number = never> =
+  [Hi] extends [never] ? i32 : TOrLo;
+
+/** Write-only output buffer view (`IBX1044` rejects reads and non-`Out<T>` forwarding). */
+interface OutBuffer<Elem> {
+  readonly length: i32;
+  readonly [__ibx_out]: Elem;
+  [index: number]: Elem;
+  subarray(start?: i32, end?: i32): OutBuffer<Elem>;
+}
+
 type In<T> = Readonly<T>;
-type Out<T> = T;
+type Out<T> = T extends Float64Array | Float32Array
+  ? OutBuffer<f64>
+  : T extends Uint32Array
+    ? OutBuffer<u32>
+    : T extends Int32Array | Int16Array | Uint16Array | Int8Array | Uint8Array
+      ? OutBuffer<i32>
+      : T;
 type InOut<T> = T;
+
+declare function brand<B>(x: B extends Brand<infer T, string> ? T : never): B;
+declare function unbrand<T, Tag extends string>(x: Brand<T, Tag>): T;
+declare function asBytes(u8: Uint8Array): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
 type Value<T extends Record<string, unknown>> = Readonly<T>;
@@ -720,7 +754,7 @@ declare function checkedMod(a: i32, b: i32): i32;
 declare function checkedMod(a: i53, b: i53): i53;
 declare function f64TotalCmp(a: f64, b: f64): i32;
 declare function openSlab<Row>(buf: Uint8Array | Bytes): SlabView<Row>;
-declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes>(buf: T, start: i32, end: i32): T;
+declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number>>(buf: T, start: i32, end: i32): T;
 
 type CertProperty =
   | "no-alloc"
@@ -768,24 +802,24 @@ declare function readI32BE(buf: Uint8Array | Bytes, offset: i32): i32;
 declare function readU32BE(buf: Uint8Array | Bytes, offset: i32): u32;
 declare function readF32BE(buf: Uint8Array | Bytes, offset: i32): f64;
 declare function readF64BE(buf: Uint8Array | Bytes, offset: i32): f64;
-declare function writeU16BE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeI16BE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeI32BE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeU32BE(buf: Uint8Array, offset: i32, value: u32): void;
-declare function writeF32BE(buf: Uint8Array, offset: i32, value: f64): void;
-declare function writeF64BE(buf: Uint8Array, offset: i32, value: f64): void;
+declare function writeU16BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeI16BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeI32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeU32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: u32): void;
+declare function writeF32BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
+declare function writeF64BE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
 declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): i32;
 declare function readU32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): u32;
 declare function readF32LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
 declare function readF64LE(buf: Uint8Array | BytesView | StrSlice, offset: i32): f64;
-declare function writeU16LE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeI16LE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeI32LE(buf: Uint8Array, offset: i32, value: i32): void;
-declare function writeU32LE(buf: Uint8Array, offset: i32, value: u32): void;
-declare function writeF32LE(buf: Uint8Array, offset: i32, value: f64): void;
-declare function writeF64LE(buf: Uint8Array, offset: i32, value: f64): void;
+declare function writeU16LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeI16LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeI32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: i32): void;
+declare function writeU32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: u32): void;
+declare function writeF32LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
+declare function writeF64LE(buf: Uint8Array | Out<Uint8Array>, offset: i32, value: f64): void;
 
 /** Compile-time read-only constant lookup tables (zero runtime allocation). */
 declare function f64Table(values: readonly number[]): Float64Array;

@@ -10,13 +10,17 @@ use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::repair_packet::{LineFacts, RepairPacket, build_repair_packet, stable_obligation_id};
 use crate::trap::sha256_hex;
-use crate::types::Ty;
+use crate::types::{StructId, Ty};
 use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128,
 };
 use crate::verify_farkas::{
     FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_2d_mul_no_overflow,
     prove_farkas, prove_farkas_or_2d_index,
+};
+use crate::verify_ranged::{
+    build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_local,
+    check_ranged_struct_fields,
 };
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
@@ -156,10 +160,17 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
                     _ => break,
                 }
             }
+            let param_ranges = f
+                .params
+                .iter()
+                .map(|&pid| f.locals[pid.0 as usize].range)
+                .collect();
             FnSummary {
                 fn_name: f.name.clone(),
                 formal_params: f.params.clone(),
                 requires_clauses: reqs,
+                param_ranges,
+                ret_range: f.ret_range,
                 all_callers_proved_requires: true,
                 ..Default::default()
             }
@@ -194,6 +205,15 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         })
         .collect();
 
+    let mut struct_field_ranges: Vec<(StructId, usize, String, (i128, i128))> = Vec::new();
+    for s in &module.types.structs {
+        for (fi, fld) in s.fields.iter().enumerate() {
+            if let Some(r) = fld.range {
+                struct_field_ranges.push((s.id, fi, format!("{}.{}", s.name, fld.name), r));
+            }
+        }
+    }
+
     // Verify bottom-up in topological call-graph order so callees export proved relational
     // summaries to their callers with zero inlining!
     let order = topo_order_functions(module);
@@ -203,6 +223,12 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             continue;
         };
         let fn_name = module.functions[fi].name.clone();
+        let fn_ret_ty = module.functions[fi].ret_ty;
+        let fn_ret_range = module.functions[fi].ret_range;
+        let local_ranges: Vec<Option<(i128, i128)>> =
+            module.functions[fi].locals.iter().map(|l| l.range).collect();
+        let local_names: Vec<String> =
+            module.functions[fi].locals.iter().map(|l| l.name.clone()).collect();
         let entry = build_entry_dbm(module, &module.functions[fi], &vmap, &global_const_lens);
 
         // Step 1: <1 ms vacuity check on leading `requires(...)` preconditions (LLP 0017.005 §5.3).
@@ -288,6 +314,11 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
 
         let mut verifier = FnVerifier {
             fn_name: &fn_name,
+            ret_ty: fn_ret_ty,
+            ret_range: fn_ret_range,
+            local_ranges: &local_ranges,
+            local_names: &local_names,
+            struct_field_ranges: &struct_field_ranges,
             vmap: &vmap,
             diags,
             obligations: &mut summary.obligations,
@@ -342,6 +373,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
                             && all_exits.iter().any(|(_, lin, _)| lin.is_none()));
                     let pkt = build_repair_packet(
                         &fn_name,
+                        fn_ret_ty,
                         "ensures",
                         line,
                         col,
@@ -390,70 +422,13 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
     summary
 }
 
-fn build_entry_dbm(
-    module: &Module,
-    func: &Function,
-    vmap: &FnVarMap,
-    global_const_lens: &[Option<i128>],
-) -> Dbm {
-    let mut d = Dbm::top(vmap.n());
-    let add_ty_range = |d: &mut Dbm, v: usize, ty: Ty| match ty {
-        Ty::I32 => d.add_range(v, I32_MIN_128, I32_MAX_128),
-        Ty::U32 => d.add_range(v, 0, U32_MAX_128),
-        Ty::I53 => d.add_range(v, I53_MIN_128, I53_MAX_128),
-        _ => {}
-    };
-    for &pid in &func.params {
-        let ty = func.locals[pid.0 as usize].ty;
-        if let Some(&v) = vmap.local_var.get(&pid) {
-            add_ty_range(&mut d, v, ty);
-            if let Some(&ov) = vmap.old_local_var.get(&pid) {
-                d.add_eq_offset(ov, v, 0);
-            }
-        } else if let Some(&lv) = vmap.len_var.get(&BufRef::Local(pid)) {
-            // Exact-i32 ABI length invariant (`ibx_check_buf` & `extract_ta_raw` cap len <= 2^31 - 1).
-            d.add_range(lv, 0, I32_MAX_128);
-        } else if let Ty::Struct(sid) = ty {
-            let sdef = module.types.struct_def(sid);
-            for (fi, fld) in sdef.fields.iter().enumerate() {
-                if let Some(&fv) = vmap.struct_field_var.get(&(pid, fi)) {
-                    add_ty_range(&mut d, fv, fld.ty);
-                }
-            }
-        } else if let Ty::Union(uid) = ty {
-            let udef = module.types.union_def(uid);
-            if let Some(&tv) = vmap.union_tag_var.get(&pid)
-                && let (Some(lo), Some(hi)) = (
-                    udef.arms.iter().map(|a| a.tag as i128).min(),
-                    udef.arms.iter().map(|a| a.tag as i128).max(),
-                )
-            {
-                d.add_range(tv, lo, hi);
-            }
-            for arm in &udef.arms {
-                let sdef = module.types.struct_def(arm.struct_id);
-                for (fi, fld) in sdef.fields.iter().enumerate() {
-                    if let Some(&fv) = vmap.union_field_var.get(&(pid, arm.tag, fi)) {
-                        add_ty_range(&mut d, fv, fld.ty);
-                    }
-                }
-            }
-        }
-    }
-    for (&bref, &lv) in &vmap.len_var {
-        if let BufRef::Global(gid) = bref {
-            if let Some(exact_len) = global_const_lens.get(gid.0 as usize).copied().flatten() {
-                d.add_range(lv, exact_len, exact_len);
-            } else {
-                d.add_range(lv, 0, I32_MAX_128);
-            }
-        }
-    }
-    d
-}
-
 pub(crate) struct FnVerifier<'a> {
     pub(crate) fn_name: &'a str,
+    pub(crate) ret_ty: Ty,
+    pub(crate) ret_range: Option<(i128, i128)>,
+    pub(crate) local_ranges: &'a [Option<(i128, i128)>],
+    pub(crate) local_names: &'a [String],
+    pub(crate) struct_field_ranges: &'a [(StructId, usize, String, (i128, i128))],
     pub(crate) vmap: &'a FnVarMap,
     pub(crate) diags: &'a mut DiagBag,
     pub(crate) obligations: &'a mut Vec<ObligationRecord>,
@@ -629,6 +604,14 @@ impl<'a> FnVerifier<'a> {
                     apply_assign(&mut state, *local, init, self.vmap);
                 }
                 self.update_facts_assign(*local, rhs_lin);
+                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten() {
+                    let lname = self
+                        .local_names
+                        .get(local.0 as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    check_ranged_local(self, *local, &lname, range, *span, &state);
+                }
                 FlowOut::normal(state)
             }
             Stmt::Assign { local, value, span } => {
@@ -646,6 +629,14 @@ impl<'a> FnVerifier<'a> {
                     apply_assign(&mut state, *local, value, self.vmap);
                 }
                 self.update_facts_assign(*local, rhs_lin);
+                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten() {
+                    let lname = self
+                        .local_names
+                        .get(local.0 as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    check_ranged_local(self, *local, &lname, range, *span, &state);
+                }
                 FlowOut::normal(state)
             }
             Stmt::IndexAssign {
@@ -685,6 +676,7 @@ impl<'a> FnVerifier<'a> {
                         };
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
+                            self.ret_ty,
                             "bounds",
                             line,
                             col,
@@ -773,6 +765,7 @@ impl<'a> FnVerifier<'a> {
                         };
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
+                            self.ret_ty,
                             "binary-bounds",
                             line,
                             col,
@@ -807,9 +800,12 @@ impl<'a> FnVerifier<'a> {
                 }
                 FlowOut::normal(state)
             }
-            Stmt::Return { value, .. } => {
+            Stmt::Return { value, span } => {
                 let (ret_lin, ret_iv) = if let Some(v) = value {
                     self.check_expr(v, &state);
+                    if let Some(range) = self.ret_range {
+                        check_ranged_expr(self, "ranged-return", "return value", v, range, *span, &state);
+                    }
                     (
                         eval_lin_expr(v, &state, self.vmap),
                         eval_interval(v, &state, self.vmap),
@@ -1123,6 +1119,7 @@ impl<'a> FnVerifier<'a> {
                         };
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
+                            self.ret_ty,
                             "bounds",
                             line,
                             col,
@@ -1326,6 +1323,7 @@ impl<'a> FnVerifier<'a> {
                         };
                         self.repair_packets.push(build_repair_packet(
                             self.fn_name,
+                            self.ret_ty,
                             "binary-bounds",
                             line,
                             col,
@@ -1389,6 +1387,7 @@ impl<'a> FnVerifier<'a> {
                                 if !ok {
                                     self.repair_packets.push(build_repair_packet(
                                         self.fn_name,
+                                        self.ret_ty,
                                         "call-requires",
                                         line,
                                         col,
@@ -1408,12 +1407,21 @@ impl<'a> FnVerifier<'a> {
                             }
                         }
                     }
+                    check_ranged_call_args(self, ci, args, state);
                 }
             }
-            ExprKind::Math { args, .. }
-            | ExprKind::StrOp { args, .. }
-            | ExprKind::StructLit { fields: args, .. }
-            | ExprKind::UnionLit { fields: args, .. } => {
+            ExprKind::StructLit {
+                struct_id, fields, ..
+            }
+            | ExprKind::UnionLit {
+                struct_id, fields, ..
+            } => {
+                for a in fields.iter_mut() {
+                    self.check_expr(a, state);
+                }
+                check_ranged_struct_fields(self, *struct_id, fields, state);
+            }
+            ExprKind::Math { args, .. } | ExprKind::StrOp { args, .. } => {
                 for a in args {
                     self.check_expr(a, state);
                 }

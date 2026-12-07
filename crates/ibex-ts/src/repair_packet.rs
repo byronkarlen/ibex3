@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use crate::diag::push_json_str;
 use crate::trap::sha256_hex;
+use crate::types::Ty;
 use crate::verify_dbm::Dbm;
 use crate::verify_t1::FnVarMap;
 
@@ -71,6 +72,7 @@ pub struct LineFacts {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_repair_packet(
     fn_name: &str,
+    ret_ty: Ty,
     kind: &'static str,
     line: u32,
     col: u32,
@@ -123,9 +125,19 @@ pub(crate) fn build_repair_packet(
         });
     }
     if !is_domain_limit && !missing_bridge.is_empty() {
+        let early_ret = match ret_ty {
+            Ty::Void => "return;",
+            Ty::Bool => "return false;",
+            Ty::I32 => "return -1;",
+            Ty::U32 => "return u32(0);",
+            Ty::I53 => "return i53(-1);",
+            Ty::F64 => "return -1.0;",
+            Ty::Struct(_) | Ty::Union(_) => "fail(1, \"precondition failed\");",
+            _ => "return;",
+        };
         suggested_patches.push(RepairPatch {
             edit_class: "add_guard",
-            patch: format!("if (!({missing_bridge})) return -1;"),
+            patch: format!("if (!({missing_bridge})) {early_ret}"),
             rationale: "Runtime guard directly closes the missing relational fact.".to_owned(),
         });
         suggested_patches.push(RepairPatch {

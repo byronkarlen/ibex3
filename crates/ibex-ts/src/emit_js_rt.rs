@@ -488,6 +488,12 @@ pub(crate) fn emit_js_export_domain_checks(
                     out,
                     "  if (typeof {name} !== \"number\" || ({name} | 0) !== {name}) __ibxTrap(\"expected exact i32 for `{name}`\");"
                 );
+                if let Some((lo, hi)) = l.range {
+                    let _ = writeln!(
+                        out,
+                        "  if ({name} < {lo} || {name} > {hi}) __ibxTrap(\"ranged parameter `{name}` out of bounds [{lo}, {hi}]\");"
+                    );
+                }
             }
             Ty::U32 => {
                 used.trap = true;
@@ -495,6 +501,12 @@ pub(crate) fn emit_js_export_domain_checks(
                     out,
                     "  if (typeof {name} !== \"number\" || ({name} >>> 0) !== {name}) __ibxTrap(\"expected exact u32 for `{name}`\");"
                 );
+                if let Some((lo, hi)) = l.range {
+                    let _ = writeln!(
+                        out,
+                        "  if ({name} < {lo} || {name} > {hi}) __ibxTrap(\"ranged parameter `{name}` out of bounds [{lo}, {hi}]\");"
+                    );
+                }
             }
             Ty::I53 => {
                 used.trap = true;
@@ -502,6 +514,12 @@ pub(crate) fn emit_js_export_domain_checks(
                     out,
                     "  if (typeof {name} !== \"number\" || !Number.isSafeInteger({name})) __ibxTrap(\"expected exact i53 for `{name}`\");"
                 );
+                if let Some((lo, hi)) = l.range {
+                    let _ = writeln!(
+                        out,
+                        "  if ({name} < {lo} || {name} > {hi}) __ibxTrap(\"ranged parameter `{name}` out of bounds [{lo}, {hi}]\");"
+                    );
+                }
             }
             Ty::Bool => {
                 used.trap = true;
@@ -566,6 +584,12 @@ pub(crate) fn emit_js_export_domain_checks(
                             );
                         }
                         _ => {}
+                    }
+                    if let Some((lo, hi)) = fld.range {
+                        let _ = writeln!(
+                            out,
+                            "  if ({name}.{fnm} < {lo} || {name}.{fnm} > {hi}) __ibxTrap(\"ranged field `{name}.{fnm}` out of bounds [{lo}, {hi}]\");"
+                        );
                     }
                 }
             }
@@ -728,6 +752,7 @@ pub(crate) fn empty_js_fn() -> Function {
         exported: false,
         params: Vec::new(),
         ret_ty: Ty::Void,
+        ret_range: None,
         locals: Vec::new(),
         body: Vec::new(),
         req: CertReq::default(),

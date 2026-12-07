@@ -579,6 +579,7 @@ impl Checker {
             exported: false,
             params,
             ret_ty,
+            ret_range: None,
             locals: fn_ctx.locals,
             body,
             req: CertReq::default(),

@@ -48,6 +48,15 @@ export function u32Wrap(x) {
   return x >>> 0;
 }
 
+// --- Zero-cost nominal brand constructors/unwrappers ---
+export function brand(x) {
+  return x;
+}
+
+export function unbrand(x) {
+  return x;
+}
+
 // --- Checked integer division / modulo & IEEE-754 totalOrder ---
 export function idiv(a, b) {
   const ai = i32(a), bi = i32(b);
@@ -174,22 +183,32 @@ export function asBytes(u8) {
 
 /**
  * Open a zero-copy IBSL v1 TypedSlab buffer for direct execution under stock Node/JS.
+ * Matches C11 `ibx_slab_open` and compiled JS `__ibxOpenSlab` byte-for-byte.
  * `fields` is an array of `[name, kind]` pairs where `kind` is `"f64" | "i32" | "u32" | "bool" | "bytes"`.
  */
 export function openSlab(buf, fields = []) {
-  if (!(buf instanceof Uint8Array) || buf.length < 32) _trap("slab too short");
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  if (dv.getUint32(0, true) !== 0x4c534249 || dv.getUint16(4, true) !== 1) _trap("bad slab magic");
-  const flags = dv.getUint16(6, true);
-  if ((flags & 2) !== 0) _trap("slab UTF-16 strings unsupported");
-  const rowCount = dv.getUint32(8, true);
-  const stride = dv.getUint32(12, true);
-  const rowsOff = dv.getUint32(16, true);
-  const rowsLen = dv.getUint32(20, true);
-  const poolOff = dv.getUint32(24, true);
-  const poolLen = dv.getUint32(28, true);
-  if (rowsOff + rowsLen > buf.length || poolOff + poolLen > buf.length) _trap("slab out of bounds");
-  const pool = buf.subarray(poolOff, poolOff + poolLen);
+  const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (bytes.byteLength < 64) _trap("slab too short");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes[0] !== 73 || bytes[1] !== 66 || bytes[2] !== 83 || bytes[3] !== 76) _trap("bad slab magic");
+  if (dv.getUint32(4, true) !== 1) _trap("bad slab version");
+  const rowCount = dv.getUint32(24, true);
+  const stride = dv.getUint32(28, true);
+  const flags = dv.getUint32(32, true);
+  if ((flags & 2) !== 0 && (flags & 1) === 0) _trap("slab uses UTF-16 string offsets without ASCII_ONLY");
+  if ((stride & 7) !== 0) _trap("slab stride alignment");
+  const dirOff = dv.getUint32(36, true);
+  const rowsOff = dv.getUint32(40, true);
+  const poolOff = dv.getUint32(44, true);
+  const poolLen = dv.getUint32(48, true);
+  if ((dirOff & 7) !== 0 || (rowsOff & 7) !== 0 || (poolOff & 7) !== 0) _trap("slab alignment");
+  const totalBytes = dv.getUint32(56, true) + dv.getUint32(60, true) * 4294967296;
+  if (bytes.byteLength < totalBytes) _trap("slab truncated");
+  const rowsBytes = rowCount * stride;
+  if (dirOff < 64 || dirOff + rowCount * 24 > rowsOff || rowsOff + rowsBytes > poolOff || poolOff + poolLen > bytes.byteLength) {
+    _trap("slab bounds");
+  }
+  const pool = bytes.subarray(poolOff, poolOff + poolLen);
   const layout = [];
   let off = 0;
   for (const [name, kind] of fields) {
@@ -216,7 +235,11 @@ export function openSlab(buf, fields = []) {
     }
     return obj;
   };
-  const view = { length: rowCount, at: readRow };
+  const rowRev = (i) => {
+    if (i < 0 || i >= rowCount) _trap("slab row out of bounds");
+    return dv.getUint32(dirOff + i * 24 + 8, true);
+  };
+  const view = { length: rowCount, at: readRow, rowRev };
   return new Proxy(view, {
     get(target, prop, recv) {
       if (typeof prop === "string" && /^\d+$/.test(prop)) return readRow(Number(prop));

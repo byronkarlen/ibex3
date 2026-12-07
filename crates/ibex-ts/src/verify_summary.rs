@@ -19,6 +19,10 @@ pub struct FnSummary {
     pub formal_params: Vec<LocalId>,
     /// Leading `requires(...)` clauses that callers must discharge.
     pub requires_clauses: Vec<(Expr, Option<String>)>,
+    /// Declared `Ranged<Lo, Hi>` refinement bounds per formal parameter.
+    pub param_ranges: Vec<Option<(i128, i128)>>,
+    /// Declared `Ranged<Lo, Hi>` refinement bounds on return value.
+    pub ret_range: Option<(i128, i128)>,
     /// Proved scalar return interval `(lo, hi)`.
     pub ret_bounds: Option<(i128, i128)>,
     /// Proved relational return bounds `(param_idx, lo_off, hi_off)` meaning
@@ -222,10 +226,17 @@ pub(crate) fn extract_fn_summary(
     requires_clauses: Vec<(Expr, Option<String>)>,
     written_ranges: Vec<String>,
 ) -> FnSummary {
+    let param_ranges = func
+        .params
+        .iter()
+        .map(|&pid| func.locals[pid.0 as usize].range)
+        .collect();
     let mut sum = FnSummary {
         fn_name: func.name.clone(),
         formal_params: func.params.clone(),
         requires_clauses,
+        param_ranges,
+        ret_range: func.ret_range,
         ret_bounds: None,
         ret_rel_params: Vec::new(),
         ret_rel_lens: Vec::new(),
@@ -263,6 +274,12 @@ pub(crate) fn extract_fn_summary(
         && let (Some(lo), Some(hi)) = (acc_lo, acc_hi)
     {
         sum.ret_bounds = Some((lo, hi));
+    }
+    if let Some((rlo, rhi)) = func.ret_range {
+        sum.ret_bounds = Some(match sum.ret_bounds {
+            Some((lo, hi)) => (lo.max(rlo), hi.min(rhi)),
+            None => (rlo, rhi),
+        });
     }
 
     // 2. Relational bounds against each integer parameter (via `old(p)` if mutated, else `p`)
@@ -471,6 +488,9 @@ pub(crate) fn apply_call_return_summary(
 
     state.forget(dv);
     if let Some((lo, hi)) = summary.ret_bounds {
+        state.add_range(dv, lo, hi);
+    }
+    if let Some((lo, hi)) = summary.ret_range {
         state.add_range(dv, lo, hi);
     }
     for (var, lo_off, hi_off) in rel_constraints {

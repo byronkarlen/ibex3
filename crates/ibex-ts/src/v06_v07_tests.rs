@@ -882,3 +882,448 @@ function benchMain(): i32 {
     assert_eq!(out_js3, "OK 93");
     assert_eq!(out_raw3, "OK 93");
 }
+
+#[test]
+fn v071_v080_panel_fixes_pod_symmetry_ranged_and_brand() {
+    use std::process::Command;
+    use ibex_seam::slab::{
+        DEFAULT_DECODE_BUDGET_BYTES, SlabFieldKind, StringOffsetMode, TypedSlabBuilder,
+        TypedSlabSchema,
+    };
+    use crate::{
+        IBEX_TS_PRELUDE_DTS, IBEX_TS_PRELUDE_JS, JsEmitOptions, SelfAuditOptions,
+        compile_c_to_binary, compile_c_to_static_lib, emit_dts, emit_h, emit_js, emit_rs,
+        self_audit_module,
+    };
+
+    // 1. SlicePt::Local mutability + subview copy + same-function overlapping writes MUST fail IBX2010!
+    let bad_mut_slice = r#"
+function writeBoth(a: Float64Array, b: Float64Array): void {
+    requires(a.length >= 1 && b.length >= 1);
+    a[0] = 1.0; b[0] = 2.0;
+}
+export function f(buf: Float64Array): void {
+    requires(buf.length >= 8);
+    let m: i32 = 4;
+    const a = buf.subarray(0, m);
+    m = 0;
+    const c = buf.subarray(m, 8);
+    writeBoth(a, c);
+}
+"#;
+    let err_mut = check_and_certify("bad_mut_slice.ibx.ts", bad_mut_slice, true).unwrap_err();
+    assert!(err_mut.iter().any(|d| d.code == "IBX2010"), "mutated slice pt must fail IBX2010: {err_mut:?}");
+
+    let bad_sub_copy = r#"
+export function f(buf: Float64Array): void {
+    requires(buf.length >= 4);
+    const s = buf.subarray(0, 4);
+    const t = s;
+    t[0] = 1.0;
+}
+"#;
+    let err_copy = check_and_certify("bad_sub_copy.ibx.ts", bad_sub_copy, true).unwrap_err();
+    assert!(err_copy.iter().any(|d| d.code == "IBX2010"), "subview alias copy must fail IBX2010: {err_copy:?}");
+
+    let bad_same_fn_overlap = r#"
+export function f(buf: Float64Array): void {
+    requires(buf.length >= 4);
+    const a = buf.subarray(0, 3);
+    const b = buf.subarray(2, 4);
+    a[0] = 1.0;
+    b[0] = 2.0;
+}
+"#;
+    let err_ov = check_and_certify("bad_same_fn_ov.ibx.ts", bad_same_fn_overlap, true).unwrap_err();
+    assert!(err_ov.iter().any(|d| d.code == "IBX2010"), "same-fn overlapping subviews must fail IBX2010: {err_ov:?}");
+
+    // 2. Strict write-only Out<T>: write-then-read and non-Out forwarding MUST fail IBX1044; Out->Out forwarding PASSES!
+    let bad_out_wtr = r#"
+export function f(out: Out<Float64Array>): f64 {
+    requires(out.length >= 2);
+    out[0] = 3.0;
+    return out[1];
+}
+"#;
+    let err_wtr = check_and_certify("bad_out_wtr.ibx.ts", bad_out_wtr, true).unwrap_err();
+    assert!(err_wtr.iter().any(|d| d.code == "IBX1044"), "Out<T> write-then-read must fail IBX1044: {err_wtr:?}");
+
+    let bad_out_fwd = r#"
+function readFirst(a: Float64Array): f64 { requires(a.length >= 1); return a[0]; }
+export function f(out: Out<Float64Array>): f64 {
+    requires(out.length >= 1);
+    out[0] = 1.0;
+    return readFirst(out);
+}
+"#;
+    let err_fwd = check_and_certify("bad_out_fwd.ibx.ts", bad_out_fwd, true).unwrap_err();
+    assert!(err_fwd.iter().any(|d| d.code == "IBX1044"), "Out<T> forwarded to non-Out param must fail IBX1044: {err_fwd:?}");
+
+    let ok_out_fwd = r#"
+function writeFirst(dst: Out<Float64Array>, v: f64): void { requires(dst.length >= 1); dst[0] = v; }
+export function f(out: Out<Float64Array>): void {
+    requires(out.length >= 1);
+    writeFirst(out, 42.0);
+}
+"#;
+    check_and_certify("ok_out_fwd.ibx.ts", ok_out_fwd, true)
+        .expect("Out<T> forwarded to Out<T> callee must succeed");
+
+    // 3. Exact 128-bit C11 & BigInt JS contract arithmetic (`--contracts=check`, strict ISO C11 + UBSan + Node)!
+    let exact_contract_src = r#"
+export function bigSquareContract(a: i53, b: i53, c: i53): i32 {
+    requires((a * a) < (b * b));
+    requires((c * c) !== (c * c + i53(1)));
+    return 1;
+}
+function benchMain(): i32 {
+    return bigSquareContract(i53(5000000000), i53(6000000000), i53(2000000000));
+}
+"#;
+    let dir = std::env::temp_dir().join(format!("ibx_v080_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cm_ec = check_and_certify("exact_contract.ibx.ts", exact_contract_src, false).expect("exact contract");
+    let c_ec = emit_c(&cm_ec.module, &CEmitOptions { emit_main: true, contracts: ContractMode::Check, ubsan: true, ..Default::default() });
+    let bin_ec = dir.join("ec_bin");
+    compile_c_to_binary(&c_ec, &bin_ec, &CEmitOptions { emit_main: true, contracts: ContractMode::Check, ubsan: true, ..Default::default() })
+        .unwrap_or_else(|e| panic!("exact contract C11 UBSan failed:\n{e}\n{c_ec}"));
+    // Also verify strict `-std=c11 -pedantic-errors -Wall -Wextra -Werror -Wconversion` on exact 128-bit math!
+    let ec_c_path = dir.join("ec_strict.c");
+    std::fs::write(&ec_c_path, &c_ec).unwrap();
+    let ped = Command::new("clang")
+        .args(["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-Wconversion", "-fsyntax-only"])
+        .arg(&ec_c_path)
+        .output()
+        .expect("clang pedantic");
+    assert!(ped.status.success(), "strict ISO C11 check failed:\n{}", String::from_utf8_lossy(&ped.stderr));
+    let ec_c_out = String::from_utf8_lossy(&Command::new(&bin_ec).output().unwrap().stdout).trim().to_owned();
+    let js_ec = emit_js(&cm_ec.module, &JsEmitOptions { esm_exports: false, emit_runner: true, contracts: ContractMode::Check, force_checked_bounds: false });
+    let ec_js_path = dir.join("ec.mjs");
+    std::fs::write(&ec_js_path, &js_ec).unwrap();
+    let ec_js_out = String::from_utf8_lossy(&Command::new("node").arg(&ec_js_path).output().unwrap().stdout).trim().to_owned();
+    assert_eq!(ec_c_out, "OK 1");
+    assert_eq!(ec_js_out, "OK 1");
+
+    // 4. Honest u32 bitwise: `u32(1) << 31` returns i32 (not u32), `((1 << 31) >>> 0)` returns 2147483648!
+    let bad_u32_shl = r#"
+export function badShl(x: u32): u32 { return x << u32(31); }
+"#;
+    let err_shl = check_and_certify("bad_u32_shl.ibx.ts", bad_u32_shl, false).unwrap_err();
+    assert!(err_shl.iter().any(|d| d.code == "IBX1003"), "u32 << u32 must return i32, not u32: {err_shl:?}");
+
+    // 5. Mega v0.8.0 kernel: plain POD objects (no `Value<>`), POD export params + returns (with `bool`!),
+    //    `Ranged<Lo, Hi>`, `Ranged<u32, Lo, Hi>`, `Brand<T, Tag>`, `Brand<Ranged<...>, Tag>`,
+    //    honest `u32 & 1023 -> i32`, and plain-object string-tagged union certifying `no-trap`!
+    let mega_v08 = r#"
+type Pt = { readonly x: f64; readonly y: f64; readonly active: boolean };
+type Pct = Ranged<0, 100>;
+type Port = Ranged<u32, 1, 65535>;
+type RowId = Brand<i32, "RowId">;
+type Cents = Brand<i32, "Cents">;
+type SafeScore = Brand<Ranged<0, 100>, "Score">;
+type Op =
+  | { readonly kind: "add"; readonly delta: i32 }
+  | { readonly kind: "sub"; readonly delta: i32 };
+type DocRow = {
+  readonly title: Bytes;
+  readonly score: f64;
+  readonly cat: u32;
+};
+
+export function shiftPt(p: Pt, dx: f64): Pt {
+    certify("no-alloc", "terminates", "pure");
+    return { x: p.x + dx, y: p.y * 2.0, active: !p.active };
+}
+
+function getFixedPct(): Pct {
+    return 25;
+}
+
+export function scalePct(p: Pct, base: Ranged<0, 10000>, port: Port): Ranged<0, 1065635> {
+    certify("no-alloc", "terminates", "no-trap", "pure");
+    const bonus: Pct = getFixedPct();
+    const s: i32 = p * base + bonus;
+    return s + i32(port);
+}
+
+export function indexByRanged(arr: In<Int32Array>, p: Pct): i32 {
+    certify("no-alloc", "bounds-eliminated", "terminates", "no-trap", "pure");
+    requires(arr.length >= 101);
+    const q: Pct = getFixedPct();
+    return (arr[p] + arr[q]) | 0;
+}
+
+export function sumCentsAndBrand(a: Cents, b: Cents, id: RowId, score: SafeScore): Cents {
+    certify("no-alloc", "terminates", "pure");
+    const same: boolean = a === b;
+    const total: Cents = a + b + brand<Cents>(unbrand(id) + unbrand(score));
+    return same ? total : a + b;
+}
+
+export function unionNoTrap(flag: i32, d: Ranged<0, 500>): i32 {
+    certify("no-alloc", "terminates", "no-trap", "pure");
+    const op: Op = flag > 0 ? { kind: "add", delta: d } : { kind: "sub", delta: d };
+    if (op.kind === "add") {
+        return op.delta + 10;
+    }
+    return -op.delta - 10;
+}
+
+export function scanSlabWithBitMask(slab: SlabView<DocRow>): f64 {
+    certify("no-alloc", "bounds-eliminated", "terminates", "pure");
+    let acc: f64 = 0.0;
+    for (let i = 0; i < slab.length; i++) {
+        const row = slab.at(i);
+        const masked: i32 = row.cat & 1023;
+        const rev: u32 = slab.rowRev(i);
+        if (row.title.containsAsciiFold(bytes("ibex"))) {
+            acc += row.score + f64(masked) + f64(rev);
+        }
+    }
+    return acc;
+}
+
+export function bitParityCheck(x: u32): u32 {
+    return (x << u32(31)) >>> 0;
+}
+"#;
+    let cm = check_and_certify("v080_mega.ibx.ts", mega_v08, true)
+        .unwrap_or_else(|d| panic!("v080_mega failed:\n{}", crate::format_diagnostics_human(&d)));
+    assert!(cm.report.certified_ok, "v080_mega must certify cleanly");
+    let audit = self_audit_module(&cm, &SelfAuditOptions::default()).expect("self-audit");
+    assert!(audit.ok, "self-audit failed on v080_mega: {:?}", audit.violations);
+
+    let c_src = emit_c(&cm.module, &CEmitOptions { emit_main: false, symbol_prefix: "v8_".into(), fast_build: true, ..Default::default() });
+    let h_src = emit_h(&cm.module, "v8_");
+    let rs_src = emit_rs(&cm.module, "v8_", None);
+    let dts_src = emit_dts(&cm.module);
+    let js_src = emit_js(&cm.module, &JsEmitOptions { esm_exports: true, emit_runner: false, ..Default::default() });
+    assert!(h_src.contains("IbxS_Pt p_0"), "C header must accept flat POD Pt param");
+    assert!(dts_src.contains("export interface Pt"), ".d.ts must export Pt interface for param+return");
+    assert!(rs_src.contains("struct IbxRawPt") && rs_src.contains("pub struct Pt"), "Rust FFI must emit safe bool-shadow Pt");
+
+    // Verify strict ISO C11 (`-std=c11 -pedantic-errors -Wall -Wextra -Werror`) on emitted v080 C!
+    let v8_c_path = dir.join("v8_strict.c");
+    std::fs::write(&v8_c_path, &c_src).unwrap();
+    let ped8 = Command::new("clang")
+        .args(["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+        .arg(&v8_c_path)
+        .output()
+        .expect("clang v8");
+    assert!(ped8.status.success(), "v8 strict ISO C11 failed:\n{}", String::from_utf8_lossy(&ped8.stderr));
+
+    let lib_path = dir.join("libv8.a");
+    compile_c_to_static_lib(&c_src, &lib_path, &CEmitOptions { symbol_prefix: "v8_".into(), fast_build: true, ..Default::default() })
+        .unwrap_or_else(|e| panic!("libv8.a failed:\n{e}"));
+
+    // Build real IBSL v1 slab!
+    let schema = TypedSlabSchema::new(
+        0xD0C5_0800,
+        vec![
+            ("title".into(), SlabFieldKind::Str, false),
+            ("score".into(), SlabFieldKind::F64, false),
+            ("cat".into(), SlabFieldKind::U32, false),
+        ],
+    )
+    .unwrap();
+    let mut b = TypedSlabBuilder::new(&schema, 1, 2, StringOffsetMode::Utf8Bytes, DEFAULT_DECODE_BUDGET_BYTES);
+    b.begin_row(0, 7, 0).unwrap();
+    b.set_str(0, "Ibex v0.8").unwrap();
+    b.set_f64(1, 12.5).unwrap();
+    b.set_u32(2, 2051).unwrap(); // 2051 & 1023 == 3
+    b.finish_row().unwrap();
+    b.begin_row(1, 9, 0).unwrap();
+    b.set_str(0, "Other").unwrap();
+    b.set_f64(1, 99.0).unwrap();
+    b.set_u32(2, 5).unwrap();
+    b.finish_row().unwrap();
+    let slab_bytes = b.finish().unwrap();
+    let slab_nums: Vec<String> = slab_bytes.as_bytes().iter().map(|x| x.to_string()).collect();
+
+    // Compile + run real Rust FFI harness (including POD param+return, Ranged valid+trap, Brand, union, slab, u32 bit)!
+    std::fs::write(dir.join("v8_mod.rs"), &rs_src).unwrap();
+    let main_rs = format!(
+        r#"mod v8_mod;
+fn main() {{
+    let p = v8_mod::shift_pt(v8_mod::Pt {{ x: 1.5, y: 2.25, active: true }}, 3.5).unwrap();
+    let sc = v8_mod::scale_pct(50, 200, 80).unwrap();
+    let trap_hi = v8_mod::scale_pct(101, 200, 80).unwrap_err().raw_code;
+    let trap_port = v8_mod::scale_pct(50, 200, 0).unwrap_err().raw_code;
+    let br = v8_mod::sum_cents_and_brand(10, 10, 3, 7).unwrap();
+    let u1 = v8_mod::union_no_trap(1, 40).unwrap();
+    let u2 = v8_mod::union_no_trap(0, 40).unwrap();
+    let slab: Vec<u8> = vec![{}];
+    let sl = v8_mod::scan_slab_with_bit_mask(&slab).unwrap();
+    let bp = v8_mod::bit_parity_check(1).unwrap();
+    println!("{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{}}|{{}}",
+        p.x, p.y, p.active, sc, trap_hi, trap_port, br, u1, u2, sl, bp);
+}}
+"#,
+        slab_nums.join(",")
+    );
+    std::fs::write(dir.join("main.rs"), &main_rs).unwrap();
+    let rs_bin = dir.join("v8_rust");
+    let rc = Command::new("rustc")
+        .args(["--edition=2024"])
+        .arg(dir.join("main.rs"))
+        .arg("-L")
+        .arg(&dir)
+        .args(["-l", "static=v8", "-o"])
+        .arg(&rs_bin)
+        .output()
+        .expect("rustc");
+    assert!(rc.status.success(), "rustc v8 failed:\n{}\n{rs_src}", String::from_utf8_lossy(&rc.stderr));
+    let rust_out = String::from_utf8_lossy(&Command::new(&rs_bin).output().unwrap().stdout).trim().to_owned();
+
+    // Run exact same calls on compiled `.mjs` in Node!
+    std::fs::write(dir.join("v8_mod.mjs"), &js_src).unwrap();
+    let js_driver = format!(
+        r#"import * as m from "./v8_mod.mjs";
+const p = m.shiftPt({{ x: 1.5, y: 2.25, active: true }}, 3.5);
+const sc = m.scalePct(50, 200, 80);
+let trapHi = 0, trapPort = 0, trapBadPt = 0;
+try {{ m.scalePct(101, 200, 80); }} catch (e) {{ trapHi = e instanceof RangeError ? 10 : -1; }}
+try {{ m.scalePct(50, 200, 0); }} catch (e) {{ trapPort = e instanceof RangeError ? 10 : -1; }}
+try {{ m.shiftPt({{ x: 1.5, y: 2.25, active: 1 }}, 3.5); }} catch (e) {{ trapBadPt = e instanceof RangeError ? 1 : -1; }}
+if (trapBadPt !== 1) throw new Error("JS failed to reject non-boolean struct field");
+const br = m.sumCentsAndBrand(10, 10, 3, 7);
+const u1 = m.unionNoTrap(1, 40);
+const u2 = m.unionNoTrap(0, 40);
+const slab = new Uint8Array([{}]);
+const sl = m.scanSlabWithBitMask(slab);
+const bp = m.bitParityCheck(1);
+console.log(`${{p.x}}|${{p.y}}|${{p.active}}|${{sc}}|${{trapHi}}|${{trapPort}}|${{br}}|${{u1}}|${{u2}}|${{sl}}|${{bp}}`);
+"#,
+        slab_nums.join(",")
+    );
+    std::fs::write(dir.join("v8_driver.mjs"), &js_driver).unwrap();
+    let node_res = Command::new("node").arg(dir.join("v8_driver.mjs")).output().unwrap();
+    assert!(node_res.status.success(), "node v8 failed:\n{}", String::from_utf8_lossy(&node_res.stderr));
+    let js_out = String::from_utf8_lossy(&node_res.stdout).trim().to_owned();
+    assert_eq!(rust_out, js_out, "Rust+C11 != compiled JS on v080_mega!");
+    // p={5, 4.5, false}, sc=50*200+25+80=10105, traps=9,9, br=10+10+3+7=30, u1=50, u2=-50, sl=12.5+3+7=22.5, bp=2147483648
+    assert_eq!(rust_out, "5|4.5|false|10105|10|10|30|50|-50|22.5|2147483648");
+
+    // 6. 3-way test of `prelude_js.rs::openSlab` on the EXACT real IBSL v1 slab bytes!
+    std::fs::write(dir.join("prelude.mjs"), IBEX_TS_PRELUDE_JS).unwrap();
+    let raw_slab_driver = format!(
+        r#"import {{ openSlab, bytes, brand, unbrand }} from "./prelude.mjs";
+const raw = new Uint8Array([{}]);
+const slab = openSlab(raw, [["title", "bytes"], ["score", "f64"], ["cat", "u32"]]);
+let acc = 0.0;
+for (let i = 0; i < slab.length; i++) {{
+  const row = slab.at(i);
+  const masked = row.cat & 1023;
+  const rev = slab.rowRev(i);
+  if (row.title.containsAsciiFold(bytes("ibex"))) {{
+    acc += row.score + masked + rev;
+  }}
+}}
+const bval = unbrand(brand(42));
+console.log(`${{acc}}|${{bval}}|${{(1 << 31) >>> 0}}`);
+"#,
+        slab_nums.join(",")
+    );
+    std::fs::write(dir.join("raw_slab.mjs"), &raw_slab_driver).unwrap();
+    let raw_slab_out = Command::new("node").arg(dir.join("raw_slab.mjs")).output().unwrap();
+    assert!(raw_slab_out.status.success(), "raw prelude openSlab failed:\n{}", String::from_utf8_lossy(&raw_slab_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&raw_slab_out.stdout).trim(), "22.5|42|2147483648");
+
+    // 7. Negative `Ranged` (`IBX2014`) & `Brand` (`IBX1045`) rejections!
+    let bad_ranged_ret = r#"
+type Pct = Ranged<0, 100>;
+export function badRet(x: i32): Pct { return x; }
+"#;
+    let err_rr = check_and_certify("bad_rr.ibx.ts", bad_ranged_ret, false).unwrap_err();
+    assert!(err_rr.iter().any(|d| d.code == "IBX2014"), "unproved ranged return must fail IBX2014: {err_rr:?}");
+
+    let bad_ranged_arg = r#"
+function needPct(p: Ranged<0, 100>): i32 { return p * 2; }
+export function badCaller(x: i32): i32 { return needPct(x); }
+"#;
+    let err_ra = check_and_certify("bad_ra.ibx.ts", bad_ranged_arg, false).unwrap_err();
+    assert!(err_ra.iter().any(|d| d.code == "IBX2014"), "unproved ranged arg must fail IBX2014: {err_ra:?}");
+
+    let bad_ranged_let = r#"
+export function badLet(x: Ranged<0, 100>): i32 {
+    let p: Ranged<0, 100> = x + 1;
+    return p;
+}
+"#;
+    let err_rl = check_and_certify("bad_rl.ibx.ts", bad_ranged_let, false).unwrap_err();
+    assert!(err_rl.iter().any(|d| d.code == "IBX2014"), "unproved ranged local must fail IBX2014: {err_rl:?}");
+
+    let bad_brand_mix = r#"
+type RowId = Brand<i32, "RowId">;
+type Cents = Brand<i32, "Cents">;
+type Rec = { readonly id: RowId; readonly cost: Cents };
+function takeCents(c: Cents): Cents { return c; }
+export function badMix(id: RowId, c: Cents): Cents {
+    const a = takeCents(id);
+    const b = id + c;
+    const eq = id === c;
+    const raw: i32 = id;
+    const fake: RowId = 5;
+    const r: Rec = { id: c, cost: id };
+    const { id: dId } = r;
+    const wrongD: Cents = dId;
+    let m: RowId = id;
+    m++;
+    return eq ? id : brand<Cents>(raw + unbrand(a) + unbrand(b) + unbrand(fake) + unbrand(wrongD) + unbrand(m));
+}
+"#;
+    let err_bm = check_and_certify("bad_brand.ibx.ts", bad_brand_mix, false).unwrap_err();
+    let brand_errs = err_bm.iter().filter(|d| d.code == "IBX1045").count();
+    assert!(brand_errs >= 8, "expected >=8 IBX1045 brand rejections, got {brand_errs}: {err_bm:?}");
+
+    // 8. Return-type-aware `RepairPacket` suggested `add_guard` patches!
+    let repair_src = r#"
+type OutPt = { readonly x: f64; readonly y: f64 };
+export function retVoid(a: Int32Array, k: i32): void { a[k] = 1; }
+export function retBool(a: Int32Array, k: i32): boolean { return a[k] > 0; }
+export function retF64(a: Float64Array, k: i32): f64 { return a[k]; }
+export function retU32(a: Uint32Array, k: i32): u32 { return a[k]; }
+export function retStruct(a: Float64Array, k: i32): OutPt { return { x: a[k], y: 0.0 }; }
+"#;
+    let cm_rp = check_and_certify("repair_ret.ibx.ts", repair_src, false).expect("repair src");
+    let guard_for = |fname: &str| -> String {
+        cm_rp
+            .report
+            .repair_packets
+            .iter()
+            .find(|p| p.fn_name == fname)
+            .and_then(|p| p.suggested_patches.iter().find(|sp| sp.edit_class == "add_guard"))
+            .map(|sp| sp.patch.clone())
+            .unwrap_or_default()
+    };
+    assert!(guard_for("retVoid").ends_with("return;"), "void guard: {}", guard_for("retVoid"));
+    assert!(guard_for("retBool").ends_with("return false;"), "bool guard: {}", guard_for("retBool"));
+    assert!(guard_for("retF64").ends_with("return -1.0;"), "f64 guard: {}", guard_for("retF64"));
+    assert!(guard_for("retU32").ends_with("return u32(0);"), "u32 guard: {}", guard_for("retU32"));
+    assert!(guard_for("retStruct").ends_with("fail(1, \"precondition failed\");"), "struct guard: {}", guard_for("retStruct"));
+
+    // 9. Branded `.d.ts` prelude exports branded scalar markers, Brand, Ranged, OutBuffer, brand/unbrand
+    //    and parses cleanly as strict TypeScript `.d.ts` with zero syntax errors!
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare const __ibx_brand: unique symbol;"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("type Brand<T, Tag extends string>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("type Ranged<"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("interface OutBuffer<Elem>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function unbrand<"));
+    let dts_alloc = oxc_allocator::Allocator::default();
+    let dts_parsed = oxc_parser::Parser::new(
+        &dts_alloc,
+        IBEX_TS_PRELUDE_DTS,
+        oxc_span::SourceType::d_ts(),
+    )
+    .parse();
+    assert!(
+        dts_parsed.diagnostics.is_empty(),
+        "IBEX_TS_PRELUDE_DTS has TS syntax errors: {:?}",
+        dts_parsed.diagnostics
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
