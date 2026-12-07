@@ -935,6 +935,7 @@ pub fn builtin_array_reduce(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    crate::pic_cache::refresh_array_push_clean_epoch(vm);
     let mut scope = vm.root_scope();
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_init = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));

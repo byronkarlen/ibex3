@@ -104,7 +104,29 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
             .unwrap_or(true);
         if want_compile {
             let fa = analyze::analyze_function(&view, id)?;
-            if analyze::is_aot_eligible(&fa) {
+            let skip_cold_boilerplate = opts.compile_mask.is_none()
+                && nf > 32
+                && !fa.has_loops
+                && (id == view.header.entry_func
+                    || view
+                        .string_entry(fa.meta.name_str)
+                        .filter(|se| !se.is_two_byte)
+                        .is_some_and(|se| {
+                            matches!(
+                                se.raw,
+                                b"<ibex-module-graph>"
+                                    | b"<mod_run_dep>"
+                                    | b"<mod_import_lazy>"
+                                    | b"<mod_resolve_ns>"
+                                    | b"<script>"
+                                    | b"__toESM"
+                                    | b"__commonJS"
+                                    | b"__export"
+                                    | b"__copyProps"
+                                    | b"__reExport"
+                            )
+                        }));
+            if !skip_cold_boilerplate && analyze::is_aot_eligible(&fa) {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
                 }

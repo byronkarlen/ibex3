@@ -1090,7 +1090,7 @@ int ibex_try_call_native_fast(
                     if ((smeta & FLAG_TWO_BYTE) == 0u && str_raw_view(vm, cage, sc, smeta, &sdata, &slen, &sbytes)
                         && (fe->kind == 2u || slen <= 65536u)) {
                         int no_match = 0;
-                        if (fe->kind == 1u || fe->kind == 6u) {
+                        if (fe->kind == 1u || fe->kind == 6u || fe->kind == 7u) {
                             uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
                             uint32_t bail = fe->aux;
                             int hit_or_bail = 0;
@@ -1104,6 +1104,19 @@ int ibex_try_call_native_fast(
                             if (!hit_or_bail) no_match = 1;
                         } else if (fe->kind == 3u || fe->kind == 5u) {
                             if (slen == 0u || memchr(sdata, (int)fe->aux, slen) == NULL) no_match = 1;
+                        } else if (fe->kind == 4u) {
+                            if (slen == 0u) {
+                                if (fe->aux & 1u) no_match = 1;
+                            } else {
+                                uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi, bail = fe->aux & 2u;
+                                for (uint32_t _i = 0; _i < slen; _i++) {
+                                    uint8_t ch = sdata[_i];
+                                    if (ch < 128u) {
+                                        uint64_t m = (ch < 64u) ? m0 : m1;
+                                        if (((m >> (ch & 63u)) & 1ull) == 0ull) { no_match = 1; break; }
+                                    } else if (!bail) { no_match = 1; break; }
+                                }
+                            }
                         } else if (fe->kind == 2u) {
                             if (slen == 0u) no_match = 1;
                             else {

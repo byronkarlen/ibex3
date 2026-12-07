@@ -1088,6 +1088,19 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
     } while (0)
 
+extern int ibex_try_array_hof_fast(
+    VmState *vm,
+    uint8_t *cage,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    uint32_t nbid,
+    uint64_t arr_v,
+    const uint64_t *args,
+    uint32_t argc,
+    uint32_t *io_budget,
+    uint64_t *out_res
+);
+
 int32_t ibex_dispatch_enter(
     VmState *vm,
     const uint8_t *ip,
@@ -1279,6 +1292,16 @@ L_call_native_slow: {
                 } else if (bk == 2) {
                     regs[slow_dst] = bres;
                     NEXT_AT(slow_ret_ip);
+                }
+            } else if (__builtin_expect(nbid >= 39u && nbid <= 45u, 0)) {
+                uint64_t hres = ETAG_UNDEFINED;
+                int hk = ibex_try_array_hof_fast(vm, cage, fp, slow_ret_ip, nbid, slow_this, slow_args, slow_argc, &budget, &hres);
+                if (hk == 1) {
+                    regs[slow_dst] = hres;
+                    NEXT_AT(slow_ret_ip);
+                } else if (hk == 2) {
+                    if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+                    return vm->status;
                 }
             } else if (__builtin_expect(nbid != 459u, 1)) {
                 uint64_t nres = ETAG_UNDEFINED;

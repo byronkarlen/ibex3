@@ -187,6 +187,66 @@ function benchMain() {
   };
 }
 
+function wave19CodecRegexKeysWorkload() {
+  const src = `"use strict";
+function benchMain() {
+  let acc = 0;
+  // 1. Bitstream codec / SHA-style shift-mask + TypedArray + var loops
+  const u8 = new Uint8Array(512);
+  const u16 = new Uint16Array(512);
+  for (var i = 0; i < 512; ++i) {
+    u8[i] = (i * 37 + 13) & 255;
+    u16[i] = ((i << 5) ^ (i >> 2) ^ (i * 257)) & 0x7fff;
+  }
+  let bits = 0x12345678;
+  for (var round = 0; round < 20; ++round) {
+    for (var i = 0; i < 512; ++i) {
+      bits = ((bits << 3) | (bits >>> 29)) ^ u16[i];
+      const sym = (bits & 0x1ff) + (u8[i] >> 1);
+      acc = (acc + (sym & 0x3ff)) | 0;
+    }
+  }
+  // 2. Anchored capture-group regex matching + replace(re, fn)
+  const reComp = /^([<>]?=?)\\s*(?:v)?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9a-z.-]+))?$/;
+  const reCaret = /^\\^\\s*(\\d+)\\.(\\d+)\\.(\\d+)$/;
+  const samples = [">= 1.2.3", "<= 2.10.4-alpha.1", "^ 3.4.5", "not-a-semver", "v0.9.12"];
+  for (let r = 0; r < 120; r++) {
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const m = s.match(reComp);
+      if (m !== null) acc += m[2].length + m[3].length + m[4].length;
+      const rep = s.replace(reCaret, (_, a, b, c) => a + ":" + b + ":" + c);
+      acc += rep.length;
+    }
+  }
+  // 3. Object.keys (12-key object + dense arrays) + hasOwnProperty + CallProp1 + JStrictEqI8
+  const o12 = {};
+  for (let i = 0; i < 12; i++) o12["k" + i] = i + 1;
+  const arr = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  const empty = {};
+  const has = Object.prototype.hasOwnProperty;
+  const dict = {
+    get(k) { return k === 0 ? 1 : (k !== 5 ? k + 2 : 99); }
+  };
+  for (let r = 0; r < 200; r++) {
+    const ks = Object.keys(o12);
+    const aks = Object.keys(arr);
+    acc += ks.length + aks.length;
+    acc += has.call(empty, "k0") ? 1 : 0;
+    acc += has.call(o12, "k5") ? 1 : 0;
+    for (let j = 0; j < 8; j++) acc += dict.get(j);
+  }
+  return acc;
+}
+`;
+  return {
+    id: 'wave19-codec-regex-keys',
+    kind: 'exec',
+    src,
+    expected: '3330920',
+  };
+}
+
 export function wrapTraining(w) {
   if (w.kind === 'boot') {
     return `${w.src}\nprint("OK " + benchMain());\n`;
@@ -256,7 +316,12 @@ export function runTraining({ bin, compiler, cacheDir = null, workloads = null, 
   const workDir = cacheDir || mkdtempSync(join(tmpdir(), 'ibex3-pgo-train-'));
   mkdirSync(workDir, { recursive: true });
 
-  const selected = workloads ?? [...allWorkloads(), tsFeatureMixWorkload(), realWorldHotPathsWorkload()];
+  const selected = workloads ?? [
+    ...allWorkloads(),
+    tsFeatureMixWorkload(),
+    realWorldHotPathsWorkload(),
+    wave19CodecRegexKeysWorkload(),
+  ];
   const compilerHash = hashFile(compiler);
   const t0 = Date.now();
   let runsExecuted = 0;

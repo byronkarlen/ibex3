@@ -455,6 +455,37 @@ impl Vm {
         Ok(ptr)
     }
 
+    /// Populate `fm->code` and `fm->ics` for a compile-time-verified, hash-authenticated AOT function
+    /// without re-running full CFG bytecode verification at standalone binary startup.
+    pub(crate) fn bind_preverified_aot_func(
+        &mut self,
+        fn_id: u32,
+        aot_fn: crate::abi::IbexAotFn,
+    ) -> Result<(), String> {
+        let m = self
+            .current_module_mut()
+            .ok_or_else(|| "no active module".to_owned())?;
+        let idx = fn_id as usize;
+        if idx >= m.funcs.len() {
+            return Err(format!("fn_id {fn_id} out of bounds"));
+        }
+        let view = ModuleView {
+            bytes: &m.bytes,
+            header: m.header,
+        };
+        let code = view
+            .function_code(&m.func_metas[idx])
+            .ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
+        if m.ics_storage[idx].is_empty() {
+            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
+            m.funcs[idx].ics = ics.as_mut_ptr();
+            m.ics_storage[idx] = ics;
+        }
+        m.funcs[idx].code = code.as_ptr();
+        m.funcs[idx].aot_fn = Some(aot_fn);
+        Ok(())
+    }
+
     /// Lazily resolve a module string ID in the active module into a realm `AtomId`.
     /// Returns `None` on `AtomTable` OOM without caching live atom `0` (`"length"`).
     pub fn resolve_mod_atom(&mut self, mod_str_id: u32) -> Option<u32> {

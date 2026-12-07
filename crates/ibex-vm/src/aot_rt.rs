@@ -65,6 +65,45 @@ impl Vm {
         Ok(())
     }
 
+    /// Bind AOT functions for a standalone compile-time-verified embedded `.ibc` payload whose
+    /// `abi_version` and `fnv1a64` content hash match. Skips redundant startup CFG re-verification
+    /// of AOT-compiled functions (non-AOT functions remain lazily verified on first invocation).
+    pub(crate) fn register_aot_functions_preverified(
+        &mut self,
+        expected_hash: u64,
+        abi_version: u32,
+        fns: &[Option<IbexAotFn>],
+    ) -> Result<(), String> {
+        if abi_version != IBEX_AOT_ABI_VERSION {
+            return Err(format!(
+                "AOT ABI version mismatch: expected {IBEX_AOT_ABI_VERSION}, got {abi_version}"
+            ));
+        }
+        let (actual_hash, num_funcs) = {
+            let m = self
+                .current_module()
+                .ok_or_else(|| "no module loaded before register_aot_functions".to_owned())?;
+            (fnv1a64(&m.bytes), m.funcs.len())
+        };
+        if actual_hash != expected_hash {
+            return Err(format!(
+                "AOT module hash mismatch: expected 0x{expected_hash:016x}, got 0x{actual_hash:016x}"
+            ));
+        }
+        if fns.len() != num_funcs {
+            return Err(format!(
+                "AOT function count mismatch: expected {num_funcs}, got {}",
+                fns.len()
+            ));
+        }
+        for (idx, &f) in fns.iter().enumerate() {
+            if let Some(aot_fn) = f {
+                self.bind_preverified_aot_func(idx as u32, aot_fn)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Execute the entry function of an already-loaded module (with optional AOT functions bound)
     /// using resumable fuel stepping.
     pub fn run_loaded_module_stepped(&mut self) -> Result<RunOutcome, VmError> {
@@ -246,7 +285,15 @@ pub unsafe extern "C" fn ibex_aot_main(
         }
         res
     } else {
-        vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns)
+        (|| -> Result<Value, VmError> {
+            vm.load_module(ibc_bytes)?;
+            vm.register_aot_functions_preverified(expected_hash, abi_version, fns)
+                .map_err(VmError::Verify)?;
+            match vm.run_loaded_module_stepped()? {
+                RunOutcome::Completed(v) => Ok(v),
+                RunOutcome::OutOfFuel => Err(VmError::BudgetExceeded),
+            }
+        })()
     };
 
     match run_res {

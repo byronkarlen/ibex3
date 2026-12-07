@@ -273,6 +273,17 @@ fn build_match_array(
     str_ptr: HeapPtr32,
     m: &RegExpMatch,
 ) -> Result<Value, Value> {
+    let (cflags, has_named) = {
+        let c = vm.regexps.get(compiled_id).unwrap();
+        (c.flags, !c.named_groups.is_empty())
+    };
+    if (cflags & FLAG_D) == 0
+        && !has_named
+        && let Some(v) = crate::regexp_es2024::try_build_match_array_nursery(vm, str_ptr, m)
+    {
+        return Ok(v);
+    }
+
     let saved = vm.roots.handles.len();
     vm.push_root(Value::from_string(str_ptr));
 
@@ -307,11 +318,6 @@ fn build_match_array(
             vm.heap.write_barrier_sv(st, sv);
         }
     }
-
-    let (cflags, has_named) = {
-        let c = vm.regexps.get(compiled_id).unwrap();
-        (c.flags, !c.named_groups.is_empty())
-    };
     let groups_val = if !has_named {
         Value::UNDEFINED
     } else {

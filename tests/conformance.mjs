@@ -1086,6 +1086,113 @@ const shFns = [${Array.from({ length: 72 }, (_, i) => `shf${i}`).join(',')}];
 for (let i = 0; i < shFns.length; i++) shSum += shFns[i](i);
 
 console.log(bitRes, cp1Res, eqRes, rxRes, keysRes, shSum);` },
+  { name: '72_wave19_hof_trampoline_regexp_nursery_aot', src: `
+// 1. C dense-array HOF trampoline: map, filter, reduce, forEach, some, every, find
+const nums = [1, 2, 3, 4, 5, 6];
+const ctx = { mul: 10, min: 3 };
+const m1 = nums.map(function(x, i) { return x * this.mul + i; }, ctx);
+const f1 = nums.filter(function(x) { return x >= this.min; }, ctx);
+const r1 = nums.reduce((acc, x, i) => acc + x * (i + 1), 0);
+const r2 = nums.reduce((acc, x) => acc + x);
+const rSingle = [42].reduce((acc, x) => acc + x);
+const rFloat = [1, 2, 3].reduce((acc, x) => acc + x * 0.5, 0.25);
+const mFloat = [1, 2, 3].map(x => x + 0.5);
+const mEmpty = [].map(x => x + 1);
+const fEmpty = [].filter(x => x > 0);
+let feAcc = 0;
+nums.forEach(function(x, i) { feAcc += x * this.mul + i; }, ctx);
+const s1 = nums.some(x => x === 4);
+const s2 = nums.some(x => x === 99);
+const e1 = nums.every(x => x > 0);
+const e2 = nums.every(x => x < 5);
+const fd1 = nums.find(x => x > 3);
+const fd2 = nums.find(x => x > 99);
+
+let reduceEmptyErr = 'none';
+try { [].reduce((a, b) => a + b); } catch (e) { reduceEmptyErr = e.name; }
+
+// Nested HOF calls + allocations inside callback (GC root safety for hfp)
+const nested = [[1, 2], [3, 4], [5, 6]].map((row, ri) =>
+  row.filter(v => (v + ri) % 2 === 1).map(v => ({ v, s: 'k' + v + '_' + ri })).reduce((a, o) => a + o.v, 0)
+);
+let gcArr = [1, 2, 3, 4, 5, 6, 7, 8];
+const gcMapped = gcArr.map(x => {
+  let tmp = '';
+  for (let i = 0; i < 40; i++) tmp += 'a';
+  return x + tmp.length;
+});
+
+// Mid-loop mutation: delete upcoming index, mutate upcoming, push beyond initial len
+const mut = [10, 20, 30, 40];
+const mutVisited = [];
+mut.forEach((v, i, a) => {
+  mutVisited.push(i + ':' + v);
+  if (i === 0) { delete a[2]; a[1] = 25; a.push(50); }
+});
+
+// Exception thrown inside HOF callback and caught cleanly
+let throwLog = [];
+let caughtMsg = '';
+try {
+  [1, 2, 3, 4].map(x => {
+    throwLog.push(x);
+    if (x === 3) throw new RangeError('boom3');
+    return x * 2;
+  });
+} catch (e) {
+  caughtMsg = e.name + ':' + e.message;
+}
+
+// Holey array skipping
+const holey = [1, , 3, , 5];
+const holeyOut = [
+  holey.map(x => x * 2).join(','),
+  holey.filter(x => x > 1).join(','),
+  holey.reduce((a, b) => a + b, 0),
+  holey.every(x => x > 0),
+  holey.some(x => x === undefined),
+  holey.find(x => x === undefined) === undefined
+].join('/');
+
+// Custom Symbol.species override must bail cleanly to ES2024 species path
+class SubArr extends Array {}
+const sa = new SubArr(1, 2, 3);
+const saMapped = sa.map(x => x + 1);
+const saFiltered = sa.filter(x => x > 1);
+const speciesOk = (saMapped instanceof SubArr) + ':' + (saFiltered instanceof SubArr) + ':' + saMapped.join(',');
+
+// 2. Single-bump RegExp match-array nursery path + nursery_ptr sync + replace kind 4/7
+const reCap = /^([a-z]*):(\\d+)(?:-([a-z]))?$/;
+const inputs = ['foo:12-x', ':0', 'a:99-z', 'bar:7'];
+const rxMatches = [];
+const allocChurn = [];
+for (let i = 0; i < inputs.length; i++) {
+  const m = reCap.exec(inputs[i]);
+  // Allocate immediately after exec to catch any vm.state.nursery_ptr desync
+  allocChurn.push({ i, s: 'churn_' + i + '_' + inputs[i], arr: [i, i + 1, i + 2] });
+  rxMatches.push([m[0], m[1], m[2], m[3] === undefined ? 'U' : m[3], m.index, m.input === inputs[i], m.groups === undefined].join('~'));
+}
+const repRes = [
+  'hello'.replace(/^\\d+$/, 'X'),
+  '12345'.replace(/^\\d+$/, 'X'),
+  'hello'.replace(/\\d+/, 'X'),
+  'ab12cd'.replace(/\\d+/, 'X'),
+  'hello'.replace(/[A-Z]+/, m => m.toLowerCase()),
+  'abCD'.replace(/[A-Z]+/, m => m.toLowerCase()),
+].join('|');
+
+// 3. >32 functions to exercise cold-boilerplate skip + preverified AOT startup
+` + Array.from({ length: 40 }, (_, i) => `function w19f${i}(v) { return v + ${(i % 5) + 1}; }`).join('\n') + `
+const w19Fns = [${Array.from({ length: 40 }, (_, i) => `w19f${i}`).join(',')}];
+const w19Sum = w19Fns.reduce((acc, fn, i) => acc + fn(i), 0);
+
+console.log([
+  m1.join(','), f1.join(','), r1, r2, rSingle, rFloat, mFloat.join(','),
+  mEmpty.length, fEmpty.length, feAcc, s1, s2, e1, e2, fd1, fd2,
+  reduceEmptyErr, nested.join(','), gcMapped.join(','),
+  mutVisited.join(','), throwLog.join(','), caughtMsg,
+  holeyOut, speciesOk, rxMatches.join(';'), allocChurn.length, repRes, w19Sum
+].join(' | '));` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));
