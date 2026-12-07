@@ -222,9 +222,8 @@ fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
     })
 }
 
-/// Standalone C-ABI entry point linked into AOT-compiled native binaries.
+/// Standalone C-ABI entry point linked into AOT-compiled native binaries (full ES2024).
 /// Supports `--print-result`, `--print-fuel`, `--fuel <N>`, `--step-fuel <N>`, `--no-lockdown`, `--stats` CLI flags.
-#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ibex_aot_main(
     ibc_ptr: *const u8,
@@ -233,6 +232,63 @@ pub unsafe extern "C" fn ibex_aot_main(
     abi_version: u32,
     fns_ptr: *const Option<IbexAotFn>,
     num_fns: usize,
+) -> i32 {
+    unsafe {
+        aot_main_impl(
+            ibc_ptr,
+            ibc_len,
+            expected_hash,
+            abi_version,
+            fns_ptr,
+            num_fns,
+            crate::subsystems::SubsystemHooks::all(),
+            true,
+        )
+    }
+}
+
+/// Trimmed C-ABI entry point linked into `--aot-size` native binaries with an explicit
+/// [`crate::subsystems::SubsystemHooks`] table so `ld -dead_strip` / `--gc-sections` drops
+/// unreachable ES2024 subsystems from a single `libibex_aot_rt.a`.
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_aot_main_trimmed(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    hooks_ptr: *const crate::subsystems::SubsystemHooks,
+) -> i32 {
+    let hooks = if hooks_ptr.is_null() {
+        crate::subsystems::SubsystemHooks::none()
+    } else {
+        unsafe { *hooks_ptr }
+    };
+    unsafe {
+        aot_main_impl(
+            ibc_ptr,
+            ibc_len,
+            expected_hash,
+            abi_version,
+            fns_ptr,
+            num_fns,
+            hooks,
+            false,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn aot_main_impl(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    subsystems: crate::subsystems::SubsystemHooks,
+    include_stats: bool,
 ) -> i32 {
     if ibc_ptr.is_null() || ibc_len == 0 {
         eprintln!("ibex3-aot: empty embedded .ibc module");
@@ -254,7 +310,7 @@ pub unsafe extern "C" fn ibex_aot_main(
         }
     };
 
-    let mut vm = match Vm::new(cli.cfg) {
+    let mut vm = match Vm::new_with_subsystems(cli.cfg, subsystems) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ibex3-aot: failed to initialize VM: {e}");
@@ -307,7 +363,7 @@ pub unsafe extern "C" fn ibex_aot_main(
             if cli.print_fuel {
                 eprintln!("fuel_spent={}", vm.fuel_spent());
             }
-            if cli.print_stats {
+            if include_stats && cli.print_stats {
                 eprintln!(
                     "stats: minor_gcs={} major_gcs={} slow_get={} slow_put={} slow_new_obj={} slow_call={} slow_budget={} slow_get_val={} slow_put_val={} slow_construct={} slow_builtin={} slow_add={}",
                     vm.heap.minor_gcs,

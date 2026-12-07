@@ -60,22 +60,40 @@ pub(crate) fn dispatch_wave(
         BuiltinId::StringRaw => builtin_string_raw(vm, args),
         BuiltinId::StringIsWellFormed => builtin_string_well_formed(vm, this, false),
         BuiltinId::StringToWellFormed => builtin_string_well_formed(vm, this, true),
-        BuiltinId::MapGroupBy => builtin_map_group_by(vm, args),
+        BuiltinId::MapGroupBy | BuiltinId::MapSizeGetter | BuiltinId::SetSizeGetter => {
+            let Some(h) = vm.subsystems.collections else {
+                return Err(vm.make_type_error("Collections subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
+        }
         BuiltinId::AggregateErrorCtor => builtin_aggregate_error(vm, args),
         BuiltinId::SymbolValueOf => builtin_symbol_value_of(vm, this),
         BuiltinId::SymbolDescriptionGetter => builtin_symbol_description(vm, this),
-        BuiltinId::ArrayBufferByteLengthGetter => builtin_ab_byte_length_getter(vm, this),
-        BuiltinId::MapSizeGetter => builtin_collection_size_getter(vm, this, CellKind::Map),
-        BuiltinId::SetSizeGetter => builtin_collection_size_getter(vm, this, CellKind::Set),
-        BuiltinId::RegExpSourceGetter => builtin_regexp_source_getter(vm, this),
-        BuiltinId::RegExpGlobalGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_G),
-        BuiltinId::RegExpIgnoreCaseGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_I),
-        BuiltinId::RegExpMultilineGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_M),
-        BuiltinId::RegExpDotAllGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_S),
-        BuiltinId::RegExpStickyGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_Y),
-        BuiltinId::RegExpUnicodeGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_U),
-        BuiltinId::RegExpHasIndicesGetter => builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_D),
-        BuiltinId::DateToPrimitive => builtin_date_to_primitive(vm, this, arg0),
+        BuiltinId::ArrayBufferByteLengthGetter => {
+            let Some(h) = vm.subsystems.typed_array else {
+                return Err(vm.make_type_error("TypedArray subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
+        }
+        BuiltinId::RegExpSourceGetter
+        | BuiltinId::RegExpGlobalGetter
+        | BuiltinId::RegExpIgnoreCaseGetter
+        | BuiltinId::RegExpMultilineGetter
+        | BuiltinId::RegExpDotAllGetter
+        | BuiltinId::RegExpStickyGetter
+        | BuiltinId::RegExpUnicodeGetter
+        | BuiltinId::RegExpHasIndicesGetter => {
+            let Some(h) = vm.subsystems.regexp else {
+                return Err(vm.make_type_error("RegExp subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
+        }
+        BuiltinId::DateToPrimitive => {
+            let Some(h) = vm.subsystems.date else {
+                return Err(vm.make_type_error("Date subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args)
+        }
         BuiltinId::FunctionHasInstance => builtin_function_has_instance(vm, this, arg0),
         BuiltinId::AsyncIteratorReturnThis => Ok(this),
         BuiltinId::GeneratorProtoMethod => {
@@ -83,7 +101,10 @@ pub(crate) fn dispatch_wave(
         }
         BuiltinId::AsyncGeneratorProtoMethod => {
             let err = vm.make_type_error("Method called on incompatible receiver");
-            crate::promise::builtin_promise_reject(vm, &[err])
+            match vm.subsystems.promise {
+                Some(h) => (h.make_rejected)(vm, err),
+                None => Err(err),
+            }
         }
         BuiltinId::ToPropertyKey => {
             if !arg0.is_object() {
@@ -824,7 +845,7 @@ fn builtin_string_well_formed(vm: &mut Vm, this: Value, to_well: bool) -> Result
 }
 
 /// ES2024 §24.1.2.1 `Map.groupBy(items, callbackfn)`
-fn builtin_map_group_by(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+pub(crate) fn builtin_map_group_by(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let items_val = args.first().copied().unwrap_or(Value::UNDEFINED);
     let cb = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if !is_callable(vm, cb) {
@@ -1002,7 +1023,7 @@ fn def_non_enum_data(vm: &mut Vm, target: Value, name: &str, val: Value) -> Resu
     res.map(|_| ())
 }
 
-fn builtin_ab_byte_length_getter(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+pub(crate) fn builtin_ab_byte_length_getter(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("ArrayBuffer.prototype.byteLength requires an ArrayBuffer"));
     }
@@ -1020,7 +1041,7 @@ fn builtin_ab_byte_length_getter(vm: &mut Vm, this: Value) -> Result<Value, Valu
     Ok(Value::from_f64(hdr.extra as f64))
 }
 
-fn builtin_collection_size_getter(vm: &mut Vm, this: Value, want: CellKind) -> Result<Value, Value> {
+pub(crate) fn builtin_collection_size_getter(vm: &mut Vm, this: Value, want: CellKind) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("Method size called on incompatible receiver"));
     }
@@ -1032,7 +1053,7 @@ fn builtin_collection_size_getter(vm: &mut Vm, this: Value, want: CellKind) -> R
     Ok(Value::from_f64(hdr.extra as f64))
 }
 
-fn builtin_regexp_source_getter(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+pub(crate) fn builtin_regexp_source_getter(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("RegExp.prototype.source requires a RegExp"));
     }
@@ -1052,7 +1073,7 @@ fn builtin_regexp_source_getter(vm: &mut Vm, this: Value) -> Result<Value, Value
     Ok(Value::from_string(p))
 }
 
-fn builtin_regexp_flag_getter(vm: &mut Vm, this: Value, flag_bit: u32) -> Result<Value, Value> {
+pub(crate) fn builtin_regexp_flag_getter(vm: &mut Vm, this: Value, flag_bit: u32) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("RegExp.prototype flag getter requires a RegExp"));
     }
@@ -1149,7 +1170,7 @@ pub(crate) fn builtin_error_ctor(
 }
 
 /// ES2024 §21.4.4.45 `Date.prototype[Symbol.toPrimitive](hint)`
-fn builtin_date_to_primitive(vm: &mut Vm, this: Value, hint: Value) -> Result<Value, Value> {
+pub(crate) fn builtin_date_to_primitive(vm: &mut Vm, this: Value, hint: Value) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("Date.prototype[Symbol.toPrimitive] called on non-object"));
     }
@@ -1288,11 +1309,8 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     let sym_unscopables_k =
         crate::collections::symbol_to_prop_key(crate::collections::SYM_UNSCOPABLES);
 
-    // Date.prototype[Symbol.toPrimitive] (writable: false, enumerable: false, configurable: true)
-    let fn_dtp =
-        crate::object::alloc_native_fn(vm, BuiltinId::DateToPrimitive as u32, "[Symbol.toPrimitive]", 0)?;
-    let dp = vm.roots.intrinsics.date_proto;
-    def_attrs_oom(vm, dp, &sym_toprim_k, Value::from_object(fn_dtp), false, false, true)?;
+    // Date.prototype[Symbol.toPrimitive] is installed by init_date_subsys when Date is linked.
+    let _ = sym_toprim_k;
 
     // Function.prototype[Symbol.hasInstance] (writable: false, enumerable: false, configurable: false)
     let fn_hi = crate::object::alloc_native_fn(
@@ -1413,6 +1431,9 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
             8 => (vm.roots.intrinsics.bigint_proto, "BigInt"),
             _ => (vm.roots.intrinsics.weakref_proto, "WeakRef"),
         };
+        if target.is_null() {
+            continue;
+        }
         let r_t = vm.push_root(Value::from_object(target));
         let tag_s = vm.alloc_ascii(tag.as_bytes())?;
         def_attrs_oom(vm, vm.root_at(r_t).as_ptr().unwrap(), &sym_tag_k, Value::from_string(tag_s), false, false, true)?;

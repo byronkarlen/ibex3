@@ -638,9 +638,10 @@ pub fn builtin_string_replace(
     let repl = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if this_val.is_string()
         && (repl.is_string() || crate::proxy::is_callable(vm, repl))
-        && crate::regexp_es2024::is_plain_fast_regexp_replace(vm, search)
+        && let Some(h) = vm.subsystems.regexp
+        && (h.is_plain_fast_replace)(vm, search)
     {
-        return crate::regexp_js::string_replace_regexp(vm, this_val, search, repl, false);
+        return (h.string_replace)(vm, this_val, search, repl, false);
     }
     let mut scope = vm.root_scope();
     let h_this = scope.root(this_val);

@@ -186,24 +186,34 @@ pub(crate) fn assign_non_proxy_source<'s>(
             let sp = scope.slice_get(h_srcs, si).as_ptr().unwrap();
             let props_keys =
                 snapshot_props_own_keys(scope.vm_ref(), aux_props_of(scope.vm_ref(), sp));
-            let init_len = unsafe {
-                crate::typed_array::typed_array_effective_len(
-                    scope.vm_ref(),
-                    &*(scope.vm_ref().heap.ptr_to_raw(sp) as *const TypedArrayCell),
-                )
-            };
+            let init_len = scope
+                .vm_ref()
+                .subsystems
+                .typed_array
+                .map(|h| unsafe {
+                    (h.effective_len)(
+                        scope.vm_ref(),
+                        &*(scope.vm_ref().heap.ptr_to_raw(sp) as *const TypedArrayCell),
+                    )
+                })
+                .unwrap_or(0);
             for i in 0..init_len {
                 let src_live = scope.slice_get(h_srcs, si).as_ptr().unwrap();
-                let cur_len = unsafe {
-                    crate::typed_array::typed_array_effective_len(
-                        scope.vm_ref(),
-                        &*(scope.vm_ref().heap.ptr_to_raw(src_live) as *const TypedArrayCell),
-                    )
-                };
+                let cur_len = scope
+                    .vm_ref()
+                    .subsystems
+                    .typed_array
+                    .map(|h| unsafe {
+                        (h.effective_len)(
+                            scope.vm_ref(),
+                            &*(scope.vm_ref().heap.ptr_to_raw(src_live) as *const TypedArrayCell),
+                        )
+                    })
+                    .unwrap_or(0);
                 if i >= cur_len {
                     break;
                 }
-                let v = crate::typed_array::typed_array_get_val(scope.vm(), src_live, i)?;
+                let v = scope.vm().ta_get_val(src_live, i)?;
                 let atom = scope.vm().roots.atoms.intern(&i.to_string());
                 let tgt_live = scope.get(h_tgt);
                 crate::object::put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;

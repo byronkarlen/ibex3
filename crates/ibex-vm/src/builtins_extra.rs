@@ -15,12 +15,9 @@ use crate::object::{
     array_push, array_set_length, get_prop_by_atom, get_prop_result, prototype_of,
     set_prototype_of, to_int32, value_to_number,
 };
-use crate::promise::{
-    PROMISE_REJECTED, builtin_promise_resolve, invoke_comb_step, resolve_promise, settle_promise,
-};
 use crate::string::{heap_string_to_rust, value_to_bool};
 use crate::vm::{BoundCallback, IterKind, Vm};
-use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, ProxyCell, TypedArrayKind};
+use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, ProxyCell};
 use ibex_value::{HeapPtr32, Value};
 
 /// Invoke a `BoundCallback` registered on `vm.roots.bound_callbacks`.
@@ -31,30 +28,18 @@ pub fn invoke_bound_callback(
     args: &[Value],
 ) -> Result<Value, Value> {
     let _ = this;
-    // @ref LLP 0007.018#25-async-promise-resolver-fast-path-promise_es2024rs-promisers-builtinsrs-dispatch_fast_w16c — zero-clone fast dispatch for PromiseResolve/PromiseReject
     match vm.roots.bound_callbacks.get(cb_id as usize) {
-        Some(&BoundCallback::PromiseResolve { promise, settled_id }) => {
-            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const ibex_heap::CellHeader) };
-            if vm.roots.promise_settled[settled_id as usize] || p_hdr.aux() != crate::promise::PROMISE_PENDING {
-                return Ok(Value::UNDEFINED);
-            }
-            vm.roots.promise_settled[settled_id as usize] = true;
-            unsafe { (*(vm.heap.ptr_to_raw(promise) as *mut ibex_heap::CellHeader)).meta |= 0x2000; }
-            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-            resolve_promise(vm, promise, val).map_err(|_| vm.make_range_error("Out of memory"))?;
-            return Ok(Value::UNDEFINED);
-        }
-        Some(&BoundCallback::PromiseReject { promise, settled_id }) => {
-            let p_hdr = unsafe { *(vm.heap.ptr_to_raw(promise) as *const ibex_heap::CellHeader) };
-            if vm.roots.promise_settled[settled_id as usize] || p_hdr.aux() != crate::promise::PROMISE_PENDING {
-                return Ok(Value::UNDEFINED);
-            }
-            vm.roots.promise_settled[settled_id as usize] = true;
-            unsafe { (*(vm.heap.ptr_to_raw(promise) as *mut ibex_heap::CellHeader)).meta |= 0x2000; }
-            let reason = args.first().copied().unwrap_or(Value::UNDEFINED);
-            settle_promise(vm, promise, PROMISE_REJECTED, reason)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            return Ok(Value::UNDEFINED);
+        Some(
+            BoundCallback::PromiseResolve { .. }
+            | BoundCallback::PromiseReject { .. }
+            | BoundCallback::PromiseFinally { .. }
+            | BoundCallback::PromiseCombStep { .. },
+        ) => {
+            let Some(h) = vm.subsystems.promise else {
+                return Err(vm.make_type_error("Promise subsystem not linked"));
+            };
+            return (h.invoke_bound_promise_cb)(vm, cb_id, args)
+                .unwrap_or_else(|| Err(vm.make_type_error("Invalid internal callback")));
         }
         Some(BoundCallback::BoundFn { target, this_arg, preset_args }) => {
             let (target, this_arg, total) = (*target, *this_arg, preset_args.len() + args.len());
@@ -78,22 +63,10 @@ pub fn invoke_bound_callback(
         .cloned()
         .ok_or_else(|| vm.make_type_error("Invalid internal callback"))?;
     match cb {
-        BoundCallback::PromiseFinally { on_finally, is_reject } => {
-            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let saved = vm.push_root(val);
-            let _ = vm.call_value(on_finally, Value::UNDEFINED, &[])?;
-            let orig = vm.root_at(saved);
-            vm.pop_roots(saved);
-            if is_reject { Err(orig) } else { Ok(orig) }
-        }
-        BoundCallback::PromiseCombStep {
-            kind, is_reject, index, out_promise, results_arr, counter_id, settled_id,
-        } => {
-            let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-            invoke_comb_step(vm, kind, is_reject, index, out_promise, results_arr, counter_id, settled_id, val)
-        }
         BoundCallback::PromiseResolve { .. }
         | BoundCallback::PromiseReject { .. }
+        | BoundCallback::PromiseFinally { .. }
+        | BoundCallback::PromiseCombStep { .. }
         | BoundCallback::BoundFn { .. } => unreachable!(),
         BoundCallback::ProxyRevoke { proxy } => {
             unsafe {
@@ -539,11 +512,47 @@ pub fn call_builtin_extra(
         | BuiltinId::DateToJson
         | BuiltinId::DateToLocaleString
         | BuiltinId::DateToLocaleDateString
-        | BuiltinId::DateToLocaleTimeString
-        | BuiltinId::StringLocaleCompare
-        | BuiltinId::NumberToLocaleString
-        | BuiltinId::ArrayToLocaleString => {
-            crate::date::dispatch_date_and_locale(vm, id, this, args)
+        | BuiltinId::DateToLocaleTimeString => {
+            let Some(h) = vm.subsystems.date else {
+                return Err(vm.make_type_error("Date subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args)
+        }
+        BuiltinId::StringLocaleCompare => {
+            if this.is_null() || this.is_undefined() {
+                return Err(vm.make_type_error(
+                    "String.prototype.localeCompare called on null or undefined",
+                ));
+            }
+            let a = vm.format_value(this);
+            let b = vm.format_value(args.first().copied().unwrap_or(Value::UNDEFINED));
+            let cmp = match a.encode_utf16().cmp(b.encode_utf16()) {
+                core::cmp::Ordering::Less => -1.0,
+                core::cmp::Ordering::Equal => 0.0,
+                core::cmp::Ordering::Greater => 1.0,
+            };
+            Ok(Value::from_f64(cmp))
+        }
+        BuiltinId::NumberToLocaleString => {
+            let n = if this.is_number() {
+                this.as_f64().unwrap()
+            } else {
+                return Err(vm.make_type_error("Number.prototype.toLocaleString requires a Number"));
+            };
+            #[cfg(feature = "intl")]
+            {
+                crate::intl_bridge::format_number_locale(vm, n, args)
+            }
+            #[cfg(not(feature = "intl"))]
+            {
+                let _ = args;
+                let s = vm.format_value(Value::from_f64(n));
+                let p = vm.alloc_str(&s).map_err(|_| vm.make_range_error("Out of memory"))?;
+                Ok(Value::from_string(p))
+            }
+        }
+        BuiltinId::ArrayToLocaleString => {
+            crate::array_generic::builtin_array_to_locale_string(vm, this)
         }
         #[cfg(feature = "intl")]
         BuiltinId::IntlGetCanonicalLocales
@@ -555,50 +564,29 @@ pub fn call_builtin_extra(
         | BuiltinId::IntlDateTimeFormatResolvedOptions => {
             crate::intl_bridge::dispatch_intl(vm, id, this, args)
         }
-        // URI encoding / decoding
-        BuiltinId::EncodeURIComponent | BuiltinId::EncodeURI => {
-            let units = crate::string_es2024::value_to_utf16_units(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
-            let full_uri = id == BuiltinId::EncodeURI;
-            let enc = percent_encode_utf16(&units, full_uri).map_err(|e| make_uri_error(vm, &e))?;
-            let p = vm.alloc_str(&enc).map_err(|_| vm.make_range_error("Out of memory"))?;
-            Ok(Value::from_string(p))
+        // URI encoding / decoding (optional subsystem hook)
+        BuiltinId::EncodeURIComponent
+        | BuiltinId::EncodeURI
+        | BuiltinId::DecodeURIComponent
+        | BuiltinId::DecodeURI => {
+            let Some(h) = vm.subsystems.uri_clone else {
+                return Err(vm.make_type_error("URI/structuredClone subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, args)
         }
-        BuiltinId::DecodeURIComponent | BuiltinId::DecodeURI => {
-            let units = crate::string_es2024::value_to_utf16_units(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
-            let preserve_reserved = id == BuiltinId::DecodeURI;
-            let dec =
-                percent_decode_utf16(&units, preserve_reserved).map_err(|e| make_uri_error(vm, &e))?;
-            let p = crate::string_es2024::alloc_utf16_units(vm, &dec)?;
-            Ok(Value::from_string(p))
-        }
-        // Additional TypedArray constructors
-        BuiltinId::Int8ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Int8, args),
-        BuiltinId::Uint8ClampedArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint8Clamped, args)
-        }
-        BuiltinId::Int16ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Int16, args)
-        }
-        BuiltinId::Uint16ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint16, args)
-        }
-        BuiltinId::Uint32ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint32, args)
-        }
-        BuiltinId::Float32ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Float32, args)
-        }
-        BuiltinId::BigInt64ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigInt64, args)
-        }
-        BuiltinId::BigUint64ArrayCtor => {
-            crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigUint64, args)
+        // Additional TypedArray constructors (optional subsystem hook)
+        BuiltinId::Int8ArrayCtor
+        | BuiltinId::Uint8ClampedArrayCtor
+        | BuiltinId::Int16ArrayCtor
+        | BuiltinId::Uint16ArrayCtor
+        | BuiltinId::Uint32ArrayCtor
+        | BuiltinId::Float32ArrayCtor
+        | BuiltinId::BigInt64ArrayCtor
+        | BuiltinId::BigUint64ArrayCtor => {
+            let Some(h) = vm.subsystems.typed_array else {
+                return Err(vm.make_type_error("TypedArray subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
         }
         BuiltinId::SymbolToPrimitiveFn => {
             if this.is_symbol() {
@@ -641,10 +629,10 @@ pub fn call_builtin_extra(
             if !this.is_object() {
                 return Err(vm.make_type_error("RegExp.prototype.flags requires an object"));
             }
-            if crate::regexp_js::is_regexp(vm, this) && crate::object_fast::is_regexp_proto_clean(vm) {
+            if crate::subsystems::is_regexp_cell(vm, this) && crate::object_fast::is_regexp_proto_clean(vm) {
                 let c = unsafe { &*(vm.heap.ptr_to_raw(this.as_ptr().unwrap()) as *const ibex_heap::RegExpCell) };
-                if c.proto == vm.roots.intrinsics.regexp_proto && c.props.is_null() {
-                    let fs = crate::regexp::flags_to_string(c.flags);
+                if !c.proto.is_null() && c.proto == vm.roots.intrinsics.regexp_proto && c.props.is_null() {
+                    let fs = crate::subsystems::flags_to_string(c.flags);
                     let s = vm.alloc_ascii(fs.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
                     return Ok(Value::from_string(s));
                 }
@@ -672,42 +660,30 @@ pub fn call_builtin_extra(
             let s = vm.alloc_ascii(out.as_bytes()).map_err(|_| vm.make_range_error("OOM"))?;
             Ok(Value::from_string(s))
         }
-        BuiltinId::RegExpSymbolMatch => {
-            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_symbol_match(vm, this, s_arg)
+        BuiltinId::RegExpSymbolMatch
+        | BuiltinId::RegExpSymbolMatchAll
+        | BuiltinId::RegExpSymbolReplace
+        | BuiltinId::RegExpSymbolSearch
+        | BuiltinId::RegExpSymbolSplit
+        | BuiltinId::RegExpStringIterNext => {
+            let Some(h) = vm.subsystems.regexp else {
+                return Err(vm.make_type_error("RegExp subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
         }
-        BuiltinId::RegExpSymbolMatchAll => {
-            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_symbol_match_all(vm, this, s_arg)
-        }
-        BuiltinId::RegExpSymbolReplace => {
-            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let repl = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_symbol_replace(vm, this, s_arg, repl)
-        }
-        BuiltinId::RegExpSymbolSearch => {
-            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_symbol_search(vm, this, s_arg)
-        }
-        BuiltinId::RegExpSymbolSplit => {
-            let s_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let lim = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_symbol_split(vm, this, s_arg, lim)
-        }
-        BuiltinId::RegExpStringIterNext => {
-            crate::regexp_es2024::builtin_regexp_string_iter_next(vm, this)
-        }
-        BuiltinId::PromiseCapExecutor => {
-            crate::promise_es2024::builtin_promise_cap_executor(vm, this, args)
-        }
-        BuiltinId::PromiseFinallyHandler => {
-            crate::promise_es2024::builtin_promise_finally_handler(vm, args)
-        }
-        BuiltinId::PromiseCombCallback => {
-            crate::promise_es2024::builtin_promise_comb_callback(vm, this, args)
+        BuiltinId::PromiseCapExecutor
+        | BuiltinId::PromiseFinallyHandler
+        | BuiltinId::PromiseCombCallback => {
+            let Some(h) = vm.subsystems.promise else {
+                return Err(vm.make_type_error("Promise subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
         }
         BuiltinId::TypedArrayToLocaleString => {
-            crate::typed_array_es2024::builtin_typed_array_to_locale_string(vm, this, args)
+            let Some(h) = vm.subsystems.typed_array else {
+                return Err(vm.make_type_error("TypedArray subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
         }
         BuiltinId::ReturnThisSpecies => Ok(this),
         BuiltinId::ArrayBufferIsView => {
@@ -715,29 +691,26 @@ pub fn call_builtin_extra(
             let is_view = (v.is_object()
                 && unsafe { (*(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader)).kind() }
                     == Some(CellKind::TypedArray))
-                || crate::dataview::is_dataview(vm, v);
+                || vm
+                    .subsystems
+                    .typed_array
+                    .is_some_and(|h| (h.is_dataview)(vm, v));
             Ok(Value::from_bool(is_view))
         }
         BuiltinId::StructuredClone => {
-            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
-            let mut seen: Vec<(usize, usize)> = Vec::new();
-            let saved = vm.roots.handles.len();
-            let res = structured_clone_val(vm, v, &mut seen, 0);
-            vm.pop_roots(saved);
-            res
+            let Some(h) = vm.subsystems.uri_clone else {
+                return Err(vm.make_type_error("URI/structuredClone subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, args)
         }
         BuiltinId::ObjectGroupBy => builtin_object_group_by(vm, args),
         BuiltinId::ArrayToSpliced => crate::array::builtin_array_to_spliced(vm, this, args),
         BuiltinId::ArrayWith => crate::array::builtin_array_with(vm, this, args),
-        BuiltinId::TypedArrayToSorted => {
-            crate::typed_array::builtin_typed_array_to_sorted(vm, this, args)
-        }
-        BuiltinId::TypedArrayToReversed => {
-            crate::typed_array::builtin_typed_array_to_reversed(vm, this)
-        }
-        BuiltinId::TypedArrayWith => crate::typed_array::builtin_typed_array_with(vm, this, args),
-        BuiltinId::TypedArraySlice => crate::typed_array::builtin_typed_array_slice(vm, this, args),
-        BuiltinId::DataViewCtor
+        BuiltinId::TypedArrayToSorted
+        | BuiltinId::TypedArrayToReversed
+        | BuiltinId::TypedArrayWith
+        | BuiltinId::TypedArraySlice
+        | BuiltinId::DataViewCtor
         | BuiltinId::DataViewGetBuffer
         | BuiltinId::DataViewGetByteLength
         | BuiltinId::DataViewGetByteOffset
@@ -761,7 +734,10 @@ pub fn call_builtin_extra(
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64
         | BuiltinId::DataViewSetBigUint64 => {
-            crate::dataview::dispatch_dataview(vm, id, this, args)
+            let Some(h) = vm.subsystems.typed_array else {
+                return Err(vm.make_type_error("TypedArray/DataView subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this, args, 0)
         }
         BuiltinId::Eval => builtin_eval(vm, args),
         BuiltinId::ObjectProtoIsPrototypeOf
@@ -818,7 +794,6 @@ pub fn call_builtin_extra(
             let _ = (
                 to_int32,
                 prototype_of,
-                builtin_promise_resolve,
                 SYM_ITERATOR,
                 symbol_to_prop_key,
                 PRIVATE_KEY_PREFIX,
@@ -829,6 +804,46 @@ pub fn call_builtin_extra(
     }
 }
 
+
+/// Optional URI encoding/decoding + `structuredClone` subsystem dispatch target.
+pub(crate) fn dispatch_uri_or_clone(
+    vm: &mut Vm,
+    id: BuiltinId,
+    args: &[Value],
+) -> Result<Value, Value> {
+    match id {
+        BuiltinId::EncodeURIComponent | BuiltinId::EncodeURI => {
+            let units = crate::string_es2024::value_to_utf16_units(
+                vm,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+            )?;
+            let full_uri = id == BuiltinId::EncodeURI;
+            let enc = percent_encode_utf16(&units, full_uri).map_err(|e| make_uri_error(vm, &e))?;
+            let p = vm.alloc_str(&enc).map_err(|_| vm.make_range_error("Out of memory"))?;
+            Ok(Value::from_string(p))
+        }
+        BuiltinId::DecodeURIComponent | BuiltinId::DecodeURI => {
+            let units = crate::string_es2024::value_to_utf16_units(
+                vm,
+                args.first().copied().unwrap_or(Value::UNDEFINED),
+            )?;
+            let preserve_reserved = id == BuiltinId::DecodeURI;
+            let dec =
+                percent_decode_utf16(&units, preserve_reserved).map_err(|e| make_uri_error(vm, &e))?;
+            let p = crate::string_es2024::alloc_utf16_units(vm, &dec)?;
+            Ok(Value::from_string(p))
+        }
+        BuiltinId::StructuredClone => {
+            let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let mut seen: Vec<(usize, usize)> = Vec::new();
+            let saved = vm.roots.handles.len();
+            let res = structured_clone_val(vm, v, &mut seen, 0);
+            vm.pop_roots(saved);
+            res
+        }
+        _ => Err(vm.make_type_error("unsupported URI/structuredClone builtin")),
+    }
+}
 
 #[path = "builtins_extra_ops.rs"]
 mod builtins_extra_ops;

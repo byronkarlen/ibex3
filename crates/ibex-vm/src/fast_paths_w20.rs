@@ -315,9 +315,11 @@ mod tests {
 
             function churnNursery(n) {
                 let s = 0;
+                let last = null;
                 for (let i = 0; i < n; i++) {
-                    const tmp = { a: i, b: i + 1, c: i + 2, d: i + 3 };
-                    s += tmp.a;
+                    const tmp = [i, i + 1, i + 2, i + 3];
+                    last = tmp;
+                    s += last[0];
                 }
                 return s;
             }
@@ -385,7 +387,7 @@ mod tests {
         let minors_before = vm0.heap.minor_gcs;
         let majors_before = vm0.heap.major_gcs;
         let churn = compile_source(
-            "let s = 0; for (let i = 0; i < 12000; i++) { const o = { x: i, y: i + 1 }; s += o.x; } globalThis.__c = s;",
+            "let s = 0; let last = null; for (let i = 0; i < 12000; i++) { const o = [i, i + 1]; last = o; s += last[0]; } globalThis.__c = s;",
             &CompileOptions::default(),
         )
         .expect("compile churn");

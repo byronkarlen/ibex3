@@ -7,7 +7,6 @@ use crate::object::{
     alloc_object_with_proto, get_prop_result, put_own_prop_unchecked, read_own_slot,
 };
 use crate::string::{heap_string_to_rust, value_to_bool};
-use crate::typed_array::typed_array_effective_len;
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ProxyCell, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
@@ -243,8 +242,8 @@ pub fn check_inherited_put(
             }
             cur = next;
         } else if hdr.kind() == Some(CellKind::TypedArray) {
-            if let Some(n) = crate::typed_array_es2024::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-                return Ok(crate::typed_array_es2024::valid_ta_index(vm, cur, n).is_none());
+            if let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
+                return Ok(vm.ta_valid_index(cur, n).is_none());
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::TypedArrayCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
@@ -711,15 +710,27 @@ pub fn dispatch_es2024(
                 return Err(vm.make_type_error("TypedArray getter called on non-TypedArray"));
             }
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            let eff_len = typed_array_effective_len(vm, ta);
+            let eff_len = vm
+                .subsystems
+                .typed_array
+                .map(|h| (h.effective_len)(vm, ta))
+                .unwrap_or(0);
             match id {
                 BuiltinId::TypedArrayBufferGetter => Ok(Value::from_object(ta.buffer)),
                 BuiltinId::TypedArrayLengthGetter => Ok(Value::from_f64(eff_len as f64)),
                 BuiltinId::TypedArrayByteOffsetGetter => {
-                    Ok(Value::from_f64(if eff_len == 0 && crate::typed_array::is_typed_array_detached(vm, ta) { 0.0 } else { ta.byte_offset as f64 }))
+                    let detached = vm
+                        .subsystems
+                        .typed_array
+                        .is_some_and(|h| (h.is_detached)(vm, ta));
+                    Ok(Value::from_f64(if eff_len == 0 && detached { 0.0 } else { ta.byte_offset as f64 }))
                 }
                 BuiltinId::TypedArrayByteLengthGetter => {
-                    let bl = crate::typed_array::typed_array_effective_byte_len(vm, ta);
+                    let bl = vm
+                        .subsystems
+                        .typed_array
+                        .map(|h| (h.effective_byte_len)(vm, ta))
+                        .unwrap_or(0);
                     Ok(Value::from_f64(bl as f64))
                 }
                 _ => unreachable!(),
@@ -1013,11 +1024,11 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                         .map(Value::from_object)
                         .map_err(|_| vm.make_range_error("Out of memory"))
                 } else if bid == BuiltinId::DateCtor {
-                    crate::date::construct_date_obj(vm, &call_args)
+                    vm.construct_date_hook(&call_args)
                 } else if bid == BuiltinId::RegExpCtor {
                     let p = call_args.first().copied().unwrap_or(Value::UNDEFINED);
                     let f = call_args.get(1).copied().unwrap_or(Value::UNDEFINED);
-                    crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
+                    vm.construct_regexp_hook(p, f)
                 } else if bid == BuiltinId::InvokeExternalNative {
                     let saved_ct = vm.construct_targets.len();
                     vm.construct_targets.push((0, r_nt));

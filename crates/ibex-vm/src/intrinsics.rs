@@ -3,13 +3,13 @@
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — capability-free globalThis & intrinsic graph
 
 use crate::builtins::BuiltinId;
-use crate::dataview::define_getter;
 use crate::object::{alloc_native_fn, alloc_object_with_proto, put_own_prop_unchecked};
+use crate::subsystems::define_getter;
 use crate::vm::Vm;
 use ibex_heap::OutOfMemory;
 use ibex_value::{HeapPtr32, Value};
 
-fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
+pub(crate) fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
     let fn_name_owned;
     let fn_name = if let Some(sid) = crate::collections::parse_symbol_prop_key(name) {
@@ -35,11 +35,11 @@ fn def_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(),
     put_own_prop_unchecked(vm, target, atom, val)
 }
 
-fn def_non_enum_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), OutOfMemory> {
+pub(crate) fn def_non_enum_val(vm: &mut Vm, target: HeapPtr32, name: &str, val: Value) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, target, name, val, true, false, true)
 }
 
-fn def_prop_attrs(
+pub(crate) fn def_prop_attrs(
     vm: &mut Vm,
     target: HeapPtr32,
     name: &str,
@@ -102,33 +102,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.syntax_error_proto = alloc_object_with_proto(vm, ep, 4)?;
 
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.array_buffer_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.uint8_array_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.int32_array_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.float64_array_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.regexp_proto = alloc_object_with_proto(vm, op, 8)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.promise_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.map_proto = alloc_object_with_proto(vm, op, 12)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.set_proto = alloc_object_with_proto(vm, op, 12)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.weakmap_proto = alloc_object_with_proto(vm, op, 8)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.weakset_proto = alloc_object_with_proto(vm, op, 8)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.weakref_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.symbol_proto = alloc_object_with_proto(vm, op, 4)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.bigint_proto = alloc_object_with_proto(vm, op, 4)?;
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.date_proto = alloc_object_with_proto(vm, op, 8)?;
 
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.global_obj = alloc_object_with_proto(vm, op, 64)?;
@@ -438,211 +414,30 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, vm.roots.intrinsics.math_obj, n, Value::from_f64(v), false, false, false)?;
     }
 
-    // JSON
-    let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.json_obj = alloc_object_with_proto(vm, op, 4)?;
-    def_method(vm, vm.roots.intrinsics.json_obj, "parse", BuiltinId::JsonParse)?;
-    def_method(vm, vm.roots.intrinsics.json_obj, "stringify", BuiltinId::JsonStringify)?;
-    {
-        let json_tag = vm.alloc_ascii(b"JSON")?;
-        let sym_tag_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_STRING_TAG);
-        let jo = vm.roots.intrinsics.json_obj;
-        def_prop_attrs(vm, jo, &sym_tag_k, Value::from_string(json_tag), false, false, true)?;
-    }
-
-    // Date constructor & prototype
-    for (n, id) in [
-        ("getTime", BuiltinId::DateGetTime),
-        ("valueOf", BuiltinId::DateGetTime),
-        ("getUTCFullYear", BuiltinId::DateGetUtcFullYear),
-        ("getUTCMonth", BuiltinId::DateGetUtcMonth),
-        ("getUTCDate", BuiltinId::DateGetUtcDate),
-        ("getUTCDay", BuiltinId::DateGetUtcDay),
-        ("getUTCHours", BuiltinId::DateGetUtcHours),
-        ("getUTCMinutes", BuiltinId::DateGetUtcMinutes),
-        ("getUTCSeconds", BuiltinId::DateGetUtcSeconds),
-        ("getUTCMilliseconds", BuiltinId::DateGetUtcMilliseconds),
-        ("getFullYear", BuiltinId::DateGetFullYear),
-        ("getMonth", BuiltinId::DateGetMonth),
-        ("getDate", BuiltinId::DateGetDate),
-        ("getDay", BuiltinId::DateGetDay),
-        ("getHours", BuiltinId::DateGetHours),
-        ("getMinutes", BuiltinId::DateGetMinutes),
-        ("getSeconds", BuiltinId::DateGetSeconds),
-        ("getMilliseconds", BuiltinId::DateGetMilliseconds),
-        ("getTimezoneOffset", BuiltinId::DateGetTimezoneOffset),
-        ("setTime", BuiltinId::DateSetTime),
-        ("setUTCMilliseconds", BuiltinId::DateSetUtcMilliseconds),
-        ("setUTCSeconds", BuiltinId::DateSetUtcSeconds),
-        ("setUTCMinutes", BuiltinId::DateSetUtcMinutes),
-        ("setUTCHours", BuiltinId::DateSetUtcHours),
-        ("setUTCDate", BuiltinId::DateSetUtcDate),
-        ("setUTCMonth", BuiltinId::DateSetUtcMonth),
-        ("setUTCFullYear", BuiltinId::DateSetUtcFullYear),
-        ("setMilliseconds", BuiltinId::DateSetMilliseconds),
-        ("setSeconds", BuiltinId::DateSetSeconds),
-        ("setMinutes", BuiltinId::DateSetMinutes),
-        ("setHours", BuiltinId::DateSetHours),
-        ("setDate", BuiltinId::DateSetDate),
-        ("setMonth", BuiltinId::DateSetMonth),
-        ("setFullYear", BuiltinId::DateSetFullYear),
-        ("toISOString", BuiltinId::DateToISOString),
-        ("toUTCString", BuiltinId::DateToUtcString),
-        ("toDateString", BuiltinId::DateToDateString),
-        ("toTimeString", BuiltinId::DateToTimeString),
-        ("toString", BuiltinId::DateToString),
-        ("toJSON", BuiltinId::DateToJson),
-        ("toLocaleString", BuiltinId::DateToLocaleString),
-        ("toLocaleDateString", BuiltinId::DateToLocaleDateString),
-        ("toLocaleTimeString", BuiltinId::DateToLocaleTimeString),
-    ] {
-        def_method(vm, vm.roots.intrinsics.date_proto, n, id)?;
-    }
-    vm.roots.intrinsics.date_obj = alloc_native_fn(vm, BuiltinId::DateCtor as u32, "Date", 0)?;
-    let dp = vm.roots.intrinsics.date_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.date_obj, "prototype", Value::from_object(dp), false, false, false)?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "now", BuiltinId::DateNow)?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "UTC", BuiltinId::DateUtc)?;
-    def_method(vm, vm.roots.intrinsics.date_obj, "parse", BuiltinId::DateParse)?;
-
-    // RegExp
-    def_method(vm, vm.roots.intrinsics.regexp_proto, "exec", BuiltinId::RegExpExec)?;
-    def_method(vm, vm.roots.intrinsics.regexp_proto, "test", BuiltinId::RegExpTest)?;
-    def_method(vm, vm.roots.intrinsics.regexp_proto, "toString", BuiltinId::RegExpToString)?;
-    let sym_match_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_MATCH);
-    let sym_match_all_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_MATCH_ALL);
-    let sym_replace_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_REPLACE);
-    let sym_search_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SEARCH);
-    let sym_split_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SPLIT);
     let sym_species_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_SPECIES);
     let sym_toprim_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_PRIMITIVE);
     let sym_tag_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_TO_STRING_TAG);
-    for (sym_k, name, bid) in [
-        (&sym_match_k, "[Symbol.match]", BuiltinId::RegExpSymbolMatch),
-        (&sym_match_all_k, "[Symbol.matchAll]", BuiltinId::RegExpSymbolMatchAll),
-        (&sym_replace_k, "[Symbol.replace]", BuiltinId::RegExpSymbolReplace),
-        (&sym_search_k, "[Symbol.search]", BuiltinId::RegExpSymbolSearch),
-        (&sym_split_k, "[Symbol.split]", BuiltinId::RegExpSymbolSplit),
-    ] {
-        let f = alloc_native_fn(vm, bid as u32, name, 0)?;
-        def_non_enum_val(vm, vm.roots.intrinsics.regexp_proto, sym_k, Value::from_object(f))?;
-    }
-    define_getter(vm, vm.roots.intrinsics.regexp_proto, "flags", BuiltinId::RegExpFlagsGetter)?;
-    for (n, id) in [
-        ("source", BuiltinId::RegExpSourceGetter),
-        ("global", BuiltinId::RegExpGlobalGetter),
-        ("ignoreCase", BuiltinId::RegExpIgnoreCaseGetter),
-        ("multiline", BuiltinId::RegExpMultilineGetter),
-        ("dotAll", BuiltinId::RegExpDotAllGetter),
-        ("sticky", BuiltinId::RegExpStickyGetter),
-        ("unicode", BuiltinId::RegExpUnicodeGetter),
-        ("hasIndices", BuiltinId::RegExpHasIndicesGetter),
-    ] {
-        define_getter(vm, vm.roots.intrinsics.regexp_proto, n, id)?;
-    }
-    vm.roots.intrinsics.regexp_ctor = alloc_native_fn(vm, BuiltinId::RegExpCtor as u32, "RegExp", 0)?;
-    let rp = vm.roots.intrinsics.regexp_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.regexp_ctor, "prototype", Value::from_object(rp), false, false, false)?;
     define_getter(vm, vm.roots.intrinsics.array_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
     // @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — mark Array ctor props IS_PROTO so Symbol.species mutation bumps proto_epoch
     let ac_props = unsafe { (*(vm.heap.ptr_to_raw(vm.roots.intrinsics.array_ctor) as *const ibex_heap::NativeFnCell)).props };
     if !ac_props.is_null() { crate::object::mark_as_prototype_chain(vm, ac_props); }
-    define_getter(vm, vm.roots.intrinsics.regexp_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
 
-    // Promise
-    def_method(vm, vm.roots.intrinsics.promise_proto, "then", BuiltinId::PromiseThen)?;
-    def_method(vm, vm.roots.intrinsics.promise_proto, "catch", BuiltinId::PromiseCatch)?;
-    def_method(vm, vm.roots.intrinsics.promise_proto, "finally", BuiltinId::PromiseFinally)?;
-    vm.roots.intrinsics.promise_ctor = alloc_native_fn(vm, BuiltinId::PromiseCtor as u32, "Promise", 0)?;
-    let pp = vm.roots.intrinsics.promise_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.promise_ctor, "prototype", Value::from_object(pp), false, false, false)?;
-    for (n, id) in [
-        ("resolve", BuiltinId::PromiseResolve),
-        ("reject", BuiltinId::PromiseReject),
-        ("all", BuiltinId::PromiseAll),
-        ("race", BuiltinId::PromiseRace),
-        ("allSettled", BuiltinId::PromiseAllSettled),
-        ("any", BuiltinId::PromiseAny),
-        ("withResolvers", BuiltinId::PromiseWithResolvers),
-    ] {
-        def_method(vm, vm.roots.intrinsics.promise_ctor, n, id)?;
+    // Optional link-time ES2024 subsystems (dead-stripped under `--aot-size` when unreferenced)
+    if let Some(h) = vm.subsystems.json {
+        (h.init)(vm)?;
     }
-
-    // Map / Set / WeakMap / WeakSet
-    for (n, id) in [
-        ("get", BuiltinId::MapGet),
-        ("set", BuiltinId::MapSet),
-        ("has", BuiltinId::MapHas),
-        ("delete", BuiltinId::MapDelete),
-        ("clear", BuiltinId::MapClear),
-        ("forEach", BuiltinId::MapForEach),
-        ("keys", BuiltinId::MapKeys),
-        ("values", BuiltinId::MapValues),
-        ("entries", BuiltinId::MapEntries),
-    ] {
-        def_method(vm, vm.roots.intrinsics.map_proto, n, id)?;
+    if let Some(h) = vm.subsystems.date {
+        (h.init)(vm)?;
     }
-    let a_entries = vm.roots.atoms.intern("entries");
-    let map_entries = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.map_proto), a_entries);
-    let mp = vm.roots.intrinsics.map_proto;
-    def_non_enum_val(vm, mp, &iter_sym_key, map_entries)?;
-    define_getter(vm, vm.roots.intrinsics.map_proto, "size", BuiltinId::MapSizeGetter)?;
-    vm.roots.intrinsics.map_ctor = alloc_native_fn(vm, BuiltinId::MapCtor as u32, "Map", 0)?;
-    let mp = vm.roots.intrinsics.map_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.map_ctor, "prototype", Value::from_object(mp), false, false, false)?;
-    def_method(vm, vm.roots.intrinsics.map_ctor, "groupBy", BuiltinId::MapGroupBy)?;
-
-    for (n, id) in [
-        ("add", BuiltinId::SetAdd),
-        ("has", BuiltinId::SetHas),
-        ("delete", BuiltinId::SetDelete),
-        ("clear", BuiltinId::SetClear),
-        ("forEach", BuiltinId::SetForEach),
-        ("values", BuiltinId::SetValues),
-        ("entries", BuiltinId::SetEntries),
-    ] {
-        def_method(vm, vm.roots.intrinsics.set_proto, n, id)?;
+    if let Some(h) = vm.subsystems.regexp {
+        (h.init)(vm)?;
     }
-    let a_vals = vm.roots.atoms.intern("values");
-    let set_vals = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.set_proto), a_vals);
-    let r_sv = vm.push_root(set_vals);
-    let sp = vm.roots.intrinsics.set_proto;
-    def_non_enum_val(vm, sp, "keys", vm.root_at(r_sv))?;
-    let sp = vm.roots.intrinsics.set_proto;
-    def_non_enum_val(vm, sp, &iter_sym_key, vm.root_at(r_sv))?;
-    vm.pop_roots(r_sv);
-    define_getter(vm, vm.roots.intrinsics.set_proto, "size", BuiltinId::SetSizeGetter)?;
-    vm.roots.intrinsics.set_ctor = alloc_native_fn(vm, BuiltinId::SetCtor as u32, "Set", 0)?;
-    let setp = vm.roots.intrinsics.set_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.set_ctor, "prototype", Value::from_object(setp), false, false, false)?;
-
-    for (n, id) in [
-        ("get", BuiltinId::WeakMapGet),
-        ("set", BuiltinId::WeakMapSet),
-        ("has", BuiltinId::WeakMapHas),
-        ("delete", BuiltinId::WeakMapDelete),
-    ] {
-        def_method(vm, vm.roots.intrinsics.weakmap_proto, n, id)?;
+    if let Some(h) = vm.subsystems.promise {
+        (h.init)(vm)?;
     }
-    vm.roots.intrinsics.weakmap_ctor = alloc_native_fn(vm, BuiltinId::WeakMapCtor as u32, "WeakMap", 0)?;
-    let wmp = vm.roots.intrinsics.weakmap_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.weakmap_ctor, "prototype", Value::from_object(wmp), false, false, false)?;
-
-    for (n, id) in [
-        ("add", BuiltinId::WeakSetAdd),
-        ("has", BuiltinId::WeakSetHas),
-        ("delete", BuiltinId::WeakSetDelete),
-    ] {
-        def_method(vm, vm.roots.intrinsics.weakset_proto, n, id)?;
+    if let Some(h) = vm.subsystems.collections {
+        (h.init)(vm)?;
     }
-    vm.roots.intrinsics.weakset_ctor = alloc_native_fn(vm, BuiltinId::WeakSetCtor as u32, "WeakSet", 0)?;
-    let wsp = vm.roots.intrinsics.weakset_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.weakset_ctor, "prototype", Value::from_object(wsp), false, false, false)?;
-
-    def_method(vm, vm.roots.intrinsics.weakref_proto, "deref", BuiltinId::WeakRefDeref)?;
-    vm.roots.intrinsics.weakref_ctor = alloc_native_fn(vm, BuiltinId::WeakRefCtor as u32, "WeakRef", 0)?;
-    let wrp = vm.roots.intrinsics.weakref_proto;
-    def_prop_attrs(vm, vm.roots.intrinsics.weakref_ctor, "prototype", Value::from_object(wrp), false, false, false)?;
 
     // Symbol
     def_method(vm, vm.roots.intrinsics.symbol_proto, "toString", BuiltinId::SymbolToString)?;
@@ -652,9 +447,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_prop_attrs(vm, vm.roots.intrinsics.symbol_proto, &sym_toprim_k, Value::from_object(fn_toprim), false, false, true)?;
     let sym_tag_s = vm.alloc_ascii(b"Symbol")?;
     def_prop_attrs(vm, vm.roots.intrinsics.symbol_proto, &sym_tag_k, Value::from_string(sym_tag_s), false, false, true)?;
-    define_getter(vm, vm.roots.intrinsics.map_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
-    define_getter(vm, vm.roots.intrinsics.set_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
-    define_getter(vm, vm.roots.intrinsics.promise_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
     vm.roots.intrinsics.symbol_ctor = alloc_native_fn(vm, BuiltinId::SymbolCtor as u32, "Symbol", 0)?;
     let symp = vm.roots.intrinsics.symbol_proto;
     def_prop_attrs(vm, vm.roots.intrinsics.symbol_ctor, "prototype", Value::from_object(symp), false, false, false)?;
@@ -800,153 +592,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         vm.pop_roots(r_sp);
     }
 
-    // Shared %TypedArray% constructor and %TypedArray%.prototype per ES2024 23.2.1–23.2.3
-    let op = vm.roots.intrinsics.object_proto;
-    let ta_proto = alloc_object_with_proto(vm, op, 44)?;
-    let r_ta_proto = vm.push_root(Value::from_object(ta_proto));
-    let ta_ctor = alloc_native_fn(vm, BuiltinId::TypedArrayCtor as u32, "TypedArray", 0)?;
-    let r_ta_ctor = vm.push_root(Value::from_object(ta_ctor));
-    def_prop_attrs(vm, vm.root_at(r_ta_ctor).as_ptr().unwrap(), "prototype", vm.root_at(r_ta_proto), false, false, false)?;
-    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), "constructor", vm.root_at(r_ta_ctor))?;
-    define_getter(vm, vm.root_at(r_ta_ctor).as_ptr().unwrap(), &sym_species_k, BuiltinId::ReturnThisSpecies)?;
-    def_method(vm, vm.root_at(r_ta_ctor).as_ptr().unwrap(), "from", BuiltinId::TypedArrayFrom)?;
-    def_method(vm, vm.root_at(r_ta_ctor).as_ptr().unwrap(), "of", BuiltinId::TypedArrayOf)?;
-    for (n, id) in [
-        ("fill", BuiltinId::TypedArrayFill),
-        ("subarray", BuiltinId::TypedArraySubarray),
-        ("set", BuiltinId::TypedArraySet),
-        ("slice", BuiltinId::TypedArraySlice),
-        ("toSorted", BuiltinId::TypedArrayToSorted),
-        ("toReversed", BuiltinId::TypedArrayToReversed),
-        ("with", BuiltinId::TypedArrayWith),
-        ("at", BuiltinId::TypedArrayAt),
-        ("indexOf", BuiltinId::TypedArrayIndexOf),
-        ("lastIndexOf", BuiltinId::TypedArrayLastIndexOf),
-        ("includes", BuiltinId::TypedArrayIncludes),
-        ("join", BuiltinId::TypedArrayJoin),
-        ("toLocaleString", BuiltinId::TypedArrayToLocaleString),
-        ("copyWithin", BuiltinId::TypedArrayCopyWithin),
-        ("reverse", BuiltinId::TypedArrayReverse),
-        ("sort", BuiltinId::TypedArraySort),
-        ("forEach", BuiltinId::TypedArrayForEach),
-        ("map", BuiltinId::TypedArrayMap),
-        ("filter", BuiltinId::TypedArrayFilter),
-        ("every", BuiltinId::TypedArrayEvery),
-        ("some", BuiltinId::TypedArraySome),
-        ("find", BuiltinId::TypedArrayFind),
-        ("findIndex", BuiltinId::TypedArrayFindIndex),
-        ("findLast", BuiltinId::TypedArrayFindLast),
-        ("findLastIndex", BuiltinId::TypedArrayFindLastIndex),
-        ("reduce", BuiltinId::TypedArrayReduce),
-        ("reduceRight", BuiltinId::TypedArrayReduceRight),
-        ("values", BuiltinId::TypedArrayValues),
-        ("keys", BuiltinId::TypedArrayKeys),
-        ("entries", BuiltinId::TypedArrayEntries),
-    ] {
-        def_method(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), n, id)?;
-    }
-    let a_vals = vm.roots.atoms.intern("values");
-    let ta_vals = crate::object::get_prop_by_atom(vm, vm.root_at(r_ta_proto), a_vals);
-    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), &iter_sym_key, ta_vals)?;
-    let a_ts = vm.roots.atoms.intern("toString");
-    let arr_ts = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.array_proto), a_ts);
-    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), "toString", arr_ts)?;
-    for (n, id) in [
-        ("buffer", BuiltinId::TypedArrayBufferGetter),
-        ("byteLength", BuiltinId::TypedArrayByteLengthGetter),
-        ("byteOffset", BuiltinId::TypedArrayByteOffsetGetter),
-        ("length", BuiltinId::TypedArrayLengthGetter),
-        (sym_tag_k.as_str(), BuiltinId::TypedArrayToStringTag),
-    ] {
-        define_getter(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), n, id)?;
-    }
-    for p in [
-        vm.roots.intrinsics.uint8_array_proto,
-        vm.roots.intrinsics.int32_array_proto,
-        vm.roots.intrinsics.float64_array_proto,
-    ] {
-        let _ = crate::object::set_prototype_of(vm, p, vm.root_at(r_ta_proto).as_ptr().unwrap());
-    }
-    vm.roots.intrinsics.array_buffer_ctor =
-        alloc_native_fn(vm, BuiltinId::ArrayBufferCtor as u32, "ArrayBuffer", 0)?;
-    let (abc, abp) = (vm.roots.intrinsics.array_buffer_ctor, vm.roots.intrinsics.array_buffer_proto);
-    def_prop_attrs(vm, abc, "prototype", Value::from_object(abp), false, false, false)?;
-    let (abc, abp) = (vm.roots.intrinsics.array_buffer_ctor, vm.roots.intrinsics.array_buffer_proto);
-    def_non_enum_val(vm, abp, "constructor", Value::from_object(abc))?;
-    let abp = vm.roots.intrinsics.array_buffer_proto;
-    def_method(vm, abp, "slice", BuiltinId::ArrayBufferSlice)?;
-    for (n, op) in [
-        ("resize", crate::typed_array::AB_OP_RESIZE),
-        ("transfer", crate::typed_array::AB_OP_TRANSFER),
-        ("transferToFixedLength", crate::typed_array::AB_OP_TRANSFER_FIXED),
-    ] {
-        let f = alloc_native_fn(vm, BuiltinId::ArrayBufferProtoOp as u32, n, op)?;
-        let abp = vm.roots.intrinsics.array_buffer_proto;
-        def_non_enum_val(vm, abp, n, Value::from_object(f))?;
-    }
-    let abp = vm.roots.intrinsics.array_buffer_proto;
-    define_getter(vm, abp, "byteLength", BuiltinId::ArrayBufferByteLengthGetter)?;
-    for (n, op) in [
-        ("detached", crate::typed_array::AB_OP_DETACHED),
-        ("resizable", crate::typed_array::AB_OP_RESIZABLE),
-        ("maxByteLength", crate::typed_array::AB_OP_MAX_BYTE_LENGTH),
-    ] {
-        let g = alloc_native_fn(vm, BuiltinId::ArrayBufferProtoOp as u32, &format!("get {n}"), op)?;
-        let pair = crate::descriptor::alloc_accessor_pair(vm, Value::from_object(g), Value::UNDEFINED)?;
-        let atom = vm.roots.atoms.intern(n);
-        let abp = vm.roots.intrinsics.array_buffer_proto;
-        crate::object::put_own_prop_with_attrs(
-            vm,
-            abp,
-            atom,
-            pair,
-            crate::shape::PROP_ACCESSOR | crate::shape::PROP_CONFIGURABLE,
-        )?;
-    }
-    let abc = vm.roots.intrinsics.array_buffer_ctor;
-    define_getter(vm, abc, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
-
-    vm.roots.intrinsics.uint8_array_ctor =
-        alloc_native_fn(vm, BuiltinId::Uint8ArrayCtor as u32, "Uint8Array", 0)?;
-    let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
-    let _ = crate::object::set_prototype_of(vm, u8c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
-    def_prop_attrs(vm, u8c, "prototype", Value::from_object(u8p), false, false, false)?;
-    let (u8c, u8p) = (vm.roots.intrinsics.uint8_array_ctor, vm.roots.intrinsics.uint8_array_proto);
-    def_non_enum_val(vm, u8p, "constructor", Value::from_object(u8c))?;
-    let u8c = vm.roots.intrinsics.uint8_array_ctor;
-    def_prop_attrs(vm, u8c, "BYTES_PER_ELEMENT", Value::from_f64(1.0), false, false, false)?;
-    let u8p = vm.roots.intrinsics.uint8_array_proto;
-    def_prop_attrs(vm, u8p, "BYTES_PER_ELEMENT", Value::from_f64(1.0), false, false, false)?;
-
-    vm.roots.intrinsics.int32_array_ctor =
-        alloc_native_fn(vm, BuiltinId::Int32ArrayCtor as u32, "Int32Array", 0)?;
-    let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
-    let _ = crate::object::set_prototype_of(vm, i32c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
-    def_prop_attrs(vm, i32c, "prototype", Value::from_object(i32p), false, false, false)?;
-    let (i32c, i32p) = (vm.roots.intrinsics.int32_array_ctor, vm.roots.intrinsics.int32_array_proto);
-    def_non_enum_val(vm, i32p, "constructor", Value::from_object(i32c))?;
-    let i32c = vm.roots.intrinsics.int32_array_ctor;
-    def_prop_attrs(vm, i32c, "BYTES_PER_ELEMENT", Value::from_f64(4.0), false, false, false)?;
-    let i32p = vm.roots.intrinsics.int32_array_proto;
-    def_prop_attrs(vm, i32p, "BYTES_PER_ELEMENT", Value::from_f64(4.0), false, false, false)?;
-
-    vm.roots.intrinsics.float64_array_ctor =
-        alloc_native_fn(vm, BuiltinId::Float64ArrayCtor as u32, "Float64Array", 0)?;
-    let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
-    let _ = crate::object::set_prototype_of(vm, f64c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
-    def_prop_attrs(vm, f64c, "prototype", Value::from_object(f64p), false, false, false)?;
-    let (f64c, f64p) = (vm.roots.intrinsics.float64_array_ctor, vm.roots.intrinsics.float64_array_proto);
-    def_non_enum_val(vm, f64p, "constructor", Value::from_object(f64c))?;
-    let f64c = vm.roots.intrinsics.float64_array_ctor;
-    def_prop_attrs(vm, f64c, "BYTES_PER_ELEMENT", Value::from_f64(8.0), false, false, false)?;
-    let f64p = vm.roots.intrinsics.float64_array_proto;
-    def_prop_attrs(vm, f64p, "BYTES_PER_ELEMENT", Value::from_f64(8.0), false, false, false)?;
-    for c in [
-        vm.roots.intrinsics.uint8_array_ctor,
-        vm.roots.intrinsics.int32_array_ctor,
-        vm.roots.intrinsics.float64_array_ctor,
-    ] {
-        let _ = crate::object::set_prototype_of(vm, c, vm.root_at(r_ta_ctor).as_ptr().unwrap());
+    // Optional TypedArray / ArrayBuffer / DataView subsystem
+    if let Some(h) = vm.subsystems.typed_array {
+        (h.init)(vm)?;
     }
 
     // console (bound_cap selects ConsoleLevel / method tag; see crate::console)
@@ -975,10 +623,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Boolean", v)?;
     let v = Value::from_object(vm.roots.intrinsics.math_obj);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Math", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.json_obj);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "JSON", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.date_obj);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Date", v)?;
     let v = Value::from_object(vm.roots.intrinsics.error_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Error", v)?;
     let v = Value::from_object(vm.roots.intrinsics.type_error_ctor);
@@ -989,28 +633,6 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ReferenceError", v)?;
     let v = Value::from_object(vm.roots.intrinsics.syntax_error_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "SyntaxError", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.array_buffer_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "ArrayBuffer", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.uint8_array_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Uint8Array", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.int32_array_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Int32Array", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.float64_array_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Float64Array", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.regexp_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "RegExp", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.promise_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Promise", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.map_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Map", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.set_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Set", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.weakmap_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakMap", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.weakset_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakSet", v)?;
-    let v = Value::from_object(vm.roots.intrinsics.weakref_ctor);
-    def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "WeakRef", v)?;
     let v = Value::from_object(vm.roots.intrinsics.symbol_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Symbol", v)?;
     let v = Value::from_object(vm.roots.intrinsics.bigint_ctor);
@@ -1019,52 +641,8 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Proxy", v)?;
     let v = Value::from_object(vm.roots.intrinsics.reflect_obj);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "Reflect", v)?;
-    def_method(vm, vm.roots.intrinsics.array_buffer_ctor, "isView", BuiltinId::ArrayBufferIsView)?;
-    for (ta_slot, (n, id, _kind_cap, bpe)) in [
-        ("Int8Array", BuiltinId::Int8ArrayCtor, 1u32, 1.0f64),
-        ("Uint8ClampedArray", BuiltinId::Uint8ClampedArrayCtor, 2, 1.0),
-        ("Int16Array", BuiltinId::Int16ArrayCtor, 3, 2.0),
-        ("Uint16Array", BuiltinId::Uint16ArrayCtor, 4, 2.0),
-        ("Uint32Array", BuiltinId::Uint32ArrayCtor, 6, 4.0),
-        ("Float32Array", BuiltinId::Float32ArrayCtor, 7, 4.0),
-        ("BigInt64Array", BuiltinId::BigInt64ArrayCtor, 9, 8.0),
-        ("BigUint64Array", BuiltinId::BigUint64ArrayCtor, 10, 8.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let ctor = alloc_native_fn(vm, id as u32, n, 0)?;
-        let saved = vm.push_root(Value::from_object(ctor));
-        let _ = crate::object::set_prototype_of(vm, ctor, vm.root_at(r_ta_ctor).as_ptr().unwrap());
-        let tap = vm.root_at(r_ta_proto).as_ptr().unwrap();
-        let proto = alloc_object_with_proto(vm, tap, 4)?;
-        let r_proto = vm.push_root(Value::from_object(proto));
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_prop_attrs(vm, c_live, "prototype", Value::from_object(p_live), false, false, false)?;
-        let c_live = vm.root_at(saved);
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_non_enum_val(vm, p_live, "constructor", c_live)?;
-        let p_live = vm.root_at(r_proto).as_ptr().unwrap();
-        def_prop_attrs(vm, p_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        let c_live = vm.root_at(saved).as_ptr().unwrap();
-        def_prop_attrs(vm, c_live, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
-        vm.roots.intrinsics.extra_ta_protos[ta_slot] = vm.root_at(r_proto).as_ptr().unwrap();
-        vm.roots.intrinsics.extra_ta_ctors[ta_slot] = vm.root_at(saved).as_ptr().unwrap();
-        let c_live = vm.root_at(saved);
-        vm.pop_roots(saved);
-        def_non_enum_val(vm, vm.roots.intrinsics.global_obj, n, c_live)?;
-    }
-    vm.pop_roots(r_ta_proto);
-    for (n, id) in [
-        ("queueMicrotask", BuiltinId::QueueMicrotask),
-        ("encodeURI", BuiltinId::EncodeURI),
-        ("decodeURI", BuiltinId::DecodeURI),
-        ("encodeURIComponent", BuiltinId::EncodeURIComponent),
-        ("decodeURIComponent", BuiltinId::DecodeURIComponent),
-        ("structuredClone", BuiltinId::StructuredClone),
-    ] {
-        def_method(vm, vm.roots.intrinsics.global_obj, n, id)?;
+    if let Some(h) = vm.subsystems.uri_clone {
+        (h.init)(vm)?;
     }
     def_method(vm, vm.roots.intrinsics.global_obj, "eval", BuiltinId::Eval)?;
     let v = Value::from_object(vm.roots.intrinsics.console_obj);
@@ -1088,11 +666,10 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     def_method(vm, vm.roots.intrinsics.global_obj, "isNaN", BuiltinId::GlobalIsNaN)?;
     def_method(vm, vm.roots.intrinsics.global_obj, "isFinite", BuiltinId::GlobalIsFinite)?;
 
-    crate::dataview::init_dataview_intrinsics(vm)?;
     crate::es2024_wave::init_wave_intrinsics(vm)?;
     crate::iter_ops::init_iterator_intrinsics(vm)?;
 
-    // Wire non-enumerable `*.prototype.constructor` links per ES2024.
+    // Wire non-enumerable `*.prototype.constructor` links per ES2024 (skipping omitted optional subsystems).
     for i in 0..25usize {
         let (p, c) = match i {
             0 => (vm.roots.intrinsics.object_proto, vm.roots.intrinsics.object_ctor),
@@ -1121,7 +698,9 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             23 => (vm.roots.intrinsics.int32_array_proto, vm.roots.intrinsics.int32_array_ctor),
             _ => (vm.roots.intrinsics.float64_array_proto, vm.roots.intrinsics.float64_array_ctor),
         };
-        def_non_enum_val(vm, p, "constructor", Value::from_object(c))?;
+        if !p.is_null() && !c.is_null() {
+            def_non_enum_val(vm, p, "constructor", Value::from_object(c))?;
+        }
     }
 
     #[cfg(feature = "intl")]

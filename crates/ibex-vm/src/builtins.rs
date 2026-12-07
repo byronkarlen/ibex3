@@ -3,15 +3,13 @@
 //! @ref LLP 0001#3-core-vm-architecture — Phase 1 builtins
 //! @ref LLP 0001#5-capability-security-invariants-phase-1 — capability-free globalThis & HostCap
 
-use crate::json::{json_parse, json_parse_with_reviver, json_stringify_full};
 use crate::object::{
-    alloc_array, alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, array_get,
-    array_len, array_push, array_set_length, get_prop_by_atom, prototype_of, to_int32,
-    value_to_number,
+    alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_len, array_push,
+    array_set_length, get_prop_by_atom, prototype_of, to_int32, value_to_number,
 };
-use crate::string::{heap_string_to_rust, value_to_bool};
+use crate::string::value_to_bool;
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory, TypedArrayKind};
+use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory};
 use ibex_value::{HeapPtr32, HostCap, Value};
 
 pub use crate::builtin_ids::BuiltinId;
@@ -23,44 +21,6 @@ pub use crate::host::{
 /// Opt-in external native function dispatcher registered by extension crates (e.g. `ibex-web-core`)
 /// so `ibex-vm` stays zero-dependency and adds 0 bytes when unused.
 pub type ExternalNativeFn = fn(&mut Vm, Value, &[Value], u16) -> Result<Value, Value>;
-
-/// Out-of-line helper so the 4 KiB uninitialized stack buffer never enlarges `call_builtin`'s frame.
-#[inline(never)]
-fn parse_inline_ascii_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> {
-    let (raw_ptr, byte_len) = unsafe {
-        let base = vm.heap.ptr_to_raw(ptr);
-        let cell = &*(base as *const ibex_heap::StringInlineCell);
-        (
-            base.add(core::mem::size_of::<ibex_heap::StringInlineCell>()),
-            cell.byte_len as usize,
-        )
-    };
-    if byte_len <= 4096 {
-        let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
-        let bytes = unsafe {
-            let dst = stack_buf.as_mut_ptr() as *mut u8;
-            core::ptr::copy_nonoverlapping(raw_ptr, dst, byte_len);
-            core::slice::from_raw_parts(dst, byte_len)
-        };
-        if crate::simd::is_ascii_simd(bytes) {
-            crate::json::json_parse_bytes(vm, bytes)
-        } else {
-            let s: String = bytes.iter().map(|&b| b as char).collect();
-            crate::json::json_parse_bytes(vm, s.as_bytes())
-        }
-    } else {
-        let mut owned = vec![0u8; byte_len];
-        unsafe {
-            core::ptr::copy_nonoverlapping(raw_ptr, owned.as_mut_ptr(), byte_len);
-        }
-        if crate::simd::is_ascii_simd(&owned) {
-            crate::json::json_parse_bytes(vm, &owned)
-        } else {
-            let s: String = owned.iter().map(|&b| b as char).collect();
-            crate::json::json_parse_bytes(vm, s.as_bytes())
-        }
-    }
-}
 
 pub fn call_builtin(
     vm: &mut Vm,
@@ -266,21 +226,12 @@ pub fn call_builtin(
             crate::object_es2024::builtin_object_proto_to_string(vm, this_val)
         }
         BuiltinId::ObjectProtoValueOf => crate::es2024_ops::to_object(vm, this_val),
-        BuiltinId::TypedArrayValues => {
-            let _ = crate::typed_array::require_typed_array(vm, this_val, "values")?;
-            crate::iter_ops::make_iterator_obj(vm, crate::vm::IterKind::ArrayValues, this_val)
-                .map_err(|_| vm.make_range_error("Out of memory"))
-        }
-        BuiltinId::TypedArrayKeys => {
-            let _ = crate::typed_array::require_typed_array(vm, this_val, "keys")?;
-            crate::iter_ops::make_iterator_obj(vm, crate::vm::IterKind::ArrayKeys, this_val)
-                .map_err(|_| vm.make_range_error("Out of memory"))
-        }
-        BuiltinId::TypedArrayEntries => {
-            let _ = crate::typed_array::require_typed_array(vm, this_val, "entries")?;
-            crate::iter_ops::make_iterator_obj(vm, crate::vm::IterKind::ArrayEntries, this_val)
-                .map_err(|_| vm.make_range_error("Out of memory"))
-        }
+        BuiltinId::TypedArrayValues
+        | BuiltinId::TypedArrayKeys
+        | BuiltinId::TypedArrayEntries => match vm.subsystems.typed_array {
+            Some(h) => (h.call_builtin)(vm, id, this_val, args, 0),
+            None => Err(vm.make_type_error("TypedArray subsystem not linked")),
+        },
         BuiltinId::SetFunctionName => crate::object_es2024::builtin_set_function_name(
             vm,
             arg0,
@@ -570,82 +521,12 @@ pub fn call_builtin(
             })
         }
 
-        // JSON
-        BuiltinId::JsonParse => {
-            let r_rev = vm.push_root(arg1);
-            let src_val = if arg0.is_string() {
-                arg0
-            } else {
-                let prim = if arg0.is_object() {
-                    crate::coerce::to_primitive(vm, arg0, crate::coerce::PrimHint::String)
-                        .inspect_err(|_| vm.pop_roots(r_rev))?
-                } else {
-                    arg0
-                };
-                if prim.is_symbol() {
-                    vm.pop_roots(r_rev);
-                    return Err(vm.make_type_error("Cannot convert a Symbol value to a string"));
-                }
-                prim
+        // JSON (optional subsystem hook)
+        BuiltinId::JsonParse | BuiltinId::JsonStringify => {
+            let Some(h) = vm.subsystems.json else {
+                return Err(vm.make_type_error("JSON subsystem not linked"));
             };
-            let parsed = if src_val.is_string() {
-                let ptr = src_val.as_ptr().unwrap();
-                let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                if hdr.kind() == Some(CellKind::StringExternal)
-                    && (hdr.flags() & (ibex_heap::FLAG_TWO_BYTE | ibex_heap::FLAG_HOST_ARENA)) == 0
-                {
-                    let r_s = vm.push_root(src_val);
-                    let (ept_handle, byte_len) = unsafe {
-                        let s = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::StringExternalCell);
-                        (s.ept_handle, s.byte_len as usize)
-                    };
-                    let (data_ptr, copy_len) = vm
-                        .heap
-                        .ept
-                        .resolve(ept_handle, ibex_heap::EPT_KIND_STRING)
-                        .map(|(p, l)| (p, byte_len.min(l)))
-                        .unwrap_or((core::ptr::NonNull::dangling().as_ptr(), 0));
-                    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, copy_len) };
-                    let res = if crate::simd::is_ascii_simd(bytes) {
-                        crate::json::json_parse_bytes(vm, bytes)
-                    } else {
-                        let s: String = bytes.iter().map(|&b| b as char).collect();
-                        crate::json::json_parse_bytes(vm, s.as_bytes())
-                    };
-                    vm.pop_roots(r_s);
-                    res
-                } else if hdr.kind() == Some(CellKind::StringInline)
-                    && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
-                {
-                    parse_inline_ascii_json(vm, ptr)
-                } else if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0 {
-                    let units = unsafe { crate::string::heap_string_to_utf16_units(&vm.heap, ptr) };
-                    if crate::string::has_unpaired_surrogate(&units) {
-                        crate::json::json_parse_utf16(vm, &units)
-                    } else {
-                        let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
-                        json_parse(vm, &s)
-                    }
-                } else {
-                    let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
-                    json_parse(vm, &s)
-                }
-            } else {
-                let s = vm.format_value(src_val);
-                json_parse(vm, &s)
-            };
-            let rev_live = vm.root_at(r_rev);
-            vm.pop_roots(r_rev);
-            let val = parsed?;
-            if rev_live.is_undefined() {
-                Ok(val)
-            } else {
-                json_parse_with_reviver(vm, val, rev_live)
-            }
-        }
-        BuiltinId::JsonStringify => {
-            let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
-            json_stringify_full(vm, arg0, arg1, arg2)
+            (h.call_builtin)(vm, id, args)
         }
 
         // Errors
@@ -714,68 +595,19 @@ pub fn call_builtin(
             vm.call_value(fn_live, this_live, &call_args)
         }
 
-        // ArrayBuffer & TypedArrays
-        BuiltinId::ArrayBufferCtor => {
-            let mut scope = vm.root_scope();
-            let h_a1 = scope.root(arg1);
-            let byte_len = crate::typed_array::parse_ta_index(
-                scope.vm(),
-                arg0,
-                "Invalid array buffer length",
-            )?;
-            let opts = scope.get(h_a1);
-            if opts.is_object() {
-                let a_max = scope.vm().roots.atoms.intern("maxByteLength");
-                let max_v = crate::object::get_prop_result(scope.vm(), opts, a_max, None)?;
-                if !max_v.is_undefined() {
-                    let max_len = crate::typed_array::parse_ta_index(
-                        scope.vm(),
-                        max_v,
-                        "Invalid maxByteLength",
-                    )?;
-                    if byte_len > max_len {
-                        return Err(scope
-                            .vm()
-                            .make_range_error("ArrayBuffer byteLength exceeds maxByteLength"));
-                    }
-                    let ab = crate::typed_array::alloc_resizable_array_buffer(
-                        scope.vm(),
-                        byte_len,
-                        max_len,
-                    )
-                    .map_err(|_| scope.vm().make_range_error("oom"))?;
-                    return Ok(Value::from_object(ab));
-                }
-            }
-            let ab = alloc_array_buffer(scope.vm(), byte_len)
-                .map_err(|_| scope.vm().make_range_error("oom"))?;
-            Ok(Value::from_object(ab))
-        }
-        BuiltinId::ArrayBufferProtoOp => {
-            crate::typed_array::builtin_array_buffer_proto_op(vm, bound_cap, this_val, args)
-        }
-        BuiltinId::Uint8ArrayCtor | BuiltinId::Int32ArrayCtor | BuiltinId::Float64ArrayCtor => {
-            let kind = match id {
-                BuiltinId::Int32ArrayCtor => TypedArrayKind::Int32,
-                BuiltinId::Float64ArrayCtor => TypedArrayKind::Float64,
-                _ => TypedArrayKind::Uint8,
-            };
-            crate::typed_array::alloc_ta_from_arg(vm, kind, args)
-        }
-        BuiltinId::TypedArrayFill => {
-            crate::typed_array::builtin_typed_array_fill(vm, this_val, args)
-        }
-        BuiltinId::TypedArraySubarray => {
-            crate::typed_array::builtin_typed_array_subarray(vm, this_val, args)
-        }
-        BuiltinId::TypedArraySet => crate::typed_array::builtin_typed_array_set(vm, this_val, args),
-        BuiltinId::TypedArrayFrom => {
-            crate::typed_array_es2024::builtin_typed_array_from_es2024(vm, this_val, args)
-        }
-        BuiltinId::TypedArrayOf => {
-            crate::typed_array_es2024::builtin_typed_array_of_es2024(vm, this_val, args)
-        }
-        BuiltinId::TypedArrayAt
+        // ArrayBuffer & TypedArrays (optional subsystem hook)
+        BuiltinId::ArrayBufferCtor
+        | BuiltinId::ArrayBufferProtoOp
+        | BuiltinId::ArrayBufferSlice
+        | BuiltinId::Uint8ArrayCtor
+        | BuiltinId::Int32ArrayCtor
+        | BuiltinId::Float64ArrayCtor
+        | BuiltinId::TypedArrayFill
+        | BuiltinId::TypedArraySubarray
+        | BuiltinId::TypedArraySet
+        | BuiltinId::TypedArrayFrom
+        | BuiltinId::TypedArrayOf
+        | BuiltinId::TypedArrayAt
         | BuiltinId::TypedArrayIndexOf
         | BuiltinId::TypedArrayLastIndexOf
         | BuiltinId::TypedArrayIncludes
@@ -794,108 +626,93 @@ pub fn call_builtin(
         | BuiltinId::TypedArrayFindLastIndex
         | BuiltinId::TypedArrayReduce
         | BuiltinId::TypedArrayReduceRight => {
-            crate::typed_array_methods::dispatch(vm, id, this_val, args)
+            let Some(h) = vm.subsystems.typed_array else {
+                return Err(vm.make_type_error("TypedArray subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
         }
         BuiltinId::BoundCallback => {
-            if let Some(res) = crate::promise::try_invoke_promise_finally_cb(vm, bound_cap, args) {
+            if let Some(h) = vm.subsystems.promise
+                && let Some(res) = (h.try_invoke_finally_cb)(vm, bound_cap, args)
+            {
                 res
             } else {
                 crate::builtins_extra::invoke_bound_callback(vm, bound_cap, this_val, args)
             }
         }
-        BuiltinId::RegExpCtor => crate::regexp_js::builtin_regexp_ctor(vm, args),
-        BuiltinId::RegExpExec => crate::regexp_js::builtin_regexp_exec(vm, this_val, args),
-        BuiltinId::RegExpTest => crate::regexp_js::builtin_regexp_test(vm, this_val, args),
-        BuiltinId::RegExpToString => crate::regexp_js::builtin_regexp_to_string(vm, this_val),
-        BuiltinId::StringMatch => crate::regexp_es2024::builtin_string_match(vm, this_val, arg0),
-        BuiltinId::StringMatchAll => {
-            if bound_cap == 1 {
-                crate::regexp_es2024::builtin_regexp_string_iter_next(vm, this_val)
-            } else {
-                crate::regexp_es2024::builtin_string_match_all(vm, this_val, arg0)
-            }
+        BuiltinId::RegExpCtor
+        | BuiltinId::RegExpExec
+        | BuiltinId::RegExpTest
+        | BuiltinId::RegExpToString
+        | BuiltinId::StringMatch
+        | BuiltinId::StringMatchAll
+        | BuiltinId::StringSearch
+        | BuiltinId::RegExpLitTest => {
+            let Some(h) = vm.subsystems.regexp else {
+                return Err(vm.make_type_error("RegExp subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
         }
         BuiltinId::ArrayLastIndexOf => {
             crate::array_generic::array_last_index_of(vm, this_val, args)
         }
-        BuiltinId::StringSearch => crate::regexp_es2024::builtin_string_search(vm, this_val, arg0),
         BuiltinId::BigIntCtor => crate::bigint::builtin_bigint_ctor(vm, args),
         BuiltinId::BigIntToString => {
             crate::es2024_wave::builtin_bigint_to_string(vm, this_val, arg0)
         }
-        BuiltinId::PromiseCtor => crate::promise::builtin_promise_ctor(vm, args),
-        BuiltinId::PromiseResolve => {
-            if bound_cap == 1 {
-                crate::promise::invoke_resolve_thenable_job(vm, this_val, args)
-            } else {
-                crate::promise_es2024::builtin_promise_resolve_es2024(vm, this_val, args)
-            }
+        BuiltinId::PromiseCtor
+        | BuiltinId::PromiseResolve
+        | BuiltinId::PromiseReject
+        | BuiltinId::PromiseAll
+        | BuiltinId::PromiseRace
+        | BuiltinId::PromiseAllSettled
+        | BuiltinId::PromiseAny
+        | BuiltinId::PromiseWithResolvers
+        | BuiltinId::PromiseThen
+        | BuiltinId::PromiseCatch
+        | BuiltinId::PromiseFinally
+        | BuiltinId::QueueMicrotask
+        | BuiltinId::AwaitPromiseThen
+        | BuiltinId::AsyncFromSyncFulfill => {
+            let Some(h) = vm.subsystems.promise else {
+                return Err(vm.make_type_error("Promise subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
         }
-        BuiltinId::PromiseReject => {
-            crate::promise_es2024::builtin_promise_reject_es2024(vm, this_val, args)
+        BuiltinId::MapCtor
+        | BuiltinId::MapGet
+        | BuiltinId::MapSet
+        | BuiltinId::MapHas
+        | BuiltinId::MapDelete
+        | BuiltinId::MapClear
+        | BuiltinId::MapForEach
+        | BuiltinId::MapKeys
+        | BuiltinId::MapValues
+        | BuiltinId::MapEntries
+        | BuiltinId::SetCtor
+        | BuiltinId::SetAdd
+        | BuiltinId::SetHas
+        | BuiltinId::SetDelete
+        | BuiltinId::SetClear
+        | BuiltinId::SetForEach
+        | BuiltinId::SetValues
+        | BuiltinId::SetEntries
+        | BuiltinId::WeakMapCtor
+        | BuiltinId::WeakMapGet
+        | BuiltinId::WeakMapSet
+        | BuiltinId::WeakMapHas
+        | BuiltinId::WeakMapDelete
+        | BuiltinId::WeakSetCtor
+        | BuiltinId::WeakSetAdd
+        | BuiltinId::WeakSetHas
+        | BuiltinId::WeakSetDelete
+        | BuiltinId::WeakRefCtor
+        | BuiltinId::WeakRefDeref => {
+            let Some(h) = vm.subsystems.collections else {
+                return Err(vm.make_type_error("Collections subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
         }
-        BuiltinId::PromiseAll => {
-            crate::promise_es2024::builtin_promise_combinator_es2024(vm, this_val, 0, args)
-        }
-        BuiltinId::PromiseRace => {
-            crate::promise_es2024::builtin_promise_combinator_es2024(vm, this_val, 1, args)
-        }
-        BuiltinId::PromiseAllSettled => {
-            crate::promise_es2024::builtin_promise_combinator_es2024(vm, this_val, 2, args)
-        }
-        BuiltinId::PromiseAny => {
-            crate::promise_es2024::builtin_promise_combinator_es2024(vm, this_val, 3, args)
-        }
-        BuiltinId::PromiseWithResolvers => {
-            crate::promise_es2024::builtin_promise_with_resolvers_es2024(vm, this_val)
-        }
-        BuiltinId::PromiseThen => {
-            crate::promise_es2024::builtin_promise_then_es2024(vm, this_val, args)
-        }
-        BuiltinId::PromiseCatch => {
-            crate::promise_es2024::builtin_promise_catch_es2024(vm, this_val, args)
-        }
-        BuiltinId::PromiseFinally => {
-            if bound_cap != 0 {
-                crate::promise::builtin_promise_finally(vm, this_val, args, bound_cap)
-            } else {
-                crate::promise_es2024::builtin_promise_finally_es2024(vm, this_val, args)
-            }
-        }
-        BuiltinId::QueueMicrotask => crate::promise::builtin_queue_microtask(vm, args),
-        BuiltinId::MapCtor => crate::collections::builtin_map_ctor(vm, args),
-        BuiltinId::MapGet => crate::collections::builtin_map_method(vm, this_val, args, 0),
-        BuiltinId::MapSet => crate::collections::builtin_map_method(vm, this_val, args, 1),
-        BuiltinId::MapHas => crate::collections::builtin_map_method(vm, this_val, args, 2),
-        BuiltinId::MapDelete => crate::collections::builtin_map_method(vm, this_val, args, 3),
-        BuiltinId::MapClear => crate::collections::builtin_map_method(vm, this_val, args, 4),
-        BuiltinId::MapForEach => crate::collections::builtin_map_method(vm, this_val, args, 5),
-        BuiltinId::MapKeys => crate::collections::builtin_map_method(vm, this_val, args, 6),
-        BuiltinId::MapValues => crate::collections::builtin_map_method(vm, this_val, args, 7),
-        BuiltinId::MapEntries => crate::collections::builtin_map_method(vm, this_val, args, 8),
-        BuiltinId::SetCtor => crate::collections::builtin_set_ctor(vm, args),
-        BuiltinId::SetAdd => crate::collections::builtin_set_method(vm, this_val, args, 0),
-        BuiltinId::SetHas => crate::collections::builtin_set_method(vm, this_val, args, 1),
-        BuiltinId::SetDelete => crate::collections::builtin_set_method(vm, this_val, args, 2),
-        BuiltinId::SetClear => crate::collections::builtin_set_method(vm, this_val, args, 3),
-        BuiltinId::SetForEach => crate::collections::builtin_set_method(vm, this_val, args, 4),
-        BuiltinId::SetValues => crate::collections::builtin_set_method(vm, this_val, args, 5),
-        BuiltinId::SetEntries => crate::collections::builtin_set_method(vm, this_val, args, 6),
-        BuiltinId::WeakMapCtor => crate::collections::builtin_weakmap_ctor(vm, args),
-        BuiltinId::WeakMapGet => crate::collections::builtin_weakmap_method(vm, this_val, args, 0),
-        BuiltinId::WeakMapSet => crate::collections::builtin_weakmap_method(vm, this_val, args, 1),
-        BuiltinId::WeakMapHas => crate::collections::builtin_weakmap_method(vm, this_val, args, 2),
-        BuiltinId::WeakMapDelete => {
-            crate::collections::builtin_weakmap_method(vm, this_val, args, 3)
-        }
-        BuiltinId::WeakSetCtor => crate::collections::builtin_weakset_ctor(vm, args),
-        BuiltinId::WeakSetAdd => crate::collections::builtin_weakset_method(vm, this_val, args, 0),
-        BuiltinId::WeakSetHas => crate::collections::builtin_weakset_method(vm, this_val, args, 1),
-        BuiltinId::WeakSetDelete => {
-            crate::collections::builtin_weakset_method(vm, this_val, args, 2)
-        }
-        BuiltinId::WeakRefCtor => crate::weakref::builtin_weakref_ctor(vm, args),
-        BuiltinId::WeakRefDeref => crate::weakref::builtin_weakref_deref(vm, this_val),
         BuiltinId::SymbolCtor => crate::collections::builtin_symbol_ctor(vm, args),
         BuiltinId::SymbolFor => crate::collections::builtin_symbol_for(vm, args),
         BuiltinId::SymbolKeyFor => crate::collections::builtin_symbol_key_for(vm, args),
@@ -930,7 +747,6 @@ pub fn call_builtin(
         BuiltinId::ObjectRest => crate::iter_ops::builtin_object_rest(vm, args),
         BuiltinId::IsFastArray => Ok(crate::iter_ops::builtin_is_fast_array(vm, args)),
         BuiltinId::IteratorNext => crate::iter_ops::step_iterator_obj(vm, this_val),
-        BuiltinId::RegExpLitTest => crate::iter_ops::builtin_regexp_lit_test(vm, args),
         BuiltinId::ArrayAppendIterable => crate::iter_ops::builtin_array_append_iterable(vm, args),
         BuiltinId::ObjectDefineProps => {
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
@@ -941,16 +757,9 @@ pub fn call_builtin(
             let obj = args.first().copied().unwrap_or(Value::UNDEFINED);
             crate::es2024_wave2::builtin_get_own_property_descriptors(vm, obj)
         }
-        BuiltinId::ArrayBufferSlice => {
-            crate::typed_array::builtin_array_buffer_slice(vm, this_val, args)
-        }
         BuiltinId::HardenExportGraph => crate::lockdown::builtin_harden_export_graph(vm, args),
         BuiltinId::CreateDataProperty => builtin_create_data_property(vm, args),
         BuiltinId::CopyDataProperties => builtin_copy_data_properties(vm, args),
-        BuiltinId::AwaitPromiseThen => crate::promise_es2024::builtin_await_promise_then(vm, args),
-        BuiltinId::AsyncFromSyncFulfill => {
-            crate::promise_es2024::builtin_async_from_sync_fulfill(vm, args, bound_cap)
-        }
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }

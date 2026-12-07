@@ -502,7 +502,10 @@ pub fn builtin_define_property(
 
     if hdr.kind() == Some(CellKind::RegExp) {
         let (k, d) = (vm.root_at(saved + 1), vm.root_at(desc_r));
-        crate::typed_array_es2024::regexp_define_own_prop(vm, ptr, atom, k, d).inspect_err(|_| vm.pop_roots(saved))?;
+        match vm.subsystems.regexp {
+            Some(h) => (h.define_own_prop)(vm, ptr, atom, k, d).inspect_err(|_| vm.pop_roots(saved))?,
+            None => { vm.pop_roots(saved); return Err(vm.make_type_error("RegExp subsystem not linked")); }
+        }
         let out = vm.root_at(saved); vm.pop_roots(saved); return Ok(out);
     }
     if matches!(
@@ -527,8 +530,11 @@ pub fn builtin_define_property(
         return Ok(out);
     }
     if hdr.kind() == Some(CellKind::TypedArray) {
-        let ok = crate::typed_array_es2024::ta_define_own_prop(vm, ptr, key_live, vm.root_at(desc_r))
-            .inspect_err(|_| vm.pop_roots(saved))?;
+        let ok = match vm.subsystems.typed_array {
+            Some(h) => (h.define_own_prop)(vm, ptr, key_live, vm.root_at(desc_r))
+                .inspect_err(|_| vm.pop_roots(saved))?,
+            None => { vm.pop_roots(saved); return Err(vm.make_type_error("TypedArray subsystem not linked")); }
+        };
         let out = vm.root_at(saved);
         vm.pop_roots(saved);
         return if ok { Ok(out) } else { Err(vm.make_type_error("Cannot define property on TypedArray")) };
@@ -953,7 +959,10 @@ pub fn builtin_get_own_property_descriptor(
     let kind = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr0) as *const CellHeader)).kind() };
     if kind == Some(CellKind::TypedArray) {
         let kv = scope.get(h_key);
-        return crate::typed_array_es2024::ta_get_own_prop_desc(scope.vm(), ptr0, kv);
+        return match scope.vm().subsystems.typed_array {
+            Some(h) => (h.get_own_prop_desc)(scope.vm(), ptr0, kv),
+            None => Err(scope.vm().make_type_error("TypedArray subsystem not linked")),
+        };
     }
     let kv = scope.get(h_key);
     let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), kv)?;
@@ -1279,9 +1288,11 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
                 || crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some()
         }
         Some(CellKind::Array) => atom == vm.wk.length || aux_has(vm, ptr),
-        Some(CellKind::TypedArray) => {
-            crate::typed_array_es2024::ta_has_prop_numeric(vm, ptr, atom).unwrap_or(false)
-        }
+        Some(CellKind::TypedArray) => vm
+            .subsystems
+            .typed_array
+            .and_then(|h| (h.has_prop_numeric)(vm, ptr, atom))
+            .unwrap_or(false),
         Some(CellKind::Closure | CellKind::NativeFn) => {
             fn_implicit_is_present(vm, ptr, atom) || aux_has(vm, ptr)
         }

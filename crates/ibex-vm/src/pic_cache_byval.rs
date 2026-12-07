@@ -59,7 +59,8 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<OwnPropKey
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-            for i in 0..crate::typed_array::typed_array_effective_len(vm, ta) {
+            let len = vm.subsystems.typed_array.map_or(0, |h| (h.effective_len)(vm, ta));
+            for i in 0..len {
                 out.push(OwnPropKey::Str(i.to_string()));
             }
             if !ta.props.is_null() {

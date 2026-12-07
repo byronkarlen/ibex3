@@ -254,11 +254,22 @@ pub struct Vm {
     pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
     /// True if any module IC recorded a nursery holder or dynamic synthetic-proto shape since reset.
     pub(crate) ephemeral_pic_dirty: bool,
+    /// Optional ES2024 subsystem hook tables (`SubsystemHooks::all()` by default; trimmed by `--aot-size`).
+    pub subsystems: crate::subsystems::SubsystemHooks,
 }
 
 impl Vm {
-    /// Allocate an uninitialized VM shell (used by `snapshot::restore_snapshot`).
+    /// Allocate an uninitialized VM shell with full ES2024 hooks (used by `snapshot::restore_snapshot`).
     pub fn new_empty(cfg: VmConfig) -> Result<Self, VmError> {
+        Self::new_empty_with_subsystems(cfg, crate::subsystems::SubsystemHooks::all())
+    }
+
+    /// Allocate an uninitialized VM shell with explicit optional-subsystem hooks (no static
+    /// references to unused hooks so `ld -dead_strip` can drop unreachable ES2024 subsystems).
+    pub(crate) fn new_empty_with_subsystems(
+        cfg: VmConfig,
+        subsystems: crate::subsystems::SubsystemHooks,
+    ) -> Result<Self, VmError> {
         let heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
         let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
@@ -492,7 +503,7 @@ impl Vm {
             regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
-            regexp_scratch: Some(crate::regexp_exec::ExecScratch::default()),
+            regexp_scratch: None,
             external_natives: cfg
                 .external_natives
                 .into_iter()
@@ -513,47 +524,50 @@ impl Vm {
             kernel_aux_charged_bytes: 0,
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
             ephemeral_pic_dirty: false,
+            subsystems,
         })
     }
 
     pub fn new(cfg: VmConfig) -> Result<Self, VmError> {
-        let lockdown = cfg.lockdown;
-        let mut vm = Self::new_empty(cfg)?;
-        vm.roots.atoms = AtomTable::new();
-        vm.roots.atoms.set_limit(vm.heap.max_heap_bytes);
-        vm.wk = WellKnownAtoms::intern_all(&mut vm.roots.atoms);
-        vm.shapes = ShapeTable::new();
-        init_intrinsics(&mut vm).map_err(|_| VmError::OutOfMemory)?;
+        Self::new_with_subsystems(cfg, crate::subsystems::SubsystemHooks::all())
+    }
+
+    pub(crate) fn init_after_empty(&mut self, lockdown: bool) -> Result<(), VmError> {
+        self.roots.atoms = AtomTable::new();
+        self.roots.atoms.set_limit(self.heap.max_heap_bytes);
+        self.wk = WellKnownAtoms::intern_all(&mut self.roots.atoms);
+        self.shapes = ShapeTable::new();
+        init_intrinsics(self).map_err(|_| VmError::OutOfMemory)?;
         if lockdown {
-            vm.lockdown_intrinsics();
+            self.lockdown_intrinsics();
         } else {
             for p in [
-                vm.roots.intrinsics.object_proto,
-                vm.roots.intrinsics.array_proto,
-                vm.roots.intrinsics.string_proto,
-                vm.roots.intrinsics.function_proto,
-                vm.roots.intrinsics.number_proto,
-                vm.roots.intrinsics.boolean_proto,
-                vm.roots.intrinsics.map_proto,
-                vm.roots.intrinsics.set_proto,
-                vm.roots.intrinsics.regexp_proto,
-                vm.roots.intrinsics.promise_proto,
-                vm.roots.intrinsics.base_iter_proto,
-                vm.roots.intrinsics.array_iter_proto,
-                vm.roots.intrinsics.string_iter_proto,
-                vm.roots.intrinsics.map_iter_proto,
-                vm.roots.intrinsics.set_iter_proto,
-                vm.roots.intrinsics.regexp_str_iter_proto,
+                self.roots.intrinsics.object_proto,
+                self.roots.intrinsics.array_proto,
+                self.roots.intrinsics.string_proto,
+                self.roots.intrinsics.function_proto,
+                self.roots.intrinsics.number_proto,
+                self.roots.intrinsics.boolean_proto,
+                self.roots.intrinsics.map_proto,
+                self.roots.intrinsics.set_proto,
+                self.roots.intrinsics.regexp_proto,
+                self.roots.intrinsics.promise_proto,
+                self.roots.intrinsics.base_iter_proto,
+                self.roots.intrinsics.array_iter_proto,
+                self.roots.intrinsics.string_iter_proto,
+                self.roots.intrinsics.map_iter_proto,
+                self.roots.intrinsics.set_iter_proto,
+                self.roots.intrinsics.regexp_str_iter_proto,
             ] {
                 if !p.is_null() {
-                    object::mark_as_prototype_chain(&mut vm, p);
+                    object::mark_as_prototype_chain(self, p);
                 }
             }
         }
-        vm.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
-        vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
-        vm.sync_state_from_heap();
-        Ok(vm)
+        self.sync_atom_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+        self.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+        self.sync_state_from_heap();
+        Ok(())
     }
 
     /// Pre-check whether growing a kernel vector by `extra_bytes` fits inside `max_heap_bytes`.
@@ -665,10 +679,6 @@ impl Vm {
     #[inline]
     pub(crate) fn unpin_counter(&mut self, pin: usize) {
         self.roots.counter_pins.truncate(pin);
-    }
-
-    pub fn drain_microtasks(&mut self) -> Result<(), VmError> {
-        crate::promise::drain_microtasks(self)
     }
 
     #[inline(always)]

@@ -87,22 +87,8 @@ fn main() {
         fs::write(&gen_header_path, gen_header).expect("write OUT_DIR/ibex_isa_gen.h");
     }
 
-    let mut build = cc::Build::new();
-    build.file("src/dispatch.c");
-    build.file("src/dispatch_native.c");
-    build.file("src/dispatch_coll.c");
-    build.file("src/dispatch_fast_extra.c");
-    build.file("src/dispatch_fast_w16.c");
-    build.file("src/dispatch_fast_w18.c");
-    build.file("src/dispatch_fast_w21.c");
-    build.include(&out_dir);
-    build.flag_if_supported("-O3");
-    build.flag_if_supported("-ffp-contract=off");
-    build.flag_if_supported("-Wall");
-    build.flag_if_supported("-Wextra");
-    build.flag_if_supported("-Wno-unused-parameter");
-    build.flag_if_supported("-Wno-initializer-overrides");
-    build.flag_if_supported("-fomit-frame-pointer");
+    let opt_level = env::var("OPT_LEVEL").unwrap_or_default();
+    let is_size_profile = matches!(opt_level.as_str(), "s" | "z");
 
     // Prefer clang so we get fast computed-goto register allocation on dispatch.c.
     // @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — single C dispatch kernel with portable switch fallback
@@ -121,38 +107,77 @@ fn main() {
                 .unwrap_or(false)
         });
 
-    if has_clang && explicit_cc.is_none() {
-        build.compiler("clang");
-    }
-    if target_arch == "x86_64" || target_arch == "aarch64" {
-        // Computed goto keeps vm/ip/regs/cage/ics/budget in registers with ZERO per-op prologue/epilogue!
-        build.define("IBEX_USE_CGOTO", "1");
-    }
-    if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
-        // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
-        build.define("IBEX_SHARED_MEMORY", "1");
-    }
-
-    // Optional Clang frontend PGO for dispatch.c (kept separate from Rust's LLVM PGO so
-    // mismatched system Clang vs rustc-bundled LLVM versions never collide).
     let pgo_gen = env::var("IBEX_PGO_GEN").ok().filter(|s| !s.is_empty());
     let pgo_use = env::var("IBEX_PGO_USE").ok().filter(|s| !s.is_empty());
 
     if pgo_gen.is_some() && pgo_use.is_some() {
         panic!("IBEX_PGO_GEN and IBEX_PGO_USE cannot both be set");
     }
-    if let Some(gen_path) = pgo_gen {
-        if gen_path.ends_with(".profraw") {
-            build.flag(format!("-fprofile-instr-generate={gen_path}"));
-        } else {
-            build.flag(format!("-fprofile-instr-generate={gen_path}/c-%p-%m.profraw"));
-        }
-    } else if let Some(use_path) = pgo_use {
+    if let Some(ref use_path) = pgo_use {
         println!("cargo:rerun-if-changed={use_path}");
-        build.flag(format!("-fprofile-instr-use={use_path}"));
-        build.flag_if_supported("-Wno-profile-instr-unprofiled");
-        build.flag_if_supported("-Wno-profile-instr-out-of-date");
     }
 
-    build.compile("ibex_dispatch");
+    let configure_common = |build: &mut cc::Build, opt_flag: &str| {
+        build.include(&out_dir);
+        build.flag_if_supported(opt_flag);
+        build.flag_if_supported("-ffp-contract=off");
+        build.flag_if_supported("-fno-unwind-tables");
+        build.flag_if_supported("-fno-asynchronous-unwind-tables");
+        build.flag_if_supported("-ffunction-sections");
+        build.flag_if_supported("-fdata-sections");
+        build.flag_if_supported("-Wall");
+        build.flag_if_supported("-Wextra");
+        build.flag_if_supported("-Wno-unused-parameter");
+        build.flag_if_supported("-Wno-initializer-overrides");
+        build.flag_if_supported("-fomit-frame-pointer");
+        if has_clang && explicit_cc.is_none() {
+            build.compiler("clang");
+        }
+        if target_arch == "x86_64" || target_arch == "aarch64" {
+            build.define("IBEX_USE_CGOTO", "1");
+        }
+        if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
+            // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
+            build.define("IBEX_SHARED_MEMORY", "1");
+        }
+        if let Some(ref gen_path) = pgo_gen {
+            if gen_path.ends_with(".profraw") {
+                build.flag(format!("-fprofile-instr-generate={gen_path}"));
+            } else {
+                build.flag(format!("-fprofile-instr-generate={gen_path}/c-%p-%m.profraw"));
+            }
+        } else if let Some(ref use_path) = pgo_use {
+            build.flag(format!("-fprofile-instr-use={use_path}"));
+            build.flag_if_supported("-Wno-profile-instr-unprofiled");
+            build.flag_if_supported("-Wno-profile-instr-out-of-date");
+        }
+    };
+
+    if is_size_profile {
+        let mut core_build = cc::Build::new();
+        core_build.file("src/dispatch.c");
+        configure_common(&mut core_build, "-O3");
+        core_build.compile("ibex_dispatch");
+
+        let mut helpers_build = cc::Build::new();
+        helpers_build.file("src/dispatch_native.c");
+        helpers_build.file("src/dispatch_coll.c");
+        helpers_build.file("src/dispatch_fast_extra.c");
+        helpers_build.file("src/dispatch_fast_w16.c");
+        helpers_build.file("src/dispatch_fast_w18.c");
+        helpers_build.file("src/dispatch_fast_w21.c");
+        configure_common(&mut helpers_build, "-Os");
+        helpers_build.compile("ibex_dispatch_helpers");
+    } else {
+        let mut build = cc::Build::new();
+        build.file("src/dispatch.c");
+        build.file("src/dispatch_native.c");
+        build.file("src/dispatch_coll.c");
+        build.file("src/dispatch_fast_extra.c");
+        build.file("src/dispatch_fast_w16.c");
+        build.file("src/dispatch_fast_w18.c");
+        build.file("src/dispatch_fast_w21.c");
+        configure_common(&mut build, "-O3");
+        build.compile("ibex_dispatch");
+    }
 }

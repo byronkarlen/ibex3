@@ -21,6 +21,7 @@ pub mod num_opt;
 pub mod report;
 pub mod select;
 pub mod ta_opt;
+pub mod trim;
 
 pub use report::{AotFuncReport, AotLoopEntry, AotModuleReport, analyze_module_report};
 
@@ -67,6 +68,9 @@ pub struct EmitOptions {
     /// Optional function mask: `Some(mask)` compiles only functions with `mask[id] == true`
     /// and emits `NULL` in the dispatch table for the rest (for mixed-mode testing/partial AOT).
     pub compile_mask: Option<Vec<bool>>,
+    /// Emit `ibex_aot_main_trimmed` with a statically analyzed `IbexSubsystemHooks` table so
+    /// `ld -dead_strip` / `--gc-sections` drops unreachable ES2024 subsystems (`--aot-size`).
+    pub trim_subsystems: bool,
 }
 
 impl Default for EmitOptions {
@@ -76,6 +80,7 @@ impl Default for EmitOptions {
             embed_abi_header: true,
             symbol_prefix: "ibex_aot".to_owned(),
             compile_mask: None,
+            trim_subsystems: false,
         }
     }
 }
@@ -299,12 +304,62 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
             out.push('\n');
         }
         let _ = writeln!(out, "}};\n");
-        let _ = writeln!(out, "int main(void) {{");
-        let _ = writeln!(
-            out,
-            "    return ibex_aot_main({prefix}_ibc_bytes, sizeof({prefix}_ibc_bytes), {prefix}_ibc_hash, {prefix}_abi_version, {prefix}_fns, {prefix}_num_fns);"
-        );
-        let _ = writeln!(out, "}}");
+        if opts.trim_subsystems {
+            let req = trim::analyze_required_subsystems(&prep.view);
+            let _ = writeln!(
+                out,
+                "typedef struct {{ const void *json; const void *date; const void *regexp; const void *typed_array; const void *collections; const void *promise; const void *uri_clone; }} IbexSubsystemHooks;"
+            );
+            if req.json {
+                let _ = writeln!(out, "extern const void *ibex_subsys_json(void);");
+            }
+            if req.date {
+                let _ = writeln!(out, "extern const void *ibex_subsys_date(void);");
+            }
+            if req.regexp {
+                let _ = writeln!(out, "extern const void *ibex_subsys_regexp(void);");
+            }
+            if req.typed_array {
+                let _ = writeln!(out, "extern const void *ibex_subsys_typed_array(void);");
+            }
+            if req.collections {
+                let _ = writeln!(out, "extern const void *ibex_subsys_collections(void);");
+            }
+            if req.promise {
+                let _ = writeln!(out, "extern const void *ibex_subsys_promise(void);");
+            }
+            if req.uri_clone {
+                let _ = writeln!(out, "extern const void *ibex_subsys_uri_clone(void);");
+            }
+            let _ = writeln!(
+                out,
+                "extern int32_t ibex_aot_main_trimmed(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const IbexAotFn *fns_ptr, size_t num_fns, const IbexSubsystemHooks *hooks);"
+            );
+            let _ = writeln!(out, "int main(void) {{");
+            let _ = writeln!(
+                out,
+                "    IbexSubsystemHooks hooks = {{ {}, {}, {}, {}, {}, {}, {} }};",
+                if req.json { "ibex_subsys_json()" } else { "NULL" },
+                if req.date { "ibex_subsys_date()" } else { "NULL" },
+                if req.regexp { "ibex_subsys_regexp()" } else { "NULL" },
+                if req.typed_array { "ibex_subsys_typed_array()" } else { "NULL" },
+                if req.collections { "ibex_subsys_collections()" } else { "NULL" },
+                if req.promise { "ibex_subsys_promise()" } else { "NULL" },
+                if req.uri_clone { "ibex_subsys_uri_clone()" } else { "NULL" },
+            );
+            let _ = writeln!(
+                out,
+                "    return ibex_aot_main_trimmed({prefix}_ibc_bytes, sizeof({prefix}_ibc_bytes), {prefix}_ibc_hash, {prefix}_abi_version, {prefix}_fns, {prefix}_num_fns, &hooks);"
+            );
+            let _ = writeln!(out, "}}");
+        } else {
+            let _ = writeln!(out, "int main(void) {{");
+            let _ = writeln!(
+                out,
+                "    return ibex_aot_main({prefix}_ibc_bytes, sizeof({prefix}_ibc_bytes), {prefix}_ibc_hash, {prefix}_abi_version, {prefix}_fns, {prefix}_num_fns);"
+            );
+            let _ = writeln!(out, "}}");
+        }
     }
 }
 
@@ -420,10 +475,36 @@ fn pick_fresh_rt_pair(pgo: PathBuf, rel: PathBuf) -> Option<PathBuf> {
 
 /// Locate `libibex_aot_rt.a` from env var or relative to current executable / workspace target dirs.
 pub fn find_aot_rt_lib() -> Option<PathBuf> {
+    find_aot_rt_lib_with_size(false)
+}
+
+/// Locate `libibex_aot_rt.a`, preferring `release-size` when `optimize_size == true`.
+pub fn find_aot_rt_lib_with_size(optimize_size: bool) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
+        }
+    }
+    if optimize_size {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+            && let Some(p1) = dir.parent()
+        {
+            let c1 = p1.join("release-size/libibex_aot_rt.a");
+            if c1.is_file() {
+                return Some(c1);
+            }
+            if let Some(p2) = p1.parent() {
+                let c2 = p2.join("release-size/libibex_aot_rt.a");
+                if c2.is_file() {
+                    return Some(c2);
+                }
+            }
+        }
+        let ws = PathBuf::from("target/release-size/libibex_aot_rt.a");
+        if ws.is_file() {
+            return Some(ws);
         }
     }
     if let Ok(exe) = std::env::current_exe()
@@ -480,7 +561,11 @@ pub fn compile_aot_binary(
     output: &Path,
     opts: &CompileAotOptions,
 ) -> Result<(), String> {
-    compile_aot_binary_with_emit(ibc_bytes, output, opts, &EmitOptions::default())
+    let emit_opts = EmitOptions {
+        trim_subsystems: opts.optimize_size,
+        ..EmitOptions::default()
+    };
+    compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)
 }
 
 pub(crate) struct TempFileGuard(Option<PathBuf>);
@@ -822,6 +907,10 @@ fn compile_aot_sharded(
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`{cc}` link failed ({}):\n{stderr}", out.status));
     }
+    #[cfg(target_os = "macos")]
+    if opts.optimize_size && !opts.ubsan {
+        let _ = Command::new("strip").arg("-x").arg(output).status();
+    }
     Ok(())
 }
 
@@ -837,7 +926,7 @@ pub fn compile_aot_binary_with_emit(
     let rt_lib = opts
         .rt_lib_path
         .clone()
-        .or_else(find_aot_rt_lib)
+        .or_else(|| find_aot_rt_lib_with_size(opts.optimize_size))
         .ok_or_else(|| {
             "cannot locate libibex_aot_rt.a (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
@@ -882,6 +971,10 @@ pub fn compile_aot_binary_with_emit(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+    }
+    #[cfg(target_os = "macos")]
+    if opts.optimize_size && !opts.ubsan {
+        let _ = Command::new("strip").arg("-x").arg(output).status();
     }
     Ok(())
 }

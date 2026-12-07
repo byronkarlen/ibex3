@@ -509,6 +509,7 @@ impl Vm {
                 kernel_aux_charged_bytes,
                 bound_fn_fast: _bound_fn_fast_invalidated,
                 ephemeral_pic_dirty,
+                subsystems: _subsystems_preserved,
             } = self;
 
             let crate::vm::VmRoots {
@@ -650,9 +651,8 @@ impl Vm {
             *promise_then_slot = u32::MAX;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
-            match regexp_scratch.as_mut() {
-                Some(s) => s.reset_for_reuse(),
-                None => *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default()),
+            if let Some(s) = regexp_scratch.as_mut() {
+                s.reset_for_reuse();
             }
             *last_template_id = tmpl.id;
             *kernel_aux_charged_bytes = 0;

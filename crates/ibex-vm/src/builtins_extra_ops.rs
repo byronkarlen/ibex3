@@ -503,54 +503,18 @@ pub(super) fn structured_clone_val(
             }
             Ok(Value::from_object(new_ab))
         }
-        Some(CellKind::TypedArray) => {
-            let Some(kind) = crate::typed_array::typed_array_kind_from_u16(hdr.aux()) else {
-                return Err(vm.make_type_error("Cannot clone TypedArray"));
-            };
-            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-            if crate::typed_array::is_typed_array_detached(vm, ta) {
-                return Err(vm.make_type_error("Cannot clone detached TypedArray"));
-            }
-            let elem_len = ta.header.extra as usize;
-            let byte_off = ta.byte_offset as usize;
-            let byte_len = ta.byte_len as usize;
-            #[cfg(feature = "shared-memory")]
-            if vm.heap.ept.is_shared_buffer(ta.ept_handle) {
-                let src_ab = ta.buffer;
-                let new_ab = crate::typed_array_shared::structured_clone_shared_ab(vm, src_ab)?;
-                let new_ta = crate::typed_array::alloc_typed_array_view(vm, kind, new_ab, byte_off, elem_len)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-                return Ok(Value::from_object(new_ta));
-            }
-            let Some(bytes) = (unsafe {
-                vm.heap
-                    .ept
-                    .resolve_subslice(ta.ept_handle, ibex_heap::EPT_KIND_BUFFER, byte_off, byte_len)
-                    .map(|s| s.to_vec())
-            }) else {
-                return Err(vm.make_type_error("Cannot clone detached TypedArray"));
-            };
-            let new_ta = crate::typed_array::alloc_typed_array(vm, kind, elem_len)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            if byte_len > 0 {
-                let dst_h = unsafe {
-                    (*(vm.heap.ptr_to_raw(new_ta) as *const ibex_heap::TypedArrayCell)).ept_handle
-                };
-                if let Some(dst) = unsafe {
-                    vm.heap
-                        .ept
-                        .resolve_subslice_mut(dst_h, ibex_heap::EPT_KIND_BUFFER, 0, byte_len)
-                } {
-                    dst.copy_from_slice(&bytes);
-                }
-            }
-            Ok(Value::from_object(new_ta))
-        }
+        Some(CellKind::TypedArray) => match vm.subsystems.typed_array {
+            Some(h) => (h.clone_ta)(vm, val, ptr, hdr.aux()),
+            None => Err(vm.make_type_error("TypedArray subsystem not linked")),
+        },
         Some(CellKind::RegExp) => {
             let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
             let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
-            let fl = crate::regexp::flags_to_string(re.flags);
-            crate::regexp_js::alloc_regexp(vm, &pat, &fl)
+            let fl = crate::subsystems::flags_to_string(re.flags);
+            match vm.subsystems.regexp {
+                Some(h) => (h.alloc_regexp)(vm, &pat, &fl),
+                None => Err(vm.make_type_error("RegExp subsystem not linked")),
+            }
         }
         Some(CellKind::Array) => {
             let r_src = vm.push_root(val);
@@ -573,56 +537,18 @@ pub(super) fn structured_clone_val(
             Ok(vm.root_at(r_dst))
         }
         Some(CellKind::Object) => {
-            if let Some((ab_ptr, off, len)) = crate::dataview::try_dataview_parts(vm, val) {
-                #[cfg(feature = "shared-memory")]
-                if crate::typed_array_shared::is_ab_shared_atomic(vm, ab_ptr) {
-                    let new_ab = crate::typed_array_shared::structured_clone_shared_ab(vm, ab_ptr)?;
-                    let r_ab = vm.push_root(Value::from_object(new_ab));
-                    let ab_live = vm.root_at(r_ab).as_ptr().unwrap();
-                    let dv = crate::dataview::alloc_dataview(vm, ab_live, off, len).map_err(|_| {
-                        vm.pop_roots(r_ab);
-                        vm.make_range_error("Out of memory")
-                    })?;
-                    vm.pop_roots(r_ab);
-                    return Ok(Value::from_object(dv));
-                }
-                let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ibex_heap::ArrayBufferCell) };
-                let Some(bytes) = (unsafe {
-                    vm.heap
-                        .ept
-                        .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
-                        .map(|s| s.to_vec())
-                }) else {
-                    return Err(vm.make_type_error("Cannot clone detached DataView"));
-                };
-                let new_ab = crate::typed_array::alloc_array_buffer(vm, len)
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-                if len > 0 {
-                    let dst_h = unsafe {
-                        (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).ept_handle
-                    };
-                    if let Some(dst) = unsafe {
-                        vm.heap
-                            .ept
-                            .resolve_subslice_mut(dst_h, ibex_heap::EPT_KIND_BUFFER, 0, len)
-                    } {
-                        dst.copy_from_slice(&bytes);
-                    }
-                }
-                let r_ab = vm.push_root(Value::from_object(new_ab));
-                let ab_live = vm.root_at(r_ab).as_ptr().unwrap();
-                let dv = crate::dataview::alloc_dataview(vm, ab_live, 0, len)
-                    .map_err(|_| {
-                        vm.pop_roots(r_ab);
-                        vm.make_range_error("Out of memory")
-                    })?;
-                vm.pop_roots(r_ab);
-                return Ok(Value::from_object(dv));
+            if let Some(h) = vm.subsystems.typed_array
+                && let Some(dv) = (h.clone_dataview)(vm, val)?
+            {
+                return Ok(dv);
             }
             let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).proto };
-            if proto == vm.roots.intrinsics.date_proto {
-                let ms = crate::date::dispatch_date_and_locale(vm, BuiltinId::DateGetTime, val, &[])?;
-                return crate::date::construct_date_obj(vm, &[ms]);
+            if !proto.is_null() && proto == vm.roots.intrinsics.date_proto {
+                let Some(dh) = vm.subsystems.date else {
+                    return Err(vm.make_type_error("Date subsystem not linked"));
+                };
+                let ms = (dh.call_builtin)(vm, BuiltinId::DateGetTime, val, &[])?;
+                return (dh.construct)(vm, &[ms]);
             }
             let r_src = vm.push_root(val);
             let op = vm.roots.intrinsics.object_proto;

@@ -746,7 +746,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
             }
             Some(CellKind::TypedArray) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
-                    return match crate::typed_array::typed_array_get_val(vm, ptr, idx) {
+                    return match vm.ta_get_val(ptr, idx) {
                         Ok(v) => v.raw(),
                         Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } Value::UNDEFINED.raw() }
                     };
@@ -841,7 +841,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
             }
             Some(CellKind::TypedArray) => {
                 if let Some(idx) = value_to_array_index(vm, key) {
-                    return match crate::typed_array::typed_array_set_val(vm, ptr, idx, val) {
+                    return match vm.ta_set_val(ptr, idx, val) {
                         Ok(()) => 0,
                         Err(exc) => {
                             if vm.state.status != DISPATCH_OOM {
@@ -1231,9 +1231,9 @@ pub unsafe extern "C" fn ibex_slow_construct(
         } else if bid == BuiltinId::RegExpCtor {
             let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);
             let f = live_args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            crate::regexp_es2024::builtin_regexp_ctor_slow(scope.vm(), p, f, true)
+            scope.vm().construct_regexp_hook(p, f)
         } else if bid == BuiltinId::DateCtor {
-            crate::date::construct_date_obj(scope.vm(), live_args)
+            scope.vm().construct_date_hook(live_args)
         } else if bid == BuiltinId::BoundCallback {
             if let Some(crate::vm::BoundCallback::BoundFn {
                 target,

@@ -85,7 +85,7 @@ pub fn to_length(vm: &mut Vm, obj: Value) -> Result<u64, Value> {
             unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell)).props };
         if props.is_null() && vm.shapes.proto_epoch <= 4 {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-            return Ok(crate::typed_array::typed_array_effective_len(vm, ta) as u64);
+            return Ok(vm.subsystems.typed_array.map_or(0, |h| (h.effective_len)(vm, ta)) as u64);
         }
     }
     let lv = get_prop_result(vm, obj, vm.wk.length, None)?;
@@ -112,7 +112,7 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        return Ok(crate::typed_array_es2024::valid_ta_index(vm, ptr, idx as f64).is_some());
+        return Ok(vm.ta_valid_index(ptr, idx as f64).is_some());
     }
     if crate::es2024_ops::boxed_string_index(vm, obj, idx).is_some() {
         return Ok(true);
@@ -133,9 +133,7 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
                     }
                 }
                 Some(CellKind::TypedArray) => {
-                    return Ok(
-                        crate::typed_array_es2024::valid_ta_index(vm, cur, idx as f64).is_some(),
-                    );
+                    return Ok(vm.ta_valid_index(cur, idx as f64).is_some());
                 }
                 Some(CellKind::Object) => {
                     if crate::es2024_ops::boxed_string_index(vm, Value::from_object(cur), idx)
@@ -197,7 +195,7 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        return crate::typed_array::typed_array_get_val(vm, ptr, idx as usize);
+        return vm.ta_get_val(ptr, idx as usize);
     }
     let atom = vm.roots.atoms.intern(&idx.to_string());
     get_prop_result(vm, obj, atom, None)
@@ -240,7 +238,7 @@ pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Val
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        crate::typed_array::typed_array_set_val(vm, ptr, idx as usize, val)?;
+        vm.ta_set_val(ptr, idx as usize, val)?;
         return Ok(());
     }
     let atom = vm.roots.atoms.intern(&idx.to_string());

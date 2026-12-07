@@ -735,7 +735,9 @@ fn read_brand_record(vm: &Vm, brand_ptr: HeapPtr32, atom: u32, target: Value) ->
     }
     let wm = crate::object::read_own_slot(vm, brand_ptr, 1);
     let wm_ptr = wm.as_ptr().filter(|_| wm.is_object())?;
-    crate::collections::map_get(vm, wm_ptr, target)
+    vm.subsystems
+        .collections
+        .and_then(|h| (h.map_get)(vm, wm_ptr, target))
 }
 
 /// Builtin 400 (`PrivateBrandNew`): allocate an O(1) unforgeable private-atom brand object
@@ -795,10 +797,13 @@ pub(crate) fn builtin_private_brand_init(vm: &mut Vm, args: &[Value]) -> Result<
         put_own_prop_unchecked(scope.vm(), t_ptr, atom, r_live)
             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     } else {
+        let Some(ch) = scope.vm().subsystems.collections else {
+            return Err(scope.vm().make_type_error("Collections subsystem not linked"));
+        };
         let b_ptr = scope.get_ptr(h_brand);
         let mut wm = crate::object::read_own_slot(scope.vm(), b_ptr, 1);
         if !wm.is_object() {
-            wm = crate::collections::builtin_weakmap_ctor(scope.vm(), &[])?;
+            wm = (ch.alloc_weakmap)(scope.vm())?;
             let h_wm = scope.root(wm);
             let b_ptr2 = scope.get_ptr(h_brand);
             let wm_live = scope.get(h_wm);
@@ -809,7 +814,7 @@ pub(crate) fn builtin_private_brand_init(vm: &mut Vm, args: &[Value]) -> Result<
         let wm_ptr = wm.as_ptr().unwrap();
         let t_live = scope.get(h_target);
         let r_live = scope.get(h_rec);
-        crate::collections::map_set(scope.vm(), wm_ptr, t_live, r_live, true)
+        (ch.map_set)(scope.vm(), wm_ptr, t_live, r_live, true)
             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     }
     Ok(scope.get(h_rec))

@@ -5,9 +5,7 @@
 use crate::abi::{
     DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
 };
-use crate::promise::{
-    DrainStepOutcome, PROMISE_REJECTED, drain_microtasks_stepped, resolve_promise, settle_promise,
-};
+use crate::promise::DrainStepOutcome;
 use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
 use ibex_value::{HeapPtr32, Value};
@@ -749,7 +747,9 @@ impl Vm {
                             self.set_root(base + 1, Value::UNDEFINED);
                             if child_val.is_object() {
                                 let child_ptr = child_val.as_ptr().unwrap();
-                                if resolve_promise(self, child_ptr, ret).is_err() {
+                                if let Some(h) = self.subsystems.promise
+                                    && (h.resolve_promise)(self, child_ptr, ret).is_err()
+                                {
                                     self.clear_paused_turn();
                                     return Err(VmError::OutOfMemory);
                                 }
@@ -766,7 +766,9 @@ impl Vm {
                             self.set_root(base + 1, Value::UNDEFINED);
                             if child_val.is_object() {
                                 let child_ptr = child_val.as_ptr().unwrap();
-                                if settle_promise(self, child_ptr, PROMISE_REJECTED, exc).is_err() {
+                                if let Some(h) = self.subsystems.promise
+                                    && (h.reject_promise)(self, child_ptr, exc).is_err()
+                                {
                                     self.clear_paused_turn();
                                     return Err(VmError::OutOfMemory);
                                 }
@@ -823,7 +825,12 @@ impl Vm {
     }
 
     pub(crate) fn continue_drain_phase(&mut self) -> Result<RunOutcome, VmError> {
-        match drain_microtasks_stepped(self, true) {
+        let step_res = if let Some(h) = self.subsystems.promise {
+            (h.drain_stepped)(self, true)
+        } else {
+            Ok(DrainStepOutcome::Done)
+        };
+        match step_res {
             Ok(DrainStepOutcome::Done) => {
                 let base = self.state.pad1 as usize;
                 let final_res = self.root_at(base);

@@ -453,14 +453,17 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 let cur_ptr = cur.as_ptr().unwrap();
                 let cur_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(cur_ptr) as *const CellHeader) };
                 if cur_hdr.kind() == Some(CellKind::TypedArray)
-                    && let Some(n) = crate::typed_array_es2024::canonical_numeric_index_string(scope.vm_ref().roots.atoms.get_str(atom))
+                    && let Some(n) = crate::subsystems::canonical_numeric_index_string(scope.vm_ref().roots.atoms.get_str(atom))
                 {
                     if cur == scope.get(h_r) {
                         let v2 = scope.get(h_v);
-                        crate::typed_array_es2024::ta_put_prop(scope.vm(), cur_ptr, atom, v2)?;
+                        match scope.vm_ref().subsystems.typed_array {
+                            Some(h) => (h.put_prop)(scope.vm(), cur_ptr, atom, v2)?,
+                            None => return Err(scope.vm().make_type_error("TypedArray subsystem not linked")),
+                        }
                         return Ok(Value::TRUE);
                     }
-                    if crate::typed_array_es2024::valid_ta_index(scope.vm_ref(), cur_ptr, n).is_none() { return Ok(Value::TRUE); }
+                    if scope.vm_ref().ta_valid_index(cur_ptr, n).is_none() { return Ok(Value::TRUE); }
                 }
                 let k2 = scope.get(h_k);
                 let d =

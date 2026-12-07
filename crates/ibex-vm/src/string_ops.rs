@@ -163,7 +163,7 @@ impl Vm {
                 (c.source, c.flags)
             };
             let s = unsafe { heap_string_to_rust(&self.heap, src_ptr) };
-            let text = format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
+            let text = format!("/{}/{}", s, crate::subsystems::flags_to_string(flags));
             return bound.push(out, &text);
         }
         if kind != Some(CellKind::Object) && kind != Some(CellKind::Array) {

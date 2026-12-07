@@ -1362,9 +1362,9 @@ pub fn construct_native_builtin(
     } else if bid == BuiltinId::RegExpCtor {
         let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);
         let f = live_args.get(1).copied().unwrap_or(Value::UNDEFINED);
-        crate::regexp_es2024::builtin_regexp_ctor_slow(vm, p, f, true)
+        vm.construct_regexp_hook(p, f)
     } else if bid == BuiltinId::DateCtor {
-        crate::date::construct_date_obj(vm, live_args)
+        vm.construct_date_hook(live_args)
     } else {
         vm.dispatch_native(bid, aux, name_str, live_this, live_args, bound_cap)
     }?;

@@ -26,7 +26,7 @@ fn clear_throw_status(vm: &mut Vm) {
 }
 
 /// Outcome of a pausable microtask-drain pass (`drain_microtasks_stepped`).
-pub(crate) enum DrainStepOutcome {
+pub enum DrainStepOutcome {
     Done,
     PausedQueue,
     PausedFrame(HeapPtr32),

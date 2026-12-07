@@ -312,7 +312,7 @@ fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, BoundaryReport)> {
-    // @ref LLP 0021#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
+    // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
     let stripped = strip_shebang(source);
     let source = stripped.as_ref();
     opts.check_cancelled(CancelPoint::Entry)?;

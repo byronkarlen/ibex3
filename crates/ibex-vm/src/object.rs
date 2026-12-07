@@ -624,7 +624,10 @@ pub fn get_prop_result(
             };
             lookup_proto_chain(vm, receiver, arr_proto, atom, if synth != 0 { pic } else { None }, synth)
         }
-        Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_get_prop(vm, receiver, ptr, atom, pic),
+        Some(CellKind::TypedArray) => match vm.subsystems.typed_array {
+            Some(h) => (h.get_prop)(vm, receiver, ptr, atom, pic),
+            None => Err(vm.make_type_error("TypedArray subsystem not linked")),
+        },
         Some(CellKind::ArrayBuffer) => {
             let (proto, props) = unsafe { let ab = &*(raw as *const ibex_heap::ArrayBufferCell); (ab.proto, ab.props) };
             if !props.is_null() {
@@ -697,7 +700,7 @@ pub fn get_prop_result(
                     return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
                 }
             }
-            if let Some(v) = crate::regexp_js::get_regexp_prop(vm, ptr, atom) {
+            if let Some(v) = vm.subsystems.regexp.and_then(|h| (h.get_prop)(vm, ptr, atom)) {
                 if props.is_null() && proto == vm.roots.intrinsics.regexp_proto && vm.roots.atoms.get_str(atom) == "lastIndex" && let Some(p) = pic {
                     insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_REGEXP, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_REGEXP_LAST_INDEX, vm.shapes.proto_epoch) });
                 }
@@ -706,7 +709,7 @@ pub fn get_prop_result(
             let synth = if props.is_null() && proto == vm.roots.intrinsics.regexp_proto { crate::abi::SYNTH_SHAPE_REGEXP } else { 0 };
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
-        Some(CellKind::Promise) => crate::typed_array_es2024::promise_get_prop(vm, receiver, ptr, atom, pic),
+        Some(CellKind::Promise) => crate::subsystems::promise_get_prop(vm, receiver, ptr, atom, pic),
         Some(CellKind::Map | CellKind::Set) => {
             let (proto, props) = unsafe { let c = &*(raw as *const ibex_heap::CollectionCell); (c.proto, c.props) };
             if !props.is_null() {
@@ -803,7 +806,7 @@ pub(crate) fn lookup_proto_chain(
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
                     if all_objects {
-                        if atom == vm.wk.byte_length { crate::typed_array_es2024::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic); }
+                        if atom == vm.wk.byte_length { crate::subsystems::try_record_dataview_byte_len_pic(vm, receiver_shape, slot_val, pic); }
                         else { crate::es2024_wave2::try_record_getter_pic(vm, receiver_shape, Some(cur), desc.slot, slot_val, pic); }
                     }
                     return crate::descriptor::invoke_getter(vm, receiver, slot_val);
@@ -892,7 +895,10 @@ pub(crate) fn lookup_proto_chain(
             }
             cur = arr_proto;
         } else if hdr.kind() == Some(CellKind::TypedArray) {
-            return crate::typed_array_es2024::ta_get_prop(vm, receiver, cur, atom, None);
+            return match vm.subsystems.typed_array {
+                Some(h) => (h.get_prop)(vm, receiver, cur, atom, None),
+                None => Err(vm.make_type_error("TypedArray subsystem not linked")),
+            };
         } else if hdr.kind() == Some(CellKind::Proxy) {
             return crate::collections::proxy_get(vm, cur, atom, receiver);
         } else {
@@ -932,7 +938,9 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
             if crate::es2024_ops::boxed_string_atom(vm, receiver, atom).is_some() { return false; }
             ptr
         }
-        Some(CellKind::TypedArray) => return crate::typed_array_es2024::ta_delete_prop(vm, ptr, atom),
+        Some(CellKind::TypedArray) => {
+            return vm.subsystems.typed_array.is_some_and(|h| (h.delete_prop)(vm, ptr, atom));
+        }
         Some(CellKind::Array) => {
             if atom == vm.wk.length {
                 return false;

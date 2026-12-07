@@ -173,8 +173,8 @@ pub fn put_prop_with_ic(
                         cur = next;
                     }
                     Some(CellKind::TypedArray) => {
-                        if let Some(n) = crate::typed_array_es2024::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
-                            if crate::typed_array_es2024::valid_ta_index(vm, cur, n).is_none() {
+                        if let Some(n) = crate::subsystems::canonical_numeric_index_string(vm.roots.atoms.get_str(atom)) {
+                            if vm.ta_valid_index(cur, n).is_none() {
                                 return Ok(());
                             }
                             break;
@@ -447,13 +447,19 @@ pub fn put_prop_with_ic(
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::RegExp) => {
-            let res = crate::typed_array_es2024::regexp_put_prop(vm, ptr, atom, val);
+            let res = match vm.subsystems.regexp {
+                Some(h) => (h.put_prop)(vm, ptr, atom, val),
+                None => Err(vm.make_type_error("RegExp subsystem not linked")),
+            };
             if res.is_ok() && !hdr.is_frozen_cell() && vm.roots.atoms.get_str(atom) == "lastIndex" && let Some(p) = pic && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props.is_null() } {
                 insert_pic(p, PicEntry { shape_id: crate::abi::SYNTH_SHAPE_REGEXP, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_REGEXP_LAST_INDEX, vm.shapes.proto_epoch) });
             }
             res
         }
-        Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_put_prop(vm, ptr, atom, val),
+        Some(CellKind::TypedArray) => match vm.subsystems.typed_array {
+            Some(h) => (h.put_prop)(vm, ptr, atom, val),
+            None => Err(vm.make_type_error("TypedArray subsystem not linked")),
+        },
         Some(
             CellKind::Promise
             | CellKind::ArrayBuffer
@@ -462,7 +468,7 @@ pub fn put_prop_with_ic(
             | CellKind::WeakMap
             | CellKind::WeakSet
             | CellKind::WeakRef,
-        ) => crate::typed_array_es2024::promise_put_prop(vm, ptr, atom, val),
+        ) => crate::subsystems::promise_put_prop(vm, ptr, atom, val),
         Some(CellKind::Proxy) => {
             if !crate::collections::proxy_set(vm, ptr, atom, val, receiver)? {
                 return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));

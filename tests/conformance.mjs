@@ -13,6 +13,7 @@ const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
 const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
 const AOT_MODE = process.env.IBEX3_AOT === '1';
 const AOT_UBSAN = process.env.IBEX3_AOT_UBSAN === '1';
+const AOT_SIZE = process.env.IBEX3_AOT_SIZE === '1';
 
 const CASES = [
   // 1. Core primitives, arithmetic, bitwise, control flow
@@ -1337,7 +1338,7 @@ try {
       let actual;
       if (AOT_MODE) {
         const binPath = join(workDir, c.name + '.bin');
-        const cArgs = ['--aot', srcPath, '-o', binPath];
+        const cArgs = [AOT_SIZE ? '--aot-size' : '--aot', srcPath, '-o', binPath];
         if (AOT_UBSAN) cArgs.push('--ubsan');
         if (c.ts) cArgs.push('--typescript');
         execFileSync(IBEX3C, cArgs, { encoding: 'utf8', stdio: 'pipe' });

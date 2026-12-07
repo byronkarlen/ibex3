@@ -172,7 +172,9 @@ pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let _ = ensure_kind_iter_proto(vm, IterKind::StringChars)?;
     let _ = ensure_kind_iter_proto(vm, IterKind::MapKeys)?;
     let _ = ensure_kind_iter_proto(vm, IterKind::SetValues)?;
-    let _ = crate::regexp_es2024::ensure_regexp_string_iter_proto(vm).map_err(|_| OutOfMemory)?;
+    if let Some(h) = vm.subsystems.regexp {
+        (h.ensure_iter_proto)(vm)?;
+    }
     Ok(())
 }
 

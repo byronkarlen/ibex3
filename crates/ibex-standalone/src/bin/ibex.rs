@@ -786,6 +786,7 @@ fn build_aot_cli_binary(
         embed_abi_header: true,
         symbol_prefix: "ibex_aot".to_string(),
         compile_mask: None,
+        ..EmitOptions::default()
     };
     let mut c_src = emit_c_module_with_options(ibc_bytes, &emit_opts)?;
     c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");

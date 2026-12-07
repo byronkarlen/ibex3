@@ -493,7 +493,7 @@ impl Inspector<'_> {
             (c.source, c.flags)
         };
         let s = unsafe { heap_string_to_rust(&self.vm.heap, src_ptr) };
-        let rendered = format!("/{}/{}", s, crate::regexp::flags_to_string(flags));
+        let rendered = format!("/{}/{}", s, crate::subsystems::flags_to_string(flags));
         self.paint(RED, &rendered)
     }
 
@@ -665,10 +665,13 @@ impl Inspector<'_> {
         let ta = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
         let kind_raw = ta.header.aux();
         let kind_name = typed_array_kind_name(kind_raw);
-        if crate::typed_array::is_typed_array_detached(self.vm, ta) {
+        let Some(ta_hooks) = self.vm.subsystems.typed_array else {
+            return format!("{kind_name}(0) []");
+        };
+        if (ta_hooks.is_detached)(self.vm, ta) {
             return format!("{kind_name}(0) [ <detached> ]");
         }
-        let elem_len = crate::typed_array::typed_array_effective_len(self.vm, ta);
+        let elem_len = (ta_hooks.effective_len)(self.vm, ta);
         if elem_len == 0 {
             return format!("{kind_name}(0) []");
         }
@@ -677,19 +680,19 @@ impl Inspector<'_> {
         for i in 0..show {
             match kind_raw {
                 9 => {
-                    let v = crate::typed_array::ta_resolve_bytes_ro(self.vm, ta, i * 8, 8)
+                    let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const i64) })
                         .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));
                 }
                 10 => {
-                    let v = crate::typed_array::ta_resolve_bytes_ro(self.vm, ta, i * 8, 8)
+                    let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
                         .unwrap_or(0);
                     items.push(self.paint(YELLOW, &format!("{v}n")));
                 }
                 _ => {
-                    let n = crate::typed_array::typed_array_get_f64(self.vm, ptr, i);
+                    let n = (ta_hooks.get_f64)(self.vm, ptr, i);
                     items.push(self.paint(YELLOW, &crate::string::js_f64_to_string(n)));
                 }
             }
@@ -719,12 +722,18 @@ impl Inspector<'_> {
         };
 
         // Date objects (inertly read internal timestamp slot `\0@date_ms`).
-        if proto == self.vm.roots.intrinsics.date_proto
+        if !proto.is_null()
+            && proto == self.vm.roots.intrinsics.date_proto
             && let Some(ms_atom) = self.vm.roots.atoms.lookup_internal("\0@date_ms")
             && let Some(ms_val) = read_data_prop_inert(self.vm, v, ms_atom)
             && let Some(ms) = ms_val.as_f64()
         {
-            let text = crate::date::format_iso_string(ms).unwrap_or_else(|| "Invalid Date".into());
+            let text = self
+                .vm
+                .subsystems
+                .date
+                .and_then(|h| (h.format_iso)(ms))
+                .unwrap_or_else(|| "Invalid Date".into());
             return self.paint(MAGENTA, &text);
         }
 

@@ -5,7 +5,93 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — standalone AOT staticlib runtime
 
+use ibex_vm::abi::IbexAotFn;
+use ibex_vm::subsystems::{
+    CollectionsHooks, DateHooks, JsonHooks, PromiseHooks, RegExpHooks, SubsystemHooks,
+    TypedArrayHooks, UriCloneHooks,
+};
+use ibex_vm::subsystems_init::{
+    COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
+    URI_CLONE_HOOKS,
+};
 use ibex_vm::{aot_rt, slow};
+
+/// Full-ES2024 entry point (exported without `#[used]` so `ld -dead_strip` drops it when a
+/// `--aot-size` binary links `ibex_aot_main_trimmed` instead).
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_aot_main(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+) -> i32 {
+    unsafe { aot_rt::ibex_aot_main(ibc_ptr, ibc_len, expected_hash, abi_version, fns_ptr, num_fns) }
+}
+
+/// Trimmed entry point accepting a C-ABI [`SubsystemHooks`] table for link-time dead-stripping.
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_aot_main_trimmed(
+    ibc_ptr: *const u8,
+    ibc_len: usize,
+    expected_hash: u64,
+    abi_version: u32,
+    fns_ptr: *const Option<IbexAotFn>,
+    num_fns: usize,
+    hooks_ptr: *const SubsystemHooks,
+) -> i32 {
+    unsafe {
+        aot_rt::ibex_aot_main_trimmed(
+            ibc_ptr,
+            ibc_len,
+            expected_hash,
+            abi_version,
+            fns_ptr,
+            num_fns,
+            hooks_ptr,
+        )
+    }
+}
+
+/// Link-time optional subsystem hook accessors (exported without `#[used]` so unreferenced
+/// subsystems and their entire transitive call graphs are dropped by `ld -dead_strip`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_json() -> *const JsonHooks {
+    &JSON_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_date() -> *const DateHooks {
+    &DATE_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_regexp() -> *const RegExpHooks {
+    &REGEXP_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_typed_array() -> *const TypedArrayHooks {
+    &TYPED_ARRAY_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_collections() -> *const CollectionsHooks {
+    &COLLECTIONS_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_promise() -> *const PromiseHooks {
+    &PROMISE_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_uri_clone() -> *const UriCloneHooks {
+    &URI_CLONE_HOOKS
+}
 
 #[repr(transparent)]
 struct Anchor(*const ());
@@ -14,7 +100,6 @@ unsafe impl Sync for Anchor {}
 #[used]
 #[allow(dead_code)]
 static AOT_EXPORT_ANCHORS: &[Anchor] = &[
-    Anchor(aot_rt::ibex_aot_main as *const ()),
     Anchor(slow::ibex_slow_write_barrier as *const ()),
     Anchor(slow::ibex_slow_budget as *const ()),
     Anchor(slow::ibex_slow_load_str as *const ()),
