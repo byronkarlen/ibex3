@@ -546,7 +546,9 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
             let verus_spec = match bid {
                 14 => argc >= 1,
                 16 => argc == 1,
+                98 => argc == 2,
                 170 => argc <= 2,
+                180 => argc == 1,
                 256 => argc == 1,
                 261 => argc == 2,
                 262 => argc == 3,
@@ -585,7 +587,7 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
             allowed_ids += 1;
         }
     }
-    assert_eq!(allowed_ids, 32);
+    assert_eq!(allowed_ids, 34);
 
     // 4. CapTableCore pure state machine parity (matches formal/verus/cap_table_proofs.rs).
     let mut core = ibex_vm::cap_table_core::CapTableCore::new();

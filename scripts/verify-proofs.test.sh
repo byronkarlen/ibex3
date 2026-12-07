@@ -1,117 +1,129 @@
 #!/usr/bin/env bash
-# Planted-cheat self-test for `scripts/verify-proofs.sh` audit logic (LLP 0015).
-# Proves that Verus cheat constructs and custom Lean axioms are ALWAYS rejected while clean docs pass.
+# Planted-cheat self-test exercising the EXACT production audit entrypoint (`scripts/proof_audit.py`)
+# invoked by `scripts/verify-proofs.sh` (LLP 0015).
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AUDIT="$ROOT/scripts/proof_audit.py"
 
-python3 - "$ROOT/VERIFICATION.json" <<'PY'
-import json, pathlib, re, sys
+if [ ! -f "$AUDIT" ]; then
+    echo "[verify-proofs.test] FAIL: missing production audit engine $AUDIT" >&2
+    exit 1
+fi
 
-def strip_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
-    return "\n".join(re.sub(r"//.*", "", line) for line in src.splitlines())
+python3 - "$ROOT" "$AUDIT" <<'PY'
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
 
-cheat_re = re.compile(
-    r"(?:^|[^A-Za-z0-9_])(assume|admit)\s*\("
-    r"|(?:^|[^A-Za-z0-9_])assume_specification\b"
-    r"|verifier::external\b"
-    r"|external_body\b"
-    r"|verifier::truncate\b"
-)
+root = pathlib.Path(sys.argv[1])
+audit = pathlib.Path(sys.argv[2])
 
-must_reject = [
-    "assume(false);",
-    "  admit();",
-    "#[verifier::external_body]\nfn f() {}",
-    "#[verifier::external]\nfn f() {}",
-    "assume_specification[ foo ]();",
-    "#[verifier::truncate]\nfn f() {}",
-]
-for sample in must_reject:
-    assert cheat_re.search(strip_comments(sample)), f"FAIL: Verus cheat not rejected: {sample!r}"
-
-must_accept = [
-    "//! Zero assume(), admit(), or external_body axioms here.",
-    "/* assume(false); external_body */ fn clean() {}",
-    "fn check_assumed_value() {}",
-]
-for sample in must_accept:
-    assert not cheat_re.search(strip_comments(sample)), f"FAIL: Clean text falsely rejected: {sample!r}"
-
-allowed_lean = {
-    "propext",
-    "Classical.choice",
-    "Quot.sound",
-    "Lean.ofReduceBool",
-    "Lean.trustCompiler",
-}
-
-def audit_lean(out: str):
-    theorems = 0
-    sorry_count = 0
-    unexpected = []
-    for m in re.finditer(
-        r"^'([^']+)' (?:depends on axioms: \[(.*?)\]|does not depend on any axioms)\s*$",
-        out,
-        flags=re.M | re.S,
-    ):
-        theorems += 1
-        thm = m.group(1)
-        body = m.group(2)
-        if body is None:
-            continue
-        bv_re = re.compile(r"^" + re.escape(thm) + r"\._native\.bv_decide\.ax_\d+_\d+$")
-        for ax in [a.strip() for a in body.split(",") if a.strip()]:
-            if ax == "sorryAx" or ax.endswith(".sorryAx"):
-                sorry_count += 1
-            if ax not in allowed_lean and not bv_re.match(ax):
-                unexpected.append(ax)
-    return theorems, sorry_count, unexpected
-
-assert audit_lean("'IbexFormal.foo' depends on axioms: [propext, Classical.choice, Quot.sound]") == (1, 0, [])
-assert audit_lean("'IbexFormal.bar' does not depend on any axioms") == (1, 0, [])
-assert audit_lean("'IbexFormal.x' depends on axioms: [propext,\n IbexFormal.x._native.bv_decide.ax_1_5]") == (1, 0, [])
-t, s, u = audit_lean("'IbexFormal.baz' depends on axioms: [IbexFormal.cheat]")
-assert t == 1 and u == ["IbexFormal.cheat"], f"FAIL: custom IbexFormal.* axiom escaped: {u}"
-t, s, u = audit_lean("'IbexFormal.baz' depends on axioms: [IbexFormal.other._native.bv_decide.ax_1_5]")
-assert t == 1 and len(u) == 1, f"FAIL: mismatched bv_decide axiom escaped: {u}"
-t, s, u = audit_lean("'IbexFormal.qux' depends on axioms: [my_axiom, sorryAx]")
-assert t == 1 and s == 1 and "my_axiom" in u and "sorryAx" in u, f"FAIL: custom/sorry axiom escaped: {s}, {u}"
-
-# Verify --check-ledger logic catches stale obligation counts, dirty-tree flags, and prover mismatch.
-ledger = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
-assert ledger["dirty_files_at_generation"] == 0, "VERIFICATION.json must be stamped from a clean tree"
-assert ledger["results"]["verus"]["assume_or_admit_or_external_body"] == 0
-assert ledger["results"]["cbmc"]["errors"] == 0
-assert ledger["results"]["cbmc"]["verified_proofs"] >= 10
-
-def check_ledger_mismatch(doc, live_verus, live_lean, live_cbmc):
-    errs = []
-    if doc.get("dirty_files_at_generation") != 0:
-        errs.append("dirty")
-    if int(doc["results"]["verus"]["verified_obligations"]) != live_verus:
-        errs.append("verus_count")
-    if int(doc["results"]["lean4"]["audited_headline_theorems"]) != live_lean:
-        errs.append("lean_count")
-    if int(doc["results"]["cbmc"]["verified_proofs"]) != live_cbmc:
-        errs.append("cbmc_count")
-    return errs
-
-stale = json.loads(json.dumps(ledger))
-stale["dirty_files_at_generation"] = 1
-stale["results"]["verus"]["verified_obligations"] = 999999
-stale["results"]["lean4"]["audited_headline_theorems"] = 1
-stale["results"]["cbmc"]["verified_proofs"] = 1
-assert set(
-    check_ledger_mismatch(
-        stale,
-        ledger["results"]["verus"]["verified_obligations"],
-        ledger["results"]["lean4"]["audited_headline_theorems"],
-        ledger["results"]["cbmc"]["verified_proofs"],
+def run_audit(args, stdin_text=None):
+    return subprocess.run(
+        [sys.executable, str(audit), *args],
+        input=stdin_text,
+        text=True,
+        capture_output=True,
     )
-) == {"dirty", "verus_count", "lean_count", "cbmc_count"}
 
-print("[verify-proofs.test] PASS: all planted Verus cheats, custom Lean axioms & ledger drift rejected.")
+with tempfile.TemporaryDirectory(prefix="ibex_proof_audit_test_") as td:
+    tmp = pathlib.Path(td)
+
+    # 1. Production Verus cheat audit: rejects every cheat construct, accepts clean/commented files.
+    must_reject = [
+        "assume(false);",
+        "  admit();",
+        "#[verifier::external_body]\nfn f() {}",
+        "#[verifier::external]\nfn f() {}",
+        "assume_specification[ foo ]();",
+        "#[verifier::truncate]\nfn f() {}",
+    ]
+    for i, sample in enumerate(must_reject):
+        p = tmp / f"bad_{i}.rs"
+        p.write_text(sample, encoding="utf-8")
+        r = run_audit(["verus", str(p)])
+        assert r.returncode != 0, f"FAIL: production verus audit did not reject {sample!r}"
+        assert "CHEAT HIT" in r.stderr, f"FAIL: expected CHEAT HIT diagnostic for {sample!r}, got {r.stderr!r}"
+
+    must_accept = [
+        "//! Zero assume(), admit(), or external_body axioms here.",
+        "/* assume(false); external_body */ fn clean() {}",
+        "fn check_assumed_value() {}",
+    ]
+    for i, sample in enumerate(must_accept):
+        p = tmp / f"good_{i}.rs"
+        p.write_text(sample, encoding="utf-8")
+        r = run_audit(["verus", str(p)])
+        assert r.returncode == 0, f"FAIL: production verus audit falsely rejected {sample!r}: {r.stderr}"
+        assert r.stdout.strip() == "0"
+
+    # 2. Production Lean axiom audit: positive & negative axiom outputs AND user-declared `axiom` file.
+    clean_formal = tmp / "formal_clean"
+    clean_formal.mkdir()
+    (clean_formal / "Ok.lean").write_text("-- axiom comment\ntheorem ok : True := trivial\n", encoding="utf-8")
+
+    for good_out in [
+        "'IbexFormal.foo' depends on axioms: [propext, Classical.choice, Quot.sound]\n",
+        "'IbexFormal.bar' does not depend on any axioms\n",
+        "'IbexFormal.x' depends on axioms: [propext,\n IbexFormal.x._native.bv_decide.ax_1_5]\n",
+    ]:
+        r = run_audit(["lean", "-", str(clean_formal)], stdin_text=good_out)
+        assert r.returncode == 0, f"FAIL: production lean audit rejected clean output {good_out!r}: {r.stderr}"
+        assert r.stdout.strip() == "1 0 0", f"unexpected output: {r.stdout!r}"
+
+    for bad_out in [
+        "'IbexFormal.baz' depends on axioms: [IbexFormal.cheat]\n",
+        "'IbexFormal.baz' depends on axioms: [IbexFormal.other._native.bv_decide.ax_1_5]\n",
+        "'IbexFormal.qux' depends on axioms: [my_axiom, sorryAx]\n",
+    ]:
+        r = run_audit(["lean", "-", str(clean_formal)], stdin_text=bad_out)
+        assert r.returncode != 0, f"FAIL: production lean audit accepted bad axioms: {bad_out!r}"
+
+    bad_formal = tmp / "formal_bad"
+    bad_formal.mkdir()
+    (bad_formal / "Cheat.lean").write_text("axiom cheat : False\n", encoding="utf-8")
+    r = run_audit(["lean", "'IbexFormal.foo' does not depend on any axioms\n", str(bad_formal)])
+    assert r.returncode != 0, "FAIL: production lean audit missed user-declared `axiom` in .lean file"
+    assert "user-declared Lean axiom" in r.stderr
+
+    # 3. Production ledger check: committed VERIFICATION.json passes when live counts match,
+    #    and fails on dirty flag, prover version drift, count drift, and CBMC proof-list drift.
+    ledger_path = root / "VERIFICATION.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    live_lean = str(ledger["results"]["lean4"]["audited_headline_theorems"])
+    live_z3 = str(ledger["results"]["z3_qf_fpbv"]["unsat_theorems"])
+    live_verus = str(ledger["results"]["verus"]["verified_obligations"])
+    live_verus_ver = str(ledger["provers"]["verus"])
+    live_z3_ver = str(ledger["provers"]["z3"])
+    live_cbmc = str(ledger["results"]["cbmc"]["verified_proofs"])
+    live_cbmc_proofs = json.dumps(ledger["results"]["cbmc"]["proofs"])
+
+    r_ok = run_audit([
+        "ledger", str(ledger_path), str(root),
+        live_lean, live_z3, live_verus, live_verus_ver, live_z3_ver, live_cbmc, live_cbmc_proofs,
+    ])
+    assert r_ok.returncode == 0, f"FAIL: committed VERIFICATION.json failed production ledger check: {r_ok.stderr}"
+
+    stale = json.loads(json.dumps(ledger))
+    stale["dirty_files_at_generation"] = 1
+    stale["results"]["verus"]["verified_obligations"] = 999999
+    stale["results"]["lean4"]["audited_headline_theorems"] = 1
+    stale["results"]["cbmc"]["verified_proofs"] = 1
+    stale["results"]["cbmc"]["proofs"] = ["fake_proof"]
+    stale_path = tmp / "STALE_VERIFICATION.json"
+    stale_path.write_text(json.dumps(stale), encoding="utf-8")
+
+    r_bad = run_audit([
+        "ledger", str(stale_path), str(root),
+        live_lean, live_z3, live_verus, live_verus_ver, live_z3_ver, live_cbmc, live_cbmc_proofs,
+    ])
+    assert r_bad.returncode != 0, "FAIL: production ledger check accepted stale VERIFICATION.json"
+    for expected_substr in ["dirty tree", "Verus obligations", "Lean theorems", "CBMC proofs", "CBMC proof list"]:
+        assert expected_substr in r_bad.stderr, f"FAIL: missing {expected_substr!r} in {r_bad.stderr!r}"
+
+print("[verify-proofs.test] PASS: production proof_audit.py rejected all planted cheats, bad axioms & ledger drift.")
 PY

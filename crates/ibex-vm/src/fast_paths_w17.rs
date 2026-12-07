@@ -122,4 +122,69 @@ mod wave17_tests {
             assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
         }
     }
+
+    #[test]
+    fn wave16_protocols_builtins_global_regexp_concat_oob_and_push_grow() {
+        let src = r#"
+            // OP_ARRAY_PUSH nursery growth (PackedDouble -> PackedValues + >64 elems)
+            const pd = [];
+            for (let i = 0; i < 100; i++) pd.push(i + 0.5);
+            pd.push('str');
+            const pv = [];
+            for (let i = 0; i < 80; i++) pv.push({ i });
+
+            // ArrayBuffer.isView, isFinite, Number, parseFloat, substr, lastIndexOf
+            const ab = new ArrayBuffer(8);
+            const u8 = new Uint8Array(ab);
+            const dv = new DataView(ab);
+            const viewsOk = ArrayBuffer.isView(u8) && ArrayBuffer.isView(dv)
+                && !ArrayBuffer.isView(ab) && !ArrayBuffer.isView({}) && !ArrayBuffer.isView([1])
+                && !ArrayBuffer.isView('x') && !ArrayBuffer.isView(null);
+            const finOk = isFinite(42) && isFinite(-3.5) && !isFinite(Infinity) && !isFinite(NaN)
+                && isFinite(null) && isFinite(true) && !isFinite(undefined);
+            const numOk = Number() === 0 && Number('  -42.25 ') === -42.25 && Number('  ') === 0
+                && Number(true) === 1 && Number(null) === 0 && Number.isNaN(Number('abc'))
+                && parseFloat(' 12.5px') === 12.5 && parseFloat('-0.125x') === -0.125
+                && Number.isNaN(parseFloat('  '));
+            const strOk = 'abcdef'.substr(2, 3) === 'cde' && 'abcdef'.substr(-2) === 'ef'
+                && 'abcdef'.substr(2, 0) === '' && 'ababa'.lastIndexOf('ba') === 3
+                && 'ababa'.lastIndexOf('ba', 2) === 1 && 'ababa'.lastIndexOf('z') === -1;
+
+            // Global single-char-class RegExp.prototype.test + lastIndex update
+            const re = /[ \t;{}]/g;
+            const css = 'color: red; width: 10px}';
+            re.lastIndex = 0;
+            const t1 = re.test(css); const i1 = re.lastIndex; // space at 6 -> 7
+            const t2 = re.test(css); const i2 = re.lastIndex; // ';' at 10 -> 11
+            re.lastIndex = 23;
+            const t3 = re.test(css); const i3 = re.lastIndex; // '}' at 23 -> 24
+            const t4 = re.test(css); const i4 = re.lastIndex; // false -> 0
+
+            // Dense Array.prototype.concat + OOB array read + Symbol.isConcatSpreadable guard
+            const c1 = [1, 2].concat([3, 4]);
+            const c2 = ['a'].concat('b');
+            const oob = c1[99];
+            const noSpread = [10, 20];
+            noSpread[Symbol.isConcatSpreadable] = false;
+            const c3 = [1].concat(noSpread);
+
+            globalThis.__out = (pd.length === 101 && pd[99] === 99.5 && pd[100] === 'str'
+                && pv.length === 80 && pv[79].i === 79
+                && viewsOk && finOk && numOk && strOk
+                && t1 && i1 === 7 && t2 && i2 === 11 && t3 && i3 === 24 && !t4 && i4 === 0
+                && c1.join(',') === '1,2,3,4' && c2.join(',') === 'a,b' && oob === undefined
+                && c3.length === 2 && Array.isArray(c3[1])) ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+        let re_we = crate::regexp::compile_regexp(
+            r##"[\t\n\f\r !"#'():;@[\\\]{}]|\/(?=\*)"##,
+            crate::regexp::FLAG_G,
+        )
+        .expect("compile RE_WORD_END");
+        let fe_we = crate::fast_paths::build_regexp_fast_entry_ext(&re_we);
+        assert_eq!(fe_we.kind, 8, "RE_WORD_END ops={:?} subs={:?}", re_we.ops, re_we.sub_progs);
+    }
 }

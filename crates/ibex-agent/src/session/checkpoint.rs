@@ -52,6 +52,7 @@ pub struct Checkpoint {
     pub(crate) driver_next_timer_id: u32,
     pub(crate) rng_state: u64,
     pub(crate) base_state_digest: String,
+    pub(crate) base_state_chain: String,
     pub(crate) is_stateful: bool,
     pub(crate) imported: bool,
 }
@@ -194,6 +195,10 @@ impl Checkpoint {
         env.insert(
             "baseStateDigest".into(),
             JsonValue::String(self.base_state_digest.clone()),
+        );
+        env.insert(
+            "baseStateChain".into(),
+            JsonValue::String(self.base_state_chain.clone()),
         );
         env.insert(
             "bindingNames".into(),
@@ -727,6 +732,11 @@ impl Checkpoint {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_owned(),
+            base_state_chain: j
+                .get("baseStateChain")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("genesis")
+                .to_owned(),
             is_stateful: j
                 .get("isStateful")
                 .and_then(JsonValue::as_bool)
@@ -746,6 +756,7 @@ impl AgentSession {
         self.tool_slots = tool_slots;
         self.artifact_slots = art_slots;
         self.adopted_checkpoint = false;
+        self.base_state_chain = "genesis".to_owned();
         self.driver.clear_timers(&mut self.vm);
         self.driver
             .restore_state(self.config.initial_now_ms, self.config.initial_now_ms, 1);
@@ -781,6 +792,7 @@ impl AgentSession {
         self.tool_slots = tool_slots;
         self.artifact_slots = art_slots;
         self.adopted_checkpoint = false;
+        self.base_state_chain = "genesis".to_owned();
         self.driver.clear_timers(&mut self.vm);
         self.driver
             .restore_state(self.config.initial_now_ms, self.config.initial_now_ms, 1);
@@ -833,6 +845,7 @@ impl AgentSession {
         self.workspace = ckpt.workspace.clone();
         *self.artifact_store.lock().unwrap() = ckpt.artifact_store.clone();
         self.session_binding_names = ckpt.session_binding_names.clone();
+        self.base_state_chain = ckpt.base_state_chain.clone();
         self.config.session_id = session_id.clone();
         self.config.fuel_budget = fuel_budget;
         // @ref LLP 0007.013#22-zero-re-introspection-agentsessionrollback-cratesibex-agentsrcsessioncheckpointrs — reuse cached prelude & global-env snapshots
@@ -973,6 +986,7 @@ impl AgentSession {
             driver_next_timer_id: next_tid,
             rng_state: self.rng_state.load(Ordering::Relaxed),
             base_state_digest: self.compute_base_state_digest(),
+            base_state_chain: self.base_state_chain.clone(),
             is_stateful: self.stateful_session,
             imported: false,
         })
@@ -1011,6 +1025,7 @@ impl AgentSession {
         self.workspace = ckpt.workspace.clone();
         *self.artifact_store.lock().unwrap() = ckpt.artifact_store.clone();
         self.session_binding_names = ckpt.session_binding_names.clone();
+        self.base_state_chain = ckpt.base_state_chain.clone();
         // @ref LLP 0007.013#22-zero-re-introspection-agentsessionrollback-cratesibex-agentsrcsessioncheckpointrs — reuse cached prelude & global-env snapshots
         self.live_preludes = ckpt.live_preludes.clone();
         self.global_env_names = Arc::clone(&ckpt.global_env_names);

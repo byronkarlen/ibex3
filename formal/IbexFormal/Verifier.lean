@@ -469,7 +469,9 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   match bid with
   | 14 => argc ≥ 1
   | 16 => argc == 1
+  | 98 => argc == 2
   | 170 => argc ≤ 2
+  | 180 => argc == 1
   | 256 => argc == 1
   | 261 => argc == 2
   | 262 => argc == 3

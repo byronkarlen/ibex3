@@ -445,7 +445,8 @@ fn emit_top_level_stmt(
             }
             let spec = d_source_str(&decl.source);
             let mut runtime_specs = Vec::new();
-            let has_specifier_list = decl.specifiers.is_some();
+            let has_nonempty_specifier_list =
+                decl.specifiers.as_ref().is_some_and(|specs| !specs.is_empty());
             if let Some(specs) = &decl.specifiers {
                 for s in specs {
                     match s {
@@ -469,7 +470,8 @@ fn emit_top_level_stmt(
                 }
             }
             // If `import { type Foo } from "./types.ts"` had ONLY type specifiers, erase it.
-            if has_specifier_list && runtime_specs.is_empty() {
+            // Keep `import {} from "./mod.mjs"` so its side effects still execute.
+            if has_nonempty_specifier_list && runtime_specs.is_empty() {
                 return;
             }
             *has_runtime_import = true;

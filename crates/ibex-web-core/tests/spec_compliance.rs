@@ -1392,3 +1392,86 @@ fn ssrf_url_and_ip_guards_block_private_metadata_and_local_targets() {
         );
     }
 }
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn fetch_body_consumption_and_url_search_params_live_iteration() {
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    ibex_web_core::install(&mut vm).unwrap();
+    ibex_web_core::install_web_fetch(&mut vm).unwrap();
+
+    let res = eval_json_async(
+        &mut vm,
+        "",
+        r#"(async () => {
+            // 1. Bodyless Response(null) & GET Request keep bodyUsed === false across reads.
+            const r0 = new Response(null);
+            const t0 = await r0.text();
+            const u0a = r0.bodyUsed;
+            const ab0 = await r0.arrayBuffer();
+            const u0b = r0.bodyUsed;
+
+            const rq0 = new Request("https://example.org/");
+            const rt0 = await rq0.text();
+            const rqu0a = rq0.bodyUsed;
+            const rab0 = await rq0.arrayBuffer();
+            const rqu0b = rq0.bodyUsed;
+
+            // 2. Byte-backed POST Request: text() then body.getReader() must reject (not replay).
+            const rq1 = new Request("https://example.org/", { method: "POST", body: "abc" });
+            const rt1 = await rq1.text();
+            let postReaderThrew = false;
+            try { await rq1.body.getReader().read(); } catch (e) { postReaderThrew = e instanceof TypeError; }
+            let postSecondTextThrew = false;
+            try { await rq1.text(); } catch (e) { postSecondTextThrew = e instanceof TypeError; }
+
+            // 3. Reverse order: body.getReader().read() then text() must reject.
+            const rq2 = new Request("https://example.org/", { method: "POST", body: "abc" });
+            const chunk = await rq2.body.getReader().read();
+            const dec = new TextDecoder().decode(chunk.value);
+            let streamThenTextThrew = false;
+            try { await rq2.text(); } catch (e) { streamThenTextThrew = e instanceof TypeError; }
+
+            // 4. Response("abc") body.getReader() after text() also rejects.
+            const r1 = new Response("abc");
+            const r1t = await r1.text();
+            let respReaderThrew = false;
+            try { await r1.body.getReader().read(); } catch (e) { respReaderThrew = e instanceof TypeError; }
+
+            // 5. URLSearchParams live entries() and forEach() observe deletes and appends.
+            const p = new URLSearchParams("a=1&b=2&a=3");
+            const it = p.entries();
+            const e1 = it.next().value;
+            p.delete("b");
+            const e2 = it.next().value;
+            p.append("c", "4");
+            const e3 = it.next().value;
+            const e4 = it.next().done;
+
+            const p2 = new URLSearchParams("a=1&b=2&c=3");
+            const fe = [];
+            p2.forEach((v, k) => {
+                fe.push(k + "=" + v);
+                if (k === "a") { p2.delete("b"); p2.append("d", "4"); }
+            });
+
+            return {
+                nullRespOk: t0 === "" && !u0a && ab0.byteLength === 0 && !u0b && r0.body === null,
+                getReqOk: rt0 === "" && !rqu0a && rab0.byteLength === 0 && !rqu0b && rq0.body === null,
+                postTextThenStreamOk: rt1 === "abc" && rq1.bodyUsed && postReaderThrew && postSecondTextThrew,
+                postStreamThenTextOk: dec === "abc" && rq2.bodyUsed && streamThenTextThrew,
+                respTextThenStreamOk: r1t === "abc" && r1.bodyUsed && respReaderThrew,
+                uspIterOk: e1[0] === "a" && e1[1] === "1" && e2[0] === "a" && e2[1] === "3" && e3[0] === "c" && e3[1] === "4" && e4 === true,
+                uspForEachOk: fe.join(",") === "a=1,c=3,d=4",
+            };
+        })()"#,
+    );
+    assert_eq!(
+        res,
+        r#"{"nullRespOk":true,"getReqOk":true,"postTextThenStreamOk":true,"postStreamThenTextOk":true,"respTextThenStreamOk":true,"uspIterOk":true,"uspForEachOk":true}"#
+    );
+}

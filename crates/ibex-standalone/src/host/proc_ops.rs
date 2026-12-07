@@ -336,27 +336,85 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 match command.spawn() {
                     Ok(mut child) => {
                         let pid = child.id();
+                        let stdout_h = child.stdout.take().map(|mut r| {
+                            thread::spawn(move || {
+                                let mut buf = Vec::new();
+                                r.read_to_end(&mut buf).map(|_| buf)
+                            })
+                        });
+                        let stderr_h = child.stderr.take().map(|mut r| {
+                            thread::spawn(move || {
+                                let mut buf = Vec::new();
+                                r.read_to_end(&mut buf).map(|_| buf)
+                            })
+                        });
+                        let mut io_err: Option<io::Error> = None;
                         if let Some(inp) = input_bytes
                             && let Some(mut stdin) = child.stdin.take()
                         {
-                            let _ = stdin.write_all(&inp);
+                            if let Err(e) = stdin.write_all(&inp)
+                                && e.kind() != io::ErrorKind::BrokenPipe
+                            {
+                                io_err = Some(e);
+                            }
+                            // Close stdin EOF explicitly before joining readers / waiting.
+                            drop(stdin);
                         }
-                        match child.wait_with_output() {
-                            Ok(out) => {
-                                let status = out.status.code().unwrap_or(-1);
-                                let v_out = alloc_u8_array(vm, out.stdout)?;
+                        let out_bytes = match stdout_h {
+                            Some(h) => match h
+                                .join()
+                                .unwrap_or_else(|_| Err(io::Error::other("stdout reader panicked")))
+                            {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    if io_err.is_none() {
+                                        io_err = Some(e);
+                                    }
+                                    Vec::new()
+                                }
+                            },
+                            None => Vec::new(),
+                        };
+                        let err_bytes = match stderr_h {
+                            Some(h) => match h
+                                .join()
+                                .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")))
+                            {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    if io_err.is_none() {
+                                        io_err = Some(e);
+                                    }
+                                    Vec::new()
+                                }
+                            },
+                            None => Vec::new(),
+                        };
+                        match child.wait() {
+                            Ok(st) => {
+                                let status = if io_err.is_some() {
+                                    -1
+                                } else {
+                                    st.code().unwrap_or(-1)
+                                };
+                                let v_out = alloc_u8_array(vm, out_bytes)?;
                                 set_prop(vm, r_o, "stdout", v_out)?;
-                                let v_err = alloc_u8_array(vm, out.stderr)?;
+                                let v_err = alloc_u8_array(vm, err_bytes)?;
                                 set_prop(vm, r_o, "stderr", v_err)?;
                                 set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))?;
                                 set_prop(vm, r_o, "status", Value::from_f64(status as f64))?;
-                                set_prop(vm, r_o, "error", Value::UNDEFINED)
+                                let v_msg = match io_err {
+                                    Some(e) => alloc_str_val(vm, &format!("io {cmd}: {e}"))?,
+                                    None => Value::UNDEFINED,
+                                };
+                                set_prop(vm, r_o, "error", v_msg)
                             }
                             Err(e) => {
-                                let v_out = alloc_u8_array(vm, Vec::new())?;
+                                let v_out = alloc_u8_array(vm, out_bytes)?;
                                 set_prop(vm, r_o, "stdout", v_out)?;
-                                let v_err = alloc_u8_array(vm, Vec::new())?;
+                                let v_err = alloc_u8_array(vm, err_bytes)?;
                                 set_prop(vm, r_o, "stderr", v_err)?;
+                                set_prop(vm, r_o, "pid", Value::from_f64(pid as f64))?;
                                 set_prop(vm, r_o, "status", Value::from_f64(-1.0))?;
                                 let v_msg = alloc_str_val(vm, &format!("wait {cmd}: {e}"))?;
                                 set_prop(vm, r_o, "error", v_msg)
@@ -430,12 +488,20 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                     let stdin = child.stdin.take();
                     let stdout = child.stdout.take();
                     let stderr = child.stderr.take();
+                    #[cfg(unix)]
+                    let reaped = Arc::new(Mutex::new(false));
+                    #[cfg(not(unix))]
                     let child_arc = Arc::new(Mutex::new(Some(child)));
                     EVENT_LOOP.with(|el| {
                         el.borrow_mut().children.insert(
                             id,
                             ChildControl {
                                 stdin,
+                                #[cfg(unix)]
+                                pid,
+                                #[cfg(unix)]
+                                reaped: reaped.clone(),
+                                #[cfg(not(unix))]
                                 child: child_arc.clone(),
                             },
                         );
@@ -477,6 +543,34 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                         if let Some(h) = t_err {
                             let _ = h.join();
                         }
+                        #[cfg(unix)]
+                        let code = {
+                            // Wait WITHOUT reaping (`WNOWAIT`) and WITHOUT holding any lock so
+                            // `OP_CHILD_KILL` can signal immediately while PID reuse stays blocked.
+                            loop {
+                                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                                let rc = unsafe {
+                                    libc::waitid(
+                                        libc::P_PID,
+                                        pid as libc::id_t,
+                                        &mut si,
+                                        libc::WEXITED | libc::WNOWAIT,
+                                    )
+                                };
+                                if rc == 0 {
+                                    break;
+                                }
+                                if io::Error::last_os_error().kind()
+                                    != io::ErrorKind::Interrupted
+                                {
+                                    break;
+                                }
+                            }
+                            let mut guard = reaped.lock().unwrap();
+                            *guard = true;
+                            child.wait().ok().and_then(|s| s.code()).unwrap_or(-1)
+                        };
+                        #[cfg(not(unix))]
                         let code = child_arc
                             .lock()
                             .unwrap()
@@ -531,10 +625,21 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         OP_CHILD_KILL => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let killed = EVENT_LOOP.with(|el| {
-                if let Some(ctrl) = el.borrow().children.get(&id)
-                    && let Some(ref mut ch) = *ctrl.child.lock().unwrap()
-                {
-                    return ch.kill().is_ok();
+                if let Some(ctrl) = el.borrow().children.get(&id) {
+                    #[cfg(unix)]
+                    {
+                        let guard = ctrl.reaped.lock().unwrap();
+                        if !*guard {
+                            return unsafe { libc::kill(ctrl.pid as libc::pid_t, libc::SIGKILL) }
+                                == 0;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        if let Some(ref mut ch) = *ctrl.child.lock().unwrap() {
+                            return ch.kill().is_ok();
+                        }
+                    }
                 }
                 false
             });

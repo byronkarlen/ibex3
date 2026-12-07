@@ -1089,19 +1089,26 @@ for (const w of selected) {
 
   const st = lastStats?.stats || {};
   const ratio = (ibexMs / Math.max(nodeMs, 0.01)).toFixed(2);
-  let line = `[PASS] ${w.name.padEnd(13)} ibex3=${ibexMs.toFixed(1).padStart(7)}ms  node=${nodeMs.toFixed(1).padStart(6)}ms (${ratio.padStart(5)}x)`;
+  const aotFailed = Boolean(opts.aot && aotErr);
+  const status = aotFailed ? 'aot_fail' : 'pass';
+  const tag = aotFailed ? '[AOT FAIL]' : '[PASS]';
+  let line = `${tag} ${w.name.padEnd(13)} ibex3=${ibexMs.toFixed(1).padStart(7)}ms  node=${nodeMs.toFixed(1).padStart(6)}ms (${ratio.padStart(5)}x)`;
   if (bunMs !== null) line += `  bun=${bunMs.toFixed(1).padStart(6)}ms`;
   if (aotMs !== null) line += `  aot=${aotMs.toFixed(1).padStart(7)}ms`;
-  else if (aotErr) line += `  aot=ERR`;
+  else if (aotErr) line += `  aot=ERR (${aotErr})`;
   line += `  ibc=${(ibcBytes / 1024).toFixed(0).padStart(4)}K  gc=${st.minor_gcs || 0}/${st.major_gcs || 0} (${((st.minor_gc_total_us || 0) + (st.major_gc_total_us || 0)) / 1000 | 0}ms)`;
   line += `  slow[get=${st.slow_get || 0} put=${st.slow_put || 0} call=${st.slow_call || 0} new=${st.slow_construct || 0} add=${st.slow_add || 0} gval=${st.slow_get_val || 0} pval=${st.slow_put_val || 0}]`;
   console.log(line);
   if (opts.detail && lastStats?.detailLines?.length) {
     for (const dl of lastStats.detailLines) console.log(`       ${dl}`);
   }
+  const backends = { vm: 'pass' };
+  if (opts.aot) backends.aot = aotFailed ? 'fail' : 'pass';
   results.push({
     name: w.name,
-    status: 'pass',
+    status,
+    backends,
+    ...(aotFailed ? { error: aotErr } : {}),
     expected,
     nodeMs,
     bunMs,
@@ -1120,9 +1127,12 @@ const passed = results.filter((r) => r.status === 'pass');
 const failed = results.filter((r) => r.status !== 'pass');
 console.log(`\n=== SUMMARY: ${passed.length}/${results.length} passed, ${failed.length} failed ===`);
 if (failed.length) {
-  for (const f of failed) console.log(`  FAIL ${f.name} (${f.status}): ${f.error}`);
+  for (const f of failed) console.log(`  FAIL ${f.name} (${f.status}): ${f.error || f.aotErr || 'failed'}`);
 }
 if (opts.json) {
   writeFileSync(opts.json, JSON.stringify({ date: new Date().toISOString(), results }, null, 2) + '\n');
   console.log(`Wrote JSON report to ${opts.json}`);
+}
+if (failed.length > 0) {
+  process.exitCode = 1;
 }

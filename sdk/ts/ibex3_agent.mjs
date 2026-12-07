@@ -124,6 +124,17 @@ export class IbexAgentClient {
     this._pendingById = new Map();
     this._inTurn = false;
     this._closed = false;
+    this._closeErr = null;
+
+    const failClient = (code, message, cause) => {
+      this._closed = true;
+      const err = new WorkerError(code, message);
+      if (cause !== undefined) err.cause = cause;
+      if (!this._closeErr) this._closeErr = err;
+      while (this._waiters.length > 0) this._waiters.shift().reject(this._closeErr);
+      for (const p of this._pendingById.values()) p.reject(this._closeErr);
+      this._pendingById.clear();
+    };
 
     const rl = createInterface({ input: this._proc.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -151,15 +162,21 @@ export class IbexAgentClient {
       if (waiter) waiter.resolve(msg);
       else this._queue.push(msg);
     });
+    this._proc.on("error", (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      failClient("spawn_error", `worker spawn failed: ${msg}`, err);
+    });
+    if (this._proc.stdin) {
+      this._proc.stdin.on("error", (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        failClient("stdin_error", `worker stdin failed: ${msg}`, err);
+      });
+    }
     this._proc.on("exit", (code, signal) => {
-      this._closed = true;
-      const err = new WorkerError(
+      failClient(
         "eof",
         `worker exited (code=${code}, signal=${signal}): ${this._stderr.trim()}`,
       );
-      while (this._waiters.length > 0) this._waiters.shift().reject(err);
-      for (const p of this._pendingById.values()) p.reject(err);
-      this._pendingById.clear();
     });
   }
 
@@ -169,14 +186,16 @@ export class IbexAgentClient {
   }
 
   _send(frame) {
-    if (this._closed) throw new WorkerError("closed", "worker is closed");
+    if (this._closed) throw this._closeErr ?? new WorkerError("closed", "worker is closed");
     this._proc.stdin.write(`${JSON.stringify(frame)}\n`);
   }
 
   _recv() {
     if (this._queue.length > 0) return Promise.resolve(this._queue.shift());
     if (this._closed) {
-      return Promise.reject(new WorkerError("eof", `worker closed: ${this._stderr.trim()}`));
+      return Promise.reject(
+        this._closeErr ?? new WorkerError("eof", `worker closed: ${this._stderr.trim()}`),
+      );
     }
     return new Promise((resolve, reject) => {
       this._waiters.push({ resolve, reject });
@@ -188,7 +207,7 @@ export class IbexAgentClient {
     frame.id = reqId;
     const resp = await new Promise((resolve, reject) => {
       if (this._closed) {
-        reject(new WorkerError("closed", "worker is closed"));
+        reject(this._closeErr ?? new WorkerError("closed", "worker is closed"));
         return;
       }
       this._pendingById.set(reqId, { resolve, reject });
@@ -819,6 +838,7 @@ export class IbexAgentClient {
       this._proc.stdin.end();
       await new Promise((resolve) => {
         this._proc.once("exit", resolve);
+        this._proc.once("error", resolve);
         setTimeout(() => {
           if (!this._closed) this._proc.kill();
           resolve();

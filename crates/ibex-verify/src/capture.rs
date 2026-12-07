@@ -103,6 +103,20 @@ pub fn verify_witness_offline(
                 exp.error, actual_err
             ));
         }
+        if witness.journal.events.is_empty() {
+            let expected_actual = &witness.scenario.initial_host_state;
+            if &exp.host_state != expected_actual {
+                return Err(format!(
+                    "witness hostState mismatch: expected {:?}, got {:?}",
+                    exp.host_state, expected_actual
+                ));
+            }
+        } else if exp.host_state != ibex_agent::replay::ReplayValue::Null {
+            return Err(format!(
+                "witness expect.hostState {:?} is unverifiable offline with StatelessHostModel (non-empty journal requires a stateful HostModel)",
+                exp.host_state
+            ));
+        }
         if opts.check_fuel_parity
             && let Some((ref expected_ibc, expected_fuel)) = exp.fuel_for_ibc
             && expected_ibc == world.ibc_sha256()

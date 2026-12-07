@@ -25,17 +25,15 @@ impl Lower<'_, '_, '_> {
         self.emit(Opcode::TypeOf, &[tag, b]);
         let valid = self.ir.label();
         self.ir.branch(Opcode::JStrictEq, &[tag, bigint], valid);
-        self.throw_error("TypeError", "Cannot mix BigInt and other types")?;
+        self.throw_internal_type_error("Cannot mix BigInt and other types")?;
         self.ir.bind(valid);
-        let constructor = self.alloc()?;
-        self.get_global(constructor, "BigInt")?;
         let zero = self.alloc()?;
         let one = self.alloc()?;
         let two = self.alloc()?;
         for (reg, text) in [(zero, "0"), (one, "1"), (two, "2")] {
             let input = self.alloc()?;
             self.string(input, text);
-            self.call_registers(reg, constructor, None, &[input])?;
+            self.call_builtin(reg, 180, &[input])?;
         }
         let valid = self.ir.label();
         self.ir.branch(Opcode::JLess, &[b, zero], valid);
@@ -65,11 +63,7 @@ impl Lower<'_, '_, '_> {
         self.ir.bind(valid);
         self.throw_error("RangeError", "BigInt exponent must be nonnegative")?;
         self.ir.bind(number);
-        let math = self.alloc()?;
-        self.get_global(math, "Math")?;
-        let pow = self.alloc()?;
-        self.get_id(pow, math, "pow")?;
-        self.call_registers(dst, pow, Some(math), &[a, b])?;
+        self.call_builtin(dst, 98, &[a, b])?;
         self.ir.bind(end);
         Ok(())
     }

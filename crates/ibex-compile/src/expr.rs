@@ -229,11 +229,11 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::NullLiteral(_) => self.emit(Opcode::LoadNull, &[dst]),
             Expression::StringLiteral(s) => self.string_wtf8(dst, s.value.as_bytes()),
             Expression::BigIntLiteral(n) => {
-                let base = self.alloc_n(3)?;
-                self.get_global(base, "BigInt")?;
-                self.emit(Opcode::LoadUndef, &[base + 1]);
-                self.string(base + 2, n.value.as_str());
-                self.emit(Opcode::Call, &[dst, base, 1]);
+                let mark = self.mark();
+                let input = self.alloc()?;
+                self.string(input, n.value.as_str());
+                self.call_builtin(dst, 180, &[input])?;
+                self.release(mark);
             }
             Expression::RegExpLiteral(r) => {
                 let pat_str = r.regex.pattern.text.as_str();
@@ -1005,11 +1005,12 @@ impl<'a> Lower<'_, '_, 'a> {
         if numeric {
             self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
         } else {
-            let d_reg = self.alloc()?;
             if !expression.prefix && !discard {
-                self.number(d_reg, 0.0)?;
-                self.call_builtin(old, 550, &[old, d_reg])?;
+                // ES2024 UpdateExpression: ToNumeric(old) preserving -0 and BigInt with one valueOf.
+                self.emit(Opcode::Neg, &[old, old]);
+                self.emit(Opcode::Neg, &[old, old]);
             }
+            let d_reg = self.alloc()?;
             self.number(d_reg, delta as f64)?;
             self.call_builtin(value, 550, &[old, d_reg])?;
         }

@@ -538,3 +538,43 @@ run();
     let await_v = vm.get_global("__awaitOut");
     assert_eq!(vm.format_value(await_v), "OK");
 }
+
+#[test]
+fn exponentiation_ignores_mutable_globals_and_postfix_preserves_negative_zero() {
+    let out = run_js_str(
+        r#"
+const origPow = Math.pow;
+const origBigInt = globalThis.BigInt;
+Math.pow = () => 99;
+globalThis.BigInt = () => 99n;
+function pow(a, b) { return a ** b; }
+const rNum = pow(3, 2);
+const rBi = pow(2n, 3n);
+const rZero = pow(5n, 0n);
+Math.pow = origPow;
+globalThis.BigInt = origBigInt;
+
+function postInc(x) { return x++; }
+function postDec(x) { return x--; }
+let side = 0;
+const box = { valueOf() { side++; return -0; } };
+let bx = box;
+const rBox = bx++;
+
+return [
+  rNum === 9,
+  rBi === 8n,
+  rZero === 1n,
+  Object.is(postInc(-0), -0),
+  Object.is(postInc("-0"), -0),
+  Object.is(postDec(-0), -0),
+  Object.is(postDec("-0"), -0),
+  Object.is(rBox, -0),
+  bx === 1,
+  side === 1,
+].every(Boolean) ? "OK" : "FAIL";
+"#,
+        false,
+    );
+    assert_eq!(out, "OK");
+}

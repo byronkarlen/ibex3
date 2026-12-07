@@ -10,7 +10,7 @@ use crate::url_parser::{
 use crate::{def_accessor, def_method, def_val};
 use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::Value;
-use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
+use ibex_vm::array::{alloc_array, array_push};
 use ibex_vm::collections::{
     SYM_ITERATOR, SYM_TO_STRING_TAG, collect_iterable,
 };
@@ -395,60 +395,21 @@ fn write_usp_pairs(vm: &mut Vm, r_this: usize, pairs: &[(String, String)]) -> Re
 }
 
 fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Result<Value, Value> {
-    let pairs = read_usp_pairs(vm, this_val)?;
-    let arr = alloc_array(vm, pairs.len().max(4), ElementsKind::PackedValues)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
-    let r_arr = vm.push_root(Value::from_object(arr));
-    for (k, v) in pairs {
-        match kind {
-            0 => {
-                // entries: [k, v]
-                let pair_arr = alloc_array(vm, 2, ElementsKind::PackedValues).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let r_p = vm.push_root(Value::from_object(pair_arr));
-                let ks = vm.alloc_str(&k).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(ks));
-                let vs = vm.alloc_str(&v).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(vs));
-                let pv = vm.root_at(r_p);
-                vm.pop_roots(r_p);
-                let _ = array_push(vm, vm.root_at(r_arr).as_ptr().unwrap(), pv);
-            }
-            1 => {
-                let ks = vm.alloc_str(&k).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let _ = array_push(vm, vm.root_at(r_arr).as_ptr().unwrap(), Value::from_string(ks));
-            }
-            _ => {
-                let vs = vm.alloc_str(&v).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let _ = array_push(vm, vm.root_at(r_arr).as_ptr().unwrap(), Value::from_string(vs));
-            }
-        }
+    if read_hidden_str_val(vm, this_val, USP_DATA_KEY).is_none() {
+        return Err(vm.make_type_error("URLSearchParams method called on incompatible receiver"));
     }
+    let r_target = vm.push_root(this_val);
     let op = vm.roots.intrinsics.object_proto;
     let it = alloc_object_with_proto(vm, op, 6).map_err(|_| {
-        vm.pop_roots(r_arr);
+        vm.pop_roots(r_target);
         vm.make_range_error("Out of memory")
     })?;
     let r_it = vm.push_root(Value::from_object(it));
     let a_list = vm.roots.atoms.intern_internal(ITER_LIST_KEY);
     let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
     let a_kind = vm.roots.atoms.intern_internal(ITER_KIND_KEY);
-    let arr_v = vm.root_at(r_arr);
-    let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_list, arr_v);
+    let target_v = vm.root_at(r_target);
+    let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_list, target_v);
     let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_idx, Value::from_f64(0.0));
     let _ = put_own_prop_unchecked(
         vm,
@@ -457,7 +418,7 @@ fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Res
         Value::from_f64(kind as f64),
     );
     let next_fn = alloc_external_native_fn(vm, "next", mod_id, OP_USP_ITER_NEXT).map_err(|_| {
-        vm.pop_roots(r_arr);
+        vm.pop_roots(r_target);
         vm.make_range_error("Out of memory")
     })?;
     let a_next = vm.roots.atoms.intern("next");
@@ -474,7 +435,7 @@ fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Res
         0,
     )
     .map_err(|_| {
-        vm.pop_roots(r_arr);
+        vm.pop_roots(r_target);
         vm.make_range_error("Out of memory")
     })?;
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
@@ -485,7 +446,7 @@ fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Res
         Value::from_object(self_iter),
     );
     let out = vm.root_at(r_it);
-    vm.pop_roots(r_arr);
+    vm.pop_roots(r_target);
     Ok(out)
 }
 
@@ -998,12 +959,22 @@ pub fn dispatch(
             if !ibex_vm::proxy::is_callable(vm, cb) {
                 return Err(vm.make_type_error("URLSearchParams.forEach callback is not a function"));
             }
+            if read_hidden_str_val(vm, this_val, USP_DATA_KEY).is_none() {
+                return Err(vm.make_type_error("URLSearchParams method called on incompatible receiver"));
+            }
             let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let pairs = read_usp_pairs(vm, this_val)?;
             let saved = vm.push_root(this_val);
             let r_cb = vm.push_root(cb);
             let r_ta = vm.push_root(this_arg);
-            for (k, v) in pairs {
+            let mut idx = 0usize;
+            loop {
+                let pairs = read_usp_pairs(vm, vm.root_at(saved))
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                if idx >= pairs.len() {
+                    break;
+                }
+                let (k, v) = pairs.into_iter().nth(idx).unwrap();
+                idx += 1;
                 let vs = vm.alloc_str(&v).map_err(|_| {
                     vm.pop_roots(saved);
                     vm.make_range_error("Out of memory")
@@ -1026,14 +997,17 @@ pub fn dispatch(
         }
         OP_USP_ITER_NEXT => {
             let r_this = vm.push_root(this_val);
-            let list_v = read_hidden_val(vm, this_val, ITER_LIST_KEY).unwrap_or(Value::UNDEFINED);
+            let target_v = read_hidden_val(vm, this_val, ITER_LIST_KEY).unwrap_or(Value::UNDEFINED);
             let idx = read_hidden_val(vm, this_val, ITER_IDX_KEY)
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0) as usize;
-            let (val, done) = if let Some(lp) = list_v.as_ptr().filter(|_| list_v.is_object()) {
-                let len = array_len(vm, lp);
-                if idx < len {
-                    let elem = array_get(vm, lp, idx);
+            let kind = read_hidden_val(vm, this_val, ITER_KIND_KEY)
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0) as u8;
+            let (val, done) = if target_v.is_object() {
+                let pairs = read_usp_pairs(vm, target_v).inspect_err(|_| vm.pop_roots(r_this))?;
+                if idx < pairs.len() {
+                    let (k, v) = pairs.into_iter().nth(idx).unwrap();
                     let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
                     let _ = put_own_prop_unchecked(
                         vm,
@@ -1041,6 +1015,42 @@ pub fn dispatch(
                         a_idx,
                         Value::from_f64((idx + 1) as f64),
                     );
+                    let elem = match kind {
+                        0 => {
+                            let pair_arr = alloc_array(vm, 2, ElementsKind::PackedValues).map_err(|_| {
+                                vm.pop_roots(r_this);
+                                vm.make_range_error("Out of memory")
+                            })?;
+                            let r_p = vm.push_root(Value::from_object(pair_arr));
+                            let ks = vm.alloc_str(&k).map_err(|_| {
+                                vm.pop_roots(r_this);
+                                vm.make_range_error("Out of memory")
+                            })?;
+                            let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(ks));
+                            let vs = vm.alloc_str(&v).map_err(|_| {
+                                vm.pop_roots(r_this);
+                                vm.make_range_error("Out of memory")
+                            })?;
+                            let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(vs));
+                            let pv = vm.root_at(r_p);
+                            vm.pop_roots(r_p);
+                            pv
+                        }
+                        1 => {
+                            let ks = vm.alloc_str(&k).map_err(|_| {
+                                vm.pop_roots(r_this);
+                                vm.make_range_error("Out of memory")
+                            })?;
+                            Value::from_string(ks)
+                        }
+                        _ => {
+                            let vs = vm.alloc_str(&v).map_err(|_| {
+                                vm.pop_roots(r_this);
+                                vm.make_range_error("Out of memory")
+                            })?;
+                            Value::from_string(vs)
+                        }
+                    };
                     (elem, false)
                 } else {
                     (Value::UNDEFINED, true)

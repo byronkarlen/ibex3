@@ -164,3 +164,111 @@ fn pass6_stubs_manifest_rejects_symlink_targets() {
     assert!(err.contains("not a regular file"), "unexpected err: {err}");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn pass8_standalone_child_kill_spawnsync_pipes_and_tty_restore() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    // 1. Killing an inherited-stdio child from a timer MUST NOT wait for natural exit!
+    let t0 = Instant::now();
+    let kill_out = run_cli_js(
+        r#"
+const { spawn } = globalThis.__ibex_node_modules["node:child_process"];
+const child = spawn("/bin/sleep", ["2"], { stdio: "inherit" });
+let killRes = false;
+let exited = false;
+child.on("exit", () => { exited = true; });
+setTimeout(() => {
+  killRes = child.kill();
+  globalThis.__p6_out = String(killRes);
+}, 50);
+"#,
+    );
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert_eq!(kill_out, "true", "child.kill() must return true");
+    assert!(
+        elapsed_ms < 1200,
+        "child.kill() with inherited stdio blocked for {elapsed_ms}ms (must cancel before 2s natural exit)"
+    );
+
+    // 2. Piped spawnSync streaming > pipe buffer (256 KiB) through /bin/cat MUST NOT deadlock!
+    let sync_out = run_cli_js(
+        r#"
+const { spawnSync } = globalThis.__ibex_node_modules["node:child_process"];
+const payload = "A".repeat(262144);
+const res = spawnSync("/bin/cat", [], { input: payload });
+globalThis.__p6_out = [
+  res.status === 0,
+  res.error === undefined,
+  res.stdout.length === 262144,
+  res.stdout[0] === 65 && res.stdout[262143] === 65,
+].join(",");
+"#,
+    );
+    assert_eq!(sync_out, "true,true,true,true");
+
+    // 3. Uncaught error in ibex-stub after process.stdin.setRawMode(true) MUST restore TTY echo & canonical mode!
+    let tmp = std::env::temp_dir().join(format!("ibex-p8-tty-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let ibc_path = tmp.join("raw_throw.ibc");
+    let ibc = compile_source(
+        r#"process.stdin.setRawMode(true); throw new Error("review fixture");"#,
+        &CompileOptions {
+            filename: "raw_throw.mjs".into(),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("compile raw_throw failed");
+    fs::write(&ibc_path, ibc).unwrap();
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+
+    let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
+    before.c_lflag |= libc::ECHO | libc::ICANON;
+    assert_eq!(unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &before) }, 0);
+
+    let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
+    let slave_for_stdin =
+        unsafe { <Stdio as std::os::unix::io::FromRawFd>::from_raw_fd(libc::dup(slave_fd)) };
+    let status = Command::new(stub_bin)
+        .arg(&ibc_path)
+        .stdin(slave_for_stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to launch ibex-stub");
+    assert_eq!(status.code(), Some(1), "uncaught error must exit 1");
+
+    let mut after: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
+    unsafe {
+        libc::close(slave_fd);
+        libc::close(master_fd);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    assert_ne!(
+        after.c_lflag & libc::ECHO,
+        0,
+        "ECHO flag must be restored after uncaught CLI error"
+    );
+    assert_ne!(
+        after.c_lflag & libc::ICANON,
+        0,
+        "ICANON flag must be restored after uncaught CLI error"
+    );
+}

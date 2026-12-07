@@ -16,6 +16,19 @@ use std::env;
 use std::fs;
 use std::process;
 
+struct TtyRestoreGuard;
+
+impl Drop for TtyRestoreGuard {
+    fn drop(&mut self) {
+        restore_tty_on_exit();
+    }
+}
+
+fn exit_with_restore(code: i32) -> ! {
+    restore_tty_on_exit();
+    process::exit(code);
+}
+
 fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
     if let Err(e) = handle.run_until_idle(vm) {
         if let Some(code) = CliHostHandle::explicit_exit_code() {
@@ -34,12 +47,11 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
         return 1;
     }
 
-    let code = handle.exit_code(vm);
-    restore_tty_on_exit();
-    code
+    handle.exit_code(vm)
 }
 
 fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: bool) -> i32 {
+    let _tty_guard = TtyRestoreGuard;
     let cfg = VmConfig {
         lockdown: false,
         ..VmConfig::default()
@@ -82,6 +94,7 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
 }
 
 fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
+    let _tty_guard = TtyRestoreGuard;
     let mut vm = match Vm::from_snapshot_with_natives(
         snap_bytes,
         VmConfig::default().max_heap_bytes,
@@ -160,11 +173,11 @@ fn main() {
                 process::exit(3);
             }
             if (embedded.flags & FLAG_SNAPSHOT) != 0 {
-                process::exit(run_snapshot(&embedded.ibc_bytes, argv));
+                exit_with_restore(run_snapshot(&embedded.ibc_bytes, argv));
             }
             let no_lockdown = (embedded.flags & FLAG_NO_LOCKDOWN) != 0;
             let web_fetch = (embedded.flags & FLAG_WEB_FETCH) != 0;
-            process::exit(run_ibc(embedded.ibc_bytes, argv, no_lockdown, web_fetch));
+            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, no_lockdown, web_fetch));
         }
         Ok(None) => {}
         Err(e) => {
@@ -208,5 +221,5 @@ fn main() {
     argv.push(ibc_path.clone());
     argv.extend(raw_args.into_iter().skip(idx + 1));
 
-    process::exit(run_ibc(ibc_bytes, argv, no_lockdown, true));
+    exit_with_restore(run_ibc(ibc_bytes, argv, no_lockdown, true));
 }

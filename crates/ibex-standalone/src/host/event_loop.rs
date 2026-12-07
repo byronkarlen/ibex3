@@ -11,7 +11,9 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io::{self, Read};
-use std::process::{Child, ChildStdin};
+#[cfg(not(unix))]
+use std::process::Child;
+use std::process::ChildStdin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,11 @@ struct TimerMeta {
 
 pub struct ChildControl {
     pub stdin: Option<ChildStdin>,
+    #[cfg(unix)]
+    pub pid: u32,
+    #[cfg(unix)]
+    pub reaped: Arc<Mutex<bool>>,
+    #[cfg(not(unix))]
     pub child: Arc<Mutex<Option<Child>>>,
 }
 

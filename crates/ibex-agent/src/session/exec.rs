@@ -30,7 +30,7 @@ impl AgentSession {
     pub(super) fn execute_compiled_with_plan_guard(
         &mut self,
         compiled: CompiledSnippet,
-        _source: &str,
+        source: &str,
         _filename: &str,
         effect_mode: EffectMode,
         replay_journal: Option<Arc<Mutex<ReplayJournal>>>,
@@ -502,6 +502,7 @@ impl AgentSession {
         };
 
         let mut retained_in_register = false;
+        let mut schema_rolled_back = false;
         let preflight_hint = compiled
             .preflight_diagnostics
             .iter()
@@ -574,6 +575,7 @@ impl AgentSession {
                                 self.vm.pop_roots(r);
                             }
                             let _ = self.rollback(ckpt);
+                            schema_rolled_back = true;
                         }
                         let full_msg = if opts.rollback_on_invalid_result && has_side_effects {
                             format!(
@@ -937,6 +939,9 @@ impl AgentSession {
                 max_render,
                 &self.config.redaction,
             ));
+        }
+        if !schema_rolled_back {
+            self.advance_base_state_chain(source, &report);
         }
         report
     }

@@ -107,7 +107,9 @@ function executeIbc(blob, widths) {
             switch(bid){
               case 14:r[a]=Object.assign(...ba);break;
               case 15:r[a]=Object.create(ba[0]??null);break;
+              case 98:r[a]=Math.pow(ba[0],ba[1]);break;
               case 170:r[a]=new RegExp(ba[0],ba[1]);break;
+              case 180:r[a]=BigInt(ba[0]);break;
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
               case 262:if(ba[1]==='prototype'&&typeof ba[0]==='function'&&ba[2]&&'value'in ba[2]){ba[0].prototype=ba[2].value;r[a]=ba[0];}else{r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);}break;

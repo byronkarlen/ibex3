@@ -545,3 +545,53 @@ fn pass5_worker_rollback_restores_artifact_handles_and_replay_enforces_limits() 
     drop(stdin);
     let _ = child.wait();
 }
+
+#[test]
+fn base_state_digest_advances_on_mutation_divergent_history_and_restores_on_rollback() {
+    let mk_session = || {
+        AgentSession::new(
+            ToolRegistry::new(),
+            AgentSandboxConfig::default(),
+            Arc::new(TaskBudget::default()),
+        )
+        .unwrap()
+    };
+
+    // 1. Mutating an existing binding advances base_state_digest across checkpoints,
+    //    and rolling back restores the exact original checkpoint digest!
+    let mut s = mk_session();
+    let d0 = s.compute_base_state_digest();
+    let r1 = s.eval("let reviewCounter = 1; reviewCounter;", "t1.ts");
+    assert!(r1.ok);
+    let ckpt1 = s.checkpoint().unwrap();
+    let d1 = ckpt1.base_state_digest().to_owned();
+    assert_ne!(d1, d0, "turn 1 must advance base_state_digest");
+
+    let r2 = s.eval("reviewCounter = 2; reviewCounter;", "t2.ts");
+    assert!(r2.ok);
+    let ckpt2 = s.checkpoint().unwrap();
+    let d2 = ckpt2.base_state_digest().to_owned();
+    assert_ne!(
+        d2, d1,
+        "assigning to an existing binding MUST change checkpoint base_state_digest"
+    );
+
+    s.rollback(&ckpt1).unwrap();
+    assert_eq!(
+        s.compute_base_state_digest(),
+        d1,
+        "rolling back to ckpt1 MUST restore its exact base_state_digest"
+    );
+
+    // 2. Divergent histories at the SAME turn count & SAME binding names produce distinct digests!
+    let mut sa = mk_session();
+    let mut sb = mk_session();
+    assert_eq!(sa.compute_base_state_digest(), sb.compute_base_state_digest());
+    assert!(sa.eval("let x = 1; x;", "t1.ts").ok);
+    assert!(sb.eval("let x = 2; x;", "t1.ts").ok);
+    assert_ne!(
+        sa.compute_base_state_digest(),
+        sb.compute_base_state_digest(),
+        "divergent turn histories at the same turn count MUST yield distinct digests"
+    );
+}

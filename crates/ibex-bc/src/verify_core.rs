@@ -436,12 +436,14 @@ pub proof fn lemma_upval_mask_with_bit_superset(m: UpvalMask, idx: u8)
     lemma_u64_or_superset(m.w3, bit);
 }
 
-/// Exact 32-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
+/// Exact 34-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
 /// `formal/IbexFormal/Verifier.lean`.
 pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     (bid == 14u16 && argc >= 1u8)
     || (bid == 16u16 && argc == 1u8)
+    || (bid == 98u16 && argc == 2u8)
     || (bid == 170u16 && argc <= 2u8)
+    || (bid == 180u16 && argc == 1u8)
     || (bid == 256u16 && argc == 1u8)
     || (bid == 261u16 && argc == 2u8)
     || (bid == 262u16 && argc == 3u8)
@@ -496,7 +498,9 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
     match bid {
         14 => argc >= 1,               // ObjectAssign
         16 => argc == 1,               // ObjectFreeze
+        98 => argc == 2,               // MathPow (intrinsic **)
         170 => argc <= 2,              // RegExpCtor
+        180 => argc == 1,              // BigIntCtor (intrinsic BigInt literal / **)
         256 => argc == 1,              // ReflectOwnKeys
         261 => argc == 2,              // ObjectSetProto
         262 => argc == 3,              // ObjectDefineProp

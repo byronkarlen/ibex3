@@ -843,6 +843,20 @@ impl<'a> Oracle<'a> {
                     CallBuiltin { dst, bid: 502 | 503 | 549 | 563, base, .. } => {
                         Some((dst, regs[base as usize].clone()))
                     }
+                    CallBuiltin { dst, bid: 98, base, .. } => {
+                        let a = regs[base as usize].number();
+                        let b = regs[base as usize + 1].number();
+                        let r = if b.is_nan() {
+                            f64::NAN
+                        } else if b == 0.0 {
+                            1.0
+                        } else if a.abs() == 1.0 && b.is_infinite() {
+                            f64::NAN
+                        } else {
+                            a.powf(b)
+                        };
+                        Some((dst, Value::Number(r)))
+                    }
                     CallBuiltin { dst, bid: 550, base, .. } => {
                         let a = regs[base as usize].number();
                         let d = regs[base as usize + 1].number();

@@ -505,7 +505,7 @@ return o;
         expect: Some(Expect {
             result: Some(ReplayValue::String("function".into())),
             error: None,
-            host_state: ReplayValue::Null,
+            host_state: rec.host_state,
             fuel_for_ibc: None,
         }),
     };
@@ -635,4 +635,66 @@ return o;
     let mut bad_w = witness;
     bad_w.scenario.source_sha256 = "0000".into();
     assert!(verify_witness_offline(&bad_w, &ExportOptions::strict()).is_err());
+}
+
+#[test]
+fn witness_offline_verification_and_export_reject_mismatched_and_unverifiable_host_state() {
+    // 1. Stateless empty-journal witness with mismatched expect.host_state MUST fail both replay and export!
+    let world = TestWorld::new(
+        CodeSpec::snippet("return true;", "state_check.ts"),
+        Box::new(StatelessHostModel),
+        HostConfig::default(),
+    )
+    .unwrap();
+    let rec = world.run_trial().unwrap();
+    let bad_state_witness = WitnessArtifact {
+        scenario: world.scenario(),
+        journal: rec.journal.clone(),
+        expect: Some(Expect {
+            result: rec.report.result_replay.clone(),
+            error: None,
+            host_state: ReplayValue::String("different-host-state".into()),
+            fuel_for_ibc: None,
+        }),
+    };
+    let err = verify_witness_offline(&bad_state_witness, &ExportOptions::strict()).unwrap_err();
+    assert!(
+        err.contains("hostState mismatch"),
+        "expected hostState mismatch, got: {err}"
+    );
+    let tmp = std::env::temp_dir().join(format!("ibex3_verify_host_state_{}.json", std::process::id()));
+    let exp_err =
+        export_verified_regression(&bad_state_witness, &tmp, &ExportOptions::strict()).unwrap_err();
+    assert!(
+        exp_err.contains("hostState mismatch"),
+        "export_verified_regression must reject mismatched hostState, got: {exp_err}"
+    );
+    assert!(!tmp.exists(), "failed export must not write witness file");
+
+    // 2. Non-empty journal with non-null expect.host_state MUST fail closed as unverifiable offline!
+    let kv_world = TestWorld::new(
+        CodeSpec::snippet(
+            r#"tools.kv_put({ key: "k", value: 1 }); return true;"#,
+            "kv_state.ts",
+        ),
+        Box::new(KvHostModel::new()),
+        HostConfig::default(),
+    )
+    .unwrap();
+    let kv_rec = kv_world.run_trial().unwrap();
+    let unverifiable = WitnessArtifact {
+        scenario: kv_world.scenario(),
+        journal: kv_rec.journal,
+        expect: Some(Expect {
+            result: kv_rec.report.result_replay,
+            error: None,
+            host_state: kv_rec.host_state,
+            fuel_for_ibc: None,
+        }),
+    };
+    let u_err = verify_witness_offline(&unverifiable, &ExportOptions::strict()).unwrap_err();
+    assert!(
+        u_err.contains("unverifiable offline"),
+        "expected unverifiable offline error, got: {u_err}"
+    );
 }

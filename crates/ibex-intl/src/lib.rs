@@ -272,46 +272,7 @@ impl NumberFormatter {
         &self.resolved
     }
 
-    pub fn format(&self, value: f64) -> String {
-        if value.is_nan() {
-            return "NaN".to_string();
-        }
-        let scaled = match self.resolved.style {
-            NumberStyle::Percent => value * 100.0,
-            _ => value,
-        };
-        if !scaled.is_finite() {
-            let neg = scaled.is_sign_negative();
-            return match self.resolved.style {
-                NumberStyle::Percent => {
-                    if neg { "-∞%".to_string() } else { "∞%".to_string() }
-                }
-                _ => {
-                    if neg { "-∞".to_string() } else { "∞".to_string() }
-                }
-            };
-        }
-
-        let neg = scaled.is_sign_negative() && scaled != 0.0;
-        let abs_val = scaled.abs();
-        let max_f = self.resolved.maximum_fraction_digits as i16;
-        let min_f = self.resolved.minimum_fraction_digits as i16;
-
-        // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
-        // decimal digits (avoids Rust `{:.N}` half-to-even divergence).
-        let mut dec = Decimal::try_from_str(&format!("{abs_val:e}"))
-            .unwrap_or_else(|_| Decimal::from(0));
-        dec.round_with_mode(
-            -max_f,
-            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
-        );
-        dec.trim_end();
-        if min_f > 0 {
-            dec.pad_end(-min_f);
-        }
-        let num_str = self.inner.format(&dec).write_to_string().into_owned();
-        let sign = if neg { "-" } else { "" };
-
+    fn apply_style(&self, sign: &str, num_str: &str) -> String {
         match self.resolved.style {
             NumberStyle::Decimal => format!("{sign}{num_str}"),
             NumberStyle::Percent => {
@@ -339,6 +300,41 @@ impl NumberFormatter {
                 }
             }
         }
+    }
+
+    pub fn format(&self, value: f64) -> String {
+        if value.is_nan() {
+            return self.apply_style("", "NaN");
+        }
+        let scaled = match self.resolved.style {
+            NumberStyle::Percent => value * 100.0,
+            _ => value,
+        };
+        if !scaled.is_finite() {
+            let sign = if scaled.is_sign_negative() { "-" } else { "" };
+            return self.apply_style(sign, "∞");
+        }
+
+        let neg = scaled.is_sign_negative();
+        let abs_val = scaled.abs();
+        let max_f = self.resolved.maximum_fraction_digits as i16;
+        let min_f = self.resolved.minimum_fraction_digits as i16;
+
+        // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
+        // decimal digits (avoids Rust `{:.N}` half-to-even divergence).
+        let mut dec = Decimal::try_from_str(&format!("{abs_val:e}"))
+            .unwrap_or_else(|_| Decimal::from(0));
+        dec.round_with_mode(
+            -max_f,
+            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+        );
+        dec.trim_end();
+        if min_f > 0 {
+            dec.pad_end(-min_f);
+        }
+        let num_str = self.inner.format(&dec).write_to_string().into_owned();
+        let sign = if neg { "-" } else { "" };
+        self.apply_style(sign, &num_str)
     }
 }
 
@@ -1151,6 +1147,38 @@ mod tests {
         // Cache key roundtrip for NumberFormatter
         let usd0_rt = NumberFormatter::from_cache_key(&usd0.to_cache_key()).unwrap();
         assert_eq!(usd0_rt.format(12.6), "$13");
+
+        // Special values (NaN, ±Infinity, -0) preserve currency/percent affixes and sign
+        assert_eq!(usd.format(f64::NAN), "$NaN");
+        assert_eq!(usd.format(f64::INFINITY), "$∞");
+        assert_eq!(usd.format(f64::NEG_INFINITY), "-$∞");
+        assert_eq!(usd.format(-0.0), "-$0.00");
+        let pct_us = NumberFormatter::try_new(
+            &["en-US".into()],
+            "en-US",
+            NumberFormatOptions {
+                style: NumberStyle::Percent,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pct_us.format(f64::NAN), "NaN%");
+        assert_eq!(pct_us.format(f64::INFINITY), "∞%");
+        assert_eq!(pct_us.format(f64::NEG_INFINITY), "-∞%");
+        assert_eq!(pct_us.format(-0.0), "-0%");
+        let eur_de = NumberFormatter::try_new(
+            &["de-DE".into()],
+            "en-US",
+            NumberFormatOptions {
+                style: NumberStyle::Currency,
+                currency: Some("EUR".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eur_de.format(f64::NAN), "NaN\u{00A0}€");
+        assert_eq!(eur_de.format(-0.0), "-0,00\u{00A0}€");
+        assert_eq!(nf0.format(-0.0), "-0");
 
         // DateTimeFormat default & component years & full vs long style & TypeError on mix
         let epoch_ms = 1_736_957_375_000.0; // 2025-01-15T16:09:35Z (Wednesday)

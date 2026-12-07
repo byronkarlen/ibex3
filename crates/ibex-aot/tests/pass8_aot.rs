@@ -129,6 +129,21 @@ Object.assign(dst, { a: { v: 101 }, b: { v: 202 } });
 arr.push(...[{ v: 303 }, { v: 404 }]);
 churn();
 
+// 7. Exponentiation ignores mutable Math.pow/BigInt & postfix ++/-- preserves -0
+const origPow = Math.pow;
+const origBI = globalThis.BigInt;
+Math.pow = () => 99;
+globalThis.BigInt = () => 99n;
+function sq(x) { return x ** 2; }
+function bp(a, b) { return a ** b; }
+const powOk = sq(3) === 9 && bp(2n, 3n) === 8n;
+Math.pow = origPow;
+globalThis.BigInt = origBI;
+function postInc(x) { return x++; }
+function postDec(x) { return x--; }
+const postOk = Object.is(postInc(-0), -0) && Object.is(postInc("-0"), -0)
+  && Object.is(postDec(-0), -0) && Object.is(postDec("-0"), -0);
+
 console.log([
   s1.length === 3 && s2.length === 0,
   f1.join(",") === "9,9,9" && f2.join(",") === "1,2,3",
@@ -136,6 +151,7 @@ console.log([
   d.x === 42 && d.y === 7,
   gSum === 3 && count === 2 && voSum === 12,
   dst.a.v === 101 && dst.b.v === 202 && arr[0].v === 303 && arr[1].v === 404,
+  powOk && postOk,
 ].join(","));
 "#;
     let ibc = compile_source(
@@ -146,7 +162,7 @@ console.log([
         },
     )
     .expect("compile_source failed");
-    let expected = "true,true,true,true,true,true";
+    let expected = "true,true,true,true,true,true,true";
     assert_eq!(run_interpreted(&ibc), expected);
 
     let bin = dir.path().join("pass8_aot");

@@ -201,7 +201,7 @@ impl AgentSession {
                 .map_err(|e| AgentError::Snapshot(format!("base template capture: {e}")))?,
         );
 
-        let mut sess = Self {
+        let sess = Self {
             vm,
             driver,
             registry,
@@ -222,12 +222,11 @@ impl AgentSession {
             rng_state,
             turn_count: 0,
             fork_counter: 0,
-            base_state_chain: String::new(),
+            base_state_chain: "genesis".to_owned(),
             custom_rng: None,
             live_preludes,
             global_env_names,
         };
-        sess.base_state_chain = sess.compute_base_state_digest();
         Ok(sess)
     }
 
@@ -375,7 +374,7 @@ impl AgentSession {
             rng_state,
             turn_count: 0,
             fork_counter: 0,
-            base_state_chain: ckpt.base_state_digest.clone(),
+            base_state_chain: ckpt.base_state_chain.clone(),
             custom_rng: None,
             live_preludes,
             global_env_names,
@@ -462,7 +461,7 @@ impl AgentSession {
     pub fn compute_base_state_digest(&self) -> String {
         let prelude_dig = self.prelude_digest();
         let raw = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             AGENT_COMPILER_ABI_TAG,
             self.config.web_core.fingerprint(),
             self.config.initial_now_ms,
@@ -471,8 +470,56 @@ impl AgentSession {
             prelude_dig,
             self.workspace.merkle_digest(),
             digest_binding_names(&self.session_binding_names),
+            self.base_state_chain,
         );
         sha256_hex(raw.as_bytes())
+    }
+
+    pub(crate) fn advance_base_state_chain(&mut self, source: &str, report: &AgentTurnReport) {
+        if !self.stateful_session {
+            return;
+        }
+        let mut ledger_sig = String::new();
+        for e in &report.effect_ledger.entries {
+            ledger_sig.push_str(&e.tool);
+            ledger_sig.push(':');
+            ledger_sig.push_str(&e.requested_args_sha256);
+            ledger_sig.push(':');
+            ledger_sig.push_str(match &e.status {
+                crate::replay::EffectReceiptStatus::Committed { .. } => "C",
+                crate::replay::EffectReceiptStatus::Failed { .. } => "F",
+                crate::replay::EffectReceiptStatus::NotDispatched => "N",
+                crate::replay::EffectReceiptStatus::Indeterminate => "I",
+                crate::replay::EffectReceiptStatus::Pending => "P",
+            });
+            ledger_sig.push(';');
+        }
+        let res_sig = report
+            .result_json
+            .as_ref()
+            .map(JsonValue::to_json_string)
+            .or_else(|| report.result_summary.clone())
+            .unwrap_or_default();
+        let err_sig = report
+            .error
+            .as_ref()
+            .map(|e| format!("{}:{}", e.kind, e.message))
+            .unwrap_or_default();
+        let step = format!(
+            "{}|turn:{}|src:{}|ok:{}|res:{}|err:{}|ws:{}|binds:{}|rng:{}|taint:{:x}|ledger:{}",
+            self.base_state_chain,
+            self.turn_count,
+            sha256_hex(source.as_bytes()),
+            report.ok,
+            sha256_hex(res_sig.as_bytes()),
+            sha256_hex(err_sig.as_bytes()),
+            self.workspace.merkle_digest(),
+            digest_binding_names(&self.session_binding_names),
+            self.rng_state.load(Ordering::Relaxed),
+            report.taint_mask,
+            sha256_hex(ledger_sig.as_bytes()),
+        );
+        self.base_state_chain = sha256_hex(step.as_bytes());
     }
 
     /// Monotonically advance `turn_epoch` to at least `floor` (used when rebuilding a session
