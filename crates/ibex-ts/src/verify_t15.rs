@@ -171,6 +171,7 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
             }
             Tnum::UNKNOWN
         }
+        ExprKind::RangedCheck { expr, .. } => eval_expr_tnum_dbm(expr, state, vmap),
         ExprKind::Un { op: UnOp::BitNot, arg } => eval_expr_tnum_dbm(arg, state, vmap).bitnot(),
         ExprKind::Bin { op, left, right } => {
             let l = eval_expr_tnum_dbm(left, state, vmap);
@@ -230,6 +231,7 @@ pub fn eval_expr_tnum(e: &Expr, known: &BTreeMap<LocalId, Tnum>) -> Tnum {
         ExprKind::LitI32(v) => Tnum::constant(*v as u32),
         ExprKind::LitU32(v) => Tnum::constant(*v),
         ExprKind::Local(l) => known.get(l).copied().unwrap_or(Tnum::UNKNOWN),
+        ExprKind::RangedCheck { expr, .. } => eval_expr_tnum(expr, known),
         ExprKind::Un { op: UnOp::BitNot, arg } => eval_expr_tnum(arg, known).bitnot(),
         ExprKind::Bin { op, left, right } => {
             let l = eval_expr_tnum(left, known);
@@ -477,6 +479,7 @@ fn const_f64_val(e: &Expr) -> Option<f64> {
         ExprKind::LitF64(v) if v.is_finite() => Some(*v),
         ExprKind::LitI32(v) => Some(*v as f64),
         ExprKind::LitU32(v) => Some(*v as f64),
+        ExprKind::RangedCheck { expr, .. } => const_f64_val(expr),
         ExprKind::Un { op: UnOp::Neg, arg } => const_f64_val(arg).map(|v| -v),
         _ => None,
     }
@@ -519,6 +522,7 @@ fn eval_finite_expr(
             Ty::I53 => FloatInterval::finite_range(-9007199254740991.0, 9007199254740991.0),
             _ => eval_finite_expr(arg, env, violations),
         },
+        ExprKind::RangedCheck { expr, .. } => eval_finite_expr(expr, env, violations),
         ExprKind::Un { op: UnOp::Neg, arg } => eval_finite_expr(arg, env, violations).neg_iv(),
         ExprKind::Bin { op, left, right } if e.ty == Ty::F64 => {
             let l = eval_finite_expr(left, env, violations);

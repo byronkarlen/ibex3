@@ -4,13 +4,13 @@ use std::fmt::Write as _;
 
 use crate::diag::DiagBag;
 use crate::ir::*;
-use crate::repair_packet::{RepairPacket, build_repair_packet};
+use crate::repair_packet::{FnPacketMeta, RepairPacket};
 use crate::types::{StructId, Ty};
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_farkas::{LinFactStore, LinIneq, eval_lin_form, prove_farkas};
 use crate::verify_summary::FnSummary;
 use crate::verify_t1::{FnVarMap, FnVerifier, ObligationStatus};
-use crate::verify_t1_eval::eval_interval;
+use crate::verify_t1_eval::{eval_interval, eval_lin_expr, expr_is_domain_limit};
 
 /// Build entry DBM for a function, injecting scalar/buffer/struct/union domain bounds AND
 /// `Ranged<Lo, Hi>` parameter and struct-field bounds (enforced at FFI boundaries and call sites).
@@ -133,20 +133,16 @@ pub(crate) fn check_ranged_call_args(
 
 /// Fail-closed check when `FnVarMap::build` exceeds `MAX_DBM_VARS`:
 /// clear callee `ret_range` so no caller trusts an unverified range, and emit `IBX2014`
-/// if this function declares any `Ranged` local/return or calls any `Ranged` parameter.
+/// if this function touches ANY `Ranged` obligation (local, return, call arg, `RangedCheck`, or ranged struct/union literal).
 pub(crate) fn fail_closed_ranged_on_vmap_overflow(
+    module: &Module,
     func: &Function,
     fn_summaries: &mut [FnSummary],
     fi: usize,
     diags: &mut DiagBag,
 ) {
     fn_summaries[fi].ret_range = None;
-    let has_local_range = func
-        .locals
-        .iter()
-        .any(|l| !l.is_param && l.range.is_some());
-    let has_ranged_call = stmts_call_ranged(&func.body, fn_summaries);
-    if func.ret_range.is_some() || has_local_range || has_ranged_call {
+    if fn_has_ranged_obligations(module, func, fn_summaries) {
         diags.error(
             "IBX2014",
             func.span,
@@ -160,99 +156,478 @@ pub(crate) fn fail_closed_ranged_on_vmap_overflow(
     }
 }
 
-fn stmts_call_ranged(stmts: &[Stmt], summaries: &[FnSummary]) -> bool {
+pub(crate) fn struct_has_ranged_field(module: &Module, sid: StructId) -> bool {
+    module
+        .types
+        .struct_def(sid)
+        .fields
+        .iter()
+        .any(|f| f.range.is_some())
+}
+
+pub(crate) fn fn_has_ranged_obligations(
+    module: &Module,
+    func: &Function,
+    summaries: &[FnSummary],
+) -> bool {
+    func.ret_range.is_some()
+        || func.locals.iter().any(|l| !l.is_param && l.range.is_some())
+        || stmts_have_ranged_obligations(module, &func.body, summaries)
+}
+
+fn stmts_have_ranged_obligations(module: &Module, stmts: &[Stmt], summaries: &[FnSummary]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::ExprStmt { expr: init, .. } => {
-            expr_calls_ranged(init, summaries)
-        }
+        Stmt::Let { init, .. }
+        | Stmt::Assign { value: init, .. }
+        | Stmt::ExprStmt { expr: init, .. }
+        | Stmt::Contract { cond: init, .. }
+        | Stmt::Fail { code: init, .. } => expr_has_ranged_obligations(module, init, summaries),
+        Stmt::Print { args, .. } => args
+            .iter()
+            .any(|a| expr_has_ranged_obligations(module, a, summaries)),
         Stmt::IndexAssign { buf, index, value, .. } => {
-            expr_calls_ranged(buf, summaries)
-                || expr_calls_ranged(index, summaries)
-                || expr_calls_ranged(value, summaries)
+            expr_has_ranged_obligations(module, buf, summaries)
+                || expr_has_ranged_obligations(module, index, summaries)
+                || expr_has_ranged_obligations(module, value, summaries)
         }
         Stmt::BinaryWrite { buf, offset, value, .. } => {
-            expr_calls_ranged(buf, summaries)
-                || expr_calls_ranged(offset, summaries)
-                || expr_calls_ranged(value, summaries)
+            expr_has_ranged_obligations(module, buf, summaries)
+                || expr_has_ranged_obligations(module, offset, summaries)
+                || expr_has_ranged_obligations(module, value, summaries)
         }
         Stmt::If { cond, then_body, else_body, .. } => {
-            expr_calls_ranged(cond, summaries)
-                || stmts_call_ranged(then_body, summaries)
-                || stmts_call_ranged(else_body, summaries)
+            expr_has_ranged_obligations(module, cond, summaries)
+                || stmts_have_ranged_obligations(module, then_body, summaries)
+                || stmts_have_ranged_obligations(module, else_body, summaries)
         }
         Stmt::While { cond, body, .. } => {
-            expr_calls_ranged(cond, summaries) || stmts_call_ranged(body, summaries)
+            expr_has_ranged_obligations(module, cond, summaries)
+                || stmts_have_ranged_obligations(module, body, summaries)
         }
         Stmt::ForCounted(cf) => {
-            expr_calls_ranged(&cf.init, summaries)
-                || expr_calls_ranged(&cf.limit, summaries)
-                || stmts_call_ranged(&cf.body, summaries)
+            expr_has_ranged_obligations(module, &cf.init, summaries)
+                || expr_has_ranged_obligations(module, &cf.limit, summaries)
+                || stmts_have_ranged_obligations(module, &cf.body, summaries)
         }
         Stmt::SwitchUnion { arms, default_body, .. } => {
-            arms.iter().any(|a| stmts_call_ranged(&a.body, summaries))
-                || stmts_call_ranged(default_body, summaries)
+            arms.iter()
+                .any(|a| stmts_have_ranged_obligations(module, &a.body, summaries))
+                || stmts_have_ranged_obligations(module, default_body, summaries)
         }
         Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
-            expr_calls_ranged(scrutinee, summaries)
-                || arms.iter().any(|(_, b)| stmts_call_ranged(b, summaries))
-                || stmts_call_ranged(default_body, summaries)
+            expr_has_ranged_obligations(module, scrutinee, summaries)
+                || arms
+                    .iter()
+                    .any(|(_, b)| stmts_have_ranged_obligations(module, b, summaries))
+                || stmts_have_ranged_obligations(module, default_body, summaries)
         }
-        Stmt::Return { value: Some(v), .. } => expr_calls_ranged(v, summaries),
-        _ => false,
+        Stmt::Return { value: Some(v), .. } => expr_has_ranged_obligations(module, v, summaries),
+        Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => false,
     })
 }
 
-fn expr_calls_ranged(e: &Expr, summaries: &[FnSummary]) -> bool {
+fn expr_has_ranged_obligations(module: &Module, e: &Expr, summaries: &[FnSummary]) -> bool {
     match &e.kind {
+        ExprKind::RangedCheck { .. } => true,
+        ExprKind::StructLit { struct_id, fields }
+        | ExprKind::UnionLit { struct_id, fields, .. } => {
+            struct_has_ranged_field(module, *struct_id)
+                || fields
+                    .iter()
+                    .any(|a| expr_has_ranged_obligations(module, a, summaries))
+        }
         ExprKind::Call { callee, args } => {
             summaries
                 .get(callee.0 as usize)
                 .is_some_and(|s| s.param_ranges.iter().any(Option::is_some))
-                || args.iter().any(|a| expr_calls_ranged(a, summaries))
+                || args
+                    .iter()
+                    .any(|a| expr_has_ranged_obligations(module, a, summaries))
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            expr_calls_ranged(left, summaries) || expr_calls_ranged(right, summaries)
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            expr_has_ranged_obligations(module, left, summaries)
+                || expr_has_ranged_obligations(module, right, summaries)
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::FieldGet { base: arg, .. } => {
-            expr_calls_ranged(arg, summaries)
-        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::Old(arg) => expr_has_ranged_obligations(module, arg, summaries),
         ExprKind::Ternary { cond, then_expr, else_expr } => {
-            expr_calls_ranged(cond, summaries)
-                || expr_calls_ranged(then_expr, summaries)
-                || expr_calls_ranged(else_expr, summaries)
+            expr_has_ranged_obligations(module, cond, summaries)
+                || expr_has_ranged_obligations(module, then_expr, summaries)
+                || expr_has_ranged_obligations(module, else_expr, summaries)
         }
-        ExprKind::StructLit { fields, .. } | ExprKind::UnionLit { fields, .. } | ExprKind::Math { args: fields, .. } => {
-            fields.iter().any(|a| expr_calls_ranged(a, summaries))
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::Subarray { base, start, end, .. } => {
+            expr_has_ranged_obligations(module, base, summaries)
+                || expr_has_ranged_obligations(module, start, summaries)
+                || expr_has_ranged_obligations(module, end, summaries)
         }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_has_ranged_obligations(module, lo, summaries)
+                || expr_has_ranged_obligations(module, hi, summaries)
+                || expr_has_ranged_obligations(module, body, summaries)
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::CallParam { args, .. } => args
+            .iter()
+            .any(|a| expr_has_ranged_obligations(module, a, summaries)),
         _ => false,
     }
 }
 
-/// Prove `lo <= dv <= hi` using DBM bounds and Farkas linear facts for a ranged local.
-pub(crate) fn check_ranged_local(
-    v: &mut FnVerifier<'_>,
-    local: LocalId,
-    local_name: &str,
-    range: (i128, i128),
-    span: u32,
-    state: &Dbm,
+/// Verify all top-level `module.globals` initializers against `GlobalDecl.range`,
+/// nested `ExprKind::RangedCheck`, and ranged `StructLit`/`UnionLit` fields.
+pub(crate) fn verify_globals_ranged(
+    module: &Module,
+    fn_summaries: &[FnSummary],
+    diags: &mut DiagBag,
 ) {
+    if module.globals.is_empty() {
+        return;
+    }
+    let mut sfr = std::collections::BTreeMap::new();
+    for s in &module.types.structs {
+        for (fi, fld) in s.fields.iter().enumerate() {
+            if let Some(r) = fld.range {
+                sfr.insert((s.id, fi), r);
+            }
+        }
+    }
+    let vmap = FnVarMap {
+        local_var: Default::default(),
+        len_var: Default::default(),
+        old_local_var: Default::default(),
+        for_lim_var: Default::default(),
+        struct_field_var: Default::default(),
+        union_tag_var: Default::default(),
+        union_field_var: Default::default(),
+        struct_field_ranges: sfr,
+        local_struct_id: Default::default(),
+        result_var: None,
+        names: vec!["0".to_owned()],
+        thresholds: Vec::new(),
+    };
+    let state = Dbm::top(1);
+    let facts = LinFactStore::default();
+    for g in &module.globals {
+        verify_global_expr_ranged(module, &g.name, &g.init, &state, &facts, &vmap, fn_summaries, diags);
+        if let Some((lo, hi)) = g.range
+            && !matches!(g.init.kind, ExprKind::RangedCheck { lo: rlo, hi: rhi, .. } if rlo == lo && rhi == hi)
+            && !prove_expr_in_range(&g.init, (lo, hi), &state, &facts, &vmap, fn_summaries)
+        {
+            diags.error(
+                "IBX2014",
+                g.span,
+                format!("Cannot prove global `{}` satisfies `Ranged<{lo}, {hi}>`", g.name),
+                "Top-level `Ranged<Lo, Hi>` globals must be statically proved within bounds.",
+                format!("Ensure the initializer of `{}` lies within `[{lo}, {hi}]`.", g.name),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_global_expr_ranged(
+    module: &Module,
+    gname: &str,
+    e: &Expr,
+    state: &Dbm,
+    facts: &LinFactStore,
+    vmap: &FnVarMap,
+    fn_summaries: &[FnSummary],
+    diags: &mut DiagBag,
+) {
+    match &e.kind {
+        ExprKind::RangedCheck { expr, lo, hi } => {
+            verify_global_expr_ranged(module, gname, expr, state, facts, vmap, fn_summaries, diags);
+            if !prove_expr_in_range(expr, (*lo, *hi), state, facts, vmap, fn_summaries) {
+                diags.error(
+                    "IBX2014",
+                    e.span,
+                    format!("Cannot prove branded initializer of global `{gname}` satisfies `Ranged<{lo}, {hi}>`"),
+                    "Refinement bounds on `brand<Target>(x)` are verified statically at global initialization.",
+                    format!("Ensure the argument lies within `[{lo}, {hi}]`."),
+                );
+            }
+        }
+        ExprKind::StructLit { struct_id, fields }
+        | ExprKind::UnionLit { struct_id, fields, .. } => {
+            let sdef = module.types.struct_def(*struct_id);
+            for (fi, fe) in fields.iter().enumerate() {
+                verify_global_expr_ranged(module, gname, fe, state, facts, vmap, fn_summaries, diags);
+                if let Some((lo, hi)) = sdef.fields.get(fi).and_then(|f| f.range)
+                    && !prove_expr_in_range(fe, (lo, hi), state, facts, vmap, fn_summaries)
+                {
+                    let fname = &sdef.fields[fi].name;
+                    diags.error(
+                        "IBX2014",
+                        fe.span,
+                        format!("Cannot prove field `{}.{fname}` in global `{gname}` satisfies `Ranged<{lo}, {hi}>`", sdef.name),
+                        "Every `Ranged` struct field must be statically proved within bounds.",
+                        format!("Ensure `{fname}` lies within `[{lo}, {hi}]`."),
+                    );
+                }
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            verify_global_expr_ranged(module, gname, left, state, facts, vmap, fn_summaries, diags);
+            verify_global_expr_ranged(module, gname, right, state, facts, vmap, fn_summaries, diags);
+        }
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
+            verify_global_expr_ranged(module, gname, arg, state, facts, vmap, fn_summaries, diags);
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            verify_global_expr_ranged(module, gname, cond, state, facts, vmap, fn_summaries, diags);
+            verify_global_expr_ranged(module, gname, then_expr, state, facts, vmap, fn_summaries, diags);
+            verify_global_expr_ranged(module, gname, else_expr, state, facts, vmap, fn_summaries, diags);
+        }
+        ExprKind::Call { args, .. } | ExprKind::Math { args, .. } => {
+            for a in args {
+                verify_global_expr_ranged(module, gname, a, state, facts, vmap, fn_summaries, diags);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Check any `ExprKind::RangedCheck` nodes embedded inside contract expressions (`assert`/`ensures`/`requires`/`invariant`).
+pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: &Dbm) {
     if !v.discharge || state.is_bottom() {
         return;
     }
+    match &e.kind {
+        ExprKind::RangedCheck { expr, lo, hi } => {
+            check_ranged_in_contract(v, expr, state);
+            check_ranged_expr(v, "ranged-brand", "branded value", expr, (*lo, *hi), e.span, state);
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            check_ranged_in_contract(v, left, state);
+            check_ranged_in_contract(v, right, state);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
+            check_ranged_in_contract(v, cond, state);
+            check_ranged_in_contract(v, then_expr, state);
+            check_ranged_in_contract(v, else_expr, state);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            check_ranged_in_contract(v, lo, state);
+            check_ranged_in_contract(v, hi, state);
+            check_ranged_in_contract(v, body, state);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. } => {
+            for a in args {
+                check_ranged_in_contract(v, a, state);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sound fixed-point Houdini strengthening for `Ranged<Lo, Hi>` locals after loop widening
+/// (LLP 0017.006 §2.1.4): returns `Some(cand)` ONLY if elimination reaches a fixed point
+/// (`!dropped`) AND passes an explicit independent witness check `entry <= cand && step(cand) <= cand`.
+pub(crate) fn strengthen_ranged_locals<F>(
+    entry: &Dbm,
+    safe_inv: &Dbm,
+    local_ranges: &[Option<(i128, i128)>],
+    vmap: &FnVarMap,
+    step_fn: &mut F,
+) -> Option<Dbm>
+where
+    F: FnMut(&Dbm) -> Dbm,
+{
+    if entry.is_bottom() || safe_inv.is_bottom() {
+        return None;
+    }
+    let mut cands: Vec<(usize, i128, i128)> = Vec::new();
+    for (idx, r_opt) in local_ranges.iter().enumerate() {
+        let Some((lo, hi)) = *r_opt else {
+            continue;
+        };
+        let Some(&dv) = vmap.local_var.get(&LocalId(idx as u32)) else {
+            continue;
+        };
+        let (elo, ehi) = entry.bounds(dv);
+        if elo.is_some_and(|l| l >= lo) && ehi.is_some_and(|h| h <= hi) {
+            cands.push((dv, lo, hi));
+        }
+    }
+    cands.truncate(32);
+    if cands.is_empty() {
+        return None;
+    }
+    let mut active = vec![true; cands.len()];
+    let max_rounds = cands.len() + 1;
+    let mut converged = false;
+    for _ in 0..max_rounds {
+        let mut cand = safe_inv.clone();
+        for (i, &(dv, lo, hi)) in cands.iter().enumerate() {
+            if active[i] {
+                cand.add_range(dv, lo, hi);
+            }
+        }
+        if cand.is_bottom() {
+            return None;
+        }
+        let post = step_fn(&cand);
+        if post.is_bottom() {
+            converged = true;
+            break;
+        }
+        let mut dropped = false;
+        for (i, &(dv, lo, hi)) in cands.iter().enumerate() {
+            if !active[i] {
+                continue;
+            }
+            let (plo, phi) = post.bounds(dv);
+            if !plo.is_some_and(|l| l >= lo) || !phi.is_some_and(|h| h <= hi) {
+                active[i] = false;
+                dropped = true;
+            }
+        }
+        if !dropped {
+            converged = true;
+            break;
+        }
+    }
+    if !converged || !active.iter().any(|&a| a) {
+        return None;
+    }
+    let mut cand = safe_inv.clone();
+    for (i, &(dv, lo, hi)) in cands.iter().enumerate() {
+        if active[i] {
+            cand.add_range(dv, lo, hi);
+        }
+    }
+    cand.close_canonical();
+    if cand.is_bottom() || !entry.le(&cand) {
+        return None;
+    }
+    let verify_post = step_fn(&cand);
+    if !verify_post.is_bottom() && !verify_post.le(&cand) {
+        return None;
+    }
+    Some(cand)
+}
+
+/// Soundness pass (LLP 0017.006 §2.1.1): when a function retains `unchecked_depends_on_requires`
+/// (meaning its `requires(...)` are erasable under default `ContractMode::Erase`), verify all
+/// `Ranged` obligations from `entry` WITHOUT assuming `requires(...)` so erasable contracts
+/// can never launder forged `Ranged` values into structs, callees, or FFI returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ranged_without_requires(
+    module: &Module,
+    func: &Function,
+    vmap: &FnVarMap,
+    global_const_lens: &[Option<i128>],
+    struct_field_ranges: &[(StructId, usize, String, (i128, i128))],
+    fn_summaries: &[FnSummary],
+    packet_meta: Option<&FnPacketMeta<'_>>,
+    repair_packets: &mut Vec<RepairPacket>,
+    diags: &mut DiagBag,
+) {
+    let mut sum_clone = fn_summaries.to_vec();
+    let entry_no_req = build_entry_dbm(module, func, vmap, global_const_lens);
+    let local_ranges: Vec<Option<(i128, i128)>> = func.locals.iter().map(|l| l.range).collect();
+    let local_names: Vec<String> = func.locals.iter().map(|l| l.name.clone()).collect();
+    let mut body_clone = func.body.clone();
+    let mut dummy_obs = Vec::new();
+    let mut dummy_wit = Vec::new();
+    let mut dummy_lf = Vec::new();
+    let mut dummy_fc = Vec::new();
+    let mut dummy_unp = false;
+    let mut verifier = FnVerifier {
+        fn_name: &func.name,
+        ret_ty: func.ret_ty,
+        ret_range: func.ret_range,
+        local_ranges: &local_ranges,
+        local_names: &local_names,
+        struct_field_ranges,
+        vmap,
+        diags,
+        obligations: &mut dummy_obs,
+        loop_witnesses: &mut dummy_wit,
+        repair_packets,
+        line_facts: &mut dummy_lf,
+        farkas_certs: &mut dummy_fc,
+        facts: LinFactStore::default(),
+        recorded_lines: std::collections::BTreeSet::new(),
+        fn_summaries: &mut sum_clone,
+        unproved_while: &mut dummy_unp,
+        ob_seq: 0,
+        discharge: true,
+        houdini_hints: Vec::new(),
+        packet_meta,
+        cur_stmt_span: func.span,
+        cur_stmt_in_block: true,
+        in_loop: false,
+        loop_body_open_brace_end: None,
+    };
+    let _ = verifier.exec_stmts(&mut body_clone, entry_no_req);
+}
+
+/// Prove `lo <= local <= hi` using post-assign DBM/Farkas OR pre-assign `rhs` range proof.
+/// On failure, emits `IBX2014` + `RepairPacket` v2 anchored on `rhs` under `pre_state` so
+/// `add_guard` checks the RHS value before declaration/mutation (`LLP 0017.006 §4.1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_ranged_local_with_rhs(
+    v: &mut FnVerifier<'_>,
+    local: LocalId,
+    local_name: &str,
+    rhs: &Expr,
+    range: (i128, i128),
+    span: u32,
+    pre_state: &Dbm,
+    post_state: &Dbm,
+) {
+    if !v.discharge || post_state.is_bottom() {
+        return;
+    }
     let (lo, hi) = range;
-    let proved = v.vmap.local_var.get(&local).is_some_and(|&dv| {
-        let (blo, bhi) = state.bounds(dv);
+    let proved_post = v.vmap.local_var.get(&local).is_some_and(|&dv| {
+        let (blo, bhi) = post_state.bounds(dv);
         let lo_ok = blo.is_some_and(|l| l >= lo)
-            || prove_farkas(&v.facts, state, &LinIneq::from_terms([(dv, -1)], -lo)).is_some();
+            || prove_farkas(&v.facts, post_state, &LinIneq::from_terms([(dv, -1)], -lo)).is_some();
         let hi_ok = bhi.is_some_and(|h| h <= hi)
-            || prove_farkas(&v.facts, state, &LinIneq::from_terms([(dv, 1)], hi)).is_some();
+            || prove_farkas(&v.facts, post_state, &LinIneq::from_terms([(dv, 1)], hi)).is_some();
         lo_ok && hi_ok
     });
+    let proved = proved_post
+        || prove_expr_in_range(rhs, range, pre_state, &v.facts, v.vmap, v.fn_summaries);
     let (line, col) = v.diags.line_col(span);
     let label = format!("{local_name} in [{lo}, {hi}]");
     if proved {
@@ -266,19 +641,14 @@ pub(crate) fn check_ranged_local(
         );
     } else {
         v.push_obligation("ranged", line, col, ObligationStatus::Residual, &label, "");
-        emit_ranged_error(
-            v.diags,
-            v.repair_packets,
-            v.fn_name,
-            v.ret_ty,
-            v.ret_range,
+        emit_ranged_error_expr(
+            v,
             "ranged",
+            &format!("`{local_name}`"),
+            rhs,
+            range,
             span,
-            &format!("Cannot prove `{local_name}` satisfies `Ranged<{lo}, {hi}>`"),
-            &format!("{local_name} >= {lo} && {local_name} <= {hi}"),
-            state,
-            v.vmap,
-            &v.houdini_hints,
+            pre_state,
         );
     }
 }
@@ -298,10 +668,14 @@ pub(crate) fn prove_expr_in_range(
         && let Some(sum) = fn_summaries.get(callee.0 as usize)
     {
         for bound in [sum.ret_bounds, sum.ret_range].into_iter().flatten() {
-            iv = Some(match iv {
-                Some((a, b)) => (a.max(bound.0), b.min(bound.1)),
-                None => bound,
-            });
+            iv = match iv {
+                Some((a, b)) => {
+                    let lo = a.max(bound.0);
+                    let hi = b.min(bound.1);
+                    (lo <= hi).then_some((lo, hi))
+                }
+                None => Some(bound),
+            };
         }
     }
     if let Some((elo, ehi)) = iv
@@ -358,62 +732,111 @@ pub(crate) fn check_ranged_expr(
         );
     } else {
         v.push_obligation(kind, line, col, ObligationStatus::Residual, &label, "");
-        emit_ranged_error(
-            v.diags,
-            v.repair_packets,
-            v.fn_name,
-            v.ret_ty,
-            v.ret_range,
-            kind,
-            span,
-            &format!("Cannot prove {what} satisfies `Ranged<{lo}, {hi}>`"),
-            &format!("val >= {lo} && val <= {hi}"),
-            state,
-            v.vmap,
-            &v.houdini_hints,
-        );
+        emit_ranged_error_expr(v, kind, what, expr, range, span, state);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_ranged_error(
-    diags: &mut DiagBag,
-    repair_packets: &mut Vec<RepairPacket>,
-    fn_name: &str,
-    ret_ty: Ty,
-    ret_range: Option<(i128, i128)>,
-    kind: &'static str,
-    span: u32,
-    msg: &str,
-    bridge: &str,
+/// Build a real negated-constraint DBM (`state ∧ expr < lo` or `state ∧ expr > hi`) or
+/// verified multi-variable linear violation vertex (`LLP 0017.006 §4.2`).
+fn build_ranged_counter(
+    expr: &Expr,
+    range: (i128, i128),
     state: &Dbm,
+    facts: &LinFactStore,
     vmap: &FnVarMap,
-    houdini_hints: &[String],
+) -> (Option<Dbm>, Option<Vec<i128>>, bool, bool) {
+    let (lo, hi) = range;
+    if let Some(lv) = eval_lin_expr(expr, state, vmap) {
+        let mut below = state.clone();
+        let lo_fails = if lv.var == 0 {
+            lv.off < lo
+        } else {
+            below.add_upper(lv.var, lo - 1 - lv.off);
+            !below.is_bottom()
+        };
+        let mut above = state.clone();
+        let hi_fails = if lv.var == 0 {
+            lv.off > hi
+        } else {
+            above.add_lower(lv.var, hi + 1 - lv.off);
+            !above.is_bottom()
+        };
+        let cdbm = if lo_fails && lv.var != 0 {
+            Some(below)
+        } else if hi_fails && lv.var != 0 {
+            Some(above)
+        } else if lo_fails || hi_fails {
+            Some(state.clone())
+        } else {
+            None
+        };
+        return (cdbm, None, lo_fails, hi_fails);
+    }
+    let iv = eval_interval(expr, state, vmap);
+    let lo_fails = !matches!(iv, Some((l, _)) if l >= lo);
+    let hi_fails = !matches!(iv, Some((_, h)) if h <= hi);
+    if let Some(form) = eval_lin_form(expr, facts, state, vmap)
+        && let Some(vals) = state.extract_vertex()
+    {
+        let mut eval = Some(form.constant);
+        for (&dv, &c) in &form.coeffs {
+            eval = eval.and_then(|acc| {
+                vals.get(dv)
+                    .and_then(|&xv| c.checked_mul(xv))
+                    .and_then(|p| acc.checked_add(p))
+            });
+        }
+        if let Some(val) = eval
+            && (val < lo || val > hi)
+        {
+            return (None, Some(vals), lo_fails, hi_fails);
+        }
+    }
+    (None, None, lo_fails, hi_fails)
+}
+
+fn emit_ranged_error_expr(
+    v: &mut FnVerifier<'_>,
+    kind: &'static str,
+    what: &str,
+    expr: &Expr,
+    range: (i128, i128),
+    span: u32,
+    state: &Dbm,
 ) {
-    let (line, col) = diags.line_col(span);
-    diags.error(
+    let (lo, hi) = range;
+    let expr_s = v.pretty_expr(expr, true);
+    let (cdbm, override_v, lo_fails, hi_fails) =
+        build_ranged_counter(expr, range, state, &v.facts, v.vmap);
+    let bridge = match (lo_fails, hi_fails) {
+        (true, false) => format!("{expr_s} >= {lo}"),
+        (false, true) => format!("{expr_s} <= {hi}"),
+        _ => format!("{expr_s} >= {lo} && {expr_s} <= {hi}"),
+    };
+    let msg = format!("Cannot prove {what} satisfies `Ranged<{lo}, {hi}>`");
+    let (line, col) = v.diags.line_col(span);
+    v.diags.error(
         "IBX2014",
         span,
-        msg.to_owned(),
+        msg.clone(),
         "Refinement type `Ranged<Lo, Hi>` requires static Tier 1 proof at every narrowing assignment, call argument, and return.",
-        format!("Guard with `if (!({bridge})) ...`, clamp with `Math.min`/`Math.max`, or strengthen `requires(...)`."),
+        format!(
+            "Guard with `if (!({bridge})) ...`, clamp with `Math.min`/`Math.max`, or strengthen `requires(...)`."
+        ),
     );
-    repair_packets.push(build_repair_packet(
-        fn_name,
-        ret_ty,
-        ret_range,
+    v.push_repair_packet(
         kind,
         line,
         col,
-        msg,
-        bridge,
+        &msg,
+        &bridge,
         state,
-        None,
-        vmap,
-        false,
-        bridge.to_owned(),
-        houdini_hints.to_vec(),
-    ));
+        cdbm.as_ref(),
+        override_v.as_deref(),
+        expr_is_domain_limit(expr),
+        bridge.clone(),
+        true,
+    );
 }
 
 /// Emit warning-free strict ISO C11 range boundary checks for exported `Ranged<Lo, Hi>` params

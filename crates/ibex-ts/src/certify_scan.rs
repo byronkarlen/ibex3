@@ -170,7 +170,8 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
@@ -452,7 +453,10 @@ pub(crate) fn scan_loop_expr(
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => scan_loop_expr(arg, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
+            scan_loop_expr(arg, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed)
+        }
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -614,7 +618,8 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => mark_unchecked_in_expr(arg, iv, hoisted),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => mark_unchecked_in_expr(arg, iv, hoisted),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -790,7 +795,8 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => has_any_checked_indexing_expr(arg),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => has_any_checked_indexing_expr(arg),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -953,7 +959,10 @@ pub(crate) fn scan_expr_written_params(
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => scan_expr_written_params(arg, params, forwards),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
+            scan_expr_written_params(arg, params, forwards)
+        }
         ExprKind::IndexGet { buf, index, .. }
         | ExprKind::SlabAtField {
             slab: buf, index, ..

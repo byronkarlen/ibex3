@@ -47,7 +47,7 @@ impl Checker {
                     };
                     match &d.id {
                         BindingPattern::ObjectPattern(obj_pat) => {
-                            self.check_object_pattern_decl(obj_pat, init_ast, is_const, d.span.start, ctx, out);
+                            self.check_object_pattern_decl(obj_pat, init_ast, is_const, vdecl.span.start, ctx, out);
                         }
                         BindingPattern::BindingIdentifier(id) => {
                             let name = id.name.to_string();
@@ -93,6 +93,19 @@ impl Checker {
                                 );
                             }
                             let eff_brand = if declared.is_some() { decl_brand } else { init_brand };
+                            let eff_range = decl_range.or_else(|| {
+                                if !is_const {
+                                    return None;
+                                }
+                                match &init.kind {
+                                    ExprKind::RangedCheck { lo, hi, .. } => Some((*lo, *hi)),
+                                    ExprKind::Call { callee, .. } => self
+                                        .fn_sigs
+                                        .get(callee.0 as usize)
+                                        .and_then(|s| s.ret_range),
+                                    _ => None,
+                                }
+                            });
                             let is_ro = ty.is_buffer() && self.is_readonly_buf(&init, ctx);
                             let lid = ctx.add_local_with_mode(
                                 name,
@@ -103,14 +116,15 @@ impl Checker {
                                 ParamMode::InOut,
                                 is_ro,
                             );
-                            ctx.locals[lid.0 as usize].range = decl_range;
+                            ctx.locals[lid.0 as usize].range = eff_range;
+                            ctx.locals[lid.0 as usize].brand = eff_brand;
                             if let Some(b) = eff_brand {
                                 ctx.local_brands.insert(lid, b);
                             }
                             out.push(Stmt::Let {
                                 local: lid,
                                 init,
-                                span: d.span.start,
+                                span: vdecl.span.start,
                             });
                         }
                         _ => {
@@ -182,10 +196,17 @@ impl Checker {
                 }
                 invalidate_reassigned_narrowed(&then_body, &mut ctx.narrowed);
                 invalidate_reassigned_narrowed(&else_body, &mut ctx.narrowed);
+                let then_braced = matches!(ifs.consequent, Statement::BlockStatement(_));
+                let else_braced = ifs
+                    .alternate
+                    .as_ref()
+                    .is_some_and(|a| matches!(a, Statement::BlockStatement(_)));
                 out.push(Stmt::If {
                     cond,
                     then_body,
                     else_body,
+                    then_braced,
+                    else_braced,
                     span: ifs.span.start,
                 });
             }
@@ -193,6 +214,11 @@ impl Checker {
                 let mut req = self.req_for_span(w.span.start);
                 let cond = self.check_expr(&w.test, Some(Ty::Bool), ctx);
                 self.expect_type(Ty::Bool, cond.ty, w.test.span().start, "`while` condition");
+                let body_open_brace_end = if let Statement::BlockStatement(b) = &w.body {
+                    Some(b.span.start.saturating_add(1))
+                } else {
+                    None
+                };
                 let mut body = Vec::new();
                 ctx.loop_depth += 1;
                 ctx.loop_req_stack.push(CertReq::default());
@@ -208,6 +234,7 @@ impl Checker {
                     cond,
                     body,
                     req,
+                    body_open_brace_end,
                     span: w.span.start,
                 });
             }
@@ -333,6 +360,7 @@ impl Checker {
                             let eff_brand = if declared.is_some() { decl_brand } else { init_brand };
                             let lid = ctx.add_local(name, sym, ty, false, false);
                             ctx.locals[lid.0 as usize].range = decl_range;
+                            ctx.locals[lid.0 as usize].brand = eff_brand;
                             if let Some(b) = eff_brand {
                                 ctx.local_brands.insert(lid, b);
                             }
@@ -377,10 +405,16 @@ impl Checker {
             rewrite_continues_with_update(&mut body, &upd_stmts);
             body.extend(upd_stmts);
         }
+        let body_open_brace_end = if let Statement::BlockStatement(b) = &f.body {
+            Some(b.span.start.saturating_add(1))
+        } else {
+            None
+        };
         out.push(Stmt::While {
             cond,
             body,
             req,
+            body_open_brace_end,
             span: f.span.start,
         });
     }
@@ -555,6 +589,11 @@ impl Checker {
         ctx.loop_depth -= 1;
         ctx.pop_scope();
 
+        let body_open_brace_end = if let Statement::BlockStatement(b) = &f.body {
+            Some(b.span.start.saturating_add(1))
+        } else {
+            None
+        };
         Some(CountedFor {
             iv,
             iv_ty,
@@ -566,6 +605,7 @@ impl Checker {
             body,
             req,
             cert: LoopCert::default(),
+            body_open_brace_end,
             span: f.span.start,
         })
     }
@@ -963,6 +1003,7 @@ impl Checker {
                 let bsym = self.interner.intern(&bind_name);
                 let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
                 ctx.locals[lid.0 as usize].range = frange;
+                ctx.locals[lid.0 as usize].brand = fbrand;
                 if let Some(b) = fbrand {
                     ctx.local_brands.insert(lid, b);
                 }
@@ -977,6 +1018,7 @@ impl Checker {
                             index: Box::new(cursor.index.clone()),
                             field_idx: fidx,
                             unchecked: false,
+                            range: frange,
                         },
                     },
                     span: pspan,

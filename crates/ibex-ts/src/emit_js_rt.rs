@@ -25,6 +25,10 @@ pub(crate) struct UsedHelpers {
     pub checked_i53_div: bool,
     pub checked_i53_mod: bool,
     pub i53_check: bool,
+    pub ranged_check: bool,
+    pub narrow_i53: bool,
+    pub narrow_i32: bool,
+    pub narrow_u32: bool,
     pub f64_total_cmp: bool,
     pub open_slab: bool,
     pub slab_str: bool,
@@ -89,6 +93,10 @@ impl UsedHelpers {
             || self.checked_i53_div
             || self.checked_i53_mod
             || self.i53_check
+            || self.ranged_check
+            || self.narrow_i53
+            || self.narrow_i32
+            || self.narrow_u32
             || self.check_disjoint
             || self.subarray
             || self.open_slab
@@ -163,6 +171,18 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.i53_check {
         out.push_str("function __ibxI53Check(x) { if (!Number.isFinite(x)) __ibxTrap(\"i53 overflow\"); const t = Math.trunc(x); if (t < -9007199254740991 || t > 9007199254740991) __ibxTrap(\"i53 overflow\"); return t === 0 ? 0 : t; }\n");
+    }
+    if u.ranged_check {
+        out.push_str("function __ibxRangedCheck(v, lo, hi) { if (v < lo || v > hi) __ibxTrap(\"ranged slab field out of bounds\"); return v; }\n");
+    }
+    if u.narrow_i53 {
+        out.push_str("function __ibxNarrowI53(x) { if (x < -9007199254740991n || x > 9007199254740991n) __ibxTrap(\"contract integer overflow\"); return Number(x); }\n");
+    }
+    if u.narrow_i32 {
+        out.push_str("function __ibxNarrowI32(x) { if (x < -2147483648n || x > 2147483647n) __ibxTrap(\"contract integer overflow\"); return Number(x) | 0; }\n");
+    }
+    if u.narrow_u32 {
+        out.push_str("function __ibxNarrowU32(x) { if (x < 0n || x > 4294967295n) __ibxTrap(\"contract integer overflow\"); return Number(x) >>> 0; }\n");
     }
     if u.f64_total_cmp {
         out.push_str("function __ibxF64TotalCmp(a, b) { const na = Number.isNaN(a), nb = Number.isNaN(b); if (na && nb) return 0; if (na) return 1; if (nb) return -1; if (a < b) return -1; if (a > b) return 1; if (a === 0 && b === 0) { const sa = Object.is(a, -0), sb = Object.is(b, -0); return sa === sb ? 0 : (sa ? -1 : 1); } return 0; }\n");
@@ -443,7 +463,8 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg } => js_collect_old_expr(arg, out),
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::RangedCheck { expr: arg, .. } => js_collect_old_expr(arg, out),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -550,37 +571,41 @@ pub(crate) fn emit_js_export_domain_checks(
                     out,
                     "  if (typeof {name} !== \"object\" || {name} === null) __ibxTrap(\"expected object for `{name}`\");"
                 );
-                for fld in &s.fields {
+                // Snapshot each POD field once to prevent getter TOCTOU between validation and kernel body.
+                let mut snap_fields = Vec::with_capacity(s.fields.len());
+                for (fi, fld) in s.fields.iter().enumerate() {
                     let fnm = &fld.name;
+                    let tmp = format!("__ibx_p_{name}_{fi}");
+                    let _ = writeln!(out, "  const {tmp} = {name}.{fnm};");
                     match fld.ty {
                         Ty::I32 => {
                             let _ = writeln!(
                                 out,
-                                "  if (typeof {name}.{fnm} !== \"number\" || ({name}.{fnm} | 0) !== {name}.{fnm}) __ibxTrap(\"expected exact i32 for `{name}.{fnm}`\");"
+                                "  if (typeof {tmp} !== \"number\" || ({tmp} | 0) !== {tmp}) __ibxTrap(\"expected exact i32 for `{name}.{fnm}`\");"
                             );
                         }
                         Ty::U32 => {
                             let _ = writeln!(
                                 out,
-                                "  if (typeof {name}.{fnm} !== \"number\" || ({name}.{fnm} >>> 0) !== {name}.{fnm}) __ibxTrap(\"expected exact u32 for `{name}.{fnm}`\");"
+                                "  if (typeof {tmp} !== \"number\" || ({tmp} >>> 0) !== {tmp}) __ibxTrap(\"expected exact u32 for `{name}.{fnm}`\");"
                             );
                         }
                         Ty::I53 => {
                             let _ = writeln!(
                                 out,
-                                "  if (typeof {name}.{fnm} !== \"number\" || !Number.isSafeInteger({name}.{fnm})) __ibxTrap(\"expected exact i53 for `{name}.{fnm}`\");"
+                                "  if (typeof {tmp} !== \"number\" || !Number.isSafeInteger({tmp})) __ibxTrap(\"expected exact i53 for `{name}.{fnm}`\");"
                             );
                         }
                         Ty::F64 => {
                             let _ = writeln!(
                                 out,
-                                "  if (typeof {name}.{fnm} !== \"number\") __ibxTrap(\"expected number for `{name}.{fnm}`\");"
+                                "  if (typeof {tmp} !== \"number\") __ibxTrap(\"expected number for `{name}.{fnm}`\");"
                             );
                         }
                         Ty::Bool => {
                             let _ = writeln!(
                                 out,
-                                "  if (typeof {name}.{fnm} !== \"boolean\") __ibxTrap(\"expected boolean for `{name}.{fnm}`\");"
+                                "  if (typeof {tmp} !== \"boolean\") __ibxTrap(\"expected boolean for `{name}.{fnm}`\");"
                             );
                         }
                         _ => {}
@@ -588,10 +613,12 @@ pub(crate) fn emit_js_export_domain_checks(
                     if let Some((lo, hi)) = fld.range {
                         let _ = writeln!(
                             out,
-                            "  if ({name}.{fnm} < {lo} || {name}.{fnm} > {hi}) __ibxTrap(\"ranged field `{name}.{fnm}` out of bounds [{lo}, {hi}]\");"
+                            "  if ({tmp} < {lo} || {tmp} > {hi}) __ibxTrap(\"ranged field `{name}.{fnm}` out of bounds [{lo}, {hi}]\");"
                         );
                     }
+                    snap_fields.push(format!("{fnm}: {tmp}"));
                 }
+                let _ = writeln!(out, "  {name} = {{ {} }};", snap_fields.join(", "));
             }
             _ => {}
         }
@@ -652,7 +679,8 @@ fn collect_buf_locals_in_expr(e: &Expr, func: &Function, out: &mut BTreeSet<Loca
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::Old(arg) => collect_buf_locals_in_expr(arg, func, out),
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => collect_buf_locals_in_expr(arg, func, out),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -719,7 +747,8 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::Old(arg) => js_expr_uses_non_param_local(arg, func),
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => js_expr_uses_non_param_local(arg, func),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -753,6 +782,8 @@ pub(crate) fn empty_js_fn() -> Function {
         params: Vec::new(),
         ret_ty: Ty::Void,
         ret_range: None,
+        ret_brand: None,
+        body_open_brace_end: 0,
         locals: Vec::new(),
         body: Vec::new(),
         req: CertReq::default(),
@@ -896,7 +927,7 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
 pub(crate) fn is_spec_bigint(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::I53Bin { spec_exact: true, .. } => true,
-        ExprKind::Old(inner) => is_spec_bigint(inner),
+        ExprKind::Old(inner) | ExprKind::RangedCheck { expr: inner, .. } => is_spec_bigint(inner),
         ExprKind::Ternary {
             then_expr,
             else_expr,
@@ -919,7 +950,20 @@ impl<'a> JsEmitter<'a> {
 
     pub(crate) fn emit_expr_num(&mut self, e: &Expr) {
         if is_spec_bigint(e) {
-            self.out.push_str("Number(");
+            match e.ty {
+                Ty::I32 => {
+                    self.used.narrow_i32 = true;
+                    self.out.push_str("__ibxNarrowI32(");
+                }
+                Ty::U32 => {
+                    self.used.narrow_u32 = true;
+                    self.out.push_str("__ibxNarrowU32(");
+                }
+                _ => {
+                    self.used.narrow_i53 = true;
+                    self.out.push_str("__ibxNarrowI53(");
+                }
+            }
             self.emit_expr(e);
             self.out.push(')');
         } else {
@@ -975,25 +1019,25 @@ impl<'a> JsEmitter<'a> {
             match op {
                 BinOp::Add => {
                     self.out.push_str("((");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(" + ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push_str(") | 0)");
                     return;
                 }
                 BinOp::Sub => {
                     self.out.push_str("((");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(" - ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push_str(") | 0)");
                     return;
                 }
                 BinOp::Mul => {
                     self.out.push_str("Math.imul(");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(", ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push(')');
                     return;
                 }
@@ -1004,25 +1048,25 @@ impl<'a> JsEmitter<'a> {
             match op {
                 BinOp::Add => {
                     self.out.push_str("((");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(" + ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push_str(") >>> 0)");
                     return;
                 }
                 BinOp::Sub => {
                     self.out.push_str("((");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(" - ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push_str(") >>> 0)");
                     return;
                 }
                 BinOp::Mul => {
                     self.out.push_str("(Math.imul(");
-                    self.emit_expr(left);
+                    self.emit_expr_num(left);
                     self.out.push_str(", ");
-                    self.emit_expr(right);
+                    self.emit_expr_num(right);
                     self.out.push_str(") >>> 0)");
                     return;
                 }

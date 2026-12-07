@@ -140,8 +140,9 @@ impl Checker {
                 let rhs = self.check_expr(&a.right, Some(lhs_ty), ctx);
                 let lhs_brand = ctx.local_brands.get(&lid).copied();
                 let rhs_brand = self.infer_expr_brand(&rhs, ctx);
-                self.expect_brand(lhs_brand, rhs_brand, lhs_ty, a.span.start, "assignment");
                 let value = if let Some(op) = compound_op {
+                    self.expect_brand(None, lhs_brand, lhs_ty, a.span.start, "compound assignment");
+                    self.expect_brand(None, rhs_brand, lhs_ty, a.span.start, "compound assignment");
                     self.check_bin_op(
                         op,
                         Expr {
@@ -154,6 +155,7 @@ impl Checker {
                         ctx.in_spec,
                     )
                 } else {
+                    self.expect_brand(lhs_brand, rhs_brand, lhs_ty, a.span.start, "assignment");
                     self.expect_type(lhs_ty, rhs.ty, a.span.start, "assignment");
                     rhs
                 };
@@ -458,6 +460,7 @@ impl Checker {
                                     index: Box::new(cursor.index.clone()),
                                     field_idx: fidx,
                                     unchecked: false,
+                                    range: f.range,
                                 },
                             })
                             .collect();
@@ -757,6 +760,8 @@ impl Checker {
                     );
                     return err_expr(span);
                 }
+                // Strict opaque nominal brands reject unary `-` without `unbrand(...)`.
+                self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "unary `-`");
                 // Exact-or-trap negation on `i32` / `i53` (`0 - x` traps on `-INT32_MIN` unless proven safe!).
                 if matches!(arg.ty, Ty::I32 | Ty::I53) {
                     let zero = Expr {
@@ -789,7 +794,11 @@ impl Checker {
                     },
                 }
             }
-            UnaryOperator::UnaryPlus => self.check_expr(&u.argument, Some(Ty::F64), ctx),
+            UnaryOperator::UnaryPlus => {
+                let arg = self.check_expr(&u.argument, Some(Ty::F64), ctx);
+                self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "unary `+`");
+                arg
+            }
             UnaryOperator::LogicalNot => {
                 let arg = self.check_expr(&u.argument, Some(Ty::Bool), ctx);
                 self.expect_type(Ty::Bool, arg.ty, span, "logical `!` operand");
@@ -804,6 +813,7 @@ impl Checker {
             }
             UnaryOperator::BitwiseNot => {
                 let arg = self.check_expr(&u.argument, Some(Ty::I32), ctx);
+                self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "bitwise `~`");
                 let coerced = if arg.ty == Ty::I32 || arg.ty == Ty::U32 {
                     arg
                 } else {
@@ -866,6 +876,7 @@ impl Checker {
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::I32), ctx);
+            self.expect_brand(None, self.infer_expr_brand(&lhs, ctx), lhs.ty, span, "bitwise `| 0`");
             if lhs.ty == Ty::I32 {
                 ctx.explicit_brand_spans.insert(span, None);
                 return Expr { ty: lhs.ty, span, kind: lhs.kind };
@@ -891,6 +902,7 @@ impl Checker {
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::U32), ctx);
+            self.expect_brand(None, self.infer_expr_brand(&lhs, ctx), lhs.ty, span, "bitwise `>>> 0`");
             if lhs.ty == Ty::U32 {
                 return lhs;
             }
@@ -1078,17 +1090,22 @@ impl Checker {
             }
         }
 
-        let mut res_brand = None;
         if left.ty != Ty::Error && right.ty != Ty::Error {
             let lb = self.infer_expr_brand(&left, ctx);
             let rb = self.infer_expr_brand(&right, ctx);
-            if lb != rb {
-                self.expect_brand(lb, rb, left.ty, span, "binary operation");
-            } else if matches!(op, BinOp::Add | BinOp::Sub) {
-                res_brand = lb;
+            let is_cmp = matches!(op, BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+            if is_cmp {
+                let l_lit = matches!(left.kind, ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_) | ExprKind::LitF64(_));
+                let r_lit = matches!(right.kind, ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_) | ExprKind::LitF64(_));
+                if lb != rb && !((lb.is_some() && r_lit) || (rb.is_some() && l_lit)) {
+                    self.expect_brand(lb, rb, left.ty, span, "comparison");
+                }
+            } else {
+                self.expect_brand(None, lb, left.ty, left.span, "arithmetic operation");
+                self.expect_brand(None, rb, right.ty, right.span, "arithmetic operation");
             }
         }
-        ctx.explicit_brand_spans.insert(span, res_brand);
+        ctx.explicit_brand_spans.insert(span, None);
         self.check_bin_op(op, left, right, span, ctx.in_spec)
     }
 
@@ -1109,6 +1126,7 @@ impl Checker {
                     && !matches!(u.argument, Expression::NumericLiteral(_)) =>
             {
                 let arg = self.check_wrapping_operand(&u.argument, target_ty, ctx);
+                self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, u.span.start, "wrapping negation");
                 if !matches!(arg.ty, Ty::I32 | Ty::U32) {
                     return None;
                 }
@@ -1174,6 +1192,7 @@ impl Checker {
                     && !matches!(u.argument, Expression::NumericLiteral(_)) =>
             {
                 let arg = self.check_wrapping_operand(&u.argument, target_ty, ctx);
+                self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, u.span.start, "wrapping negation");
                 if matches!(arg.ty, Ty::I32 | Ty::U32) {
                     Expr {
                         ty: arg.ty,
@@ -1221,9 +1240,8 @@ impl Checker {
         if left.ty != Ty::Error && right.ty != Ty::Error {
             let lb = self.infer_expr_brand(&left, ctx);
             let rb = self.infer_expr_brand(&right, ctx);
-            if lb != rb {
-                self.expect_brand(lb, rb, left.ty, b.span.start, "wrapping arithmetic");
-            }
+            self.expect_brand(None, lb, left.ty, left.span, "wrapping arithmetic");
+            self.expect_brand(None, rb, right.ty, right.span, "wrapping arithmetic");
         }
         if !matches!(left.ty, Ty::I32 | Ty::U32) || left.ty != right.ty {
             return self.check_bin_op(op, left, right, b.span.start, ctx.in_spec);

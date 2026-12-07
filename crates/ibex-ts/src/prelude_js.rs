@@ -182,12 +182,22 @@ export function asBytes(u8) {
   return _wrapBytes(u8 instanceof Uint8Array ? u8 : new Uint8Array(u8));
 }
 
+function _parseArrayIdx(prop, len, label) {
+  if (typeof prop !== "string" || prop.length === 0) return null;
+  if (prop === "NaN" || prop === "Infinity" || prop === "-Infinity" || /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(prop)) {
+    const idx = Number(prop);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= len) _trap(label + " index out of bounds");
+    return idx;
+  }
+  return null;
+}
+
 /**
  * Open a zero-copy IBSL v1 TypedSlab buffer for direct execution under stock Node/JS.
  * Matches C11 `ibx_slab_open` and compiled JS `__ibxOpenSlab` byte-for-byte.
- * `fields` is an array of `[name, kind]` pairs where `kind` is `"f64" | "i32" | "u32" | "bool" | "bytes"`.
+ * `fields` is an array of `[name, kind]` or `[name, kind, lo, hi]` tuples matching `Row`.
  */
-export function openSlab(buf, fields = []) {
+export function openSlab(buf, fields) {
   const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
   if (bytes.byteLength < 64) _trap("slab too short");
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -210,40 +220,58 @@ export function openSlab(buf, fields = []) {
     _trap("slab bounds");
   }
   const pool = bytes.subarray(poolOff, poolOff + poolLen);
-  const layout = [];
-  let off = 0;
-  for (const [name, kind] of fields) {
-    const [sz, al] = kind === "f64" ? [8, 8] : kind === "bytes" ? [8, 4] : [4, 4];
-    off = (off + al - 1) & ~(al - 1);
-    layout.push({ name, kind, off });
-    off += sz;
+  let layout = null;
+  if (fields !== undefined) {
+    layout = [];
+    let off = 0;
+    for (const spec of fields) {
+      const name = spec[0], kind = spec[1];
+      const lo = spec.length >= 4 ? spec[2] : null;
+      const hi = spec.length >= 4 ? spec[3] : null;
+      const [sz, al] = kind === "f64" ? [8, 8] : kind === "bytes" ? [8, 4] : [4, 4];
+      off = (off + al - 1) & ~(al - 1);
+      layout.push({ name, kind, off, lo, hi });
+      off += sz;
+    }
+    const expectedStride = Math.max(8, (off + 7) & ~7);
+    if (stride !== expectedStride) _trap("slab stride mismatch");
   }
   const readRow = (i) => {
-    if (i < 0 || i >= rowCount) _trap("slab row out of bounds");
+    if (!Number.isInteger(i) || i < 0 || i >= rowCount) _trap("slab row out of bounds");
+    if (layout === null) _trap("openSlab: field layout required in @ibex/prelude");
     const base = rowsOff + i * stride;
     const obj = {};
     for (const f of layout) {
       const p = base + f.off;
-      if (f.kind === "f64") obj[f.name] = dv.getFloat64(p, true);
-      else if (f.kind === "i32") obj[f.name] = dv.getInt32(p, true);
-      else if (f.kind === "u32") obj[f.name] = dv.getUint32(p, true);
-      else if (f.kind === "bool") obj[f.name] = dv.getUint32(p, true) !== 0;
-      else {
-        const so = dv.getUint32(p, true), sl = dv.getUint32(p + 4, true);
-        if (so + sl > pool.length) _trap("slab string out of bounds");
-        obj[f.name] = _wrapBytes(pool.subarray(so, so + sl));
-      }
+      Object.defineProperty(obj, f.name, {
+        enumerable: true,
+        get() {
+          let v;
+          if (f.kind === "f64") v = dv.getFloat64(p, true);
+          else if (f.kind === "i32") v = dv.getInt32(p, true);
+          else if (f.kind === "u32") v = dv.getUint32(p, true);
+          else if (f.kind === "bool") v = dv.getUint32(p, true) !== 0;
+          else {
+            const so = dv.getUint32(p, true), sl = dv.getUint32(p + 4, true);
+            if (so + sl > pool.length) _trap("slab string out of bounds");
+            return _wrapBytes(pool.subarray(so, so + sl));
+          }
+          if (f.lo !== null && (v < f.lo || v > f.hi)) _trap("ranged slab field out of bounds");
+          return v;
+        },
+      });
     }
     return obj;
   };
   const rowRev = (i) => {
-    if (i < 0 || i >= rowCount) _trap("slab row out of bounds");
+    if (!Number.isInteger(i) || i < 0 || i >= rowCount) _trap("slab row out of bounds");
     return dv.getUint32(dirOff + i * 24 + 8, true);
   };
   const view = { length: rowCount, at: readRow, rowRev };
   return new Proxy(view, {
     get(target, prop, recv) {
-      if (typeof prop === "string" && /^\d+$/.test(prop)) return readRow(Number(prop));
+      const idx = _parseArrayIdx(prop, rowCount, "slab row");
+      if (idx !== null) return readRow(idx);
       return Reflect.get(target, prop, recv);
     },
   });
@@ -388,20 +416,65 @@ export function i32Table(values) { return new Int32Array(values); }
 export function u32Table(values) { return new Uint32Array(values); }
 export function u8Table(values) { return new Uint8Array(values); }
 
+function _clonePod(v) {
+  return v !== null && typeof v === "object" ? Object.freeze({ ...v }) : v;
+}
+
 export class ValueArray {
   constructor(_initialCap = 0) {
     this._items = [];
+    return new Proxy(this, {
+      get(target, prop) {
+        const idx = _parseArrayIdx(prop, target._items.length, "ValueArray");
+        if (idx !== null) return target._items[idx];
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+      set(target, prop, value) {
+        const idx = _parseArrayIdx(prop, target._items.length, "ValueArray");
+        if (idx !== null) {
+          target._items[idx] = _clonePod(value);
+          return true;
+        }
+        return Reflect.set(target, prop, value, target);
+      },
+      has(target, prop) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          const i = Number(prop);
+          return i >= 0 && i < target._items.length;
+        }
+        return Reflect.has(target, prop);
+      },
+      ownKeys(target) {
+        const keys = [];
+        for (let i = 0; i < target._items.length; i++) keys.push(String(i));
+        keys.push("length");
+        return keys;
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          const i = Number(prop);
+          if (i >= 0 && i < target._items.length) {
+            return { value: target._items[i], writable: true, enumerable: true, configurable: true };
+          }
+        }
+        if (prop === "length") {
+          return { value: target._items.length, writable: false, enumerable: false, configurable: true };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
   }
   get length() { return this._items.length; }
   get(i) {
-    if (i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
+    if (!Number.isInteger(i) || i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
     return this._items[i];
   }
   set(i, v) {
-    if (i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
-    this._items[i] = v;
+    if (!Number.isInteger(i) || i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
+    this._items[i] = _clonePod(v);
   }
-  push(v) { return this._items.push(v); }
+  push(v) { return this._items.push(_clonePod(v)); }
   pop() {
     if (this._items.length === 0) _trap("ValueArray pop on empty");
     return this._items.pop();

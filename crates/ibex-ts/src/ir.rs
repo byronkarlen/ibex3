@@ -96,6 +96,8 @@ pub struct LocalDecl {
     pub param_mode: ParamMode,
     /// Optional inclusive integer refinement bounds from `Ranged<Lo, Hi>` / `Ranged<T, Lo, Hi>`.
     pub range: Option<(i128, i128)>,
+    /// Optional nominal brand tag (`Brand<T, "Tag">`).
+    pub brand: Option<SymId>,
 }
 
 #[derive(Clone, Debug)]
@@ -106,6 +108,8 @@ pub struct GlobalDecl {
     pub ty: Ty,
     pub is_const: bool,
     pub is_readonly: bool,
+    pub range: Option<(i128, i128)>,
+    pub brand: Option<SymId>,
     pub init: Expr,
     pub span: u32,
 }
@@ -120,6 +124,10 @@ pub struct Function {
     pub ret_ty: Ty,
     /// Optional inclusive integer refinement bounds on the return value (`Ranged<Lo, Hi>`).
     pub ret_range: Option<(i128, i128)>,
+    /// Optional nominal brand tag on the return value (`Brand<T, "Tag">`).
+    pub ret_brand: Option<SymId>,
+    /// Byte offset inside the function body immediately after `{` (or leading `certify`/`requires`) for `RepairPacket` anchors.
+    pub body_open_brace_end: u32,
     pub locals: Vec<LocalDecl>,
     pub body: Vec<Stmt>,
     pub req: CertReq,
@@ -452,12 +460,14 @@ pub enum ExprKind {
         buf: Box<Expr>,
     },
     /// Zero-copy `slab.at(index).field` (direct offset load on Native & JS).
+    /// When `range` is `Some((lo, hi))`, both C11 and JS enforce an O(1) trap on out-of-range external slab bytes.
     SlabAtField {
         slab: Box<Expr>,
         struct_id: StructId,
         index: Box<Expr>,
         field_idx: usize,
         unchecked: bool,
+        range: Option<(i128, i128)>,
     },
     /// Zero-copy `slab.rowRev(index)` (u32 low bits of row_rev).
     SlabRowRev {
@@ -530,6 +540,12 @@ pub enum ExprKind {
         hi: Box<Expr>,
         body: Box<Expr>,
     },
+    /// Compile-time `Ranged<Lo, Hi>` check emitted by `brand<Target>(expr)` (zero runtime codegen).
+    RangedCheck {
+        expr: Box<Expr>,
+        lo: i128,
+        hi: i128,
+    },
 }
 
 /// Identifies a local or global buffer variable for bounds-elimination & aliasing proofs.
@@ -575,6 +591,8 @@ pub struct CountedFor {
     pub body: Vec<Stmt>,
     pub req: CertReq,
     pub cert: LoopCert,
+    /// Byte offset immediately after `{` of the loop body when braced (`None` for brace-less single-stmt loops).
+    pub body_open_brace_end: Option<u32>,
     pub span: u32,
 }
 
@@ -616,12 +634,15 @@ pub enum Stmt {
         cond: Expr,
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
+        then_braced: bool,
+        else_braced: bool,
         span: u32,
     },
     While {
         cond: Expr,
         body: Vec<Stmt>,
         req: CertReq,
+        body_open_brace_end: Option<u32>,
         span: u32,
     },
     ForCounted(CountedFor),

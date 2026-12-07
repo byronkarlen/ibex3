@@ -703,7 +703,7 @@ export function f(buf: Float64Array): void {
         contracts: ContractMode::Check,
         force_checked_bounds: false,
     });
-    assert!(h_src.contains("IbxS_Stats"), "C header must define IbxS_Stats");
+    assert!(h_src.contains("IbxS_v7c__Stats"), "C header must define namespaced IbxS_v7c__Stats");
     assert!(dts_src.contains("export interface Stats"), ".d.ts must export Stats interface");
     assert!(rs_src.contains("pub struct Stats"), "Rust FFI must emit #[repr(C)] pub struct Stats");
 
@@ -1058,8 +1058,8 @@ export function indexByRanged(arr: In<Int32Array>, p: Pct): i32 {
 export function sumCentsAndBrand(a: Cents, b: Cents, id: RowId, score: SafeScore): Cents {
     certify("no-alloc", "terminates", "pure");
     const same: boolean = a === b;
-    const total: Cents = a + b + brand<Cents>(unbrand(id) + unbrand(score));
-    return same ? total : a + b;
+    const total: Cents = brand<Cents>(unbrand(a) + unbrand(b) + unbrand(id) + unbrand(score));
+    return same ? total : brand<Cents>(unbrand(a) + unbrand(b));
 }
 
 export function unionNoTrap(flag: i32, d: Ranged<0, 500>): i32 {
@@ -1100,7 +1100,7 @@ export function bitParityCheck(x: u32): u32 {
     let rs_src = emit_rs(&cm.module, "v8_", None);
     let dts_src = emit_dts(&cm.module);
     let js_src = emit_js(&cm.module, &JsEmitOptions { esm_exports: true, emit_runner: false, ..Default::default() });
-    assert!(h_src.contains("IbxS_Pt p_0"), "C header must accept flat POD Pt param");
+    assert!(h_src.contains("IbxS_v8__Pt p_0"), "C header must accept flat POD Pt param");
     assert!(dts_src.contains("export interface Pt"), ".d.ts must export Pt interface for param+return");
     assert!(rs_src.contains("struct IbxRawPt") && rs_src.contains("pub struct Pt"), "Rust FFI must emit safe bool-shadow Pt");
 
@@ -1151,7 +1151,7 @@ fn main() {{
     let sc = v8_mod::scale_pct(50, 200, 80).unwrap();
     let trap_hi = v8_mod::scale_pct(101, 200, 80).unwrap_err().raw_code;
     let trap_port = v8_mod::scale_pct(50, 200, 0).unwrap_err().raw_code;
-    let br = v8_mod::sum_cents_and_brand(10, 10, 3, 7).unwrap();
+    let br = v8_mod::sum_cents_and_brand(v8_mod::Cents(10), v8_mod::Cents(10), v8_mod::RowId(3), v8_mod::SafeScore::try_new(7).unwrap()).unwrap().get();
     let u1 = v8_mod::union_no_trap(1, 40).unwrap();
     let u2 = v8_mod::union_no_trap(0, 40).unwrap();
     let slab: Vec<u8> = vec![{}];
@@ -1306,11 +1306,11 @@ export function retStruct(a: Float64Array, k: i32): OutPt { return { x: a[k], y:
 
     // 9. Branded `.d.ts` prelude exports branded scalar markers, Brand, Ranged, OutBuffer, brand/unbrand
     //    and parses cleanly as strict TypeScript `.d.ts` with zero syntax errors!
-    assert!(IBEX_TS_PRELUDE_DTS.contains("declare const __ibx_brand: unique symbol;"));
-    assert!(IBEX_TS_PRELUDE_DTS.contains("type Brand<T, Tag extends string>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("readonly __ibx_brand__: { readonly tag: Tag; readonly base: T }"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("type Brand<T extends number, Tag extends string>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("type Ranged<"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("interface OutBuffer<Elem>"));
-    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B>"));
+    assert!(IBEX_TS_PRELUDE_DTS.contains("declare function brand<B extends Brand<number, string>>"));
     assert!(IBEX_TS_PRELUDE_DTS.contains("declare function unbrand<"));
     let dts_alloc = oxc_allocator::Allocator::default();
     let dts_parsed = oxc_parser::Parser::new(
@@ -1378,11 +1378,11 @@ export function testSwap(): i32 {
     let brand_ok = r#"
 type RowId = Brand<i32, "RowId">;
 type Cents = Brand<i32, "Cents">;
-type BoundedCents = Ranged<Cents, 0, 100>;
+type BoundedCents = Brand<Ranged<0, 100>, "BoundedCents">;
 export function brandCmpOk(id: RowId, bc: BoundedCents): boolean {
   const b: boolean = brand<RowId>(1) === id;
-  const c: Cents = bc + brand<Cents>(0);
-  return b && c === bc;
+  const c: Cents = brand<Cents>(unbrand(bc) + 0);
+  return b && bc >= 0 && unbrand(c) === unbrand(bc);
 }
 "#;
     check_and_certify("brand_ok.ibx.ts", brand_ok, false).expect("brand<RowId>(1) === id must NOT false-positive");

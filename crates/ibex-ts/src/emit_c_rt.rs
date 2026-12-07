@@ -11,7 +11,10 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::emit_c::{CEmitOptions, c_fn_symbol, c_type};
+use crate::emit_c::{CEmitOptions, c_fn_symbol};
+use crate::emit_c_contracts::{
+    c_pod_struct_guard, c_pod_struct_name, emit_c_pod_static_assert,
+};
 use crate::emit_rs::module_content_hash;
 use crate::ir::{Function, Module};
 use crate::trap::{IbxTrapCode, module_needs_init_globals, sanitize_c_stem};
@@ -300,7 +303,27 @@ IBX_INLINE int ibx_i128_cmp(IbxI128 a, IbxI128 b) {
     if (a.lo != b.lo) return a.lo < b.lo ? -1 : 1;
     return 0;
 }
-IBX_INLINE int64_t ibx_i128_to_i64(IbxI128 a) { return (int64_t)a.lo; }
+IBX_INLINE uint32_t ibx_i128_checked_to_i53(IbxI128 a, int64_t *out, const char **ibx_msg) {
+    if (a.hi == 0 && a.lo <= (uint64_t)IBX_I53_MAX) { *out = (int64_t)a.lo; return IBX_OK; }
+    if (a.hi == -1 && a.lo >= UINT64_C(0xffe0000000000001)) { *out = -(int64_t)(UINT64_C(0) - a.lo); return IBX_OK; }
+    IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+}
+IBX_INLINE uint32_t ibx_i128_checked_to_i32(IbxI128 a, int32_t *out, const char **ibx_msg) {
+    int64_t v = 0;
+    uint32_t st = ibx_i128_checked_to_i53(a, &v, ibx_msg);
+    if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    if (IBX_UNLIKELY(v < INT32_MIN || v > INT32_MAX)) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+    *out = (int32_t)v;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_i128_checked_to_u32(IbxI128 a, uint32_t *out, const char **ibx_msg) {
+    int64_t v = 0;
+    uint32_t st = ibx_i128_checked_to_i53(a, &v, ibx_msg);
+    if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    if (IBX_UNLIKELY(v < 0 || v > (int64_t)UINT32_MAX)) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+    *out = (uint32_t)v;
+    return IBX_OK;
+}
 IBX_INLINE int32_t ibx_i32_min(int32_t a, int32_t b) { return a < b ? a : b; }
 IBX_INLINE int32_t ibx_i32_max(int32_t a, int32_t b) { return a > b ? a : b; }
 IBX_INLINE uint32_t ibx_u32_min(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -969,7 +992,8 @@ pub(crate) fn emit_flat_export_sig(
                 );
             }
             Ty::Struct(sid) => {
-                let _ = write!(out, "IbxS_{} p_{idx}", types.struct_def(sid).name);
+                let cname = c_pod_struct_name(&types.struct_def(sid).name, prefix);
+                let _ = write!(out, "{cname} p_{idx}");
             }
             _ => {
                 let _ = write!(out, "int32_t p_{idx}");
@@ -981,7 +1005,7 @@ pub(crate) fn emit_flat_export_sig(
             out.push_str(", ");
         }
         first = false;
-        let rty = c_export_ret_ty(types, f.ret_ty);
+        let rty = c_export_ret_ty(types, f.ret_ty, prefix);
         let _ = write!(out, "{rty} *{nn} out_result");
     }
     if !first {
@@ -1032,7 +1056,8 @@ pub(crate) fn emit_flat_fueled_export_sig(
                 let _ = write!(out, "const uint8_t * p_{idx}_ptr, uint32_t p_{idx}_len");
             }
             Ty::Struct(sid) => {
-                let _ = write!(out, "IbxS_{} p_{idx}", types.struct_def(sid).name);
+                let cname = c_pod_struct_name(&types.struct_def(sid).name, prefix);
+                let _ = write!(out, "{cname} p_{idx}");
             }
             _ => {
                 let _ = write!(out, "int32_t p_{idx}");
@@ -1044,7 +1069,7 @@ pub(crate) fn emit_flat_fueled_export_sig(
     }
     out.push_str("IbxBudget *ibx_budget");
     if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-        let rty = c_export_ret_ty(types, f.ret_ty);
+        let rty = c_export_ret_ty(types, f.ret_ty, prefix);
         let _ = write!(out, ", {rty} *out_result");
     }
     out.push_str(", const char **out_trap_msg)");
@@ -1054,9 +1079,9 @@ pub(crate) fn c_ta_elem(k: TaKind) -> &'static str {
     k.c_elem()
 }
 
-pub(crate) fn c_export_ret_ty(types: &TypeArena, ty: Ty) -> String {
+pub(crate) fn c_export_ret_ty(types: &TypeArena, ty: Ty, prefix: &str) -> String {
     match ty {
-        Ty::Struct(sid) => format!("IbxS_{}", types.struct_def(sid).name),
+        Ty::Struct(sid) => c_pod_struct_name(&types.struct_def(sid).name, prefix),
         other => c_scalar_ty(other).to_owned(),
     }
 }
@@ -1110,7 +1135,7 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
     out.push_str("#define IBX_NONNULL\n");
     out.push_str("#endif\n\n");
     out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
-    let _ = writeln!(out, "#define {upper}_IBX_ABI_VERSION 1u");
+    let _ = writeln!(out, "#define {upper}_IBX_ABI_VERSION 2u");
     let _ = writeln!(out, "#define {upper}_CONTENT_HASH UINT64_C(0x{hash:016x})");
     let _ = writeln!(out, "#define {upper}_IBX_OK 0u");
     for code in IbxTrapCode::ALL_TRAPS {
@@ -1147,12 +1172,14 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
             }
             emitted_pod_structs.push(sid);
             let s = module.types.struct_def(sid);
-            let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
-            let _ = writeln!(out, "#ifndef IBX_S_{su}_DEFINED\n#define IBX_S_{su}_DEFINED\ntypedef struct {{");
+            let cname = c_pod_struct_name(&s.name, prefix);
+            let guard = c_pod_struct_guard(&s.name, prefix);
+            let _ = writeln!(out, "#ifndef {guard}\n#define {guard}\ntypedef struct {{");
             for field in &s.fields {
                 let _ = writeln!(out, "    {} f_{};", c_scalar_ty(field.ty), field.name);
             }
-            let _ = writeln!(out, "}} IbxS_{};\n#endif", s.name);
+            let _ = writeln!(out, "}} {cname};\n#endif");
+            emit_c_pod_static_assert(s, prefix, &mut out);
         }
     }
     out.push('\n');
@@ -1316,7 +1343,7 @@ pub(crate) fn emit_standalone_main(
             let _ = writeln!(out, "    }}");
         } else if let Ty::Struct(sid) = f.ret_ty {
             let s = module.types.struct_def(sid);
-            let rty = format!("IbxS_{}", s.name);
+            let rty = c_pod_struct_name(&s.name, &opts.symbol_prefix);
             let _ = writeln!(out, "    {rty} res; memset(&res, 0, sizeof(res));");
             let _ = writeln!(
                 out,
@@ -1378,93 +1405,4 @@ pub(crate) fn emit_standalone_main(
     }
     let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}");
-}
-
-pub(crate) fn emit_type_defs(module: &Module, uses_alloc: bool, out: &mut String) {
-    let mut emitted_s = vec![false; module.types.structs.len()];
-    let mut emitted_u = vec![false; module.types.unions.len()];
-    let total = emitted_s.len() + emitted_u.len();
-    for _ in 0..=total {
-        let mut progress = false;
-        for (idx, s) in module.types.structs.iter().enumerate() {
-            if emitted_s[idx] {
-                continue;
-            }
-            let ready = s.fields.iter().all(|f| match f.ty {
-                Ty::Struct(d) => emitted_s[d.0 as usize],
-                Ty::Union(d) => emitted_u[d.0 as usize],
-                _ => true,
-            });
-            if ready {
-                let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
-                let _ = writeln!(out, "#ifndef IBX_S_{su}_DEFINED\n#define IBX_S_{su}_DEFINED");
-                let _ = writeln!(out, "typedef struct {{");
-                if s.fields.is_empty() {
-                    let _ = writeln!(out, "    uint8_t dummy;");
-                }
-                for f in &s.fields {
-                    let _ = writeln!(out, "    {} f_{};", c_type(&module.types, f.ty), f.name);
-                }
-                let _ = writeln!(out, "}} IbxS_{};\n#endif\n", s.name);
-                emitted_s[idx] = true;
-                progress = true;
-            }
-        }
-        for (idx, u) in module.types.unions.iter().enumerate() {
-            if emitted_u[idx] {
-                continue;
-            }
-            let ready = u.arms.iter().all(|a| emitted_s[a.struct_id.0 as usize]);
-            if ready {
-                let _ = writeln!(out, "typedef struct {{");
-                let _ = writeln!(out, "    int32_t kind;");
-                let _ = writeln!(out, "    union {{");
-                for a in &u.arms {
-                    let arm_s = module.types.struct_def(a.struct_id);
-                    let _ = writeln!(out, "        IbxS_{} arm_{};", arm_s.name, a.tag);
-                }
-                let _ = writeln!(out, "    }} u;");
-                let _ = writeln!(out, "}} IbxU_{};\n", u.name);
-                emitted_u[idx] = true;
-                progress = true;
-            }
-        }
-        if !progress {
-            break;
-        }
-    }
-
-    if !uses_alloc {
-        return;
-    }
-    for s in &module.types.structs {
-        let name = &s.name;
-        let _ = writeln!(
-            out,
-            "typedef struct {{ IbxS_{name} *ptr; uint32_t len; uint32_t cap; }} IbxVA_{name};"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_new_va_{name}(int32_t cap, IbxVA_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxS_{name} *p = c ? (IbxS_{name} *)malloc((size_t)c * sizeof(IbxS_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_push_va_{name}(IbxVA_{name} *a, IbxS_{name} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxS_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxS_{name} *np = (IbxS_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxS_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n"
-        );
-    }
-    for u in &module.types.unions {
-        let name = &u.name;
-        let _ = writeln!(
-            out,
-            "typedef struct {{ IbxU_{name} *ptr; uint32_t len; uint32_t cap; }} IbxVA_U_{name};"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_new_va_u_{name}(int32_t cap, IbxVA_U_{name} *out, const char **ibx_msg) {{\n    if (cap < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"negative ValueArray cap\");\n    uint32_t c = cap > 0 ? (uint32_t)cap : 0u;\n    if ((uint64_t)c > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    IbxU_{name} *p = c ? (IbxU_{name} *)malloc((size_t)c * sizeof(IbxU_{name})) : NULL;\n    if (c && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    *out = (IbxVA_U_{name}){{ p, 0u, c }};\n    return IBX_OK;\n}}"
-        );
-        let _ = writeln!(
-            out,
-            "IBX_INLINE uint32_t ibx_push_va_u_{name}(IbxVA_U_{name} *a, IbxU_{name} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof(IbxU_{name})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        IbxU_{name} *np = (IbxU_{name} *)realloc(a->ptr, (size_t)nc * sizeof(IbxU_{name}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n"
-        );
-    }
 }

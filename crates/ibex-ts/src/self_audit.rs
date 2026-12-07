@@ -170,7 +170,8 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray { initial_cap: arg, .. } => count_discharged_in_expr(arg),
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => count_discharged_in_expr(arg),
         ExprKind::Ternary { cond, then_expr, else_expr } => {
             count_discharged_in_expr(cond)
                 + count_discharged_in_expr(then_expr)

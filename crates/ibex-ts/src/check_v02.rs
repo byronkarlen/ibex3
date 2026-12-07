@@ -580,6 +580,8 @@ impl Checker {
             params,
             ret_ty,
             ret_range: None,
+            ret_brand: None,
+            body_open_brace_end: span,
             locals: fn_ctx.locals,
             body,
             req: CertReq::default(),

@@ -13,10 +13,13 @@
 use std::fmt::Write as _;
 
 use crate::emit_c::c_fn_symbol;
+use crate::emit_c_contracts::c_pod_struct_name;
 use crate::emit_rs::module_content_hash;
+use crate::emit_rs_types::{brand_is_ranged, collect_exported_brands, rust_brand_alias};
 use crate::ir::{Function, Module};
 use crate::trap::{IbxTrapCode, escape_swift_ident, sanitize_c_stem, to_pascal_case};
 use crate::types::{TaKind, Ty};
+use crate::verify_dbm::{I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 
 /// Emit `include/<stem>/module.modulemap` wrapping the self-contained flat header `<stem>.h`.
 pub fn emit_modulemap(stem: &str) -> String {
@@ -84,6 +87,50 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
             );
         }
     }
+    // Emit first-class nominal Swift 6 wrappers for exported Brand / Ranged types.
+    for bsym in collect_exported_brands(module) {
+        let Some(bd) = module.types.brand_def(bsym) else {
+            continue;
+        };
+        let bname = &bd.alias_name;
+        let prim = swift_ret_ty(module, bd.ty);
+        let _ = writeln!(out, "\n    nonisolated public struct {bname}: Sendable, Equatable, Hashable, Comparable {{");
+        if let Some((lo, hi)) = bd.range {
+            let _ = writeln!(out, "        public static let min: {prim} = {lo}");
+            let _ = writeln!(out, "        public static let max: {prim} = {hi}");
+            let _ = writeln!(out, "        public let rawValue: {prim}");
+            let _ = writeln!(out, "        public init(_ rawValue: {prim}) throws(TrapError) {{");
+            let limits = match bd.ty {
+                Ty::I32 => Some((I32_MIN_128, I32_MAX_128)),
+                Ty::U32 => Some((0, U32_MAX_128)),
+                Ty::I53 => Some((I53_MIN_128, I53_MAX_128)),
+                _ => None,
+            };
+            let mut conds = Vec::with_capacity(2);
+            if let Some((tlo, thi)) = limits {
+                if lo > tlo {
+                    conds.push("rawValue >= Self.min");
+                }
+                if hi < thi {
+                    conds.push("rawValue <= Self.max");
+                }
+            }
+            if !conds.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "            guard {} else {{\n                throw TrapError(code: .contract, rawCode: TrapCode.contract.rawValue, message: \"ranged brand out of bounds\")\n            }}",
+                    conds.join(" && ")
+                );
+            }
+            out.push_str("            self.rawValue = rawValue\n        }\n");
+            let _ = writeln!(out, "        internal init(unchecked rawValue: {prim}) {{ self.rawValue = rawValue }}");
+        } else {
+            let _ = writeln!(out, "        public let rawValue: {prim}");
+            let _ = writeln!(out, "        public init(_ rawValue: {prim}) {{ self.rawValue = rawValue }}");
+        }
+        out.push_str("        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }\n    }\n");
+    }
+
     // Emit public Sendable Swift structs for flat POD export params/returns (avoids SE-0409 C leakage).
     let mut emitted_pod = Vec::new();
     for f in &module.functions {
@@ -108,7 +155,10 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
             let _ = writeln!(out, "\n    nonisolated public struct {}: Sendable, Equatable {{", s.name);
             for fld in &s.fields {
                 let fnm = escape_swift_ident(&fld.name);
-                let _ = writeln!(out, "        public var {fnm}: {}", swift_ret_ty(module, fld.ty));
+                let fty = rust_brand_alias(module, fld.brand)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| swift_ret_ty(module, fld.ty));
+                let _ = writeln!(out, "        public var {fnm}: {fty}");
             }
             let _ = write!(out, "        public init(");
             for (i, fld) in s.fields.iter().enumerate() {
@@ -116,7 +166,10 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
                     out.push_str(", ");
                 }
                 let fnm = escape_swift_ident(&fld.name);
-                let _ = write!(out, "{fnm}: {}", swift_ret_ty(module, fld.ty));
+                let fty = rust_brand_alias(module, fld.brand)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| swift_ret_ty(module, fld.ty));
+                let _ = write!(out, "{fnm}: {fty}");
             }
             out.push_str(") {\n");
             for fld in &s.fields {
@@ -156,7 +209,9 @@ fn emit_swift_fn(
     let sym = c_fn_symbol(f, prefix);
     let fn_name = escape_swift_ident(&f.name);
     let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
-    let swift_ret = swift_ret_ty(module, f.ret_ty);
+    let swift_ret = rust_brand_alias(module, f.ret_brand)
+        .map(str::to_owned)
+        .unwrap_or_else(|| swift_ret_ty(module, f.ret_ty));
 
     let _ = write!(out, "    nonisolated public static func {fn_name}(");
     for (idx, &pid) in f.params.iter().enumerate() {
@@ -166,7 +221,9 @@ fn emit_swift_fn(
         let p = &f.locals[pid.0 as usize];
         let pname = escape_swift_ident(&p.name);
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
-        let pty = swift_param_ty(module, p.ty, is_written, raw_buffers);
+        let pty = rust_brand_alias(module, p.brand)
+            .map(str::to_owned)
+            .unwrap_or_else(|| swift_param_ty(module, p.ty, is_written, raw_buffers));
         let _ = write!(out, "_ {pname}: {pty}");
     }
     if has_ret {
@@ -216,9 +273,9 @@ fn emit_swift_fn(
     }
 
     // Prepare C call return variables outside closures so closures NEVER throw (typed-throws + rethrows safety!).
-    let c_ret_ty = swift_c_ret_ty(module, f.ret_ty);
+    let c_ret_ty = swift_c_ret_ty(module, f.ret_ty, prefix);
     if has_ret {
-        let zero = swift_c_ret_zero(module, f.ret_ty);
+        let zero = swift_c_ret_zero(module, f.ret_ty, prefix);
         let _ = writeln!(out, "        var outVal: {c_ret_ty} = {zero}");
     }
     out.push_str("        var trapMsg: UnsafePointer<CChar>? = nil\n");
@@ -244,7 +301,13 @@ fn emit_swift_fn(
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
         match p.ty {
             Ty::Bool => call_args.push(format!("{pname} ? 1 : 0")),
-            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
+                if p.brand.is_some() {
+                    call_args.push(format!("{pname}.rawValue"));
+                } else {
+                    call_args.push(pname);
+                }
+            }
             Ty::Struct(sid) => {
                 let s = module.types.struct_def(sid);
                 let mut inits = Vec::with_capacity(s.fields.len());
@@ -252,11 +315,14 @@ fn emit_swift_fn(
                     let fnm = escape_swift_ident(&fld.name);
                     if fld.ty == Ty::Bool {
                         inits.push(format!("f_{}: {pname}.{fnm} ? 1 : 0", fld.name));
+                    } else if fld.brand.is_some() {
+                        inits.push(format!("f_{}: {pname}.{fnm}.rawValue", fld.name));
                     } else {
                         inits.push(format!("f_{}: {pname}.{fnm}", fld.name));
                     }
                 }
-                call_args.push(format!("IbxS_{}({})", s.name, inits.join(", ")));
+                let cname = c_pod_struct_name(&s.name, prefix);
+                call_args.push(format!("{cname}({})", inits.join(", ")));
             }
             Ty::TypedArray(_) if raw_buffers => {
                 call_args.push(format!("{pname}.baseAddress"));
@@ -336,11 +402,23 @@ fn emit_swift_fn(
                 let fnm = escape_swift_ident(&fld.name);
                 if fld.ty == Ty::Bool {
                     args.push(format!("{fnm}: outVal.f_{} != 0", fld.name));
+                } else if let Some(alias) = rust_brand_alias(module, fld.brand) {
+                    if brand_is_ranged(module, fld.brand) {
+                        args.push(format!("{fnm}: {alias}(unchecked: outVal.f_{})", fld.name));
+                    } else {
+                        args.push(format!("{fnm}: {alias}(outVal.f_{})", fld.name));
+                    }
                 } else {
                     args.push(format!("{fnm}: outVal.f_{}", fld.name));
                 }
             }
             let _ = writeln!(out, "        return {}({})", s.name, args.join(", "));
+        } else if let Some(alias) = rust_brand_alias(module, f.ret_brand) {
+            if brand_is_ranged(module, f.ret_brand) {
+                let _ = writeln!(out, "        return {alias}(unchecked: outVal)");
+            } else {
+                let _ = writeln!(out, "        return {alias}(outVal)");
+            }
         } else {
             out.push_str("        return outVal\n");
         }
@@ -408,22 +486,22 @@ fn swift_ret_ty(module: &Module, ty: Ty) -> String {
     }
 }
 
-fn swift_c_ret_ty(module: &Module, ty: Ty) -> String {
+fn swift_c_ret_ty(module: &Module, ty: Ty, prefix: &str) -> String {
     match ty {
         Ty::Bool => "UInt8".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
         Ty::I53 => "Int64".to_owned(),
         Ty::F64 => "Double".to_owned(),
-        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
+        Ty::Struct(sid) => c_pod_struct_name(&module.types.struct_def(sid).name, prefix),
         _ => "Int32".to_owned(),
     }
 }
 
-fn swift_c_ret_zero(module: &Module, ty: Ty) -> String {
+fn swift_c_ret_zero(module: &Module, ty: Ty, prefix: &str) -> String {
     match ty {
         Ty::F64 => "0.0".to_owned(),
-        Ty::Struct(sid) => format!("IbxS_{}()", module.types.struct_def(sid).name),
+        Ty::Struct(sid) => format!("{}()", c_pod_struct_name(&module.types.struct_def(sid).name, prefix)),
         _ => "0".to_owned(),
     }
 }

@@ -10,6 +10,7 @@ use crate::repair_packet::run_template_houdini;
 use crate::types::Ty;
 use crate::verify_dbm::{Dbm, I32_MAX_128, MAX_DBM_VARS};
 use crate::verify_farkas::LinFactStore;
+use crate::verify_ranged::strengthen_ranged_locals;
 use crate::verify_summary::{
     FnSummary, collect_fn_thresholds, leading_loop_invariants, prove_while_decreases,
     try_strengthen_with_user_invariants,
@@ -52,6 +53,11 @@ pub(crate) fn sim_step_stmts(
         ob_seq: 0,
         discharge: false,
         houdini_hints: Vec::new(),
+        packet_meta: None,
+        cur_stmt_span: 0,
+        cur_stmt_in_block: false,
+        in_loop: false,
+        loop_body_open_brace_end: None,
     };
     let o = sim.exec_stmts(stmts, state);
     (o.normal, o.continues)
@@ -91,6 +97,11 @@ pub(crate) fn sim_step_stmt(
         ob_seq: 0,
         discharge: false,
         houdini_hints: Vec::new(),
+        packet_meta: None,
+        cur_stmt_span: 0,
+        cur_stmt_in_block: false,
+        in_loop: false,
+        loop_body_open_brace_end: None,
     };
     let o = sim.exec_stmt(stmt, state);
     (o.normal, o.continues)
@@ -195,6 +206,11 @@ impl<'a> FnVerifier<'a> {
                     ob_seq: 0,
                     discharge: false,
                     houdini_hints: Vec::new(),
+                    packet_meta: None,
+                    cur_stmt_span: 0,
+                    cur_stmt_in_block: false,
+                    in_loop: false,
+                    loop_body_open_brace_end: None,
                 };
                 let b_in = assume_for_cond(st, true);
                 let mut out = sim.exec_stmts(body, b_in);
@@ -267,6 +283,18 @@ impl<'a> FnVerifier<'a> {
             safe_inv = strengthened;
             inductive = true;
         }
+        if let Some(strengthened) = strengthen_ranged_locals(
+            &entry,
+            &safe_inv,
+            self.local_ranges,
+            self.vmap,
+            &mut |st| {
+                step_body_once(&mut cf.body, st, self.vmap, self.diags, self.fn_summaries).normal
+            },
+        ) {
+            safe_inv = strengthened;
+            inductive = true;
+        }
         let prev_hints = std::mem::take(&mut self.houdini_hints);
         if self.discharge && has_any_checked_indexing_stmts(&cf.body) {
             self.houdini_hints = run_template_houdini(&entry, self.vmap, &mut |st| {
@@ -290,7 +318,16 @@ impl<'a> FnVerifier<'a> {
         let prev_unp = *self.unproved_while;
         *self.unproved_while = false;
         let body_in = assume_for_cond(&safe_inv, true);
+        let prev_in_loop = self.in_loop;
+        let prev_in_block = self.cur_stmt_in_block;
+        let prev_loop_brace = self.loop_body_open_brace_end;
+        self.in_loop = true;
+        self.cur_stmt_in_block = cf.body_open_brace_end.is_some();
+        self.loop_body_open_brace_end = cf.body_open_brace_end;
         let body_out = self.exec_stmts(&mut cf.body, body_in);
+        self.in_loop = prev_in_loop;
+        self.cur_stmt_in_block = prev_in_block;
+        self.loop_body_open_brace_end = prev_loop_brace;
         self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
         let inner_unproved = *self.unproved_while;
@@ -352,7 +389,14 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    pub(crate) fn exec_while(&mut self, cond: &mut Expr, body: &mut [Stmt], span: u32, entry: Dbm) -> FlowOut {
+    pub(crate) fn exec_while(
+        &mut self,
+        cond: &mut Expr,
+        body: &mut [Stmt],
+        body_open_brace_end: Option<u32>,
+        span: u32,
+        entry: Dbm,
+    ) -> FlowOut {
         let step_once =
             |body: &mut [Stmt],
              cond: &Expr,
@@ -388,6 +432,11 @@ impl<'a> FnVerifier<'a> {
                     ob_seq: 0,
                     discharge: false,
                     houdini_hints: Vec::new(),
+                    packet_meta: None,
+                    cur_stmt_span: 0,
+                    cur_stmt_in_block: false,
+                    in_loop: false,
+                    loop_body_open_brace_end: None,
                 };
                 let b_in = refine_cond(st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);
@@ -449,6 +498,16 @@ impl<'a> FnVerifier<'a> {
                 },
             )
         {
+            safe_inv = strengthened;
+            inductive = true;
+        }
+        if let Some(strengthened) = strengthen_ranged_locals(
+            &entry,
+            &safe_inv,
+            self.local_ranges,
+            self.vmap,
+            &mut |st| step_once(body, cond, st, self.vmap, self.diags, self.fn_summaries).normal,
+        ) {
             safe_inv = strengthened;
             inductive = true;
         }
@@ -526,7 +585,16 @@ impl<'a> FnVerifier<'a> {
         self.check_expr(cond, &safe_inv);
         let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
         self.facts.refine_cond(cond, true, &body_in, self.vmap);
+        let prev_in_loop = self.in_loop;
+        let prev_in_block = self.cur_stmt_in_block;
+        let prev_loop_brace = self.loop_body_open_brace_end;
+        self.in_loop = true;
+        self.cur_stmt_in_block = body_open_brace_end.is_some();
+        self.loop_body_open_brace_end = body_open_brace_end;
         let body_out = self.exec_stmts(body, body_in);
+        self.in_loop = prev_in_loop;
+        self.cur_stmt_in_block = prev_in_block;
+        self.loop_body_open_brace_end = prev_loop_brace;
         self.facts = loop_inv_facts;
         self.houdini_hints = prev_hints;
         let exit_normal = refine_cond(&safe_inv, cond, false, self.vmap).join(&body_out.breaks);
@@ -549,6 +617,15 @@ impl FnVarMap {
         let mut struct_field_var = BTreeMap::new();
         let mut union_tag_var = BTreeMap::new();
         let mut union_field_var = BTreeMap::new();
+        let mut local_struct_id = BTreeMap::new();
+        let mut struct_field_ranges = BTreeMap::new();
+        for s in &module.types.structs {
+            for (fi, f) in s.fields.iter().enumerate() {
+                if let Some(r) = f.range {
+                    struct_field_ranges.insert((s.id, fi), r);
+                }
+            }
+        }
 
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
@@ -565,6 +642,7 @@ impl FnVarMap {
                 len_var.insert(BufRef::Local(lid), names.len());
                 names.push(format!("{}.length", l.name));
             } else if let Ty::Struct(sid) = l.ty {
+                local_struct_id.insert(lid, sid);
                 let sdef = module.types.struct_def(sid);
                 for (fi, f) in sdef.fields.iter().enumerate() {
                     if f.ty.is_int() && names.len() + 2 < MAX_DBM_VARS {
@@ -630,7 +708,16 @@ impl FnVarMap {
             None
         };
 
-        let thresholds = collect_fn_thresholds(func);
+        let mut thresholds = collect_fn_thresholds(func);
+        for &(lo, hi) in struct_field_ranges.values() {
+            if !thresholds.contains(&lo) {
+                thresholds.push(lo);
+            }
+            if !thresholds.contains(&hi) {
+                thresholds.push(hi);
+            }
+        }
+        thresholds.sort_unstable();
 
         Some(Self {
             local_var,
@@ -640,6 +727,8 @@ impl FnVarMap {
             struct_field_var,
             union_tag_var,
             union_field_var,
+            struct_field_ranges,
+            local_struct_id,
             result_var,
             names,
             thresholds,
@@ -905,7 +994,9 @@ fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
             collect_old_local_ids_expr(left, out);
             collect_old_local_ids_expr(right, out);
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
             collect_old_local_ids_expr(arg, out);
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {

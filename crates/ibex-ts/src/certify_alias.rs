@@ -888,7 +888,8 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::LengthGet { buf: arg }
             | ExprKind::OpenSlab { bytes: arg, .. }
             | ExprKind::NewTypedArray { len: arg, .. }
-            | ExprKind::NewValueArray { initial_cap: arg, .. } => self.scan_expr(arg),
+            | ExprKind::NewValueArray { initial_cap: arg, .. }
+            | ExprKind::RangedCheck { expr: arg, .. } => self.scan_expr(arg),
             ExprKind::Math { args, .. }
             | ExprKind::StrOp { args, .. }
             | ExprKind::StructLit { fields: args, .. }
@@ -989,7 +990,8 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::Old(arg) => collect_spec_calls_expr(arg, out),
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => collect_spec_calls_expr(arg, out),
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_spec_calls_expr(lo, out);
             collect_spec_calls_expr(hi, out);
@@ -1173,7 +1175,10 @@ fn scan_expr_effects(
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => scan_expr_effects(module, arg, has_non_bit_exact, has_impure_io_or_global),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
+            scan_expr_effects(module, arg, has_non_bit_exact, has_impure_io_or_global)
+        }
         ExprKind::Call { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
@@ -1343,7 +1348,8 @@ fn check_out_expr(
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray { initial_cap: arg, .. } => {
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => {
             check_out_expr(module, arg, out_params, roots, diags, func);
         }
         ExprKind::Subarray { base, start, end, .. } => {

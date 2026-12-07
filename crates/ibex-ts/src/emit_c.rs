@@ -10,10 +10,13 @@
 
 use std::fmt::Write as _;
 
-use crate::emit_c_contracts::emit_globals;
+use crate::emit_c_contracts::{
+    c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name, emit_globals,
+    emit_type_defs,
+};
 use crate::emit_c_rt::{
     IBX_KERNEL_ALLOC_H, IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig,
-    emit_flat_fueled_export_sig, emit_standalone_main, emit_type_defs,
+    emit_flat_fueled_export_sig, emit_standalone_main,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns, module_needs_init_globals};
@@ -59,8 +62,8 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     }
     out.push('\n');
 
-    emit_type_defs(module, uses_alloc, &mut out);
-    emit_globals(module, &mut out);
+    emit_type_defs(module, &opts.symbol_prefix, uses_alloc, &mut out);
+    emit_globals(module, &opts.symbol_prefix, &mut out);
     emit_fn_prototypes(module, opts, &recursive_fns, &mut out);
 
     for func in &module.functions {
@@ -138,7 +141,7 @@ fn stmts_use_print(stmts: &[Stmt]) -> bool {
     false
 }
 
-pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, out: &mut String) {
+pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, prefix: &str, out: &mut String) {
     match ty {
         Ty::Void | Ty::Error => out.push_str("void"),
         Ty::Bool => out.push_str("uint8_t"),
@@ -146,22 +149,14 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, out: &mut String) {
         Ty::U32 => out.push_str("uint32_t"),
         Ty::I53 => out.push_str("int64_t"),
         Ty::F64 => out.push_str("double"),
-        Ty::Struct(id) => {
-            out.push_str("IbxS_");
-            out.push_str(&types.struct_def(id).name);
-        }
-        Ty::Union(id) => {
-            out.push_str("IbxU_");
-            out.push_str(&types.union_def(id).name);
-        }
+        Ty::Struct(id) => out.push_str(&c_pod_struct_name(&types.struct_def(id).name, prefix)),
+        Ty::Union(id) => out.push_str(&c_pod_union_name(&types.union_def(id).name, prefix)),
         Ty::TypedArray(k) => out.push_str(k.c_arr_type()),
         Ty::ValueArray(ValueElem::Struct(id)) => {
-            out.push_str("IbxVA_");
-            out.push_str(&types.struct_def(id).name);
+            out.push_str(&c_pod_va_name(&types.struct_def(id).name, prefix));
         }
         Ty::ValueArray(ValueElem::Union(id)) => {
-            out.push_str("IbxVA_U_");
-            out.push_str(&types.union_def(id).name);
+            out.push_str(&c_pod_va_u_name(&types.union_def(id).name, prefix));
         }
         Ty::SlabView(_) => out.push_str("IbxSlabView"),
         Ty::BytesView | Ty::StrSlice => out.push_str("IbxBytesView"),
@@ -169,9 +164,9 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, out: &mut String) {
     }
 }
 
-pub(crate) fn c_type(types: &TypeArena, ty: Ty) -> String {
+pub(crate) fn c_type(types: &TypeArena, ty: Ty, prefix: &str) -> String {
     let mut s = String::with_capacity(16);
-    write_c_type(types, ty, &mut s);
+    write_c_type(types, ty, prefix, &mut s);
     s
 }
 
@@ -196,6 +191,7 @@ pub(crate) fn c_impl_symbol(f: &Function) -> String {
 fn emit_impl_signature(
     module: &Module,
     f: &Function,
+    prefix: &str,
     is_recursive: bool,
     out: &mut String,
 ) {
@@ -208,7 +204,7 @@ fn emit_impl_signature(
         }
         first = false;
         let p = &f.locals[pid.0 as usize];
-        write_c_type(&module.types, p.ty, out);
+        write_c_type(&module.types, p.ty, prefix, out);
         let _ = write!(out, " l_{}", pid.0);
     }
     if is_recursive {
@@ -224,7 +220,7 @@ fn emit_impl_signature(
     out.push_str("IbxBudget *ibx_budget");
     if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
         out.push_str(", ");
-        write_c_type(&module.types, f.ret_ty, out);
+        write_c_type(&module.types, f.ret_ty, prefix, out);
         out.push_str(" *ibx_out");
     }
     out.push_str(", const char **ibx_msg)");
@@ -238,7 +234,7 @@ fn emit_fn_prototypes(
 ) {
     for f in &module.functions {
         let is_rec = recursive_fns.get(f.id.0 as usize).copied().unwrap_or(false);
-        emit_impl_signature(module, f, is_rec, out);
+        emit_impl_signature(module, f, &opts.symbol_prefix, is_rec, out);
         out.push_str(";\n");
     }
     for f in &module.functions {
@@ -271,6 +267,8 @@ fn emit_fn_prototypes(
             params: Vec::new(),
             ret_ty: Ty::Void,
             ret_range: None,
+            ret_brand: None,
+            body_open_brace_end: 0,
             locals: Vec::new(),
             body: Vec::new(),
             req: CertReq::default(),
@@ -366,7 +364,13 @@ impl<'a> FnCEmitter<'a> {
 
     fn emit_impl_fn(&mut self) {
         let is_rec = self.is_fn_recursive(self.func.id);
-        emit_impl_signature(self.module, self.func, is_rec, self.out);
+        emit_impl_signature(
+            self.module,
+            self.func,
+            &self.opts.symbol_prefix,
+            is_rec,
+            self.out,
+        );
         self.out.push_str(" {\n");
         self.out.push_str("    (void)ibx_budget;\n");
         self.out.push_str("    (void)ibx_msg;\n");
@@ -567,7 +571,8 @@ impl<'a> FnCEmitter<'a> {
                         .iter()
                         .any(|fld| matches!(fld.ty, Ty::I53 | Ty::Bool));
                     if needs_san {
-                        let _ = writeln!(self.out, "    IbxS_{} a_{idx} = p_{idx};", s.name);
+                        let cname = c_pod_struct_name(&s.name, &self.opts.symbol_prefix);
+                        let _ = writeln!(self.out, "    {cname} a_{idx} = p_{idx};");
                         for fld in &s.fields {
                             match fld.ty {
                                 Ty::I53 => {
@@ -651,8 +656,8 @@ impl<'a> FnCEmitter<'a> {
         impl_args.push(if fueled { "ibx_budget" } else { "NULL" }.to_owned());
         if has_ret {
             if let Ty::Struct(sid) = f.ret_ty {
-                let sname = &self.module.types.struct_def(sid).name;
-                let _ = writeln!(self.out, "    IbxS_{sname} ibx_res; memset(&ibx_res, 0, sizeof(ibx_res));");
+                let cname = c_pod_struct_name(&self.module.types.struct_def(sid).name, &self.opts.symbol_prefix);
+                let _ = writeln!(self.out, "    {cname} ibx_res; memset(&ibx_res, 0, sizeof(ibx_res));");
             } else {
                 let rty = c_scalar_ty(f.ret_ty);
                 let _ = writeln!(self.out, "    {rty} ibx_res = 0;");
@@ -705,7 +710,7 @@ impl<'a> FnCEmitter<'a> {
                 let ty = self.func.locals[local.0 as usize].ty;
                 let rhs = self.eval_expr(init);
                 self.write_indent();
-                write_c_type(&self.module.types, ty, self.out);
+                write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
                 let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
             }
             Stmt::Assign { local, value, .. } => {
@@ -946,7 +951,7 @@ impl<'a> FnCEmitter<'a> {
     fn emit_counted_for(&mut self, cf: &CountedFor) {
         let init_var = self.fresh("init");
         let lim_var = self.fresh("lim");
-        let iv_c = c_type(&self.module.types, cf.iv_ty);
+        let iv_c = c_type(&self.module.types, cf.iv_ty, &self.opts.symbol_prefix);
         self.write_indent();
         self.out.push_str("{\n");
         self.indent += 1;
@@ -1070,17 +1075,17 @@ impl<'a> FnCEmitter<'a> {
                 format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * {}u)", k.elem_size()),
             ),
             Ty::ValueArray(ValueElem::Struct(sid)) => {
-                let sname = &self.module.types.struct_def(sid).name;
+                let cname = c_pod_struct_name(&self.module.types.struct_def(sid).name, &self.opts.symbol_prefix);
                 (
                     format!("(uintptr_t)({expr}.ptr)"),
-                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof(IbxS_{sname}))"),
+                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof({cname}))"),
                 )
             }
             Ty::ValueArray(ValueElem::Union(uid)) => {
-                let uname = &self.module.types.union_def(uid).name;
+                let cname = c_pod_union_name(&self.module.types.union_def(uid).name, &self.opts.symbol_prefix);
                 (
                     format!("(uintptr_t)({expr}.ptr)"),
-                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof(IbxU_{uname}))"),
+                    format!("((uintptr_t)({expr}.ptr) + (uintptr_t)(size_t){expr}.len * sizeof({cname}))"),
                 )
             }
             _ => (
@@ -1111,17 +1116,17 @@ impl<'a> FnCEmitter<'a> {
                     self.ptr_aliases.push((bref, pname));
                 }
                 Ty::ValueArray(ValueElem::Struct(sid)) => {
-                    let sname = &self.module.types.struct_def(sid).name;
+                    let cname = c_pod_struct_name(&self.module.types.struct_def(sid).name, &self.opts.symbol_prefix);
                     let pname = self.fresh("vp");
                     self.write_indent();
-                    let _ = writeln!(self.out, "IbxS_{sname} *{restr} {pname} = {be}.ptr;");
+                    let _ = writeln!(self.out, "{cname} *{restr} {pname} = {be}.ptr;");
                     self.ptr_aliases.push((bref, pname));
                 }
                 Ty::ValueArray(ValueElem::Union(uid)) => {
-                    let uname = &self.module.types.union_def(uid).name;
+                    let cname = c_pod_union_name(&self.module.types.union_def(uid).name, &self.opts.symbol_prefix);
                     let pname = self.fresh("up");
                     self.write_indent();
-                    let _ = writeln!(self.out, "IbxU_{uname} *{restr} {pname} = {be}.ptr;");
+                    let _ = writeln!(self.out, "{cname} *{restr} {pname} = {be}.ptr;");
                     self.ptr_aliases.push((bref, pname));
                 }
                 Ty::BytesView | Ty::StrSlice => {
@@ -1162,7 +1167,7 @@ impl<'a> FnCEmitter<'a> {
         } else {
             ">"
         };
-        let iv_c = c_type(&self.module.types, cf.iv_ty);
+        let iv_c = c_type(&self.module.types, cf.iv_ty, &self.opts.symbol_prefix);
         if leaf_hoistable {
             let body_ops = count_body_ops(&cf.body).max(1);
             let chunk_iters = (65_536u64 / body_ops).max(1);
@@ -1340,7 +1345,7 @@ impl<'a> FnCEmitter<'a> {
         let _ = writeln!(
             self.out,
             "{} {iv} = {i_val};",
-            c_type(&self.module.types, index.ty)
+            c_type(&self.module.types, index.ty, &self.opts.symbol_prefix)
         );
         if !unchecked {
             self.write_indent();

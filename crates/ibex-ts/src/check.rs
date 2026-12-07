@@ -199,6 +199,7 @@ impl FnCtx {
             is_readonly,
             param_mode,
             range: None,
+            brand: None,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -303,16 +304,21 @@ impl Checker {
         }
 
         // Resolve simple scalar/buffer aliases first, preserving declared modes, ranges, and brands!
-        for (sym, ts_ty, _) in pending_aliases {
+        for (sym, ts_ty, alias_span) in pending_aliases {
             let resolved = self.resolve_type(ts_ty);
             if let Some(explicit_mode) = self.extract_explicit_param_mode(ts_ty) {
                 self.type_alias_modes.insert(sym, explicit_mode);
             }
-            if let Some(range) = self.extract_type_range(ts_ty) {
-                self.type_alias_ranges.insert(sym, range);
+            let range = self.extract_type_range(ts_ty);
+            if let Some(r) = range {
+                self.type_alias_ranges.insert(sym, r);
             }
             if let Some(brand) = self.extract_type_brand(ts_ty) {
                 self.type_alias_brands.insert(sym, brand);
+                if resolved != Ty::Error {
+                    let aname = self.interner.resolve(sym).to_owned();
+                    self.register_brand_def(brand, Some(&aname), resolved, range, alias_span);
+                }
             }
             self.type_aliases.insert(sym, resolved);
         }
@@ -371,6 +377,7 @@ impl Checker {
             functions,
         };
         crate::monomorph::monomorphize_module(&mut module);
+        self.validate_cross_target_names(&module);
         module
     }
 
@@ -1228,6 +1235,10 @@ impl Checker {
                 .type_annotation
                 .as_ref()
                 .map(|a| self.resolve_type(&a.type_annotation));
+            let declared_range = d
+                .type_annotation
+                .as_ref()
+                .and_then(|a| self.extract_type_range(&a.type_annotation));
             let declared_brand = d
                 .type_annotation
                 .as_ref()
@@ -1297,6 +1308,14 @@ impl Checker {
             }
             let is_readonly = matches!(init.kind, ExprKind::ConstTable(_) | ExprKind::BytesLit(_))
                 || matches!(ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_));
+            let inferred_range = if is_const
+                && let ExprKind::RangedCheck { lo, hi, .. } = init.kind
+            {
+                Some((lo, hi))
+            } else {
+                None
+            };
+            let eff_range = declared_range.or(inferred_range);
             self.globals.push(GlobalDecl {
                 id: gid,
                 name,
@@ -1304,6 +1323,8 @@ impl Checker {
                 ty,
                 is_const,
                 is_readonly,
+                range: eff_range,
+                brand: eff_brand,
                 init,
                 span: d.span.start,
             });
@@ -1322,12 +1343,26 @@ impl Checker {
                 ctx.locals[lid.0 as usize].range = Some(r);
             }
             if let Some(b) = sig.param_brands.get(idx).copied().flatten() {
+                ctx.locals[lid.0 as usize].brand = Some(b);
                 ctx.local_brands.insert(lid, b);
             }
             param_ids.push(lid);
         }
         let mut body = Vec::new();
+        let mut body_open_brace_end = sig.span;
         if let Some(fb) = &f.body {
+            body_open_brace_end = fb.span.start.saturating_add(1);
+            for stmt in &fb.statements {
+                if let Statement::ExpressionStatement(es) = stmt
+                    && let Expression::CallExpression(c) = &es.expression
+                    && let Expression::Identifier(id) = &c.callee
+                    && matches!(id.name.as_str(), "certify" | "requires")
+                {
+                    body_open_brace_end = es.span.end;
+                } else {
+                    break;
+                }
+            }
             for stmt in &fb.statements {
                 self.check_stmt(stmt, &mut ctx, &mut body);
             }
@@ -1341,6 +1376,8 @@ impl Checker {
             params: param_ids,
             ret_ty: sig.ret_ty,
             ret_range: sig.ret_range,
+            ret_brand: sig.ret_brand,
+            body_open_brace_end,
             locals: ctx.locals,
             body,
             req: ctx.fn_req,

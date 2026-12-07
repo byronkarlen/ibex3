@@ -9,6 +9,10 @@
 use std::fmt::Write as _;
 
 use crate::emit_c::{FnCEmitter, c_impl_symbol, c_type};
+use crate::emit_c_contracts::{
+    c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name, c_va_new_fn,
+    c_va_push_fn, c_va_u_new_fn, c_va_u_push_fn,
+};
 use crate::ir::*;
 use crate::types::*;
 
@@ -27,7 +31,12 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             buf,
             index,
             unchecked,
-        } => !*unchecked || expr_may_trap_or_call(buf) || expr_may_trap_or_call(index),
+        } => {
+            !*unchecked
+                || is_spec_i128(index)
+                || expr_may_trap_or_call(buf)
+                || expr_may_trap_or_call(index)
+        }
         ExprKind::Subarray {
             base,
             start,
@@ -43,9 +52,11 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             slab,
             index,
             unchecked,
+            range,
             ..
         } => {
             !*unchecked
+                || range.is_some()
                 || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
                 || expr_may_trap_or_call(slab)
                 || expr_may_trap_or_call(index)
@@ -55,26 +66,38 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             index,
             unchecked,
         } => !*unchecked || expr_may_trap_or_call(slab) || expr_may_trap_or_call(index),
-        ExprKind::Un { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
+        ExprKind::Un { arg, .. } => is_spec_i128(arg) || expr_may_trap_or_call(arg),
+        ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
-        | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => expr_may_trap_or_call(arg),
         ExprKind::Cast { to, arg, mode } => {
             matches!(mode, CastMode::Checked { unchecked: false } if *to != arg.ty)
                 || (*to == Ty::I53 && arg.ty == Ty::F64)
+                || is_spec_i128(arg)
                 || expr_may_trap_or_call(arg)
         }
-        ExprKind::Bin { left, right, .. } => {
-            expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
+        ExprKind::Bin { op, left, right } => {
+            let narrows_spec = !matches!(
+                op,
+                BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            ) && (is_spec_i128(left) || is_spec_i128(right));
+            narrows_spec || expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
         }
         ExprKind::IntDiv {
             left,
             right,
             unchecked,
             ..
-        } => !*unchecked || expr_may_trap_or_call(left) || expr_may_trap_or_call(right),
+        } => {
+            !*unchecked
+                || is_spec_i128(left)
+                || is_spec_i128(right)
+                || expr_may_trap_or_call(left)
+                || expr_may_trap_or_call(right)
+        }
         ExprKind::I53Bin {
             left,
             right,
@@ -83,6 +106,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             ..
         } => {
             (!*unchecked && !*spec_exact)
+                || (!*spec_exact && (is_spec_i128(left) || is_spec_i128(right)))
                 || expr_may_trap_or_call(left)
                 || expr_may_trap_or_call(right)
         }
@@ -97,7 +121,9 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
                 || expr_may_trap_or_call(else_expr)
         }
         ExprKind::Math { op, args } => {
-            (*op == MathOp::Abs && e.ty == Ty::I32) || args.iter().any(expr_may_trap_or_call)
+            (*op == MathOp::Abs && e.ty == Ty::I32)
+                || args.iter().any(is_spec_i128)
+                || args.iter().any(expr_may_trap_or_call)
         }
         ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_may_trap_or_call),
@@ -131,7 +157,7 @@ impl<'a> FnCEmitter<'a> {
             let ty = if is_spec_i128(e) {
                 "IbxI128".to_owned()
             } else {
-                c_type(&self.module.types, e.ty)
+                c_type(&self.module.types, e.ty, &self.opts.symbol_prefix)
             };
             self.write_indent();
             let _ = writeln!(self.out, "{ty} {tmp} = {v};");
@@ -179,7 +205,8 @@ impl<'a> FnCEmitter<'a> {
             ExprKind::Local(l) => format!("l_{}", l.0),
             ExprKind::Global(g) => format!("g_{}", self.module.globals[g.0 as usize].name),
             ExprKind::Un { op, arg } => {
-                let a = self.eval_expr(arg);
+                let a_raw = self.eval_expr(arg);
+                let a = self.emit_narrow_spec_i128(arg, &a_raw);
                 match op {
                     UnOp::Neg => {
                         if arg.ty == Ty::I32 {
@@ -215,8 +242,8 @@ impl<'a> FnCEmitter<'a> {
                     let r128 = i128_spec_str(right, &r_raw);
                     format!("{helper}({l128}, {r128})")
                 } else if *unchecked && self.allow_unchecked() {
-                    let l = narrow_spec_i128(left, &l_raw);
-                    let r = narrow_spec_i128(right, &r_raw);
+                    let l = self.emit_narrow_spec_i128(left, &l_raw);
+                    let r = self.emit_narrow_spec_i128(right, &r_raw);
                     let sym = match op {
                         BinOp::Add => "+",
                         BinOp::Sub => "-",
@@ -225,8 +252,8 @@ impl<'a> FnCEmitter<'a> {
                     };
                     format!("(({l}) {sym} ({r}))")
                 } else {
-                    let l = narrow_spec_i128(left, &l_raw);
-                    let r = narrow_spec_i128(right, &r_raw);
+                    let l = self.emit_narrow_spec_i128(left, &l_raw);
+                    let r = self.emit_narrow_spec_i128(right, &r_raw);
                     let (cty, helper) = match (e.ty, op) {
                         (Ty::I32, BinOp::Add) => ("int32_t", "ibx_checked_i32_add"),
                         (Ty::I32, BinOp::Sub) => ("int32_t", "ibx_checked_i32_sub"),
@@ -261,8 +288,8 @@ impl<'a> FnCEmitter<'a> {
             } => {
                 let l_raw = self.eval_expr_for_lhs(left, &[right]);
                 let r_raw = self.eval_expr(right);
-                let l = narrow_spec_i128(left, &l_raw);
-                let r = narrow_spec_i128(right, &r_raw);
+                let l = self.emit_narrow_spec_i128(left, &l_raw);
+                let r = self.emit_narrow_spec_i128(right, &r_raw);
                 let is_div = matches!(
                     op,
                     IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div
@@ -296,7 +323,7 @@ impl<'a> FnCEmitter<'a> {
             ExprKind::Cast { to, arg, mode } => {
                 let a_raw = self.eval_expr(arg);
                 let a = if is_spec_i128(arg) {
-                    format!("ibx_i128_to_i64({a_raw})")
+                    self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", &a_raw)
                 } else {
                     a_raw
                 };
@@ -356,7 +383,7 @@ impl<'a> FnCEmitter<'a> {
                     let rty = if use_i128 {
                         "IbxI128".to_owned()
                     } else {
-                        c_type(&self.module.types, e.ty)
+                        c_type(&self.module.types, e.ty, &self.opts.symbol_prefix)
                     };
                     self.write_indent();
                     let _ = writeln!(self.out, "{rty} {res};");
@@ -414,7 +441,7 @@ impl<'a> FnCEmitter<'a> {
                     String::new()
                 } else {
                     let res = self.fresh("call");
-                    let rty = c_type(&self.module.types, f.ret_ty);
+                    let rty = c_type(&self.module.types, f.ret_ty, &self.opts.symbol_prefix);
                     evaled.push(format!("&{res}"));
                     evaled.push("ibx_msg".to_owned());
                     self.write_indent();
@@ -433,7 +460,8 @@ impl<'a> FnCEmitter<'a> {
                     let later: Vec<&Expr> = fields[i + 1..].iter().collect();
                     fvals.push(self.eval_expr_for_lhs(f, &later));
                 }
-                let mut out = format!("(IbxS_{}){{ ", s.name);
+                let cname = c_pod_struct_name(&s.name, &self.opts.symbol_prefix);
+                let mut out = format!("({cname}){{ ");
                 if fvals.is_empty() {
                     out.push_str(".dummy = 0u");
                 }
@@ -459,9 +487,9 @@ impl<'a> FnCEmitter<'a> {
                     let later: Vec<&Expr> = fields[i + 1..].iter().collect();
                     fvals.push(self.eval_expr_for_lhs(f, &later));
                 }
+                let cname = c_pod_union_name(&u.name, &self.opts.symbol_prefix);
                 let mut out = format!(
-                    "(IbxU_{}){{ .kind = {arm_tag}, .u = {{ .arm_{arm_tag} = {{ ",
-                    u.name
+                    "({cname}){{ .kind = {arm_tag}, .u = {{ .arm_{arm_tag} = {{ "
                 );
                 if fvals.is_empty() {
                     out.push_str(".dummy = 0u");
@@ -521,23 +549,26 @@ impl<'a> FnCEmitter<'a> {
                     && let Some(br) = bref
                     && let Some(pname) = self.lookup_ptr_alias(br).map(str::to_owned)
                 {
-                    let iv = self.eval_expr(index);
+                    let iv_raw = self.eval_expr(index);
+                    let iv = self.emit_narrow_spec_i128(index, &iv_raw);
                     return format!("{cast_prefix}{pname}[{iv}]");
                 }
                 let bv = self.eval_expr_for_lhs(buf, &[index]);
-                let iv = self.eval_expr(index);
+                let iv_raw = self.eval_expr(index);
                 if eff_unchecked {
+                    let iv = self.emit_narrow_spec_i128(index, &iv_raw);
                     return format!("{cast_prefix}({bv}).ptr[(uint32_t)({iv})]");
                 }
+                let iv = iv_raw;
                 let idx_tmp = self.fresh("i");
                 let res_tmp = self.fresh("el");
                 let is_spec_idx = is_spec_i128(index);
                 let ity = if is_spec_idx {
                     "IbxI128".to_owned()
                 } else {
-                    c_type(&self.module.types, index.ty)
+                    c_type(&self.module.types, index.ty, &self.opts.symbol_prefix)
                 };
-                let rty = c_type(&self.module.types, e.ty);
+                let rty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
                 self.write_indent();
                 let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                 self.write_indent();
@@ -559,7 +590,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 self.write_indent();
                 let u32_idx = if is_spec_idx {
-                    format!("(uint32_t)ibx_i128_to_i64({idx_tmp})")
+                    format!("(uint32_t)({idx_tmp}.lo)")
                 } else {
                     format!("(uint32_t){idx_tmp}")
                 };
@@ -579,6 +610,7 @@ impl<'a> FnCEmitter<'a> {
                 index,
                 field_idx,
                 unchecked,
+                range,
             } => {
                 let sdef = self.module.types.struct_def(*struct_id);
                 let fdef = &sdef.fields[*field_idx];
@@ -617,7 +649,7 @@ impl<'a> FnCEmitter<'a> {
                     let sl_tmp = self.fresh("sl");
                     let res = self.fresh("str");
                     let st = self.fresh("st");
-                    let ity = c_type(&self.module.types, index.ty);
+                    let ity = c_type(&self.module.types, index.ty, &self.opts.symbol_prefix);
                     self.write_indent();
                     let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                     self.write_indent();
@@ -655,47 +687,60 @@ impl<'a> FnCEmitter<'a> {
                     Ty::Bool => "ibx_slab_read_bool",
                     _ => "ibx_slab_read_u32",
                 };
-                if eff_unchecked
+                let read_expr = if eff_unchecked
                     && let Some(br) = bref
                     && let Some((rname, _, _, _)) = self.lookup_slab_alias(br)
                 {
                     let rname = rname.to_owned();
                     let iv = self.eval_expr(index);
-                    return format!("{reader}({rname} + (size_t)(uint32_t)({iv}) * {stride}u + {foff}u)");
-                }
-                let sv = self.eval_expr_for_lhs(slab, &[index]);
-                let iv = self.eval_expr(index);
-                if eff_unchecked {
-                    return format!(
-                        "{reader}(({sv}).rows + (size_t)(uint32_t)({iv}) * {stride}u + {foff}u)"
-                    );
-                }
-                let idx_tmp = self.fresh("si");
-                let sl_tmp = self.fresh("sl");
-                let res = self.fresh("sf");
-                let ity = c_type(&self.module.types, index.ty);
-                let rty = c_type(&self.module.types, e.ty);
-                self.write_indent();
-                let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
-                self.write_indent();
-                let _ = writeln!(self.out, "IbxSlabView {sl_tmp} = {sv};");
-                self.write_indent();
-                if index.ty == Ty::I32 {
-                    let _ = writeln!(
-                        self.out,
-                        "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
-                    );
+                    format!("{reader}({rname} + (size_t)(uint32_t)({iv}) * {stride}u + {foff}u)")
                 } else {
-                    let _ = writeln!(
-                        self.out,
-                        "if ({idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
-                    );
+                    let sv = self.eval_expr_for_lhs(slab, &[index]);
+                    let iv = self.eval_expr(index);
+                    if eff_unchecked {
+                        format!(
+                            "{reader}(({sv}).rows + (size_t)(uint32_t)({iv}) * {stride}u + {foff}u)"
+                        )
+                    } else {
+                        let idx_tmp = self.fresh("si");
+                        let sl_tmp = self.fresh("sl");
+                        let ity = c_type(&self.module.types, index.ty, &self.opts.symbol_prefix);
+                        self.write_indent();
+                        let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
+                        self.write_indent();
+                        let _ = writeln!(self.out, "IbxSlabView {sl_tmp} = {sv};");
+                        self.write_indent();
+                        if index.ty == Ty::I32 {
+                            let _ = writeln!(
+                                self.out,
+                                "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "if ({idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
+                            );
+                        }
+                        format!(
+                            "{reader}({sl_tmp}.rows + (size_t)(uint32_t){idx_tmp} * {stride}u + {foff}u)"
+                        )
+                    }
+                };
+                if let Some((lo, hi)) = *range {
+                    let res = self.fresh("sf");
+                    let rty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{rty} {res} = {read_expr};");
+                    self.emit_impl_ranged_trap(&res, e.ty, (lo, hi));
+                    return res;
                 }
+                if eff_unchecked {
+                    return read_expr;
+                }
+                let res = self.fresh("sf");
+                let rty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
                 self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "{rty} {res} = {reader}({sl_tmp}.rows + (size_t)(uint32_t){idx_tmp} * {stride}u + {foff}u);"
-                );
+                let _ = writeln!(self.out, "{rty} {res} = {read_expr};");
                 res
             }
             ExprKind::SlabRowRev {
@@ -727,7 +772,7 @@ impl<'a> FnCEmitter<'a> {
                 let idx_tmp = self.fresh("ri");
                 let sl_tmp = self.fresh("sl");
                 let res = self.fresh("rev");
-                let ity = c_type(&self.module.types, index.ty);
+                let ity = c_type(&self.module.types, index.ty, &self.opts.symbol_prefix);
                 self.write_indent();
                 let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                 self.write_indent();
@@ -805,14 +850,15 @@ impl<'a> FnCEmitter<'a> {
                 initial_cap,
             } => {
                 let lv = self.eval_expr(initial_cap);
+                let pfx = &self.opts.symbol_prefix;
                 let (ty_s, ctor) = match elem {
                     ValueElem::Struct(sid) => {
                         let sname = &self.module.types.struct_def(*sid).name;
-                        (format!("IbxVA_{sname}"), format!("ibx_new_va_{sname}"))
+                        (c_pod_va_name(sname, pfx), c_va_new_fn(sname, pfx))
                     }
                     ValueElem::Union(uid) => {
                         let uname = &self.module.types.union_def(*uid).name;
-                        (format!("IbxVA_U_{uname}"), format!("ibx_new_va_u_{uname}"))
+                        (c_pod_va_u_name(uname, pfx), c_va_u_new_fn(uname, pfx))
                     }
                 };
                 let res = self.fresh("va");
@@ -832,14 +878,13 @@ impl<'a> FnCEmitter<'a> {
                 let av = self.eval_expr_for_lhs(arr, &[value]);
                 let vv = self.eval_expr(value);
                 if let Ty::ValueArray(elem) = arr.ty {
+                    let pfx = &self.opts.symbol_prefix;
                     let ctor = match elem {
                         ValueElem::Struct(sid) => {
-                            let sname = &self.module.types.struct_def(sid).name;
-                            format!("ibx_push_va_{sname}")
+                            c_va_push_fn(&self.module.types.struct_def(sid).name, pfx)
                         }
                         ValueElem::Union(uid) => {
-                            let uname = &self.module.types.union_def(uid).name;
-                            format!("ibx_push_va_u_{uname}")
+                            c_va_u_push_fn(&self.module.types.union_def(uid).name, pfx)
                         }
                     };
                     let res = self.fresh("plen");
@@ -899,7 +944,7 @@ impl<'a> FnCEmitter<'a> {
                 let e_tmp = self.fresh("se");
                 let len_tmp = self.fresh("slen");
                 let res = self.fresh("sub");
-                let arr_ty = c_type(&self.module.types, e.ty);
+                let arr_ty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
                 self.write_indent();
                 let _ = writeln!(self.out, "{arr_ty} {b_tmp} = {bv};");
                 self.write_indent();
@@ -974,7 +1019,7 @@ impl<'a> FnCEmitter<'a> {
                 let o64 = i64_offset_str(offset.ty, &ov);
                 let res = self.fresh("rd");
                 let st = self.fresh("st");
-                let rty = c_type(&self.module.types, e.ty);
+                let rty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
                 self.write_indent();
                 let _ = writeln!(self.out, "{rty} {res} = 0;");
                 self.write_indent();
@@ -1022,12 +1067,12 @@ impl<'a> FnCEmitter<'a> {
                 let lo_raw = self.eval_expr_for_lhs(lo, &[hi]);
                 let hi_raw = self.eval_expr(hi);
                 let lo_v = if is_spec_i128(lo) {
-                    format!("ibx_i128_to_i64({lo_raw})")
+                    self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", &lo_raw)
                 } else {
                     lo_raw
                 };
                 let hi_v = if is_spec_i128(hi) {
-                    format!("ibx_i128_to_i64({hi_raw})")
+                    self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", &hi_raw)
                 } else {
                     hi_raw
                 };
@@ -1056,6 +1101,7 @@ impl<'a> FnCEmitter<'a> {
                 self.out.push_str("}\n");
                 res
             }
+            ExprKind::RangedCheck { expr, .. } => self.eval_expr(expr),
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => "0".to_owned(),
         }
     }
@@ -1103,28 +1149,28 @@ impl<'a> FnCEmitter<'a> {
             let r128 = i128_spec_str(right, &r);
             return format!("(ibx_i128_cmp({l128}, {r128}) {cmp_op} 0)");
         }
+        let l = self.emit_narrow_spec_i128(left, &l);
+        let r = self.emit_narrow_spec_i128(right, &r);
         if matches!(left.ty, Ty::I32 | Ty::U32) {
-            let ln = narrow_spec_i128(left, &l);
-            let rn = narrow_spec_i128(right, &r);
             match op {
                 BinOp::Shl => {
                     return format!(
-                        "ibx_i32_shl(ibx_u32_to_i32((uint32_t)({ln})), ibx_u32_to_i32((uint32_t)({rn})))"
+                        "ibx_i32_shl(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
                     );
                 }
                 BinOp::Shr => {
                     return format!(
-                        "ibx_i32_shr(ibx_u32_to_i32((uint32_t)({ln})), ibx_u32_to_i32((uint32_t)({rn})))"
+                        "ibx_i32_shr(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
                     );
                 }
-                BinOp::UShr => return format!("ibx_u32_shr((uint32_t)({ln}), (uint32_t)({rn}))"),
+                BinOp::UShr => return format!("ibx_u32_shr((uint32_t)({l}), (uint32_t)({r}))"),
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                     let sym = match op {
                         BinOp::BitAnd => "&",
                         BinOp::BitOr => "|",
                         _ => "^",
                     };
-                    return format!("ibx_u32_to_i32((uint32_t)({ln}) {sym} (uint32_t)({rn}))");
+                    return format!("ibx_u32_to_i32((uint32_t)({l}) {sym} (uint32_t)({r}))");
                 }
                 _ => {}
             }
@@ -1184,7 +1230,7 @@ impl<'a> FnCEmitter<'a> {
         for (i, a) in args.iter().enumerate() {
             let later: Vec<&Expr> = args[i + 1..].iter().collect();
             let raw = self.eval_expr_for_lhs(a, &later);
-            vals.push(narrow_spec_i128(a, &raw));
+            vals.push(self.emit_narrow_spec_i128(a, &raw));
         }
         match op {
             MathOp::Sqrt => format!("sqrt({})", vals[0]),
@@ -1225,6 +1271,43 @@ impl<'a> FnCEmitter<'a> {
             MathOp::F64TotalCmp => format!("ibx_f64_total_cmp({}, {})", vals[0], vals[1]),
         }
     }
+
+    fn emit_narrow_spec_i128(&mut self, e: &Expr, val: &str) -> String {
+        if !is_spec_i128(e) {
+            return val.to_owned();
+        }
+        match e.ty {
+            Ty::I32 => self.emit_checked_cast("int32_t", "ibx_i128_checked_to_i32", val),
+            Ty::U32 => self.emit_checked_cast("uint32_t", "ibx_i128_checked_to_u32", val),
+            _ => self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", val),
+        }
+    }
+
+    pub(crate) fn emit_impl_ranged_trap(&mut self, var: &str, ty: Ty, range: (i128, i128)) {
+        let (lo, hi) = range;
+        let (tlo, thi, cast_lo, cast_hi) = match ty {
+            Ty::I32 => (-2_147_483_648i128, 2_147_483_647i128, format!("(int32_t)({lo}LL)"), format!("(int32_t)({hi}LL)")),
+            Ty::U32 => (0i128, 4_294_967_295i128, format!("(uint32_t)({lo}ULL)"), format!("(uint32_t)({hi}ULL)")),
+            Ty::I53 => (-9_007_199_254_740_991i128, 9_007_199_254_740_991i128, format!("INT64_C({lo})"), format!("INT64_C({hi})")),
+            _ => return,
+        };
+        let mut conds = Vec::with_capacity(2);
+        if lo > tlo {
+            conds.push(format!("{var} < {cast_lo}"));
+        }
+        if hi < thi {
+            conds.push(format!("{var} > {cast_hi}"));
+        }
+        if conds.is_empty() {
+            return;
+        }
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "if (IBX_UNLIKELY({})) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"ranged slab field out of bounds\");",
+            conds.join(" || ")
+        );
+    }
 }
 
 pub(crate) fn module_uses_alloc(module: &Module) -> bool {
@@ -1248,24 +1331,13 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
 pub(crate) fn is_spec_i128(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::I53Bin { spec_exact: true, .. } => true,
-        ExprKind::Old(inner) => is_spec_i128(inner),
+        ExprKind::Old(inner) | ExprKind::RangedCheck { expr: inner, .. } => is_spec_i128(inner),
         ExprKind::Ternary {
             then_expr,
             else_expr,
             ..
         } => is_spec_i128(then_expr) || is_spec_i128(else_expr),
         _ => false,
-    }
-}
-
-fn narrow_spec_i128(e: &Expr, val: &str) -> String {
-    if !is_spec_i128(e) {
-        return val.to_owned();
-    }
-    match e.ty {
-        Ty::I32 => format!("(int32_t)ibx_i128_to_i64({val})"),
-        Ty::U32 => format!("(uint32_t)ibx_i128_to_i64({val})"),
-        _ => format!("ibx_i128_to_i64({val})"),
     }
 }
 

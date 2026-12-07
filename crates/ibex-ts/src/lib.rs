@@ -26,7 +26,9 @@ pub mod emit_c_rt;
 pub mod emit_js;
 mod emit_js_rt;
 pub mod emit_kt;
+mod emit_kt_pod;
 pub mod emit_rs;
+mod emit_rs_types;
 pub mod emit_seam;
 pub mod emit_swift;
 pub mod falsify;
@@ -66,7 +68,7 @@ pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_
 pub use emit_swift::{emit_modulemap, emit_swift};
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
 pub use repair_packet::{
-    LineFacts, RepairClass, RepairPacket, RepairPatch, format_facts_at_line,
+    LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_line,
     format_repair_packets_json,
 };
 pub use self_audit::{SelfAuditOptions, SelfAuditReport, SelfAuditViolation, self_audit_module};
@@ -181,3 +183,5 @@ mod v051_tests;
 mod v05_verify_tests;
 #[cfg(test)]
 mod v06_v07_tests;
+#[cfg(test)]
+mod v09_tests;

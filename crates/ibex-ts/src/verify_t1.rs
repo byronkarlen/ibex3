@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diag::DiagBag;
 use crate::ir::*;
-use crate::repair_packet::{LineFacts, RepairPacket, build_repair_packet, stable_obligation_id};
+use crate::repair_packet::{FnPacketMeta, LineFacts, RepairPacket, stable_obligation_id};
 use crate::trap::sha256_hex;
-use crate::types::{StructId, Ty};
+use crate::types::{StructId, SymId, Ty};
 use crate::verify_dbm::{
     Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128,
 };
@@ -19,12 +19,13 @@ use crate::verify_farkas::{
     prove_farkas, prove_farkas_or_2d_index,
 };
 use crate::verify_ranged::{
-    build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_local,
-    check_ranged_struct_fields, fail_closed_ranged_on_vmap_overflow,
+    build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_in_contract,
+    check_ranged_local_with_rhs, check_ranged_struct_fields, fail_closed_ranged_on_vmap_overflow,
+    fn_has_ranged_obligations, verify_globals_ranged, verify_ranged_without_requires,
 };
 use crate::verify_summary::{
-    FnSummary, apply_call_return_summary, build_buf_counter_dbm, check_call_requires,
-    extract_fn_summary, prove_binary_access, prove_subarray_bounds, topo_order_functions,
+    FnSummary, apply_call_return_summary, check_call_requires, extract_fn_summary,
+    prove_binary_access, prove_subarray_bounds, topo_order_functions,
 };
 use crate::verify_t1_eval::*;
 pub(crate) use crate::verify_t1_loops::{has_any_while, sim_step_stmt, sim_step_stmts};
@@ -124,6 +125,10 @@ pub(crate) struct FnVarMap {
     pub(crate) union_tag_var: BTreeMap<LocalId, usize>,
     /// Narrowed union-arm integer fields `(union_local, arm_tag, field_idx) -> dbm_var`.
     pub(crate) union_field_var: BTreeMap<(LocalId, i32, usize), usize>,
+    /// Static `Ranged<Lo, Hi>` bounds per `(StructId, field_idx)` for read-site interval injection.
+    pub(crate) struct_field_ranges: BTreeMap<(StructId, usize), (i128, i128)>,
+    /// Struct type ID per `Ty::Struct` local (for re-seeding field ranges on assignment).
+    pub(crate) local_struct_id: BTreeMap<LocalId, StructId>,
     /// Synthetic `result()` DBM variable for compound `ensures(...)` checks.
     pub(crate) result_var: Option<usize>,
     pub(crate) names: Vec<String>,
@@ -214,22 +219,48 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         }
     }
 
+    // Verify top-level globals against `Ranged` bounds and nested `RangedCheck`/`StructLit`.
+    verify_globals_ranged(module, &fn_summaries, diags);
+    let global_names: Vec<String> = module.globals.iter().map(|g| g.name.clone()).collect();
+    let global_brands: Vec<Option<SymId>> = module.globals.iter().map(|g| g.brand).collect();
+    let immut_globals: Vec<String> = module
+        .globals
+        .iter()
+        .filter(|g| g.is_const)
+        .map(|g| g.name.clone())
+        .collect();
+    let fn_names: Vec<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+    let fn_ret_brands: Vec<Option<SymId>> = module.functions.iter().map(|f| f.ret_brand).collect();
+    let mut fn_had_error = vec![false; nf];
     // Verify bottom-up in topological call-graph order so callees export proved relational
     // summaries to their callers with zero inlining!
     let order = topo_order_functions(module);
     for fi in order {
+        let diag_before = diags.len();
         let Some(vmap) = FnVarMap::build(module, &module.functions[fi]) else {
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
-            fail_closed_ranged_on_vmap_overflow(&module.functions[fi], &mut fn_summaries, fi, diags);
+            fail_closed_ranged_on_vmap_overflow(module, &module.functions[fi], &mut fn_summaries, fi, diags);
             continue;
         };
         let fn_name = module.functions[fi].name.clone();
         let fn_ret_ty = module.functions[fi].ret_ty;
         let fn_ret_range = module.functions[fi].ret_range;
+        let fn_body_open_brace_end = module.functions[fi].body_open_brace_end;
+        let fn_span = module.functions[fi].span;
+        let ret_brand_alias: Option<String> = module.functions[fi]
+            .ret_brand
+            .and_then(|sym| module.types.brand_def(sym))
+            .map(|b| b.alias_name.clone());
         let local_ranges: Vec<Option<(i128, i128)>> =
             module.functions[fi].locals.iter().map(|l| l.range).collect();
         let local_names: Vec<String> =
             module.functions[fi].locals.iter().map(|l| l.name.clone()).collect();
+        let local_brands: Vec<Option<SymId>> =
+            module.functions[fi].locals.iter().map(|l| l.brand).collect();
+        let mut req_allowed_idents: BTreeSet<String> = immut_globals.iter().cloned().collect();
+        for &pid in &module.functions[fi].params {
+            req_allowed_idents.insert(module.functions[fi].locals[pid.0 as usize].name.clone());
+        }
         let entry = build_entry_dbm(module, &module.functions[fi], &vmap, &global_const_lens);
 
         // Step 1: <1 ms vacuity check on leading `requires(...)` preconditions (LLP 0017.005 §5.3).
@@ -313,6 +344,17 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             })
             .collect();
 
+        let packet_meta = FnPacketMeta {
+            local_brands: &local_brands,
+            global_names: &global_names,
+            global_brands: &global_brands,
+            fn_names: &fn_names,
+            fn_ret_brands: &fn_ret_brands,
+            types: &module.types,
+            ret_brand_alias: ret_brand_alias.as_deref(),
+            req_allowed_idents: &req_allowed_idents,
+            fn_body_open_brace_end,
+        };
         let mut verifier = FnVerifier {
             fn_name: &fn_name,
             ret_ty: fn_ret_ty,
@@ -334,6 +376,11 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             ob_seq: 0,
             discharge: true,
             houdini_hints: Vec::new(),
+            packet_meta: Some(&packet_meta),
+            cur_stmt_span: fn_span,
+            cur_stmt_in_block: true,
+            in_loop: false,
+            loop_body_open_brace_end: None,
         };
 
         let out = verifier.exec_stmts(&mut module.functions[fi].body, after_req);
@@ -344,58 +391,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         }
 
         // Verify top-level `ensures(...)` on all reachable return paths (including implicit void exit).
-        if !ensures_list.is_empty() {
-            for (e_cond, e_span, e_label) in &ensures_list {
-                let (line, col) = verifier.diags.line_col(*e_span);
-                let all_proved = !all_exits.is_empty()
-                    && all_exits.iter().all(|(ret_dbm, ret_lin, ret_iv)| {
-                        check_ensures_cond(ret_dbm, e_cond, *ret_lin, *ret_iv, verifier.vmap)
-                    });
-                let lbl = e_label.as_deref().unwrap_or("postcondition");
-                verifier.push_obligation(
-                    "ensures",
-                    line,
-                    col,
-                    if all_proved {
-                        ObligationStatus::Proved
-                    } else {
-                        ObligationStatus::Residual
-                    },
-                    lbl,
-                    if all_proved { "dbm-ensures" } else { "" },
-                );
-                if !all_proved {
-                    let sample = all_exits
-                        .first()
-                        .map(|(d, _, _)| d.clone())
-                        .unwrap_or_else(|| Dbm::top(verifier.vmap.n()));
-                    let is_dl = expr_is_domain_limit(e_cond)
-                        || (e_cond_mentions_result(e_cond)
-                            && all_exits.iter().any(|(_, lin, _)| lin.is_none()));
-                    let pkt = build_repair_packet(
-                        &fn_name,
-                        fn_ret_ty,
-                        fn_ret_range,
-                        "ensures",
-                        line,
-                        col,
-                        lbl,
-                        lbl,
-                        &sample,
-                        None,
-                        verifier.vmap,
-                        is_dl,
-                        if is_dl {
-                            String::new()
-                        } else {
-                            lbl.to_owned()
-                        },
-                        Vec::new(),
-                    );
-                    verifier.repair_packets.push(pkt);
-                }
-            }
-        }
+        verifier.verify_ensures_list(&ensures_list, &all_exits);
 
         // Project verified exit states into a modular `FnSummary` for callers!
         let reqs = fn_summaries[fi].requires_clauses.clone();
@@ -405,18 +401,55 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         extracted.call_count = prev_calls;
         extracted.all_callers_proved_requires = prev_all_ok;
         fn_summaries[fi] = extracted;
+        fn_had_error[fi] = diags.len() > diag_before;
     }
 
-    // Modular soundness closure: for non-exported internal functions with `requires(...)`,
-    // if EVERY caller in the module statically proved its `requires`, it is safe to trust
-    // `unchecked` elisions even under `ContractMode::Erase`!
-    for (fi, f) in module.functions.iter_mut().enumerate() {
-        if !f.exported
-            && f.unchecked_depends_on_requires
+    // Modular soundness closure + no-erasable-`requires` Ranged re-check (LLP 0017.006 §2.1.1):
+    for fi in 0..nf {
+        if !module.functions[fi].exported
+            && module.functions[fi].unchecked_depends_on_requires
             && fn_summaries[fi].call_count > 0
             && fn_summaries[fi].all_callers_proved_requires
         {
-            f.unchecked_depends_on_requires = false;
+            module.functions[fi].unchecked_depends_on_requires = false;
+        }
+        if module.functions[fi].unchecked_depends_on_requires
+            && !fn_had_error[fi]
+            && fn_has_ranged_obligations(module, &module.functions[fi], &fn_summaries)
+            && let Some(vmap) = FnVarMap::build(module, &module.functions[fi])
+        {
+            let f = &module.functions[fi];
+            let local_brands: Vec<Option<SymId>> = f.locals.iter().map(|l| l.brand).collect();
+            let ret_alias = f
+                .ret_brand
+                .and_then(|s| module.types.brand_def(s))
+                .map(|b| b.alias_name.as_str());
+            let mut req_idents: BTreeSet<String> = immut_globals.iter().cloned().collect();
+            for &pid in &f.params {
+                req_idents.insert(f.locals[pid.0 as usize].name.clone());
+            }
+            let pm = FnPacketMeta {
+                local_brands: &local_brands,
+                global_names: &global_names,
+                global_brands: &global_brands,
+                fn_names: &fn_names,
+                fn_ret_brands: &fn_ret_brands,
+                types: &module.types,
+                ret_brand_alias: ret_alias,
+                req_allowed_idents: &req_idents,
+                fn_body_open_brace_end: f.body_open_brace_end,
+            };
+            verify_ranged_without_requires(
+                module,
+                f,
+                &vmap,
+                &global_const_lens,
+                &struct_field_ranges,
+                &fn_summaries,
+                Some(&pm),
+                &mut summary.repair_packets,
+                diags,
+            );
         }
     }
 
@@ -447,6 +480,11 @@ pub(crate) struct FnVerifier<'a> {
     pub(crate) discharge: bool,
     /// Houdini invariant candidates for the innermost enclosing loop (attached to residual repair packets).
     pub(crate) houdini_hints: Vec<String>,
+    pub(crate) packet_meta: Option<&'a FnPacketMeta<'a>>,
+    pub(crate) cur_stmt_span: u32,
+    pub(crate) cur_stmt_in_block: bool,
+    pub(crate) in_loop: bool,
+    pub(crate) loop_body_open_brace_end: Option<u32>,
 }
 
 impl<'a> FnVerifier<'a> {
@@ -589,11 +627,14 @@ impl<'a> FnVerifier<'a> {
             | Stmt::Contract { span, .. } | Stmt::Fail { span, .. } => *span,
             Stmt::ForCounted(cf) => cf.span,
         };
+        let prev_stmt_span = self.cur_stmt_span;
+        self.cur_stmt_span = stmt_span;
         self.record_line_facts(stmt_span, &state);
-        match stmt {
+        let flow = match stmt {
             Stmt::Let { local, init, span } => {
                 self.record_line_facts(*span, &state);
                 self.check_expr(init, &state);
+                let pre_state = state.clone();
                 self.kill_pushed_facts(init);
                 havoc_push_effects(&mut state, init, self.vmap);
                 let rhs_lin = eval_lin_form(init, &self.facts, &state, self.vmap);
@@ -606,19 +647,18 @@ impl<'a> FnVerifier<'a> {
                     apply_assign(&mut state, *local, init, self.vmap);
                 }
                 self.update_facts_assign(*local, rhs_lin);
-                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten() {
-                    let lname = self
-                        .local_names
-                        .get(local.0 as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    check_ranged_local(self, *local, &lname, range, *span, &state);
+                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
+                    && !matches!(init.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
+                {
+                    let lname = self.local_names.get(local.0 as usize).cloned().unwrap_or_default();
+                    check_ranged_local_with_rhs(self, *local, &lname, init, range, *span, &pre_state, &state);
                 }
                 FlowOut::normal(state)
             }
             Stmt::Assign { local, value, span } => {
                 self.record_line_facts(*span, &state);
                 self.check_expr(value, &state);
+                let pre_state = state.clone();
                 self.kill_pushed_facts(value);
                 havoc_push_effects(&mut state, value, self.vmap);
                 let rhs_lin = eval_lin_form(value, &self.facts, &state, self.vmap);
@@ -631,13 +671,11 @@ impl<'a> FnVerifier<'a> {
                     apply_assign(&mut state, *local, value, self.vmap);
                 }
                 self.update_facts_assign(*local, rhs_lin);
-                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten() {
-                    let lname = self
-                        .local_names
-                        .get(local.0 as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    check_ranged_local(self, *local, &lname, range, *span, &state);
+                if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
+                    && !matches!(value.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
+                {
+                    let lname = self.local_names.get(local.0 as usize).cloned().unwrap_or_default();
+                    check_ranged_local_with_rhs(self, *local, &lname, value, range, *span, &pre_state, &state);
                 }
                 FlowOut::normal(state)
             }
@@ -671,27 +709,7 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index write", &seed);
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index write", "");
-                        let cti = build_buf_counter_dbm(&state, buf, index, 1, self.vmap);
-                        let (cdbm, bridge) = match &cti {
-                            Some((d, b)) => (Some(d), b.clone()),
-                            None => (None, "0 <= index < buf.length".to_owned()),
-                        };
-                        self.repair_packets.push(build_repair_packet(
-                            self.fn_name,
-                            self.ret_ty,
-                            self.ret_range,
-                            "bounds",
-                            line,
-                            col,
-                            "index write",
-                            "0 <= index < buf.length",
-                            &state,
-                            cdbm,
-                            self.vmap,
-                            expr_is_domain_limit(index),
-                            bridge,
-                            self.houdini_hints.clone(),
-                        ));
+                        self.emit_buf_residual("bounds", "index write", line, col, buf, index, 1, &state);
                     }
                 }
                 self.kill_pushed_facts(buf);
@@ -753,35 +771,8 @@ impl<'a> FnVerifier<'a> {
                             &seed,
                         );
                     } else {
-                        self.push_obligation(
-                            "binary-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Residual,
-                            "binary write",
-                            "",
-                        );
-                        let cti = build_buf_counter_dbm(&state, buf, offset, kind.byte_width(), self.vmap);
-                        let (cdbm, bridge) = match &cti {
-                            Some((d, b)) => (Some(d), b.clone()),
-                            None => (None, format!("0 <= offset && offset + {} <= buf.length", kind.byte_width())),
-                        };
-                        self.repair_packets.push(build_repair_packet(
-                            self.fn_name,
-                            self.ret_ty,
-                            self.ret_range,
-                            "binary-bounds",
-                            line,
-                            col,
-                            "binary write",
-                            &format!("0 <= offset && offset + {} <= buf.length", kind.byte_width()),
-                            &state,
-                            cdbm,
-                            self.vmap,
-                            expr_is_domain_limit(offset),
-                            bridge,
-                            self.houdini_hints.clone(),
-                        ));
+                        self.push_obligation("binary-bounds", line, col, ObligationStatus::Residual, "binary write", "");
+                        self.emit_buf_residual("binary-bounds", "binary write", line, col, buf, offset, kind.byte_width(), &state);
                     }
                 }
                 self.kill_pushed_facts(buf);
@@ -840,17 +831,23 @@ impl<'a> FnVerifier<'a> {
                 cond,
                 then_body,
                 else_body,
+                then_braced,
+                else_braced,
                 ..
             } => {
                 self.check_expr(cond, &state);
                 let s_then = refine_cond(&state, cond, true, self.vmap);
                 let s_else = refine_cond(&state, cond, false, self.vmap);
                 let base_facts = self.facts.clone();
+                let prev_in_block = self.cur_stmt_in_block;
                 self.facts.refine_cond(cond, true, &s_then, self.vmap);
+                self.cur_stmt_in_block = *then_braced;
                 let o_then = self.exec_stmts(then_body, s_then);
                 let then_facts = std::mem::replace(&mut self.facts, base_facts);
                 self.facts.refine_cond(cond, false, &s_else, self.vmap);
+                self.cur_stmt_in_block = *else_braced;
                 let o_else = self.exec_stmts(else_body, s_else);
+                self.cur_stmt_in_block = prev_in_block;
                 let else_facts = std::mem::take(&mut self.facts);
                 self.facts = if o_then.normal.is_bottom() && !o_else.normal.is_bottom() {
                     else_facts
@@ -884,6 +881,8 @@ impl<'a> FnVerifier<'a> {
                 let mut returns = Vec::new();
                 let base_facts = self.facts.clone();
                 let mut merged_facts: Option<LinFactStore> = None;
+                let prev_in_block = self.cur_stmt_in_block;
+                self.cur_stmt_in_block = false;
                 for a in arms {
                     let mut arm_s = state.clone();
                     if let Some(&tv) = self.vmap.union_tag_var.get(scrutinee) {
@@ -920,6 +919,7 @@ impl<'a> FnVerifier<'a> {
                     continues = continues.join(&o.continues);
                     returns.extend(o.returns);
                 }
+                self.cur_stmt_in_block = prev_in_block;
                 self.facts = merged_facts.unwrap_or(base_facts);
                 FlowOut {
                     normal,
@@ -941,6 +941,8 @@ impl<'a> FnVerifier<'a> {
                 let mut returns = Vec::new();
                 let base_facts = self.facts.clone();
                 let mut merged_facts: Option<LinFactStore> = None;
+                let prev_in_block = self.cur_stmt_in_block;
+                self.cur_stmt_in_block = false;
                 for (tag, body) in arms {
                     let mut arm_s = state.clone();
                     if let Some(lv) = s_lin
@@ -975,6 +977,7 @@ impl<'a> FnVerifier<'a> {
                         None => self.facts.clone(),
                     });
                 }
+                self.cur_stmt_in_block = prev_in_block;
                 self.facts = merged_facts.unwrap_or(base_facts);
                 normal = normal.join(&def_exit);
                 continues = continues.join(&o_def.continues);
@@ -988,8 +991,12 @@ impl<'a> FnVerifier<'a> {
             }
             Stmt::ForCounted(cf) => self.exec_counted_for(cf, state),
             Stmt::While {
-                cond, body, span, ..
-            } => self.exec_while(cond, body, *span, state),
+                cond,
+                body,
+                body_open_brace_end,
+                span,
+                ..
+            } => self.exec_while(cond, body, *body_open_brace_end, *span, state),
             Stmt::Fail { code, .. } => {
                 self.check_expr(code, &state);
                 FlowOut {
@@ -1005,6 +1012,7 @@ impl<'a> FnVerifier<'a> {
                 label,
                 span,
             } => {
+                check_ranged_in_contract(self, cond, &state);
                 match kind {
                     ContractKind::Requires => {
                         // Already assumed at entry (and vacuity-checked).
@@ -1043,6 +1051,25 @@ impl<'a> FnVerifier<'a> {
                         // After a checked assertion/invariant, sound to refine with `cond` only if proved!
                         if proved {
                             state = refine_cond(&state, cond, true, self.vmap);
+                        } else if self.discharge {
+                            let neg = refine_cond(&state, cond, false, self.vmap);
+                            let cdbm = (!neg.is_bottom()).then_some(neg);
+                            let is_dl = expr_is_domain_limit(cond);
+                            let bridge = if is_dl { String::new() } else { self.pretty_expr(cond, false) };
+                            let lbl = label.as_deref().unwrap_or(kind_s);
+                            self.push_repair_packet(
+                                kind_s,
+                                line,
+                                col,
+                                lbl,
+                                if bridge.is_empty() { lbl } else { &bridge },
+                                &state,
+                                cdbm.as_ref(),
+                                None,
+                                is_dl,
+                                bridge.clone(),
+                                !is_dl,
+                            );
                         }
                     }
                     ContractKind::Decreases => {
@@ -1051,7 +1078,9 @@ impl<'a> FnVerifier<'a> {
                 }
                 FlowOut::normal(state)
             }
-        }
+        };
+        self.cur_stmt_span = prev_stmt_span;
+        flow
     }
 
     /// Discharge obligations inside expressions with short-circuit branch refinement!
@@ -1116,27 +1145,7 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &seed);
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index read", "");
-                        let cti = build_buf_counter_dbm(state, buf, index, 1, self.vmap);
-                        let (cdbm, bridge) = match &cti {
-                            Some((d, b)) => (Some(d), b.clone()),
-                            None => (None, "0 <= index < buf.length".to_owned()),
-                        };
-                        self.repair_packets.push(build_repair_packet(
-                            self.fn_name,
-                            self.ret_ty,
-                            self.ret_range,
-                            "bounds",
-                            line,
-                            col,
-                            "index read",
-                            "0 <= index < buf.length",
-                            state,
-                            cdbm,
-                            self.vmap,
-                            expr_is_domain_limit(index),
-                            bridge,
-                            self.houdini_hints.clone(),
-                        ));
+                        self.emit_buf_residual("bounds", "index read", line, col, buf, index, 1, state);
                     }
                 }
             }
@@ -1154,13 +1163,13 @@ impl<'a> FnVerifier<'a> {
                 self.check_expr(slab, state);
                 self.check_expr(index, state);
                 if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(span);
                     if let Some(reason) = prove_buf_index(state, slab, index, self.vmap) {
                         *unchecked = true;
-                        let (line, col) = self.diags.line_col(span);
-                        self.push_obligation("bounds", line, col, ObligationStatus::Proved, "slab read", &reason);
+                        self.push_obligation("slab-bounds", line, col, ObligationStatus::Proved, "slab read", &reason);
                     } else {
-                        let (line, col) = self.diags.line_col(span);
-                        self.push_obligation("bounds", line, col, ObligationStatus::Residual, "slab read", "");
+                        self.push_obligation("slab-bounds", line, col, ObligationStatus::Residual, "slab read", "");
+                        self.emit_buf_residual("slab-bounds", "slab read", line, col, slab, index, 1, state);
                     }
                 }
             }
@@ -1218,6 +1227,7 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation(kind_s, line, col, ObligationStatus::Proved, "exact integer arithmetic", "farkas-2d-int");
                     } else {
                         self.push_obligation(kind_s, line, col, ObligationStatus::Residual, "exact integer arithmetic", "");
+                        self.emit_i53_residual(kind_s, *op, e.ty, left, right, line, col, state);
                     }
                 }
             }
@@ -1263,6 +1273,7 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("div-zero", line, col, ObligationStatus::Proved, "checked division", &format!("div:{l_iv:?}/{r_iv:?}"));
                     } else {
                         self.push_obligation("div-zero", line, col, ObligationStatus::Residual, "checked division", "");
+                        self.emit_div_residual(*op, left, right, line, col, state);
                     }
                 }
             }
@@ -1313,35 +1324,8 @@ impl<'a> FnVerifier<'a> {
                             &seed,
                         );
                     } else {
-                        self.push_obligation(
-                            "binary-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Residual,
-                            "binary read",
-                            "",
-                        );
-                        let cti = build_buf_counter_dbm(state, buf, offset, kind.byte_width(), self.vmap);
-                        let (cdbm, bridge) = match &cti {
-                            Some((d, b)) => (Some(d), b.clone()),
-                            None => (None, format!("0 <= offset && offset + {} <= buf.length", kind.byte_width())),
-                        };
-                        self.repair_packets.push(build_repair_packet(
-                            self.fn_name,
-                            self.ret_ty,
-                            self.ret_range,
-                            "binary-bounds",
-                            line,
-                            col,
-                            "binary read",
-                            &format!("0 <= offset && offset + {} <= buf.length", kind.byte_width()),
-                            state,
-                            cdbm,
-                            self.vmap,
-                            expr_is_domain_limit(offset),
-                            bridge,
-                            self.houdini_hints.clone(),
-                        ));
+                        self.push_obligation("binary-bounds", line, col, ObligationStatus::Residual, "binary read", "");
+                        self.emit_buf_residual("binary-bounds", "binary read", line, col, buf, offset, kind.byte_width(), state);
                     }
                 }
             }
@@ -1391,10 +1375,7 @@ impl<'a> FnVerifier<'a> {
                                     if ok { "dbm-call-req" } else { "" },
                                 );
                                 if !ok {
-                                    self.repair_packets.push(build_repair_packet(
-                                        self.fn_name,
-                                        self.ret_ty,
-                                        self.ret_range,
+                                    self.push_repair_packet(
                                         "call-requires",
                                         line,
                                         col,
@@ -1402,11 +1383,11 @@ impl<'a> FnVerifier<'a> {
                                         &lbl,
                                         state,
                                         None,
-                                        self.vmap,
+                                        None,
                                         false,
                                         lbl.clone(),
-                                        self.houdini_hints.clone(),
-                                    ));
+                                        true,
+                                    );
                                 }
                             }
                             if !all_ok {
@@ -1468,8 +1449,13 @@ impl<'a> FnVerifier<'a> {
                             "subarray slice",
                             "",
                         );
+                        self.emit_subarray_residual(base, start, end, line, col, state);
                     }
                 }
+            }
+            ExprKind::RangedCheck { expr, lo, hi } => {
+                self.check_expr(expr, state);
+                check_ranged_expr(self, "ranged-brand", "branded value", expr, (*lo, *hi), span, state);
             }
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 self.check_expr(lo, state);

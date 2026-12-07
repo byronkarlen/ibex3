@@ -428,6 +428,8 @@ impl Checker {
             let b = self.check_arg(&c.arguments[1], Some(Ty::F64), ctx);
             self.expect_type(Ty::F64, a.ty, a.span, "f64TotalCmp");
             self.expect_type(Ty::F64, b.ty, b.span, "f64TotalCmp");
+            self.expect_brand(None, self.infer_expr_brand(&a, ctx), a.ty, a.span, "f64TotalCmp");
+            self.expect_brand(None, self.infer_expr_brand(&b, ctx), b.ty, b.span, "f64TotalCmp");
             return Expr {
                 ty: Ty::I32,
                 span,
@@ -475,15 +477,18 @@ impl Checker {
                 );
                 return err_expr(span);
             }
-            if c.arguments.len() != 1 {
+            if c.arguments.is_empty() || c.arguments.len() > 2 {
                 self.diags.error(
                     "IBX1010",
                     span,
-                    "`openSlab<Row>(buf)` expects 1 `Uint8Array` or `BytesView` argument",
-                    "Pass the raw IBSL v1 byte buffer.",
+                    "`openSlab<Row>(buf, layout?)` expects 1 or 2 arguments",
+                    "Pass the raw IBSL v1 byte buffer and an optional `@ibex/prelude` layout tuple array.",
                     "Call `openSlab<MyRow>(buf)`.",
                 );
                 return err_expr(span);
+            }
+            if let Some(layout_arg) = c.arguments.get(1) {
+                self.validate_open_slab_layout(sid, layout_arg, span);
             }
             let bytes = self.check_arg(&c.arguments[0], None, ctx);
             if !matches!(
@@ -668,8 +673,8 @@ impl Checker {
                 return err_expr(span);
             }
             let first = self.check_arg(&arguments[0], None, ctx);
-            let first_brand = self.infer_expr_brand(&first, ctx);
             let elem_ty = if first.ty.is_numeric() { first.ty } else { Ty::F64 };
+            self.expect_brand(None, self.infer_expr_brand(&first, ctx), elem_ty, first.span, &format!("`Math.{name}`"));
             if !first.ty.is_numeric() && first.ty != Ty::Error {
                 self.expect_type(Ty::F64, first.ty, first.span, &format!("`Math.{name}`"));
             }
@@ -677,13 +682,7 @@ impl Checker {
             for a in &arguments[1..] {
                 let next = self.check_arg(a, Some(elem_ty), ctx);
                 self.expect_type(elem_ty, next.ty, next.span, &format!("`Math.{name}`"));
-                self.expect_brand(
-                    first_brand,
-                    self.infer_expr_brand(&next, ctx),
-                    elem_ty,
-                    next.span,
-                    &format!("`Math.{name}`"),
-                );
+                self.expect_brand(None, self.infer_expr_brand(&next, ctx), elem_ty, next.span, &format!("`Math.{name}`"));
                 acc = Expr {
                     ty: elem_ty,
                     span,
@@ -693,7 +692,7 @@ impl Checker {
                     },
                 };
             }
-            ctx.explicit_brand_spans.insert(span, first_brand);
+            ctx.explicit_brand_spans.insert(span, None);
             return acc;
         }
         if arguments.len() != op.arity() {
@@ -708,6 +707,7 @@ impl Checker {
         }
         if is_abs {
             let a = self.check_arg(&arguments[0], None, ctx);
+            self.expect_brand(None, self.infer_expr_brand(&a, ctx), a.ty, a.span, "`Math.abs`");
             if !matches!(a.ty, Ty::F64 | Ty::I32 | Ty::I53 | Ty::Error) {
                 self.expect_type(Ty::F64, a.ty, a.span, "`Math.abs`");
             }
@@ -723,6 +723,7 @@ impl Checker {
         let mut args = Vec::with_capacity(arguments.len());
         for a in arguments {
             let e = self.check_arg(a, Some(arg_ty), ctx);
+            self.expect_brand(None, self.infer_expr_brand(&e, ctx), e.ty, e.span, &format!("`Math.{name}`"));
             if is_int_op {
                 if !e.ty.is_int() && e.ty != Ty::Error {
                     self.expect_type(Ty::I32, e.ty, e.span, &format!("`Math.{name}`"));
@@ -916,6 +917,7 @@ impl Checker {
             };
             if let Some(cursor) = cursor_opt {
                 let sid = cursor.struct_id;
+                let sfields = self.types.struct_def(sid).fields.clone();
                 let fields = self.check_struct_fields_with_spread(
                     sid,
                     &props,
@@ -930,6 +932,7 @@ impl Checker {
                             index: Box::new(cursor.index.clone()),
                             field_idx: fidx,
                             unchecked: false,
+                            range: sfields.get(fidx).and_then(|f| f.range),
                         },
                     },
                 );
@@ -1184,11 +1187,11 @@ impl Checker {
             && let Some(cursor) = ctx.lookup_slab_cursor(sym).cloned()
         {
             let fsym = self.interner.intern(prop);
-            let Some((fidx, fty)) = self
+            let Some((fidx, fty, frange)) = self
                 .types
                 .struct_def(cursor.struct_id)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty))
+                .map(|(i, f)| (i, f.ty, f.range))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1211,6 +1214,7 @@ impl Checker {
                     index: Box::new(cursor.index),
                     field_idx: fidx,
                     unchecked: false,
+                    range: frange,
                 },
             };
         }
@@ -1224,11 +1228,11 @@ impl Checker {
             let slab = self.check_expr(&cm.object, None, ctx);
             let idx = self.check_index_expr(&cm.expression, ctx);
             let fsym = self.interner.intern(prop);
-            let Some((fidx, fty)) = self
+            let Some((fidx, fty, frange)) = self
                 .types
                 .struct_def(sid)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty))
+                .map(|(i, f)| (i, f.ty, f.range))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1251,6 +1255,7 @@ impl Checker {
                     index: Box::new(idx),
                     field_idx: fidx,
                     unchecked: false,
+                    range: frange,
                 },
             };
         }
@@ -1264,11 +1269,11 @@ impl Checker {
                         let idx_ast = call.arguments[0].as_expression().unwrap();
                         let idx = self.check_index_expr(idx_ast, ctx);
                         let fsym = self.interner.intern(prop);
-                        let Some((fidx, fty)) = self
+                        let Some((fidx, fty, frange)) = self
                             .types
                             .struct_def(sid)
                             .find_field(fsym)
-                            .map(|(i, f)| (i, f.ty))
+                            .map(|(i, f)| (i, f.ty, f.range))
                         else {
                             self.diags.error(
                                 "IBX1009",
@@ -1291,6 +1296,7 @@ impl Checker {
                                 index: Box::new(idx),
                                 field_idx: fidx,
                                 unchecked: false,
+                                range: frange,
                             },
                         };
                     }

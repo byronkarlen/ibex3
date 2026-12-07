@@ -15,6 +15,10 @@ use std::fmt::Write as _;
 
 use crate::emit_c::{CEmitOptions, c_fn_symbol, emit_c};
 use crate::emit_js::{JsEmitOptions, emit_js};
+use crate::emit_rs_types::{
+    emit_dts_v09, emit_rs_brand_types, rust_brand_alias, struct_has_ranged_brand_field,
+    struct_needs_rust_raw_shadow,
+};
 use crate::ir::Module;
 use crate::trap::{
     IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, module_needs_init_globals,
@@ -109,10 +113,14 @@ pub(crate) fn to_snake_case(name: &str) -> String {
         }
     }
     match out.as_str() {
+        "self" => "self_".to_owned(),
+        "Self" => "self_type_".to_owned(),
+        "super" => "super_".to_owned(),
+        "crate" => "crate_".to_owned(),
         "type" | "match" | "fn" | "let" | "const" | "loop" | "move" | "ref" | "in" | "mod"
         | "as" | "break" | "continue" | "else" | "enum" | "extern" | "false" | "for" | "if"
-        | "impl" | "mut" | "pub" | "return" | "self" | "Self" | "static" | "struct" | "super"
-        | "trait" | "true" | "unsafe" | "use" | "where" | "while" | "async" | "await" | "dyn" => {
+        | "impl" | "mut" | "pub" | "return" | "static" | "struct" | "trait" | "true" | "unsafe"
+        | "use" | "where" | "while" | "async" | "await" | "dyn" | "gen" | "try" | "yield" => {
             format!("r#{out}")
         }
         _ => out,
@@ -189,9 +197,11 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
 "#,
     );
 
+    // Emit first-class #[repr(transparent)] nominal Brand / Ranged wrapper types.
+    emit_rs_brand_types(module, &mut out);
+
     // Emit public POD structs passed or returned by value across exported functions (with a
-    // private #[repr(C)] raw shadow whenever any field is `bool`, so Rust never reads an
-    // unvalidated C byte as `bool`).
+    // private #[repr(C)] raw shadow whenever any field is `bool` or a branded newtype).
     let mut emitted_pod_structs = Vec::new();
     for f in &module.functions {
         if !f.exported {
@@ -212,8 +222,9 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
             }
             emitted_pod_structs.push(sid);
             let s = module.types.struct_def(sid);
-            let has_bool = s.fields.iter().any(|fld| fld.ty == Ty::Bool);
-            if has_bool {
+            let needs_shadow = struct_needs_rust_raw_shadow(module, sid);
+            let has_ranged_brand = struct_has_ranged_brand_field(module, sid);
+            if needs_shadow {
                 out.push_str("#[repr(C)]\n#[derive(Copy, Clone, Default)]\n");
                 let _ = writeln!(out, "struct IbxRaw{} {{", s.name);
                 for field in &s.fields {
@@ -221,13 +232,19 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                     let _ = writeln!(out, "    {}: {fty},", to_snake_case(&field.name));
                 }
                 out.push_str("}\n\n");
-                out.push_str("#[derive(Copy, Clone, Debug, Default, PartialEq)]\n");
+                if has_ranged_brand {
+                    out.push_str("#[derive(Copy, Clone, Debug, PartialEq)]\n");
+                } else {
+                    out.push_str("#[derive(Copy, Clone, Debug, Default, PartialEq)]\n");
+                }
             } else {
                 out.push_str("#[repr(C)]\n#[derive(Copy, Clone, Debug, Default, PartialEq)]\n");
             }
             let _ = writeln!(out, "pub struct {} {{", s.name);
             for field in &s.fields {
-                let fty = rust_safe_ret_ty(module, field.ty);
+                let fty = rust_brand_alias(module, field.brand)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| rust_safe_ret_ty(module, field.ty));
                 let _ = writeln!(out, "    pub {}: {fty},", to_snake_case(&field.name));
             }
             out.push_str("}\n\n");
@@ -319,7 +336,8 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
     if needs_slab {
         for s in &module.types.structs {
             if let Some(stride) = s.slab_stride {
-                let const_name = to_snake_case(&s.name).to_ascii_uppercase();
+                let raw_snake = to_snake_case(&s.name);
+                let const_name = raw_snake.trim_start_matches("r#").to_ascii_uppercase();
                 let _ = writeln!(out, "pub const {const_name}_SLAB_STRIDE: u32 = {stride};");
             }
         }
@@ -395,6 +413,19 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
         let sym = c_fn_symbol(f, prefix);
         let rs_name = to_snake_case(&f.name);
         let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
+        for &pid in &f.params {
+            let p = &f.locals[pid.0 as usize];
+            if p.brand.is_none()
+                && let Some((lo, hi)) = p.range
+            {
+                let _ = writeln!(out, "/// Parameter `{}`: `Ranged<{lo}, {hi}>` (enforced at FFI entry).", p.name);
+            }
+        }
+        if f.ret_brand.is_none()
+            && let Some((lo, hi)) = f.ret_range
+        {
+            let _ = writeln!(out, "/// Returns `Ranged<{lo}, {hi}>` (statically verified by Tier 1).");
+        }
         let _ = write!(out, "pub fn {rs_name}(");
         for (idx, &pid) in f.params.iter().enumerate() {
             if idx > 0 {
@@ -403,10 +434,15 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let p = &f.locals[pid.0 as usize];
             let pname = to_snake_case(&p.name);
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
-            let pty = rust_safe_param_ty(module, p.ty, is_written);
+            let pty = rust_brand_alias(module, p.brand)
+                .map(str::to_owned)
+                .unwrap_or_else(|| rust_safe_param_ty(module, p.ty, is_written));
             let _ = write!(out, "{pname}: {pty}");
         }
-        let _ = writeln!(out, ") -> Result<{}, TrapError> {{", rust_safe_ret_ty(module, f.ret_ty));
+        let safe_ret = rust_brand_alias(module, f.ret_brand)
+            .map(str::to_owned)
+            .unwrap_or_else(|| rust_safe_ret_ty(module, f.ret_ty));
+        let _ = writeln!(out, ") -> Result<{safe_ret}, TrapError> {{");
 
         let mut call_args = Vec::with_capacity(f.params.len() * 2 + 2);
         for (idx, &pid) in f.params.iter().enumerate() {
@@ -415,66 +451,74 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
                 Ty::Bool => call_args.push(format!("u8::from({pname})")),
-                Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
+                Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
+                    if p.brand.is_some() {
+                        call_args.push(format!("{pname}.0"));
+                    } else {
+                        call_args.push(pname);
+                    }
+                }
                 Ty::TypedArray(_) => {
                     let _ = writeln!(
                         out,
-                        "    let Ok(len_{idx}) = u32::try_from({pname}.len()) else {{ return Err(TrapError {{ code: TrapCode::Bounds, raw_code: TrapCode::Bounds as u32, message: \"slice exceeds u32::MAX\" }}); }};"
+                        "    let Ok(__ibx_len_{idx}) = u32::try_from({pname}.len()) else {{ return Err(TrapError {{ code: TrapCode::Bounds, raw_code: TrapCode::Bounds as u32, message: \"slice exceeds u32::MAX\" }}); }};"
                     );
                     if is_written {
                         let _ = writeln!(
                             out,
-                            "    let ptr_{idx} = if len_{idx} == 0 {{ core::ptr::null_mut() }} else {{ {pname}.as_mut_ptr() }};"
+                            "    let __ibx_ptr_{idx} = if __ibx_len_{idx} == 0 {{ core::ptr::null_mut() }} else {{ {pname}.as_mut_ptr() }};"
                         );
                     } else {
                         let _ = writeln!(
                             out,
-                            "    let ptr_{idx} = if len_{idx} == 0 {{ core::ptr::null() }} else {{ {pname}.as_ptr() }};"
+                            "    let __ibx_ptr_{idx} = if __ibx_len_{idx} == 0 {{ core::ptr::null() }} else {{ {pname}.as_ptr() }};"
                         );
                     }
-                    call_args.push(format!("ptr_{idx}"));
-                    call_args.push(format!("len_{idx}"));
+                    call_args.push(format!("__ibx_ptr_{idx}"));
+                    call_args.push(format!("__ibx_len_{idx}"));
                 }
                 Ty::BytesView | Ty::StrSlice => {
-                    let _ = writeln!(out, "    let bytes_{idx}: &[u8] = {pname}.as_ref();");
+                    let _ = writeln!(out, "    let __ibx_bytes_{idx}: &[u8] = {pname}.as_ref();");
                     let _ = writeln!(
                         out,
-                        "    let Ok(len_{idx}) = u32::try_from(bytes_{idx}.len()) else {{ return Err(TrapError {{ code: TrapCode::Bounds, raw_code: TrapCode::Bounds as u32, message: \"slice exceeds u32::MAX\" }}); }};"
+                        "    let Ok(__ibx_len_{idx}) = u32::try_from(__ibx_bytes_{idx}.len()) else {{ return Err(TrapError {{ code: TrapCode::Bounds, raw_code: TrapCode::Bounds as u32, message: \"slice exceeds u32::MAX\" }}); }};"
                     );
                     let _ = writeln!(
                         out,
-                        "    let ptr_{idx} = if len_{idx} == 0 {{ core::ptr::null() }} else {{ bytes_{idx}.as_ptr() }};"
+                        "    let __ibx_ptr_{idx} = if __ibx_len_{idx} == 0 {{ core::ptr::null() }} else {{ __ibx_bytes_{idx}.as_ptr() }};"
                     );
-                    call_args.push(format!("ptr_{idx}"));
-                    call_args.push(format!("len_{idx}"));
+                    call_args.push(format!("__ibx_ptr_{idx}"));
+                    call_args.push(format!("__ibx_len_{idx}"));
                 }
                 Ty::SlabView(_) => {
-                    let _ = writeln!(out, "    let bytes_{idx}: &[u8] = {pname}.as_ref();");
+                    let _ = writeln!(out, "    let __ibx_bytes_{idx}: &[u8] = {pname}.as_ref();");
                     let _ = writeln!(
                         out,
-                        "    let Ok(len_{idx}) = u32::try_from(bytes_{idx}.len()) else {{ return Err(TrapError {{ code: TrapCode::Slab, raw_code: TrapCode::Slab as u32, message: \"slab exceeds u32::MAX\" }}); }};"
+                        "    let Ok(__ibx_len_{idx}) = u32::try_from(__ibx_bytes_{idx}.len()) else {{ return Err(TrapError {{ code: TrapCode::Slab, raw_code: TrapCode::Slab as u32, message: \"slab exceeds u32::MAX\" }}); }};"
                     );
                     let _ = writeln!(
                         out,
-                        "    let ptr_{idx} = if len_{idx} == 0 {{ core::ptr::null() }} else {{ bytes_{idx}.as_ptr() }};"
+                        "    let __ibx_ptr_{idx} = if __ibx_len_{idx} == 0 {{ core::ptr::null() }} else {{ __ibx_bytes_{idx}.as_ptr() }};"
                     );
-                    call_args.push(format!("ptr_{idx}"));
-                    call_args.push(format!("len_{idx}"));
+                    call_args.push(format!("__ibx_ptr_{idx}"));
+                    call_args.push(format!("__ibx_len_{idx}"));
                 }
                 Ty::Struct(sid) => {
                     let s = module.types.struct_def(sid);
-                    if s.fields.iter().any(|fld| fld.ty == Ty::Bool) {
-                        let _ = writeln!(out, "    let raw_{idx} = IbxRaw{} {{", s.name);
+                    if struct_needs_rust_raw_shadow(module, sid) {
+                        let _ = writeln!(out, "    let __ibx_raw_{idx} = IbxRaw{} {{", s.name);
                         for field in &s.fields {
                             let fname = to_snake_case(&field.name);
                             if field.ty == Ty::Bool {
                                 let _ = writeln!(out, "        {fname}: u8::from({pname}.{fname}),");
+                            } else if field.brand.is_some() {
+                                let _ = writeln!(out, "        {fname}: {pname}.{fname}.0,");
                             } else {
                                 let _ = writeln!(out, "        {fname}: {pname}.{fname},");
                             }
                         }
                         out.push_str("    };\n");
-                        call_args.push(format!("raw_{idx}"));
+                        call_args.push(format!("__ibx_raw_{idx}"));
                     } else {
                         call_args.push(pname);
                     }
@@ -485,45 +529,46 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
         if has_ret {
             let rty = rust_ffi_ret_ty(module, f.ret_ty);
             if matches!(f.ret_ty, Ty::Struct(_)) {
-                let _ = writeln!(out, "    let mut out_res: {rty} = {rty}::default();");
+                let _ = writeln!(out, "    let mut __ibx_out_res: {rty} = {rty}::default();");
             } else {
                 let zero = if f.ret_ty == Ty::F64 { "0.0" } else { "0" };
-                let _ = writeln!(out, "    let mut out_res: {rty} = {zero};");
+                let _ = writeln!(out, "    let mut __ibx_out_res: {rty} = {zero};");
             }
-            call_args.push("&mut out_res".to_owned());
+            call_args.push("&mut __ibx_out_res".to_owned());
         }
-        out.push_str("    let mut trap_msg: *const c_char = core::ptr::null();\n");
-        call_args.push("&mut trap_msg".to_owned());
+        out.push_str("    let mut __ibx_trap_msg: *const c_char = core::ptr::null();\n");
+        call_args.push("&mut __ibx_trap_msg".to_owned());
         let _ = writeln!(
             out,
-            "    let st = unsafe {{ {sym}({}) }};",
+            "    let __ibx_st = unsafe {{ {sym}({}) }};",
             call_args.join(", ")
         );
-        out.push_str("    if st != 0 {\n        return Err(make_trap(st, trap_msg));\n    }\n");
+        out.push_str("    if __ibx_st != 0 {\n        return Err(make_trap(__ibx_st, __ibx_trap_msg));\n    }\n");
         match f.ret_ty {
             Ty::Void | Ty::Error => out.push_str("    Ok(())\n"),
-            Ty::Bool => out.push_str("    Ok(out_res != 0)\n"),
-            Ty::Struct(sid)
-                if module
-                    .types
-                    .struct_def(sid)
-                    .fields
-                    .iter()
-                    .any(|fld| fld.ty == Ty::Bool) =>
-            {
+            Ty::Bool => out.push_str("    Ok(__ibx_out_res != 0)\n"),
+            Ty::Struct(sid) if struct_needs_rust_raw_shadow(module, sid) => {
                 let s = module.types.struct_def(sid);
                 let _ = writeln!(out, "    Ok({} {{", s.name);
                 for field in &s.fields {
                     let fname = to_snake_case(&field.name);
                     if field.ty == Ty::Bool {
-                        let _ = writeln!(out, "        {fname}: out_res.{fname} != 0,");
+                        let _ = writeln!(out, "        {fname}: __ibx_out_res.{fname} != 0,");
+                    } else if let Some(alias) = rust_brand_alias(module, field.brand) {
+                        let _ = writeln!(out, "        {fname}: {alias}(__ibx_out_res.{fname}),");
                     } else {
-                        let _ = writeln!(out, "        {fname}: out_res.{fname},");
+                        let _ = writeln!(out, "        {fname}: __ibx_out_res.{fname},");
                     }
                 }
                 out.push_str("    })\n");
             }
-            _ => out.push_str("    Ok(out_res)\n"),
+            _ => {
+                if let Some(alias) = rust_brand_alias(module, f.ret_brand) {
+                    let _ = writeln!(out, "    Ok({alias}(__ibx_out_res))");
+                } else {
+                    out.push_str("    Ok(__ibx_out_res)\n");
+                }
+            }
         }
         out.push_str("}\n\n");
     }
@@ -535,76 +580,7 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
 
 /// Emit standalone strict TypeScript `.d.ts` declarations for JS/TS callers importing the generated `.mjs`.
 pub fn emit_dts(module: &Module) -> String {
-    let mut out = String::with_capacity(1024);
-    out.push_str("// Generated by ibex-ts (LLP 0017.003) — TypeScript caller declarations.\n\n");
-    let mut needed_slab = false;
-    let mut emitted_structs = Vec::new();
-    for f in &module.functions {
-        if !f.exported {
-            continue;
-        }
-        for &pid in &f.params {
-            match f.locals[pid.0 as usize].ty {
-                Ty::SlabView(sid) => {
-                    needed_slab = true;
-                    if !emitted_structs.contains(&sid) {
-                        emitted_structs.push(sid);
-                    }
-                }
-                Ty::Struct(sid) if !emitted_structs.contains(&sid) => {
-                    emitted_structs.push(sid);
-                }
-                _ => {}
-            }
-        }
-        if let Ty::Struct(sid) = f.ret_ty
-            && !emitted_structs.contains(&sid)
-        {
-            emitted_structs.push(sid);
-        }
-    }
-    if needed_slab {
-        out.push_str(
-            "export interface SlabView<Row> {\n  readonly length: number;\n  at(index: number): Row;\n  rowRev(index: number): number;\n}\n\n",
-        );
-    }
-    for sid in emitted_structs {
-        let s = module.types.struct_def(sid);
-        let _ = writeln!(out, "export interface {} {{", s.name);
-        for field in &s.fields {
-            let _ = writeln!(out, "  readonly {}: {};", field.name, dts_ty(module, field.ty));
-        }
-        out.push_str("}\n\n");
-    }
-    for f in &module.functions {
-        if !f.exported {
-            continue;
-        }
-        let _ = write!(out, "export declare function {}(", f.name);
-        for (idx, &pid) in f.params.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(", ");
-            }
-            let p = &f.locals[pid.0 as usize];
-            let _ = write!(out, "{}: {}", p.name, dts_ty(module, p.ty));
-        }
-        let _ = writeln!(out, "): {};", dts_ty(module, f.ret_ty));
-    }
-    out
-}
-
-fn dts_ty(module: &Module, ty: Ty) -> String {
-    match ty {
-        Ty::Void | Ty::Error => "void".into(),
-        Ty::Bool => "boolean".into(),
-        Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => "number".into(),
-        Ty::TypedArray(k) => k.js_name().into(),
-        Ty::BytesView | Ty::StrSlice => "Uint8Array".into(),
-        Ty::SlabView(sid) => format!("SlabView<{}> | Uint8Array", module.types.struct_def(sid).name),
-        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
-        Ty::Union(uid) => module.types.union_def(uid).name.clone(),
-        _ => "never".into(),
-    }
+    emit_dts_v09(module)
 }
 
 fn rust_ffi_ret_ty(module: &Module, ty: Ty) -> String {
@@ -617,7 +593,7 @@ fn rust_ffi_ret_ty(module: &Module, ty: Ty) -> String {
         Ty::F64 => "f64".into(),
         Ty::Struct(sid) => {
             let s = module.types.struct_def(sid);
-            if s.fields.iter().any(|fld| fld.ty == Ty::Bool) {
+            if struct_needs_rust_raw_shadow(module, sid) {
                 format!("IbxRaw{}", s.name)
             } else {
                 s.name.clone()

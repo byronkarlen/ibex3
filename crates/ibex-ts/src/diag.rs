@@ -88,6 +88,11 @@ impl LineIndex {
         let col = offset.saturating_sub(self.starts[idx]) + 1;
         (line, col)
     }
+
+    pub fn line_start_offset(&self, line: u32) -> u32 {
+        let idx = line.saturating_sub(1) as usize;
+        self.starts.get(idx).copied().unwrap_or(0)
+    }
 }
 
 /// Sink that accumulates every diagnostic without fail-fast short-circuiting.
@@ -114,6 +119,21 @@ impl DiagBag {
     #[inline]
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
         self.lines.line_col(offset)
+    }
+
+    #[inline]
+    pub fn line_start_offset(&self, line: u32) -> u32 {
+        self.lines.line_start_offset(line)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     pub fn error(

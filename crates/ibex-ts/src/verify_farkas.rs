@@ -212,6 +212,7 @@ pub(crate) fn eval_lin_form(
             coeffs: BTreeMap::new(),
             constant: *v as i128,
         }),
+        ExprKind::RangedCheck { expr, .. } => eval_lin_form(expr, store, state, vmap),
         ExprKind::Local(l) => {
             let &v = vmap.local_var.get(l)?;
             let mut coeffs = BTreeMap::new();

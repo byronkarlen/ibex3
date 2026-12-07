@@ -692,15 +692,15 @@ impl<'a> JsEmitter<'a> {
                 UnOp::Neg => {
                     if arg.ty == Ty::I32 {
                         self.out.push_str("((-");
-                        self.emit_expr(arg);
+                        self.emit_expr_num(arg);
                         self.out.push_str(") | 0)");
                     } else if arg.ty == Ty::U32 {
                         self.out.push_str("((-");
-                        self.emit_expr(arg);
+                        self.emit_expr_num(arg);
                         self.out.push_str(") >>> 0)");
                     } else {
                         self.out.push_str("(-");
-                        self.emit_expr(arg);
+                        self.emit_expr_num(arg);
                         self.out.push(')');
                     }
                 }
@@ -711,7 +711,7 @@ impl<'a> JsEmitter<'a> {
                 }
                 UnOp::BitNot => {
                     self.out.push_str("(~");
-                    self.emit_expr(arg);
+                    self.emit_expr_num(arg);
                     self.out.push(')');
                 }
             },
@@ -1102,6 +1102,7 @@ impl<'a> JsEmitter<'a> {
                 index,
                 field_idx,
                 unchecked,
+                range,
             } => {
                 // Zero-allocation direct TypedArray load over the IBSL v1 ArrayBuffer (hoisted in counted loops)!
                 let sdef = self.module.types.struct_def(*struct_id);
@@ -1113,6 +1114,27 @@ impl<'a> JsEmitter<'a> {
                     ExprKind::Global(g) => self.slab_views.iter().rev().find(|h| h.buf == BufRef::Global(g)).map(|h| (h.vf64.clone(), h.vi32.clone(), h.vu32.clone(), h.vpool.clone())),
                     _ => None,
                 };
+                if let Some((lo, hi)) = *range {
+                    self.used.ranged_check = true;
+                    let _ = write!(self.out, "__ibxRangedCheck(");
+                    match fdef.ty {
+                        Ty::I32 => {
+                            let (s32, o32) = (stride / 4, foff / 4);
+                            if let Some((_, vi32, ..)) = hoisted { self.out.push_str(&vi32); self.out.push('['); } else { self.emit_expr(slab); self.out.push_str("._i32["); }
+                            self.emit_slab_offset_checked(slab, index, *unchecked, s32, o32);
+                            self.out.push(']');
+                        }
+                        Ty::U32 => {
+                            let (s32, o32) = (stride / 4, foff / 4);
+                            if let Some((_, _, vu32, _)) = hoisted { self.out.push_str(&vu32); self.out.push('['); } else { self.emit_expr(slab); self.out.push_str("._u32["); }
+                            self.emit_slab_offset_checked(slab, index, *unchecked, s32, o32);
+                            self.out.push(']');
+                        }
+                        _ => self.out.push('0'),
+                    }
+                    let _ = write!(self.out, ", {lo}, {hi})");
+                    return;
+                }
                 match fdef.ty {
                     Ty::F64 => {
                         let s64 = stride / 8;
@@ -1337,6 +1359,7 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr_num(hi);
                 self.out.push(')');
             }
+            ExprKind::RangedCheck { expr, .. } => self.emit_expr(expr),
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {
                 self.out.push('0');
             }

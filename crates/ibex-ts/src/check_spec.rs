@@ -661,7 +661,8 @@ impl Checker {
             | ExprKind::UnionTag { base: arg, .. }
             | ExprKind::UnionFieldGet { base: arg, .. }
             | ExprKind::LengthGet { buf: arg }
-            | ExprKind::OpenSlab { bytes: arg, .. } => {
+            | ExprKind::OpenSlab { bytes: arg, .. }
+            | ExprKind::RangedCheck { expr: arg, .. } => {
                 self.validate_spec_expr(arg, locals, inside_old, binders);
             }
             ExprKind::Ternary {

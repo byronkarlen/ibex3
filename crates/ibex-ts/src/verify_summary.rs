@@ -186,7 +186,8 @@ fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => collect_direct_callees_expr(arg, out),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => collect_direct_callees_expr(arg, out),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -420,6 +421,11 @@ fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
             then_expr: Box::new(subst_expr_inner(then_expr, map)),
             else_expr: Box::new(subst_expr_inner(else_expr, map)),
         },
+        ExprKind::RangedCheck { expr, lo, hi } => ExprKind::RangedCheck {
+            expr: Box::new(subst_expr_inner(expr, map)),
+            lo: *lo,
+            hi: *hi,
+        },
         other => other.clone(),
     };
     Expr {
@@ -645,6 +651,16 @@ pub(crate) fn collect_fn_thresholds(func: &Function) -> Vec<i128> {
     for v in lits.into_iter().take(12) {
         set.insert(v);
     }
+    for l in &func.locals {
+        if let Some((lo, hi)) = l.range {
+            set.insert(lo);
+            set.insert(hi);
+        }
+    }
+    if let Some((lo, hi)) = func.ret_range {
+        set.insert(lo);
+        set.insert(hi);
+    }
     set.into_iter().collect()
 }
 
@@ -706,6 +722,11 @@ fn collect_small_lits_expr(e: &Expr, out: &mut BTreeSet<i128>) {
         }
         ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
             collect_small_lits_expr(arg, out);
+        }
+        ExprKind::RangedCheck { expr, lo, hi } => {
+            out.insert(*lo);
+            out.insert(*hi);
+            collect_small_lits_expr(expr, out);
         }
         _ => {}
     }
@@ -901,9 +922,11 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             slab,
             index,
             unchecked,
+            range,
             ..
         } => {
             !*unchecked
+                || range.is_some()
                 || e.ty == Ty::StrSlice
                 || expr_has_direct_trap(slab)
                 || expr_has_direct_trap(index)
@@ -939,7 +962,8 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg } => expr_has_direct_trap(arg),
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::RangedCheck { expr: arg, .. } => expr_has_direct_trap(arg),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -1022,6 +1046,7 @@ fn scan_atomic_stmts(
                 then_body,
                 else_body,
                 span,
+                ..
             } => {
                 if written_so_far && expr_may_trap_with_calls(cond, fn_may_trap) {
                     violations.push((*span, "trapping branch condition after output mutation"));
@@ -1248,35 +1273,41 @@ pub(crate) fn build_buf_counter_dbm(
     let iname = &vmap.names[lv.var];
     let w = width as i128;
 
-    // Try upper violation first: `index + width > len`, i.e., `len - (var + off) <= width - 1` -> `len - var <= off + w - 1`.
+    // Check both upper violation (`index + width > len`) and lower violation (`index < 0`)
+    // so the emitted bridge closes EVERY failing side in one mechanical splice!
     let mut upper = state.clone();
     upper.add_diff(len_v, lv.var, lv.off + w - 1);
-    if !upper.is_bottom() {
-        let missing = if w == 1 {
-            if lv.off == 0 {
-                format!("{iname} < {lname}")
-            } else {
-                format!("{iname} + {} < {lname}", lv.off)
-            }
-        } else if lv.off == 0 {
-            format!("{iname} + {w} <= {lname}")
-        } else {
-            format!("{iname} + {} <= {lname}", lv.off + w)
-        };
-        return Some((upper, missing));
-    }
-    // Else try lower violation: `index < 0`, i.e., `var <= -1 - off`.
     let mut lower = state.clone();
-    lower.add_upper(lv.var, -1 - lv.off);
-    if !lower.is_bottom() {
-        let missing = if lv.off == 0 {
-            format!("{iname} >= 0")
+    let lo_ok = if lv.var == 0 {
+        lv.off >= 0
+    } else {
+        lower.add_upper(lv.var, -1 - lv.off);
+        lower.is_bottom()
+    };
+    let hi_ok = upper.is_bottom();
+    let fmt_lin = |off: i128| -> String {
+        if lv.var == 0 {
+            off.to_string()
+        } else if off == 0 {
+            iname.clone()
+        } else if off > 0 {
+            format!("{iname} + {off}")
         } else {
-            format!("{iname} + {} >= 0", lv.off)
-        };
-        return Some((lower, missing));
+            format!("{iname} - {}", -off)
+        }
+    };
+    let lo_str = format!("{} >= 0", fmt_lin(lv.off));
+    let hi_str = if w == 1 {
+        format!("{} < {lname}", fmt_lin(lv.off))
+    } else {
+        format!("{} <= {lname}", fmt_lin(lv.off + w))
+    };
+    match (lo_ok, hi_ok) {
+        (false, false) => Some((upper, format!("{lo_str} && {hi_str}"))),
+        (true, false) => Some((upper, hi_str)),
+        (false, true) => Some((lower, lo_str)),
+        (true, true) => None,
     }
-    None
 }
 
 /// Prove `decreases(measure)` on a `while` loop:
@@ -1366,6 +1397,8 @@ fn prove_diff_measure_decreases(
         struct_field_var: vmap.struct_field_var.clone(),
         union_tag_var: vmap.union_tag_var.clone(),
         union_field_var: vmap.union_field_var.clone(),
+        struct_field_ranges: vmap.struct_field_ranges.clone(),
+        local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         names: ext_names,
         thresholds: vmap.thresholds.clone(),

@@ -412,11 +412,25 @@ pub struct FnSigDef {
     pub ret: Ty,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandDef {
+    /// Interned nominal string tag (e.g. `"Score"`).
+    pub tag: SymId,
+    /// Declaring TypeScript alias name (e.g. `"SafeScore"`), or PascalCase tag if inline.
+    pub alias_name: String,
+    /// Underlying numeric scalar base type (`i32`, `u32`, `i53`, or `f64`).
+    pub ty: Ty,
+    /// Optional inclusive refinement range (`Brand<Ranged<Lo, Hi>, Tag>`).
+    pub range: Option<(i128, i128)>,
+    pub span: u32,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct TypeArena {
     pub structs: Vec<StructDef>,
     pub unions: Vec<UnionDef>,
     pub fn_sigs: Vec<FnSigDef>,
+    pub brand_defs: Vec<BrandDef>,
     struct_by_sym: HashMap<SymId, StructId>,
     union_by_sym: HashMap<SymId, UnionId>,
 }
@@ -424,6 +438,10 @@ pub struct TypeArena {
 impl TypeArena {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn brand_def(&self, tag: SymId) -> Option<&BrandDef> {
+        self.brand_defs.iter().find(|b| b.tag == tag)
     }
 
     pub fn intern_fn_sig(&mut self, params: Vec<Ty>, ret: Ty) -> FnSigId {
@@ -663,7 +681,6 @@ pub const IBEX_TS_PRELUDE_DTS: &str = r#"// Ibex TS (*.ibx.ts) ambient editor pr
 // Note: ibex3c --ibx is the sole soundness & certification oracle.
 
 declare const __ibx_num: unique symbol;
-declare const __ibx_brand: unique symbol;
 declare const __ibx_out: unique symbol;
 
 type i32 = number & { readonly [__ibx_num]?: "i32" };
@@ -671,8 +688,10 @@ type u32 = number & { readonly [__ibx_num]?: "u32" };
 type i53 = number & { readonly [__ibx_num]?: "i53" };
 type f64 = number;
 
-/** Zero-cost nominal brand type (`IBX1045` rejects cross-brand or unbranded mixups). */
-type Brand<T, Tag extends string> = T & { readonly [__ibx_brand]: Tag };
+/** Zero-cost nominal brand type (`IBX1045` rejects cross-brand, unbranded, or arithmetic mixups). */
+type Brand<T extends number, Tag extends string> = T & {
+  readonly __ibx_brand__: { readonly tag: Tag; readonly base: T };
+};
 
 /** Compile-time integer refinement range verified by Tier 1 DBM and enforced at FFI boundaries. */
 type Ranged<TOrLo extends number, LoOrHi extends number, Hi extends number = never> =
@@ -696,8 +715,8 @@ type Out<T> = T extends Float64Array | Float32Array
       : T;
 type InOut<T> = T;
 
-declare function brand<B>(x: B extends Brand<infer T, string> ? T : never): B;
-declare function unbrand<T, Tag extends string>(x: Brand<T, Tag>): T;
+declare function brand<B extends Brand<number, string>>(x: B["__ibx_brand__"]["base"]): B;
+declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
 declare function asBytes(u8: Uint8Array): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
@@ -707,7 +726,11 @@ type Value<T extends Record<string, unknown>> = Readonly<T>;
 interface ValueArray<T> {
   readonly length: i32;
   [index: number]: T;
+  get(index: i32): T;
+  set(index: i32, value: T): void;
   push(value: T): i32;
+  pop(): T;
+  clear(): void;
 }
 declare const ValueArray: {
   new <T>(initialCapacity?: i32): ValueArray<T>;
@@ -753,7 +776,13 @@ declare function checkedDiv(a: i53, b: i53): i53;
 declare function checkedMod(a: i32, b: i32): i32;
 declare function checkedMod(a: i53, b: i53): i53;
 declare function f64TotalCmp(a: f64, b: f64): i32;
-declare function openSlab<Row>(buf: Uint8Array | Bytes): SlabView<Row>;
+type SlabFieldSpec =
+  | readonly [string, "f64" | "i32" | "u32" | "bool" | "bytes"]
+  | readonly [string, "i32" | "u32", number, number];
+declare function openSlab<Row>(
+  buf: Uint8Array | Bytes,
+  layout?: readonly SlabFieldSpec[],
+): SlabView<Row>;
 declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number>>(buf: T, start: i32, end: i32): T;
 
 type CertProperty =

@@ -308,7 +308,8 @@ impl<'a> RewriteCtx<'a> {
             }
             ExprKind::Un { arg, .. }
             | ExprKind::Cast { arg, .. }
-            | ExprKind::Old(arg) => self.rewrite_expr(arg),
+            | ExprKind::Old(arg)
+            | ExprKind::RangedCheck { expr: arg, .. } => self.rewrite_expr(arg),
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 self.rewrite_expr(lo);
                 self.rewrite_expr(hi);
@@ -470,7 +471,10 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
             remap_expr(left, map);
             remap_expr(right, map);
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => {
             remap_expr(arg, map)
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {

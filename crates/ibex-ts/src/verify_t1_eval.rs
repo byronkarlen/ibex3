@@ -56,6 +56,7 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             var: 0,
             off: *v as i128,
         }),
+        ExprKind::RangedCheck { expr, .. } => eval_lin_expr(expr, state, vmap),
         ExprKind::Local(l) => vmap.local_var.get(l).map(|&v| LinVal { var: v, off: 0 }),
         ExprKind::ResultVal => vmap.result_var.map(|v| LinVal { var: v, off: 0 }),
         ExprKind::FieldGet {
@@ -232,7 +233,13 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             _ => None,
         }
     };
+    let intersect = |iv: Option<(i128, i128)>, r: Option<(i128, i128)>| match (iv, r) {
+        (Some((a, b)), Some((c, d))) => { let (lo, hi) = (a.max(c), b.min(d)); (lo <= hi).then_some((lo, hi)) }
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
     match &e.kind {
+        ExprKind::RangedCheck { expr, .. } => eval_interval(expr, state, vmap),
         ExprKind::LitI32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitU32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitI53(v) => Some((*v as i128, *v as i128)),
@@ -248,17 +255,15 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let (tlo, thi) = type_bounds(e.ty)?;
             Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
         }
-        ExprKind::FieldGet {
-            base, field_idx, ..
-        } => {
+        ExprKind::FieldGet { base, struct_id, field_idx } => {
+            let mut iv = type_bounds(e.ty);
             if let ExprKind::Local(l) = base.kind
                 && let Some(&v) = vmap.struct_field_var.get(&(l, *field_idx))
             {
                 let (lo, hi) = state.bounds(v);
-                let (tlo, thi) = type_bounds(e.ty)?;
-                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+                if let Some((tlo, thi)) = iv { iv = Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi))); }
             }
-            type_bounds(e.ty)
+            intersect(iv, vmap.struct_field_ranges.get(&(*struct_id, *field_idx)).copied())
         }
         ExprKind::UnionTag { base, .. } => {
             if let ExprKind::Local(l) = base.kind
@@ -270,21 +275,17 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             }
             type_bounds(e.ty)
         }
-        ExprKind::UnionFieldGet {
-            base,
-            arm_tag,
-            field_idx,
-            ..
-        } => {
+        ExprKind::UnionFieldGet { base, arm_tag, struct_id, field_idx, .. } => {
+            let mut iv = type_bounds(e.ty);
             if let ExprKind::Local(l) = base.kind
                 && let Some(&v) = vmap.union_field_var.get(&(l, *arm_tag, *field_idx))
             {
                 let (lo, hi) = state.bounds(v);
-                let (tlo, thi) = type_bounds(e.ty)?;
-                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+                if let Some((tlo, thi)) = iv { iv = Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi))); }
             }
-            type_bounds(e.ty)
+            intersect(iv, vmap.struct_field_ranges.get(&(*struct_id, *field_idx)).copied())
         }
+        ExprKind::SlabAtField { range, .. } => intersect(type_bounds(e.ty), *range),
         ExprKind::Old(inner) => {
             if let ExprKind::Local(l) = inner.kind
                 && let Some(&v) = vmap.old_local_var.get(&l)
@@ -670,8 +671,12 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                 }
             }
             _ => {
-                for (_, fv) in field_vars {
+                let sid = vmap.local_struct_id.get(&dst).copied();
+                for (fi, fv) in field_vars {
                     state.forget(fv);
+                    if let Some((lo, hi)) = sid.and_then(|s| vmap.struct_field_ranges.get(&(s, fi)).copied()) {
+                        state.add_range(fv, lo, hi);
+                    }
                 }
             }
         }
@@ -1162,7 +1167,7 @@ pub(crate) fn e_cond_mentions_result(e: &Expr) -> bool {
         | ExprKind::IntDiv { left, right, .. } => {
             e_cond_mentions_result(left) || e_cond_mentions_result(right)
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) | ExprKind::RangedCheck { expr: arg, .. } => {
             e_cond_mentions_result(arg)
         }
         ExprKind::Ternary {
@@ -1192,19 +1197,27 @@ pub(crate) fn expr_is_domain_limit(e: &Expr) -> bool {
             op: BinOp::Mul | BinOp::Div | BinOp::Mod,
             left,
             right,
+        }
+        | ExprKind::I53Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+            ..
         } => {
-            !matches!(left.kind, ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_))
+            (!matches!(left.kind, ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_))
                 && !matches!(
                     right.kind,
                     ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
-                )
+                ))
+                || expr_is_domain_limit(left)
+                || expr_is_domain_limit(right)
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. } => {
             expr_is_domain_limit(left) || expr_is_domain_limit(right)
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) => {
+        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) | ExprKind::RangedCheck { expr: arg, .. } => {
             expr_is_domain_limit(arg)
         }
         ExprKind::Ternary {
@@ -1267,7 +1280,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => havoc_push_effects(state, arg, vmap),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => havoc_push_effects(state, arg, vmap),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -1415,7 +1429,8 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
-        } => collect_pushed_locals_expr(arg, out),
+        }
+        | ExprKind::RangedCheck { expr: arg, .. } => collect_pushed_locals_expr(arg, out),
         ExprKind::Ternary {
             cond,
             then_expr,

@@ -350,6 +350,9 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
         ExprKind::Global(g) => format!("g:{}", module.globals[g.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
         ExprKind::Old(inner) => format!("old({})", canonical_expr(inner, func, module)),
+        ExprKind::RangedCheck { expr, lo, hi } => {
+            format!("ranged<{lo},{hi}>({})", canonical_expr(expr, func, module))
+        }
         ExprKind::LengthGet { buf } => format!("{}.length", canonical_expr(buf, func, module)),
         ExprKind::Un { op, arg } => format!("({op:?} {})", canonical_expr(arg, func, module)),
         ExprKind::Cast { to, arg, .. } => format!(
