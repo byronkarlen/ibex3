@@ -132,47 +132,50 @@ impl StreamCodec {
         }
     }
 
-    fn write_chunk(&mut self, chunk: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-        if chunk.is_empty() {
-            return Ok(Vec::new());
-        }
+    fn writer_mut(&mut self) -> &mut BoundedVecWriter {
         match self {
-            Self::GzEnc(w) => {
-                w.get_mut().set_limit(limit);
-                w.write_all(chunk)?;
-                Ok(w.get_mut().take_buf())
-            }
-            Self::ZlibEnc(w) => {
-                w.get_mut().set_limit(limit);
-                w.write_all(chunk)?;
-                Ok(w.get_mut().take_buf())
-            }
-            Self::RawEnc(w) => {
-                w.get_mut().set_limit(limit);
-                w.write_all(chunk)?;
-                Ok(w.get_mut().take_buf())
-            }
+            Self::GzEnc(w) => w.get_mut(),
+            Self::ZlibEnc(w) => w.get_mut(),
+            Self::RawEnc(w) => w.get_mut(),
+            Self::GzDec(w) => w.get_mut(),
+            Self::ZlibDec(w) => w.get_mut(),
+            Self::RawDec(w) => w.get_mut(),
+        }
+    }
+
+    fn write_slice_accum(&mut self, chunk: &[u8], limit: usize) -> io::Result<usize> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let prev_len = {
+            let w = self.writer_mut();
+            w.set_limit(limit);
+            w.buf.len()
+        };
+        match self {
+            Self::GzEnc(w) => w.write_all(chunk)?,
+            Self::ZlibEnc(w) => w.write_all(chunk)?,
+            Self::RawEnc(w) => w.write_all(chunk)?,
             Self::GzDec(w) => {
-                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 if w.header().is_some() {
                     w.flush()?;
                 }
-                Ok(w.get_mut().take_buf())
             }
             Self::ZlibDec(w) => {
-                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 w.flush()?;
-                Ok(w.get_mut().take_buf())
             }
             Self::RawDec(w) => {
-                w.get_mut().set_limit(limit);
                 w.write_all(chunk)?;
                 w.flush()?;
-                Ok(w.get_mut().take_buf())
             }
         }
+        Ok(self.writer_mut().buf.len().saturating_sub(prev_len))
+    }
+
+    fn take_output(&mut self) -> Vec<u8> {
+        self.writer_mut().take_buf()
     }
 
     fn finish(mut self, limit: usize) -> io::Result<Vec<u8>> {
@@ -223,7 +226,8 @@ fn alloc_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
     Ok(Value::from_object(ta))
 }
 
-fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
+/// Zero-copy borrow of the underlying bytes of a non-detached `TypedArray`, `ArrayBuffer`, or `DataView`.
+fn borrow_buffer_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str> {
     let ptr = val
         .as_ptr()
         .filter(|_| val.is_object())
@@ -237,9 +241,9 @@ fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             }
             let len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             if len == 0 {
-                return Ok(Vec::new());
+                return Ok(&[]);
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap.ept.resolve_subslice(
                     ta.ept_handle,
                     ibex_heap::EPT_KIND_BUFFER,
@@ -247,8 +251,7 @@ fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
                     len,
                 )
             }
-            .ok_or("Cannot process detached ArrayBufferView")?;
-            Ok(slice.to_vec())
+            .ok_or("Cannot process detached ArrayBufferView")
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
@@ -257,15 +260,14 @@ fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             }
             let len = ab.header.extra as usize;
             if len == 0 {
-                return Ok(Vec::new());
+                return Ok(&[]);
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap
                     .ept
                     .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
             }
-            .ok_or("Cannot process detached ArrayBuffer")?;
-            Ok(slice.to_vec())
+            .ok_or("Cannot process detached ArrayBuffer")
         }
         Some(CellKind::Object) => {
             let (ab_ptr, off, len) = try_dataview_parts(vm, val)
@@ -277,13 +279,12 @@ fn read_buffer_bytes(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             if off.saturating_add(len) > ab.header.extra as usize {
                 return Err("DataView out of bounds");
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap
                     .ept
                     .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
             }
-            .ok_or("DataView out of bounds")?;
-            Ok(slice.to_vec())
+            .ok_or("DataView out of bounds")
         }
         _ => Err("Chunk must be an ArrayBuffer or ArrayBufferView"),
     }
@@ -320,30 +321,31 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         }
         OP_COMP_WRITE => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
-            let bytes = read_buffer_bytes(vm, arg(1)).map_err(|m| vm.make_type_error(m))?;
-            if bytes.is_empty() {
+            let (in_ptr, in_len) = match borrow_buffer_bytes(vm, arg(1)) {
+                Ok(bytes) => (bytes.as_ptr(), bytes.len()),
+                Err(m) => return Err(vm.make_type_error(m)),
+            };
+            if in_len == 0 {
                 return alloc_u8_array(vm, Vec::new());
             }
-            // Process input in bounded 16 KiB slices, metering fuel & remaining heap headroom
-            // incrementally so a single call cannot expand a zip bomb before fuel/OOM aborts!
+            // Process input directly from the non-moving external buffer in bounded 16 KiB slices,
+            // accumulating straight into the codec's single `BoundedVecWriter` (zero input copy,
+            // zero per-slice output Vec copies, and incremental fuel/OOM metering!).
             const SLICE_BYTES: usize = 16 * 1024;
             let max_total = remaining_heap_budget(vm);
-            let mut out = Vec::new();
-            for slice in bytes.chunks(SLICE_BYTES) {
+            let tbl = vm_codecs(vm);
+            // SAFETY: No JS allocation or GC occurs inside this loop (`charge_runtime_fuel` and
+            // `flate2` never touch the GC heap), so the external payload stays live and fixed.
+            let input = unsafe { core::slice::from_raw_parts(in_ptr, in_len) };
+            for slice in input.chunks(SLICE_BYTES) {
                 if vm.charge_runtime_fuel((slice.len() / 16).max(1) as u64).is_err() {
                     let _ = remove_codec(vm, id);
                     return Err(Value::UNDEFINED);
                 }
-                let remaining = max_total.saturating_sub(out.len());
-                if remaining == 0 {
-                    let _ = remove_codec(vm, id);
-                    return Err(vm.make_range_error("Compression stream error: out of memory"));
-                }
                 let res = {
-                    let tbl = vm_codecs(vm);
                     let mut st = tbl.0.lock().unwrap();
                     match st.codecs.get_mut(&id) {
-                        Some(codec) => codec.write_chunk(slice, remaining),
+                        Some(codec) => codec.write_slice_accum(slice, max_total),
                         None => Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "stream is closed",
@@ -351,12 +353,11 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     }
                 };
                 match res {
-                    Ok(chunk_out) => {
-                        if vm.charge_runtime_fuel((chunk_out.len() / 16) as u64).is_err() {
+                    Ok(produced) => {
+                        if vm.charge_runtime_fuel((produced / 16) as u64).is_err() {
                             let _ = remove_codec(vm, id);
                             return Err(Value::UNDEFINED);
                         }
-                        out.extend_from_slice(&chunk_out);
                     }
                     Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
                         let _ = remove_codec(vm, id);
@@ -368,6 +369,13 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     }
                 }
             }
+            let out = {
+                let mut st = tbl.0.lock().unwrap();
+                st.codecs
+                    .get_mut(&id)
+                    .map(StreamCodec::take_output)
+                    .unwrap_or_default()
+            };
             alloc_u8_array(vm, out)
         }
         OP_COMP_FINISH => {

@@ -10,16 +10,19 @@ use ibex_heap::{
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::array::{alloc_array, array_get, array_len, array_push};
 use ibex_vm::coerce::to_string_val;
+use ibex_vm::json::json_parse_bytes;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom};
+use ibex_vm::string::string_parts;
 use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
+    typed_array_effective_byte_len,
 };
 use ibex_vm::{Vm, VmError};
 use ibex_web_data::{
     Blob, File, FormData, FormValue, HttpMethod, HttpRequest, HttpResponse, RedirectMode,
     SharedBytes, WebDataError, WebErrorKind, decode_multipart, decode_urlencoded,
-    is_null_body_status, normalize_header_value, normalize_line_endings, normalize_mime_type,
-    validate_header_name, validate_status_text,
+    is_null_body_status, is_tchar, normalize_header_value, normalize_line_endings,
+    normalize_mime_type, validate_header_name, validate_status_text,
 };
 
 use std::collections::HashSet;
@@ -37,6 +40,7 @@ const OP_VALIDATE_STATUS_TEXT: u16 = 108;
 const OP_IS_NULL_BODY_STATUS: u16 = 109;
 const OP_STREAM_PULL: u16 = 110;
 const OP_STREAM_CANCEL: u16 = 111;
+const OP_PARSE_JSON_UTF8: u16 = 112;
 
 const HTTP_STREAM_EXT_SLOT: usize = 1;
 
@@ -93,18 +97,24 @@ fn web_data_err_to_js(vm: &mut Vm, err: WebDataError) -> Value {
     }
 }
 
-fn alloc_u8_array(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
+fn alloc_u8_array_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<Value, Value> {
+    let len = data.len();
     let mut scope = vm.root_scope();
-    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.to_vec().into_boxed_slice())
+    let ab = alloc_array_buffer_from_box(scope.vm(), data)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     let h_ab = scope.root(Value::from_object(ab));
     let ab_ptr = scope.get_ptr(h_ab);
-    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())
+    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, len)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     Ok(Value::from_object(ta))
 }
 
-fn read_u8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
+fn alloc_u8_array(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
+    alloc_u8_array_from_box(vm, bytes.to_vec().into_boxed_slice())
+}
+
+/// Zero-copy borrow of the underlying byte slice of a non-detached `TypedArray` or `ArrayBuffer`.
+fn borrow_u8_bytes(vm: &Vm, val: Value) -> Option<&[u8]> {
     let ptr = val.as_ptr().filter(|_| val.is_object())?;
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
@@ -113,30 +123,60 @@ fn read_u8_bytes(vm: &Vm, val: Value) -> Option<Vec<u8>> {
             if is_typed_array_detached(vm, ta) {
                 return None;
             }
-            let slice = unsafe {
+            let byte_len = typed_array_effective_byte_len(vm, ta);
+            unsafe {
                 vm.heap.ept.resolve_subslice(
                     ta.ept_handle,
                     ibex_heap::EPT_KIND_BUFFER,
                     ta.byte_offset as usize,
-                    ta.byte_len as usize,
+                    byte_len,
                 )
-            }?;
-            Some(slice.to_vec())
+            }
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
-            let slice = unsafe {
+            unsafe {
                 vm.heap.ept.resolve_subslice(
                     ab.ept_handle,
                     ibex_heap::EPT_KIND_BUFFER,
                     0,
                     ab.header.extra as usize,
                 )
-            }?;
-            Some(slice.to_vec())
+            }
         }
         _ => None,
     }
+}
+
+#[inline]
+fn alloc_ascii_or_str(vm: &mut Vm, s: &str) -> Result<HeapPtr32, VmError> {
+    if s.is_ascii() {
+        vm.alloc_ascii(s.as_bytes()).map_err(|_| VmError::OutOfMemory)
+    } else {
+        vm.alloc_str(s).map_err(|_| VmError::OutOfMemory)
+    }
+}
+
+fn alloc_trusted_header_pairs(vm: &mut Vm, raw_hdrs: &[(String, String)]) -> Result<Value, VmError> {
+    let mut scope = vm.root_scope();
+    let hdr_arr = alloc_array(scope.vm(), raw_hdrs.len(), ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let h_hdrs = scope.root(Value::from_object(hdr_arr));
+    for (k, v) in raw_hdrs {
+        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let h_pair = scope.root(Value::from_object(pair));
+        let ks = alloc_ascii_or_str(scope.vm(), k)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
+        let vs = alloc_ascii_or_str(scope.vm(), v)?;
+        let pp = scope.get_ptr(h_pair);
+        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
+        let pv = scope.get(h_pair);
+        let hp = scope.get_ptr(h_hdrs);
+        let _ = array_push(scope.vm(), hp, pv);
+    }
+    Ok(scope.get(h_hdrs))
 }
 
 fn form_data_to_js_entries(vm: &mut Vm, fd: &FormData) -> Result<Value, Value> {
@@ -198,15 +238,95 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     match op {
         OP_VALIDATE_HEADER_NAME => {
-            let s = to_string_val(vm, arg(0))?;
+            let v = arg(0);
+            if v.is_string() {
+                let ptr = v.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    if raw.is_empty() {
+                        return Err(web_data_err_to_js(
+                            vm,
+                            WebDataError::InvalidHeaderName(String::new()),
+                        ));
+                    }
+                    let mut valid = true;
+                    let mut has_upper = false;
+                    for &b in raw {
+                        if !is_tchar(b) {
+                            valid = false;
+                            break;
+                        }
+                        if b.is_ascii_uppercase() {
+                            has_upper = true;
+                        }
+                    }
+                    if valid {
+                        if !has_upper {
+                            return Ok(v);
+                        }
+                        if raw.len() <= 128 {
+                            let mut buf = [0u8; 128];
+                            let n = raw.len();
+                            for (dst, &b) in buf[..n].iter_mut().zip(raw.iter()) {
+                                *dst = b.to_ascii_lowercase();
+                            }
+                            let p = vm
+                                .alloc_ascii(&buf[..n])
+                                .map_err(|_| vm.make_range_error("out of memory"))?;
+                            return Ok(Value::from_string(p));
+                        }
+                        let lower: Vec<u8> = raw.iter().map(|b| b.to_ascii_lowercase()).collect();
+                        let p = vm
+                            .alloc_ascii(&lower)
+                            .map_err(|_| vm.make_range_error("out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                }
+            }
+            let s = to_string_val(vm, v)?;
             let normalized = validate_header_name(&s).map_err(|e| web_data_err_to_js(vm, e))?;
             let p = vm
-                .alloc_str(&normalized)
+                .alloc_ascii(normalized.as_bytes())
                 .map_err(|_| vm.make_range_error("out of memory"))?;
             Ok(Value::from_string(p))
         }
         OP_NORMALIZE_HEADER_VALUE => {
-            let s = to_string_val(vm, arg(0))?;
+            let v = arg(0);
+            if v.is_string() {
+                let ptr = v.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    let is_ws = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | b' ');
+                    let mut start = 0usize;
+                    let mut end = raw.len();
+                    while start < end && is_ws(raw[start]) {
+                        start += 1;
+                    }
+                    while end > start && is_ws(raw[end - 1]) {
+                        end -= 1;
+                    }
+                    let trimmed = &raw[start..end];
+                    if trimmed.iter().any(|&b| matches!(b, 0x00 | b'\n' | b'\r')) {
+                        return Err(web_data_err_to_js(
+                            vm,
+                            WebDataError::InvalidHeaderValue(
+                                "value contains NUL or interior CR/LF byte".to_owned(),
+                            ),
+                        ));
+                    }
+                    if start == 0 && end == raw.len() {
+                        return Ok(v);
+                    }
+                    if trimmed.is_ascii() {
+                        let copy = trimmed.to_vec();
+                        let p = vm
+                            .alloc_ascii(&copy)
+                            .map_err(|_| vm.make_range_error("out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                }
+            }
+            let s = to_string_val(vm, v)?;
             let normalized = normalize_header_value(&s).map_err(|e| web_data_err_to_js(vm, e))?;
             let p = vm
                 .alloc_str(&normalized)
@@ -214,10 +334,53 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             Ok(Value::from_string(p))
         }
         OP_NORMALIZE_MIME_TYPE => {
-            let s = to_string_val(vm, arg(0))?;
+            let v = arg(0);
+            if v.is_string() {
+                let ptr = v.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    let mut valid = true;
+                    let mut has_upper = false;
+                    for &b in raw {
+                        if !(0x20..=0x7E).contains(&b) {
+                            valid = false;
+                            break;
+                        }
+                        if b.is_ascii_uppercase() {
+                            has_upper = true;
+                        }
+                    }
+                    if !valid {
+                        let p = vm
+                            .alloc_ascii(b"")
+                            .map_err(|_| vm.make_range_error("out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                    if !has_upper {
+                        return Ok(v);
+                    }
+                    if raw.len() <= 128 {
+                        let mut buf = [0u8; 128];
+                        let n = raw.len();
+                        for (dst, &b) in buf[..n].iter_mut().zip(raw.iter()) {
+                            *dst = b.to_ascii_lowercase();
+                        }
+                        let p = vm
+                            .alloc_ascii(&buf[..n])
+                            .map_err(|_| vm.make_range_error("out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                    let lower: Vec<u8> = raw.iter().map(|b| b.to_ascii_lowercase()).collect();
+                    let p = vm
+                        .alloc_ascii(&lower)
+                        .map_err(|_| vm.make_range_error("out of memory"))?;
+                    return Ok(Value::from_string(p));
+                }
+            }
+            let s = to_string_val(vm, v)?;
             let out = normalize_mime_type(&s);
             let p = vm
-                .alloc_str(&out)
+                .alloc_ascii(out.as_bytes())
                 .map_err(|_| vm.make_range_error("out of memory"))?;
             Ok(Value::from_string(p))
         }
@@ -257,8 +420,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     let ct_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 3);
                     let ctype = to_string_val(scope.vm(), ct_v)?;
                     let bytes_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 4);
-                    let bytes = read_u8_bytes(scope.vm_ref(), bytes_v).unwrap_or_default();
-                    let blob = Blob::new(SharedBytes::from_vec(bytes), &ctype);
+                    let shared = borrow_u8_bytes(scope.vm_ref(), bytes_v)
+                        .map(SharedBytes::from_slice)
+                        .unwrap_or_else(SharedBytes::empty);
+                    let blob = Blob::new(shared, &ctype);
                     fd.append_file(name, File::new(blob, fname, now_ms));
                 } else {
                     let t_v = array_get(scope.vm_ref(), scope.get_ptr(h_row), 2);
@@ -295,16 +460,23 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             Ok(scope.get(h_res))
         }
         OP_DECODE_MULTIPART => {
-            let ct = to_string_val(vm, arg(0))?;
-            let bytes = read_u8_bytes(vm, arg(1)).unwrap_or_default();
-            let now_ms = vm.now_ms();
-            let fd =
-                decode_multipart(&ct, &bytes, now_ms).map_err(|e| web_data_err_to_js(vm, e))?;
-            form_data_to_js_entries(vm, &fd)
+            let mut scope = vm.root_scope();
+            let h_b = scope.root(arg(1));
+            let ct = to_string_val(scope.vm(), arg(0))?;
+            let now_ms = scope.vm_ref().now_ms();
+            let b_val = scope.get(h_b);
+            let fd = {
+                let bytes = borrow_u8_bytes(scope.vm_ref(), b_val).unwrap_or(&[]);
+                decode_multipart(&ct, bytes, now_ms)
+            }
+            .map_err(|e| web_data_err_to_js(scope.vm(), e))?;
+            form_data_to_js_entries(scope.vm(), &fd)
         }
         OP_DECODE_URLENCODED => {
-            let bytes = read_u8_bytes(vm, arg(0)).unwrap_or_default();
-            let fd = decode_urlencoded(&bytes);
+            let fd = {
+                let bytes = borrow_u8_bytes(vm, arg(0)).unwrap_or(&[]);
+                decode_urlencoded(bytes)
+            };
             form_data_to_js_entries(vm, &fd)
         }
         OP_PARSE_HTTP_METHOD => {
@@ -344,6 +516,37 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             }
             Ok(Value::UNDEFINED)
         }
+        OP_PARSE_JSON_UTF8 => {
+            let mut scope = vm.root_scope();
+            let h_buf = scope.root(arg(0));
+            let prep = {
+                let Some(raw) = borrow_u8_bytes(scope.vm_ref(), scope.get(h_buf)) else {
+                    return Err(scope.vm().make_type_error(
+                        "parseJsonUtf8 expects a non-detached TypedArray or ArrayBuffer",
+                    ));
+                };
+                // WHATWG Fetch JSON parsing strips a single leading UTF-8 BOM (EF BB BF).
+                let stripped = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+                if core::str::from_utf8(stripped).is_ok() {
+                    Ok((stripped.as_ptr(), stripped.len(), None))
+                } else {
+                    // Invalid UTF-8 bytes inside JSON strings map to U+FFFD per WHATWG UTF-8 decode.
+                    crate::text_codec::decode_utf8_whatwg(stripped, false, true)
+                        .map(|cow| (core::ptr::null(), 0usize, Some(cow.into_owned())))
+                }
+            };
+            match prep {
+                Ok((ptr, len, None)) => {
+                    // SAFETY: `h_buf` roots the `TypedArray`/`ArrayBuffer` for the duration of the
+                    // parse, pinning its external `Box<[u8]>` backing store against GC collection,
+                    // and `json_parse_bytes` executes zero JS callbacks (cannot detach or mutate it).
+                    let pinned = unsafe { core::slice::from_raw_parts(ptr, len) };
+                    json_parse_bytes(scope.vm(), pinned)
+                }
+                Ok((_, _, Some(decoded))) => json_parse_bytes(scope.vm(), decoded.as_bytes()),
+                Err(()) => Err(scope.vm().make_syntax_error("JSON.parse: invalid UTF-8")),
+            }
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }
@@ -374,6 +577,7 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
         ("isNullBodyStatus", OP_IS_NULL_BODY_STATUS),
         ("streamPull", OP_STREAM_PULL),
         ("streamCancel", OP_STREAM_CANCEL),
+        ("parseJsonUtf8", OP_PARSE_JSON_UTF8),
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
@@ -455,25 +659,16 @@ pub fn make_immutable_headers(vm: &mut Vm, pairs: &[(String, String)]) -> Result
             "install_web_fetch must be called before make_immutable_headers".into(),
         ));
     }
-    let mut scope = vm.root_scope();
-    let arr = alloc_array(scope.vm(), pairs.len(), ElementsKind::PackedValues)
-        .map_err(|_| VmError::OutOfMemory)?;
-    let h_arr = scope.root(Value::from_object(arr));
+    let mut normalized = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let h_pair = scope.root(Value::from_object(pair));
-        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
-        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
-        let pv = scope.get(h_pair);
-        let ap = scope.get_ptr(h_arr);
-        let _ = array_push(scope.vm(), ap, pv);
+        let nk = validate_header_name(k).map_err(|e| VmError::Thrown(e.to_string()))?;
+        let nv = normalize_header_value(v).map_err(|e| VmError::Thrown(e.to_string()))?;
+        normalized.push((nk, nv));
     }
-    let a_fn = scope.vm().roots.atoms.intern("headersMakeImmutable");
+    let mut scope = vm.root_scope();
+    let arr = alloc_trusted_header_pairs(scope.vm(), &normalized)?;
+    let h_arr = scope.root(arr);
+    let a_fn = scope.vm().roots.atoms.intern("headersMakeImmutableTrusted");
     let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
     let func = get_prop_by_atom(scope.vm(), slot_v, a_fn);
     let av = scope.get(h_arr);
@@ -493,34 +688,12 @@ pub fn make_fetch_response(vm: &mut Vm, resp: &HttpResponse) -> Result<Value, Vm
         ));
     }
     let mut scope = vm.root_scope();
-    let st_s = scope
-        .vm()
-        .alloc_str(&resp.status_text)
-        .map_err(|_| VmError::OutOfMemory)?;
+    let st_s = alloc_ascii_or_str(scope.vm(), &resp.status_text)?;
     let h_st = scope.root(Value::from_string(st_s));
-    let url_s = scope
-        .vm()
-        .alloc_str(&resp.url)
-        .map_err(|_| VmError::OutOfMemory)?;
+    let url_s = alloc_ascii_or_str(scope.vm(), &resp.url)?;
     let h_url = scope.root(Value::from_string(url_s));
-    let raw_hdrs = resp.headers.raw_entries();
-    let hdr_arr = alloc_array(scope.vm(), raw_hdrs.len(), ElementsKind::PackedValues)
-        .map_err(|_| VmError::OutOfMemory)?;
-    let h_hdrs = scope.root(Value::from_object(hdr_arr));
-    for (k, v) in raw_hdrs {
-        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let h_pair = scope.root(Value::from_object(pair));
-        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
-        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
-        let pv = scope.get(h_pair);
-        let hp = scope.get_ptr(h_hdrs);
-        let _ = array_push(scope.vm(), hp, pv);
-    }
+    let hdr_arr = alloc_trusted_header_pairs(scope.vm(), resp.headers.raw_entries())?;
+    let h_hdrs = scope.root(hdr_arr);
     let body_v = match &resp.body {
         Some(sb) => alloc_u8_array(scope.vm(), sb.as_slice()).map_err(|_| VmError::OutOfMemory)?,
         None => Value::NULL,
@@ -575,34 +748,12 @@ pub fn make_streaming_fetch_response(
     }
     let mut scope = vm.root_scope();
     let h_sig = signal.map(|s| scope.root(s));
-    let st_s = scope
-        .vm()
-        .alloc_str(&head.status_text)
-        .map_err(|_| VmError::OutOfMemory)?;
+    let st_s = alloc_ascii_or_str(scope.vm(), &head.status_text)?;
     let h_st = scope.root(Value::from_string(st_s));
-    let url_s = scope
-        .vm()
-        .alloc_str(&head.url)
-        .map_err(|_| VmError::OutOfMemory)?;
+    let url_s = alloc_ascii_or_str(scope.vm(), &head.url)?;
     let h_url = scope.root(Value::from_string(url_s));
-    let raw_hdrs = head.headers.raw_entries();
-    let hdr_arr = alloc_array(scope.vm(), raw_hdrs.len(), ElementsKind::PackedValues)
-        .map_err(|_| VmError::OutOfMemory)?;
-    let h_hdrs = scope.root(Value::from_object(hdr_arr));
-    for (k, v) in raw_hdrs {
-        let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
-            .map_err(|_| VmError::OutOfMemory)?;
-        let h_pair = scope.root(Value::from_object(pair));
-        let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(ks));
-        let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
-        let pp = scope.get_ptr(h_pair);
-        let _ = array_push(scope.vm(), pp, Value::from_string(vs));
-        let pv = scope.get(h_pair);
-        let hp = scope.get_ptr(h_hdrs);
-        let _ = array_push(scope.vm(), hp, pv);
-    }
+    let hdr_arr = alloc_trusted_header_pairs(scope.vm(), head.headers.raw_entries())?;
+    let h_hdrs = scope.root(hdr_arr);
     let type_s = scope
         .vm()
         .alloc_ascii(b"basic")
@@ -631,12 +782,22 @@ pub fn make_streaming_fetch_response(
 
 /// Deliver an inbound body chunk to an open streaming `Response.body`.
 pub fn http_stream_deliver_chunk(vm: &mut Vm, stream_id: u64, bytes: &[u8]) -> Result<(), VmError> {
+    http_stream_deliver_chunk_owned(vm, stream_id, bytes.to_vec())
+}
+
+/// Deliver an owned inbound body chunk to an open streaming `Response.body` without an extra copy.
+pub fn http_stream_deliver_chunk_owned(
+    vm: &mut Vm,
+    stream_id: u64,
+    bytes: Vec<u8>,
+) -> Result<(), VmError> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
         return Err(VmError::Internal("web-fetch tier not installed".into()));
     }
     let mut scope = vm.root_scope();
-    let u8_v = alloc_u8_array(scope.vm(), bytes).map_err(|_| VmError::OutOfMemory)?;
+    let u8_v = alloc_u8_array_from_box(scope.vm(), bytes.into_boxed_slice())
+        .map_err(|_| VmError::OutOfMemory)?;
     let h_u8 = scope.root(u8_v);
     let a_fn = scope.vm().roots.atoms.intern("streamDeliverChunk");
     let slot_v = scope.vm_ref().web_slot(WEB_SLOT_FETCH);
@@ -761,8 +922,8 @@ pub fn extract_fetch_request(
 
     let info_v = scope.get(h_info);
     let body_v = get_prop_by_atom(scope.vm(), info_v, a_body);
-    if let Some(bytes) = read_u8_bytes(scope.vm_ref(), body_v) {
-        req.body = Some(SharedBytes::from_vec(bytes));
+    if let Some(bytes) = borrow_u8_bytes(scope.vm_ref(), body_v) {
+        req.body = Some(SharedBytes::from_slice(bytes));
     }
 
     let info_v = scope.get(h_info);

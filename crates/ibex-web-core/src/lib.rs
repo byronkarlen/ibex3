@@ -21,6 +21,8 @@ pub mod dom_exception;
 #[cfg(feature = "web-fetch")]
 pub mod fetch_bridge;
 #[cfg(feature = "subtle-crypto")]
+mod crypto_hw;
+#[cfg(feature = "subtle-crypto")]
 pub mod subtle_crypto;
 pub mod text_codec;
 pub mod url_api;
@@ -36,8 +38,9 @@ pub use url_api::{is_public_unicast_ip, validate_ssrf_safe_url};
 #[cfg(feature = "web-fetch")]
 pub use fetch_bridge::{
     HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,
-    http_stream_deliver_close, http_stream_deliver_error, install_web_fetch, make_fetch_response,
-    make_immutable_headers, make_streaming_fetch_response, set_http_stream_host,
+    http_stream_deliver_chunk_owned, http_stream_deliver_close, http_stream_deliver_error,
+    install_web_fetch, make_fetch_response, make_immutable_headers, make_streaming_fetch_response,
+    set_http_stream_host,
 };
 #[cfg(feature = "subtle-crypto")]
 pub use subtle_crypto::{
@@ -48,8 +51,9 @@ pub use subtle_crypto::{
 pub use ws_bridge::{
     WsCapError, WsHostActions, install_websocket, install_websocket_with_options,
     set_websocket_host, unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap,
-    ws_deliver_binary, ws_deliver_binary_checked, ws_deliver_close, ws_deliver_error,
-    ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
+    ws_deliver_binary, ws_deliver_binary_checked, ws_deliver_binary_checked_owned,
+    ws_deliver_binary_owned, ws_deliver_close, ws_deliver_error, ws_deliver_open, ws_deliver_text,
+    ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
 };
 
 use ibex_value::{HeapPtr32, Value};

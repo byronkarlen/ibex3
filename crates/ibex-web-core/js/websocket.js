@@ -90,6 +90,7 @@ export function init(bridge, coreInternal) {
 
     #id;
     #url;
+    #origin = "";
     #readyState = 0;
     #bufferedAmount = 0;
     #extensions = "";
@@ -111,18 +112,18 @@ export function init(bridge, coreInternal) {
       wsDeliverText = (id, text) => {
         const ws = openSockets.get(id);
         if (ws === undefined || ws.#readyState !== 1) return;
-        const origin = new URLCtor(ws.#url).origin;
-        const ev = new MessageEvent("message", { data: String(text), origin });
+        const ev = new MessageEvent("message", { data: String(text), origin: ws.#origin });
         coreInternal.targetDispatchTrusted(ws, ev);
       };
       wsDeliverBinary = (id, u8) => {
         const ws = openSockets.get(id);
         if (ws === undefined || ws.#readyState !== 1) return;
-        const origin = new URLCtor(ws.#url).origin;
         const payload = (ws.#binaryType === "blob" && BlobCtor !== null)
           ? new BlobCtor([u8])
-          : u8.slice().buffer;
-        const ev = new MessageEvent("message", { data: payload, origin });
+          : (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+              ? u8.buffer
+              : u8.slice().buffer);
+        const ev = new MessageEvent("message", { data: payload, origin: ws.#origin });
         coreInternal.targetDispatchTrusted(ws, ev);
       };
       wsDeliverError = (id) => {
@@ -165,6 +166,7 @@ export function init(bridge, coreInternal) {
       super();
       this.#id = nextWsId++;
       this.#url = normalizedUrl;
+      this.#origin = new URLCtor(normalizedUrl).origin;
       // Default to "blob" per WHATWG WebSockets §9.3.1 when Blob is installed, else "arraybuffer".
       this.#binaryType = BlobCtor !== null ? "blob" : "arraybuffer";
       // Authorize/open at the host boundary BEFORE registering in openSockets so denied opens leak nothing.
@@ -222,6 +224,8 @@ export function init(bridge, coreInternal) {
         bridge.hostSendText(this.#id, data);
       } else if (data instanceof ArrayBufferCtor) {
         bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data));
+      } else if (data instanceof Uint8ArrayCtor) {
+        bridge.hostSendBinary(this.#id, data);
       } else if (arrayBufferIsView(data)) {
         bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data.buffer, data.byteOffset, data.byteLength));
       } else if (BlobCtor !== null && data instanceof BlobCtor) {

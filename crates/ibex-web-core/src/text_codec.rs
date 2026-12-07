@@ -85,24 +85,6 @@ pub fn install_text_codec(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
-fn read_js_string_utf16(vm: &mut Vm, val: Value) -> Result<Vec<u16>, Value> {
-    if val.is_string() {
-        let ptr = val.as_ptr().unwrap();
-        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
-        if !is_tb {
-            return Ok(raw.iter().map(|&b| b as u16).collect());
-        }
-        return Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect());
-    }
-    let s = ibex_vm::coerce::to_string_val(vm, val)?;
-    Ok(s.encode_utf16().collect())
-}
-
 /// Encode a JS string directly into UTF-8 bytes without an intermediate `Vec<u16>`.
 fn encode_js_string_utf8(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
     if val.is_string() {
@@ -167,7 +149,11 @@ fn encode_js_string_utf8(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
 }
 
 /// WHATWG UTF-8 decoder with SIMD `std::str::from_utf8` fast-path for valid UTF-8.
-fn decode_utf8_whatwg<'a>(bytes: &'a [u8], fatal: bool, ignore_bom: bool) -> Result<Cow<'a, str>, ()> {
+pub(crate) fn decode_utf8_whatwg<'a>(
+    bytes: &'a [u8],
+    fatal: bool,
+    ignore_bom: bool,
+) -> Result<Cow<'a, str>, ()> {
     let data = if !ignore_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &bytes[3..]
     } else {
@@ -260,7 +246,7 @@ fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str
             if is_typed_array_detached(vm, ta) {
                 return Err("Cannot decode detached TypedArray");
             }
-            let len = ta.byte_len as usize;
+            let len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             unsafe {
                 vm.heap.ept.resolve_subslice(
                     ta.ept_handle,
@@ -290,7 +276,9 @@ fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str
     }
 }
 
-fn require_text_decoder(vm: &mut Vm, this_val: Value) -> Result<(bool, bool), Value> {
+/// Read `TextDecoder` internal slots `(fatal, ignore_bom, packed_pending, bom_seen)` directly
+/// from the receiver's own shape (zero atom interning, zero prototype walk).
+fn require_text_decoder_state(vm: &mut Vm, this_val: Value) -> Result<(bool, bool, u32, bool), Value> {
     let Some(ptr) = this_val.as_ptr().filter(|_| this_val.is_object()) else {
         return Err(vm.make_type_error("TextDecoder method called on incompatible receiver"));
     };
@@ -315,6 +303,25 @@ fn require_text_decoder(vm: &mut Vm, this_val: Value) -> Result<(bool, bool), Va
         .lookup(hdr.extra, a_bom)
         .and_then(|d| ibex_vm::object::read_own_slot(vm, ptr, d.slot).as_bool())
         .unwrap_or(false);
+    let pending_raw = vm
+        .roots
+        .atoms
+        .lookup_internal(TD_PENDING_KEY)
+        .and_then(|a| vm.shapes.lookup(hdr.extra, a))
+        .and_then(|d| ibex_vm::object::read_own_slot(vm, ptr, d.slot).as_f64())
+        .unwrap_or(0.0) as u32;
+    let bom_seen = vm
+        .roots
+        .atoms
+        .lookup_internal(TD_BOM_SEEN_KEY)
+        .and_then(|a| vm.shapes.lookup(hdr.extra, a))
+        .and_then(|d| ibex_vm::object::read_own_slot(vm, ptr, d.slot).as_bool())
+        .unwrap_or(false);
+    Ok((fatal, ignore_bom, pending_raw, bom_seen))
+}
+
+fn require_text_decoder(vm: &mut Vm, this_val: Value) -> Result<(bool, bool), Value> {
+    let (fatal, ignore_bom, _, _) = require_text_decoder_state(vm, this_val)?;
     Ok((fatal, ignore_bom))
 }
 
@@ -335,72 +342,93 @@ fn require_text_encoder(vm: &mut Vm, this_val: Value) -> Result<(), Value> {
     Ok(())
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+fn base64_encode_bytes(bytes: &[u8]) -> Vec<u8> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i] as u32;
-        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if i + 1 < bytes.len() {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if i + 2 < bytes.len() {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        i += 3;
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for c in chunks {
+        let triple = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3F) as usize]);
+        out.push(TABLE[(triple & 0x3F) as usize]);
+    }
+    if rem.len() == 1 {
+        let triple = (rem[0] as u32) << 16;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize]);
+        out.push(b'=');
+        out.push(b'=');
+    } else if rem.len() == 2 {
+        let triple = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize]);
+        out.push(TABLE[((triple >> 6) & 0x3F) as usize]);
+        out.push(b'=');
     }
     out
 }
 
-fn base64_decode_whatwg(units: &[u16]) -> Result<Vec<u8>, ()> {
-    let mut cleaned: Vec<u8> = Vec::with_capacity(units.len());
-    for &u in units {
-        if u > 0x7F {
-            return Err(());
-        }
-        let b = u as u8;
-        if matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' ') {
-            continue;
-        }
-        cleaned.push(b);
+const fn build_b64_lut() -> [u8; 256] {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        t[b'A' as usize + i] = i as u8;
+        t[b'a' as usize + i] = (i + 26) as u8;
+        i += 1;
     }
-    if cleaned.len().is_multiple_of(4) {
-        if cleaned.ends_with(b"==") {
-            cleaned.truncate(cleaned.len() - 2);
-        } else if cleaned.ends_with(b"=") {
-            cleaned.truncate(cleaned.len() - 1);
-        }
+    let mut d = 0usize;
+    while d < 10 {
+        t[b'0' as usize + d] = (d + 52) as u8;
+        d += 1;
     }
-    if cleaned.len() % 4 == 1 {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity((cleaned.len() * 3) / 4);
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t[b'=' as usize] = 0xFD;
+    t[b'\t' as usize] = 0xFE;
+    t[b'\n' as usize] = 0xFE;
+    t[0x0C] = 0xFE;
+    t[b'\r' as usize] = 0xFE;
+    t[b' ' as usize] = 0xFE;
+    t
+}
+
+static B64_LUT: [u8; 256] = build_b64_lut();
+
+/// Single-pass WHATWG Forgiving Base64 decoder (zero intermediate whitespace-stripped buffer).
+fn base64_decode_bytes(raw: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut out = Vec::with_capacity((raw.len() / 4) * 3 + 3);
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
-    for b in cleaned {
-        let val: u32 = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(()),
-        };
-        acc = (acc << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
+    let mut data_chars: usize = 0;
+    let mut pad_count: usize = 0;
+    for &b in raw {
+        let v = B64_LUT[b as usize];
+        if v < 64 {
+            if pad_count > 0 {
+                return Err(());
+            }
+            acc = (acc << 6) | (v as u32);
+            bits += 6;
+            data_chars += 1;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xFF) as u8);
+            }
+        } else if v == 0xFE {
+            continue;
+        } else if v == 0xFD {
+            pad_count += 1;
+            if pad_count > 2 {
+                return Err(());
+            }
+        } else {
+            return Err(());
         }
+    }
+    let total = data_chars + pad_count;
+    if (pad_count > 0 && !total.is_multiple_of(4)) || data_chars % 4 == 1 {
+        return Err(());
     }
     Ok(out)
 }
@@ -537,10 +565,14 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                     vm.make_type_error("TextEncoder.encodeInto destination must be a Uint8Array")
                 );
             }
-            let units = if vm.root_at(saved).is_undefined() {
-                Vec::new()
+            let src_live = vm.root_at(saved);
+            let owned_coerced: Option<String> = if src_live.is_undefined() || src_live.is_string() {
+                None
             } else {
-                read_js_string_utf16(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?
+                Some(
+                    ibex_vm::coerce::to_string_val(vm, src_live)
+                        .inspect_err(|_| vm.pop_roots(saved))?,
+                )
             };
             let dst_live = vm.root_at(r_dst).as_ptr().unwrap();
             let (dst_data, cap) = unsafe {
@@ -548,7 +580,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 if is_typed_array_detached(vm, ta) {
                     (core::ptr::null_mut(), 0usize)
                 } else {
-                    let want = ta.header.extra as usize;
+                    let want = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
                     match vm.heap.ept.resolve(ta.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
                         Some((p, blen)) => {
                             let off = ta.byte_offset as usize;
@@ -561,36 +593,93 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             };
             let mut read = 0usize;
             let mut written = 0usize;
-            let mut tmp = [0u8; 4];
-            while read < units.len() {
-                let u = units[read];
-                let (ch, step) = if (0xD800..=0xDBFF).contains(&u) {
-                    if read + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[read + 1]) {
-                        let cp = 0x10000
-                            + (((u as u32) - 0xD800) << 10)
-                            + ((units[read + 1] as u32) - 0xDC00);
-                        (char::from_u32(cp).unwrap_or('\u{FFFD}'), 2usize)
-                    } else {
-                        ('\u{FFFD}', 1usize)
+            if cap > 0 && !dst_data.is_null() {
+                if let Some(ref s) = owned_coerced {
+                    for ch in s.chars() {
+                        let clen = ch.len_utf8();
+                        if written + clen > cap {
+                            break;
+                        }
+                        let mut tmp = [0u8; 4];
+                        let enc = ch.encode_utf8(&mut tmp).as_bytes();
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(enc.as_ptr(), dst_data.add(written), clen);
+                        }
+                        written += clen;
+                        read += ch.len_utf16();
                     }
-                } else if (0xDC00..=0xDFFF).contains(&u) {
-                    ('\u{FFFD}', 1usize)
-                } else {
-                    (char::from_u32(u as u32).unwrap_or('\u{FFFD}'), 1usize)
-                };
-                let encoded = ch.encode_utf8(&mut tmp).as_bytes();
-                if written + encoded.len() > cap {
-                    break;
+                } else if !vm.root_at(saved).is_undefined() {
+                    let sp = vm.root_at(saved).as_ptr().unwrap();
+                    let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, sp) };
+                    if !is_tb {
+                        if raw.is_ascii() {
+                            let n = raw.len().min(cap);
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(raw.as_ptr(), dst_data, n);
+                            }
+                            read = n;
+                            written = n;
+                        } else {
+                            for &b in raw {
+                                if b < 0x80 {
+                                    if written + 1 > cap {
+                                        break;
+                                    }
+                                    unsafe { *dst_data.add(written) = b };
+                                    written += 1;
+                                } else {
+                                    if written + 2 > cap {
+                                        break;
+                                    }
+                                    unsafe {
+                                        *dst_data.add(written) = 0xC0 | (b >> 6);
+                                        *dst_data.add(written + 1) = 0x80 | (b & 0x3F);
+                                    }
+                                    written += 2;
+                                }
+                                read += 1;
+                            }
+                        }
+                    } else {
+                        let chunks = raw.as_chunks::<2>().0;
+                        let mut tmp = [0u8; 4];
+                        while read < chunks.len() {
+                            let u = u16::from_le_bytes(chunks[read]);
+                            let (ch, step) = if (0xD800..=0xDBFF).contains(&u) {
+                                if read + 1 < chunks.len() {
+                                    let u2 = u16::from_le_bytes(chunks[read + 1]);
+                                    if (0xDC00..=0xDFFF).contains(&u2) {
+                                        let cp = 0x10000
+                                            + (((u as u32) - 0xD800) << 10)
+                                            + ((u2 as u32) - 0xDC00);
+                                        (char::from_u32(cp).unwrap_or('\u{FFFD}'), 2usize)
+                                    } else {
+                                        ('\u{FFFD}', 1usize)
+                                    }
+                                } else {
+                                    ('\u{FFFD}', 1usize)
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&u) {
+                                ('\u{FFFD}', 1usize)
+                            } else {
+                                (char::from_u32(u as u32).unwrap_or('\u{FFFD}'), 1usize)
+                            };
+                            let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+                            if written + encoded.len() > cap {
+                                break;
+                            }
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    encoded.as_ptr(),
+                                    dst_data.add(written),
+                                    encoded.len(),
+                                );
+                            }
+                            written += encoded.len();
+                            read += step;
+                        }
+                    }
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        encoded.as_ptr(),
-                        dst_data.add(written),
-                        encoded.len(),
-                    );
-                }
-                written += encoded.len();
-                read += step;
             }
             let op = vm.roots.intrinsics.object_proto;
             let res = alloc_object_with_proto(vm, op, 4).map_err(|_| {
@@ -697,9 +786,65 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             Ok(Value::from_bool(ignore_bom))
         }
         OP_TEXT_DECODER_DECODE => {
-            let (fatal, ignore_bom) = require_text_decoder(vm, this_val)?;
+            let (fatal, ignore_bom, pending_raw, prev_bom_seen) =
+                require_text_decoder_state(vm, this_val)?;
             let input = args.first().copied().unwrap_or(Value::UNDEFINED);
             let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+
+            // Fast path: non-streaming decode with clean decoder state — zero roots, zero
+            // hidden-property writes, zero intermediate copies for valid UTF-8.
+            if (opts.is_undefined() || opts.is_null()) && (pending_raw & 0x3) == 0 && !prev_bom_seen
+            {
+                enum FastDecode {
+                    Borrowed(*const u8, usize, bool),
+                    Owned(String),
+                    TypeErr(&'static str),
+                    InvalidUtf8,
+                }
+                let dec_fast = match borrow_buffer_source_bytes(vm, input) {
+                    Ok(raw_in) => match decode_utf8_whatwg(raw_in, fatal, ignore_bom) {
+                        Ok(Cow::Borrowed(s)) => FastDecode::Borrowed(s.as_ptr(), s.len(), s.is_ascii()),
+                        Ok(Cow::Owned(s)) => FastDecode::Owned(s),
+                        Err(()) => FastDecode::InvalidUtf8,
+                    },
+                    Err(msg) => FastDecode::TypeErr(msg),
+                };
+                return match dec_fast {
+                    FastDecode::Borrowed(_, 0, _) => {
+                        let sp = vm
+                            .get_empty_str()
+                            .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        Ok(Value::from_string(sp))
+                    }
+                    FastDecode::Borrowed(ptr, len, is_ascii) => {
+                        let r_in = vm.push_root(input);
+                        let sp = if is_ascii {
+                            // SAFETY: `input` is rooted and external EPT buffers never move on GC.
+                            let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+                            vm.alloc_ascii(slice)
+                        } else {
+                            let slice = unsafe {
+                                core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len))
+                            };
+                            vm.alloc_str(slice)
+                        };
+                        vm.pop_roots(r_in);
+                        let sp = sp.map_err(|_| vm.make_range_error("Out of memory"))?;
+                        Ok(Value::from_string(sp))
+                    }
+                    FastDecode::Owned(owned) => {
+                        let sp = vm
+                            .alloc_str(&owned)
+                            .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        Ok(Value::from_string(sp))
+                    }
+                    FastDecode::TypeErr(msg) => Err(vm.make_type_error(msg)),
+                    FastDecode::InvalidUtf8 => Err(vm.make_type_error(
+                        "The encoded data was not valid for encoding utf-8",
+                    )),
+                };
+            }
+
             let saved = vm.push_root(this_val);
             let r_in = vm.push_root(input);
             let r_opts = vm.push_root(opts);
@@ -849,28 +994,77 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             if args.is_empty() {
                 return Err(vm.make_type_error("btoa requires 1 argument"));
             }
-            let units = read_js_string_utf16(vm, args[0])?;
-            let mut bytes = Vec::with_capacity(units.len());
-            for u in units {
-                if u > 0xFF {
-                    return Err(make_dom_exception(
-                        vm,
-                        "The string to be encoded contains characters outside of the Latin1 range.",
-                        "InvalidCharacterError",
-                    )?);
+            let b64 = if args[0].is_string() {
+                let ptr = args[0].as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    base64_encode_bytes(raw)
+                } else {
+                    let chunks = raw.as_chunks::<2>().0;
+                    let mut bytes = Vec::with_capacity(chunks.len());
+                    for &c in chunks {
+                        let u = u16::from_le_bytes(c);
+                        if u > 0xFF {
+                            return Err(make_dom_exception(
+                                vm,
+                                "The string to be encoded contains characters outside of the Latin1 range.",
+                                "InvalidCharacterError",
+                            )?);
+                        }
+                        bytes.push(u as u8);
+                    }
+                    base64_encode_bytes(&bytes)
                 }
-                bytes.push(u as u8);
-            }
-            let b64 = base64_encode(&bytes);
-            let sp = vm.alloc_ascii(b64.as_bytes()).map_err(|_| vm.make_range_error("Out of memory"))?;
+            } else {
+                let s = ibex_vm::coerce::to_string_val(vm, args[0])?;
+                let mut bytes = Vec::with_capacity(s.len());
+                for ch in s.chars() {
+                    if (ch as u32) > 0xFF {
+                        return Err(make_dom_exception(
+                            vm,
+                            "The string to be encoded contains characters outside of the Latin1 range.",
+                            "InvalidCharacterError",
+                        )?);
+                    }
+                    bytes.push(ch as u8);
+                }
+                base64_encode_bytes(&bytes)
+            };
+            let sp = vm.alloc_ascii(&b64).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(sp))
         }
         OP_ATOB => {
             if args.is_empty() {
                 return Err(vm.make_type_error("atob requires 1 argument"));
             }
-            let units = read_js_string_utf16(vm, args[0])?;
-            let bytes = match base64_decode_whatwg(&units) {
+            let decoded = if args[0].is_string() {
+                let ptr = args[0].as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    base64_decode_bytes(raw)
+                } else {
+                    let chunks = raw.as_chunks::<2>().0;
+                    let mut tmp = Vec::with_capacity(chunks.len());
+                    let mut ok = true;
+                    for &c in chunks {
+                        let u = u16::from_le_bytes(c);
+                        if u > 0x7F {
+                            ok = false;
+                            break;
+                        }
+                        tmp.push(u as u8);
+                    }
+                    if ok { base64_decode_bytes(&tmp) } else { Err(()) }
+                }
+            } else {
+                let s = ibex_vm::coerce::to_string_val(vm, args[0])?;
+                if s.is_ascii() {
+                    base64_decode_bytes(s.as_bytes())
+                } else {
+                    Err(())
+                }
+            };
+            let bytes = match decoded {
                 Ok(b) => b,
                 Err(()) => {
                     return Err(make_dom_exception(

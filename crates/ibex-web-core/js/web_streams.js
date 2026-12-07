@@ -43,13 +43,23 @@ export function init(bridge) {
     if (typeof size !== "function") throw new TypeError("strategy.size must be a function");
     return (chunk) => size(chunk);
   };
+  const qLen = (c) => c.queue.length - c.queueHead;
+  const qPeek = (c) => c.queue[c.queueHead];
+  const qPop = (c) => {
+    const v = c.queue[c.queueHead];
+    c.queue[c.queueHead++] = undefined;
+    if (c.queueHead === c.queue.length) { c.queue.length = 0; c.queueHead = 0; }
+    else if (c.queueHead >= 64 && c.queueHead * 2 >= c.queue.length) { c.queue = c.queue.slice(c.queueHead); c.queueHead = 0; }
+    return v;
+  };
+  const qUnshift = (c, v) => { if (c.queueHead > 0) c.queue[--c.queueHead] = v; else c.queue.unshift(v); };
   const enqueueWithSize = (c, value, size) => {
     const s = Number(size);
     if (!Number.isFinite(s) || s < 0) throw new RangeError("Chunk size must be a finite non-negative number");
     c.queue.push({ value, size: s }); c.queueTotalSize += s;
   };
-  const dequeueValue = (c) => { const p = c.queue.shift(); c.queueTotalSize = Math.max(0, c.queueTotalSize - p.size); return p.value; };
-  const resetQueue = (c) => { c.queue = []; c.queueTotalSize = 0; };
+  const dequeueValue = (c) => { const p = qPop(c); c.queueTotalSize = Math.max(0, c.queueTotalSize - p.size); return p.value; };
+  const resetQueue = (c) => { c.queue = []; c.queueHead = 0; c.queueTotalSize = 0; };
   const viewElemSize = (v) => (typeof v.BYTES_PER_ELEMENT === "number" ? v.BYTES_PER_ELEMENT : 1);
   const viewCtor = (v) => (v instanceof DataView ? DataView : v.constructor);
   const makeView = (ctor, buf, off, len, elemSize) => (ctor === DataView ? new DataView(buf, off, len) : new ctor(buf, off, len / elemSize));
@@ -74,7 +84,7 @@ export function init(bridge) {
     get [Symbol.toStringTag]() { return "CountQueuingStrategy"; }
   }
 
-  let getRS, getWS, byobInvalidate;
+  let getRS, getWS, byobInvalidate, enqueueOwnedByteChunk;
 
   // ---- ReadableStream core & controllers ----
   const rsHasDefault = (rs) => rs.reader !== null && rs.reader.kind === "default";
@@ -162,7 +172,7 @@ export function init(bridge) {
   function defaultClose(c) {
     if (c.closeRequested || c.stream.state !== "readable") throw new TypeError("Cannot close stream");
     c.closeRequested = true;
-    if (c.queue.length === 0) { ctrlClearAlgos(c); rsClose(c.stream); }
+    if (qLen(c) === 0) { ctrlClearAlgos(c); rsClose(c.stream); }
   }
   function defaultEnqueue(c, chunk) {
     if (c.closeRequested || c.stream.state !== "readable") throw new TypeError("Cannot enqueue into stream");
@@ -179,9 +189,9 @@ export function init(bridge) {
     resetQueue(c); ctrlClearAlgos(c); rsError(c.stream, e);
   }
   function defaultPullSteps(c, req) {
-    if (c.queue.length > 0) {
+    if (qLen(c) > 0) {
       const chunk = dequeueValue(c);
-      if (c.closeRequested && c.queue.length === 0) { ctrlClearAlgos(c); rsClose(c.stream); } else defaultPull(c);
+      if (c.closeRequested && qLen(c) === 0) { ctrlClearAlgos(c); rsClose(c.stream); } else defaultPull(c);
       req.chunkSteps(chunk);
     } else {
       c.stream.reader.readRequests.push(req);
@@ -213,9 +223,9 @@ export function init(bridge) {
     if (maxAligned >= desc.minimumFill) { toCopy = maxAligned - desc.bytesFilled; ready = true; }
     const dst = new Uint8Array(desc.buffer);
     while (toCopy > 0) {
-      const head = bc.queue[0], n = Math.min(toCopy, head.byteLength);
+      const head = qPeek(bc), n = Math.min(toCopy, head.byteLength);
       dst.set(new Uint8Array(head.buffer, head.byteOffset, n), desc.byteOffset + desc.bytesFilled);
-      if (head.byteLength === n) bc.queue.shift(); else { head.byteOffset += n; head.byteLength -= n; }
+      if (head.byteLength === n) qPop(bc); else { head.byteOffset += n; head.byteLength -= n; }
       bc.queueTotalSize -= n; desc.bytesFilled += n; toCopy -= n;
     }
     return ready;
@@ -261,17 +271,17 @@ export function init(bridge) {
     const rem = first.bytesFilled % first.elementSize;
     if (rem > 0) {
       const remCopy = new Uint8Array(first.buffer, first.byteOffset + first.bytesFilled - rem, rem).slice();
-      bc.queue.unshift({ buffer: remCopy.buffer, byteOffset: 0, byteLength: rem });
+      qUnshift(bc, { buffer: remCopy.buffer, byteOffset: 0, byteLength: rem });
       bc.queueTotalSize += rem; first.bytesFilled -= rem;
     }
     byteCommit(rs, first); byteProcessPullIntos(bc); bytePull(bc);
   }
-  function byteEnqueue(bc, chunk) {
+  function byteEnqueue(bc, chunk, owned = false) {
     if (!ArrayBuffer.isView(chunk)) throw new TypeError("enqueue chunk must be an ArrayBufferView");
     if (chunk.byteLength === 0) throw new TypeError("Cannot enqueue an empty ArrayBufferView");
     const rs = bc.stream;
     if (bc.closeRequested || rs.state !== "readable") throw new TypeError("Cannot enqueue into stream");
-    const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
+    const copy = owned ? chunk : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength).slice();
     if (bc.pendingPullIntos.length > 0 && bc.pendingPullIntos[0].readerType !== "byob") {
       bc.pendingPullIntos.shift(); invalidateByob(bc);
     }
@@ -279,8 +289,8 @@ export function init(bridge) {
       if (rs.reader.readRequests.length > 0 && bc.queueTotalSize === 0) rsFulfillRead(rs, copy, false);
       else {
         bytePushQueue(bc, copy);
-        while (rs.reader.readRequests.length > 0 && bc.queue.length > 0) {
-          const head = bc.queue.shift(); bc.queueTotalSize -= head.byteLength;
+        while (rs.reader.readRequests.length > 0 && qLen(bc) > 0) {
+          const head = qPop(bc); bc.queueTotalSize -= head.byteLength;
           rsFulfillRead(rs, new Uint8Array(head.buffer, head.byteOffset, head.byteLength), false);
         }
       }
@@ -307,7 +317,7 @@ export function init(bridge) {
   function bytePullSteps(bc, req) {
     const rs = bc.stream;
     if (bc.queueTotalSize > 0) {
-      const head = bc.queue.shift(); bc.queueTotalSize -= head.byteLength;
+      const head = qPop(bc); bc.queueTotalSize -= head.byteLength;
       if (bc.queueTotalSize === 0 && bc.closeRequested) { ctrlClearAlgos(bc); rsClose(rs); } else bytePull(bc);
       req.chunkSteps(new Uint8Array(head.buffer, head.byteOffset, head.byteLength));
       return;
@@ -401,6 +411,9 @@ export function init(bridge) {
 
   class ReadableByteStreamController {
     #s;
+    static {
+      enqueueOwnedByteChunk = (ctrl, u8) => byteEnqueue(ctrl.#s, u8, true);
+    }
     constructor(token, state) { if (token !== INTERNAL) throw new TypeError("Illegal constructor"); this.#s = state; }
     get byobRequest() {
       const bc = this.#s;
@@ -614,7 +627,7 @@ export function init(bridge) {
       const startFn = getMethod(src, "start"), pullFn = getMethod(src, "pull"), cancelFn = getMethod(src, "cancel");
       if (type === undefined) {
         const ctrl = {
-          stream: rs, queue: [], queueTotalSize: 0, started: false, closeRequested: false, pullAgain: false, pulling: false,
+          stream: rs, queue: [], queueHead: 0, queueTotalSize: 0, started: false, closeRequested: false, pullAgain: false, pulling: false,
           strategyHWM: extractHWM(strat, 1), strategySizeAlgo: extractSizeAlgo(strat), pullAlgorithm: null, cancelAlgorithm: null,
         };
         const pub = new ReadableStreamDefaultController(INTERNAL, ctrl);
@@ -636,7 +649,7 @@ export function init(bridge) {
         }
         rs.isByteStream = true;
         const bc = {
-          stream: rs, queue: [], queueTotalSize: 0, pendingPullIntos: [], byobRequest: null,
+          stream: rs, queue: [], queueHead: 0, queueTotalSize: 0, pendingPullIntos: [], byobRequest: null,
           started: false, closeRequested: false, pullAgain: false, pulling: false,
           autoAllocateChunkSize: autoAlloc, strategyHWM: hwm, pullAlgorithm: null, cancelAlgorithm: null,
         };
@@ -780,8 +793,8 @@ export function init(bridge) {
     const wc = ws.controller;
     if (!wc.started || ws.inFlightWriteRequest !== null) return;
     if (ws.state === "erroring") { wsFinishErroring(ws); return; }
-    if (wc.queue.length === 0) return;
-    const val = wc.queue[0].value;
+    if (qLen(wc) === 0) return;
+    const val = qPeek(wc).value;
     if (val === CLOSE_SENTINEL) {
       ws.inFlightCloseRequest = ws.closeRequest; ws.closeRequest = null; dequeueValue(wc);
       const algo = wc.closeAlgorithm; wsClearAlgos(wc);
@@ -905,7 +918,7 @@ export function init(bridge) {
         closeRequest: null, inFlightCloseRequest: null, pendingAbortRequest: null, writeRequests: [], backpressure: hwm <= 0,
       };
       const wc = {
-        stream: ws, queue: [], queueTotalSize: 0, started: false, strategyHWM: hwm, strategySizeAlgo: sizeAlgo,
+        stream: ws, queue: [], queueHead: 0, queueTotalSize: 0, started: false, strategyHWM: hwm, strategySizeAlgo: sizeAlgo,
         writeAlgorithm: null, closeAlgorithm: null, abortAlgorithm: null, abortController: ac, signal: ac.signal,
       };
       const pub = new WritableStreamDefaultController(INTERNAL, wc);
@@ -1051,7 +1064,7 @@ export function init(bridge) {
     });
   }
 
-  async function readAllBytesFromStream(rs) {
+  async function readAllBytesFromStream(rs, allowBorrowSingle = false) {
     const reader = rs.getReader(), chunks = [];
     let total = 0;
     try {
@@ -1065,7 +1078,7 @@ export function init(bridge) {
       }
     } finally { reader.releaseLock(); }
     if (chunks.length === 0) return new Uint8Array(0);
-    if (chunks.length === 1) return chunks[0].slice();
+    if (chunks.length === 1) return allowBorrowSingle ? chunks[0] : chunks[0].slice();
     const out = new Uint8Array(total);
     let offset = 0;
     for (let i = 0; i < chunks.length; i++) { out.set(chunks[i], offset); offset += chunks[i].byteLength; }
@@ -1084,5 +1097,5 @@ export function init(bridge) {
     WritableStreamDefaultController, TransformStream, TransformStreamDefaultController,
   });
 
-  return { createReadableStreamFromBytes, readAllBytesFromStream, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked };
+  return { createReadableStreamFromBytes, readAllBytesFromStream, enqueueOwnedByteChunk, isReadableStream, isReadableStreamDisturbed, isReadableStreamLocked };
 }

@@ -7,6 +7,7 @@
 export function init(bridge) {
   const INTERNAL_TOKEN = Object.create(null);
   const objectIsFrozen = Object.isFrozen;
+  const objectDefineProperty = Object.defineProperty;
   const TypeErrorCtor = TypeError;
   let nextSignalId = 1;
 
@@ -15,10 +16,10 @@ export function init(bridge) {
   let eventStartDispatch;
   let eventEndDispatch;
   let eventSetPassive;
-  let eventGetType;
   let eventIsImmediateStopped;
   let eventIsDefaultPrevented;
   let eventMakeTrusted;
+  let eventIsTrustedDesc;
 
   class Event {
     static NONE = 0;
@@ -27,52 +28,51 @@ export function init(bridge) {
     static BUBBLING_PHASE = 3;
 
     #type;
-    #bubbles;
-    #cancelable;
-    #composed;
-    #defaultPrevented = false;
-    #eventPhase = 0;
+    // Bitfield packing bubbles(1), cancelable(2), composed(4), defaultPrevented(8),
+    // isTrusted(16), stopPropagation(32), stopImmediatePropagation(64),
+    // dispatching(128), inPassiveListener(256), and eventPhase(bits 9..10) so Event fits inline.
+    #flags = 0;
     #target = null;
     #currentTarget = null;
     #timeStamp;
-    #isTrusted = false;
-    #stopPropagation = false;
-    #stopImmediatePropagation = false;
-    #dispatching = false;
-    #inPassiveListener = false;
 
     static {
+      function getIsTrusted() {
+        return (this.#flags & 16) !== 0;
+      }
+      eventIsTrustedDesc = {
+        get: getIsTrusted,
+        enumerable: true,
+        configurable: false,
+      };
       eventStartDispatch = (ev, target, trusted) => {
         if (!(#type in ev)) {
           throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
         }
-        if (ev.#dispatching) {
+        const f = ev.#flags;
+        if ((f & 128) !== 0) {
           throw new DOMException("The event is already being dispatched.", "InvalidStateError");
         }
-        ev.#dispatching = true;
-        ev.#stopPropagation = false;
-        ev.#stopImmediatePropagation = false;
-        ev.#eventPhase = 2;
+        // Clear isTrusted(16), stopProp(32), stopImm(64), eventPhase(0x600); set dispatching(128) + AT_TARGET(2<<9).
+        ev.#flags = (f & ~0x670) | 0x480 | (trusted === true ? 16 : 0);
         ev.#target = target;
         ev.#currentTarget = target;
-        // Public dispatchEvent always clears isTrusted; private host dispatch sets true.
-        ev.#isTrusted = trusted === true;
+        return ev.#type;
       };
       eventEndDispatch = (ev) => {
-        ev.#dispatching = false;
-        ev.#inPassiveListener = false;
-        ev.#eventPhase = 0;
+        // Clear dispatching(128), inPassiveListener(256), eventPhase(0x600).
+        ev.#flags &= ~0x780;
         ev.#currentTarget = null;
       };
       eventSetPassive = (ev, flag) => {
-        ev.#inPassiveListener = flag;
+        if (flag) ev.#flags |= 256;
+        else ev.#flags &= ~256;
       };
-      eventGetType = (ev) => ev.#type;
-      eventIsImmediateStopped = (ev) => ev.#stopImmediatePropagation;
-      eventIsDefaultPrevented = (ev) => ev.#defaultPrevented;
+      eventIsImmediateStopped = (ev) => (ev.#flags & 64) !== 0;
+      eventIsDefaultPrevented = (ev) => (ev.#flags & 8) !== 0;
       eventMakeTrusted = (type) => {
         const ev = new Event(type);
-        ev.#isTrusted = true;
+        ev.#flags |= 16;
         return ev;
       };
     }
@@ -84,53 +84,52 @@ export function init(bridge) {
       if (eventInitDict !== undefined && eventInitDict !== null && typeof eventInitDict !== "object" && typeof eventInitDict !== "function") {
         throw new TypeError("Failed to construct 'Event': parameter 2 is not of type 'EventInit'.");
       }
-      this.#type = String(type);
-      this.#bubbles = eventInitDict ? Boolean(eventInitDict.bubbles) : false;
-      this.#cancelable = eventInitDict ? Boolean(eventInitDict.cancelable) : false;
-      this.#composed = eventInitDict ? Boolean(eventInitDict.composed) : false;
+      this.#type = typeof type === "string" ? type : String(type);
+      if (eventInitDict) {
+        let flags = 0;
+        if (eventInitDict.bubbles) flags |= 1;
+        if (eventInitDict.cancelable) flags |= 2;
+        if (eventInitDict.composed) flags |= 4;
+        this.#flags = flags;
+      }
       this.#timeStamp = bridge.perfNow();
       // WHATWG DOM §2.2 [LegacyUnforgeable] own non-configurable getter for `isTrusted`.
-      Object.defineProperty(this, "isTrusted", {
-        get: () => this.#isTrusted,
-        enumerable: true,
-        configurable: false,
-      });
+      objectDefineProperty(this, "isTrusted", eventIsTrustedDesc);
     }
 
     get type() { return this.#type; }
-    get bubbles() { return this.#bubbles; }
-    get cancelable() { return this.#cancelable; }
-    get composed() { return this.#composed; }
-    get defaultPrevented() { return this.#defaultPrevented; }
-    get eventPhase() { return this.#eventPhase; }
+    get bubbles() { return (this.#flags & 1) !== 0; }
+    get cancelable() { return (this.#flags & 2) !== 0; }
+    get composed() { return (this.#flags & 4) !== 0; }
+    get defaultPrevented() { return (this.#flags & 8) !== 0; }
+    get eventPhase() { return (this.#flags >> 9) & 3; }
     get target() { return this.#target; }
     get srcElement() { return this.#target; }
     get currentTarget() { return this.#currentTarget; }
     get timeStamp() { return this.#timeStamp; }
 
-    get cancelBubble() { return this.#stopPropagation; }
+    get cancelBubble() { return (this.#flags & 32) !== 0; }
     set cancelBubble(v) {
-      if (v) this.#stopPropagation = true;
+      if (v) this.#flags |= 32;
     }
 
-    get returnValue() { return !this.#defaultPrevented; }
+    get returnValue() { return (this.#flags & 8) === 0; }
     set returnValue(v) {
       if (!v) this.preventDefault();
     }
 
     preventDefault() {
-      if (this.#cancelable && !this.#inPassiveListener) {
-        this.#defaultPrevented = true;
+      if ((this.#flags & 258) === 2) {
+        this.#flags |= 8;
       }
     }
 
     stopPropagation() {
-      this.#stopPropagation = true;
+      this.#flags |= 32;
     }
 
     stopImmediatePropagation() {
-      this.#stopPropagation = true;
-      this.#stopImmediatePropagation = true;
+      this.#flags |= 96;
     }
 
     composedPath() {
@@ -287,41 +286,71 @@ export function init(bridge) {
       if (event === null || event === undefined || typeof event !== "object") {
         throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
       }
-      eventStartDispatch(event, this, trusted);
+      const typeStr = eventStartDispatch(event, this, trusted);
       try {
-        const typeStr = eventGetType(event);
         const list = map.get(typeStr);
         if (list !== undefined && list.length > 0) {
-          // Snapshot current listeners so add/remove during dispatch follows DOM §2.9.
-          const snapshot = list.slice();
-          for (let i = 0; i < snapshot.length; i++) {
-            if (eventIsImmediateStopped(event)) break;
-            const entry = snapshot[i];
-            if (entry.removed) continue;
-            if (entry.once) {
-              entry.removed = true;
-              if (entry.signal !== undefined && entry.abortRemover !== null) {
-                signalRemoveInternalHook(entry.signal, entry.abortRemover);
-                entry.abortRemover = null;
-              }
-              const idx = list.indexOf(entry);
-              if (idx >= 0) list.splice(idx, 1);
-            }
-            eventSetPassive(event, entry.passive);
-            const cb = entry.callback;
-            try {
-              if (typeof cb === "function") {
-                cb.call(this, event);
-              } else if (cb !== null && typeof cb === "object") {
-                const fn = cb.handleEvent;
-                if (typeof fn === "function") {
-                  fn.call(cb, event);
+          if (list.length === 1) {
+            // Fast path: 1-listener target avoids allocating a snapshot array on every dispatch.
+            const entry = list[0];
+            if (!entry.removed) {
+              if (entry.once) {
+                entry.removed = true;
+                if (entry.signal !== undefined && entry.abortRemover !== null) {
+                  signalRemoveInternalHook(entry.signal, entry.abortRemover);
+                  entry.abortRemover = null;
                 }
+                list.length = 0;
               }
-            } catch (_err) {
-              // WHATWG DOM §2.9: report exception without aborting remaining listeners.
-            } finally {
-              eventSetPassive(event, false);
+              if (entry.passive) eventSetPassive(event, true);
+              const cb = entry.callback;
+              try {
+                if (typeof cb === "function") {
+                  cb.call(this, event);
+                } else if (cb !== null && typeof cb === "object") {
+                  const fn = cb.handleEvent;
+                  if (typeof fn === "function") {
+                    fn.call(cb, event);
+                  }
+                }
+              } catch (_err) {
+                // WHATWG DOM §2.9: report exception without aborting remaining listeners.
+              } finally {
+                if (entry.passive) eventSetPassive(event, false);
+              }
+            }
+          } else {
+            // Snapshot current listeners so add/remove during dispatch follows DOM §2.9.
+            const snapshot = list.slice();
+            for (let i = 0; i < snapshot.length; i++) {
+              if (eventIsImmediateStopped(event)) break;
+              const entry = snapshot[i];
+              if (entry.removed) continue;
+              if (entry.once) {
+                entry.removed = true;
+                if (entry.signal !== undefined && entry.abortRemover !== null) {
+                  signalRemoveInternalHook(entry.signal, entry.abortRemover);
+                  entry.abortRemover = null;
+                }
+                const idx = list.indexOf(entry);
+                if (idx >= 0) list.splice(idx, 1);
+              }
+              if (entry.passive) eventSetPassive(event, true);
+              const cb = entry.callback;
+              try {
+                if (typeof cb === "function") {
+                  cb.call(this, event);
+                } else if (cb !== null && typeof cb === "object") {
+                  const fn = cb.handleEvent;
+                  if (typeof fn === "function") {
+                    fn.call(cb, event);
+                  }
+                }
+              } catch (_err) {
+                // WHATWG DOM §2.9: report exception without aborting remaining listeners.
+              } finally {
+                if (entry.passive) eventSetPassive(event, false);
+              }
             }
           }
         }
@@ -380,8 +409,9 @@ export function init(bridge) {
         const resolved = reason === undefined ? bridge.makeAbortError() : reason;
         const affected = [];
         const stack = [rootSig];
-        while (stack.length > 0) {
-          const cur = stack.shift();
+        let head = 0;
+        while (head < stack.length) {
+          const cur = stack[head++];
           if (cur.#aborted) continue;
           cur.#aborted = true;
           cur.#reason = resolved;

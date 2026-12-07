@@ -1106,3 +1106,313 @@ pub fn ensure_closure_prototype(vm: &mut Vm, receiver: Value) -> Result<Value, V
     vm.pop_roots(saved);
     Ok(Value::UNDEFINED)
 }
+
+/// GC-safe cycle map for `structuredClone`: linear scan for small graphs (<= 16 nodes),
+/// upgrading to a GC-epoch-validated `HashMap<HeapPtr32, usize>` for O(N) large-graph clones.
+struct CloneSeen {
+    pairs: Vec<(usize, usize)>,
+    index: std::collections::HashMap<HeapPtr32, usize>,
+    gc_epoch: u64,
+}
+
+impl CloneSeen {
+    fn new() -> Self {
+        Self {
+            pairs: Vec::new(),
+            index: std::collections::HashMap::new(),
+            gc_epoch: 0,
+        }
+    }
+    fn get(&mut self, vm: &Vm, ptr: HeapPtr32) -> Option<Value> {
+        if self.pairs.len() <= 16 {
+            for &(src_r, dst_r) in &self.pairs {
+                if vm.root_at(src_r).as_ptr() == Some(ptr) {
+                    return Some(vm.root_at(dst_r));
+                }
+            }
+            return None;
+        }
+        let epoch = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        if self.index.is_empty() || self.gc_epoch != epoch {
+            self.index.clear();
+            self.index.reserve(self.pairs.len());
+            for &(src_r, dst_r) in &self.pairs {
+                if let Some(p) = vm.root_at(src_r).as_ptr() {
+                    self.index.insert(p, dst_r);
+                }
+            }
+            self.gc_epoch = epoch;
+        }
+        self.index.get(&ptr).map(|&dst_r| vm.root_at(dst_r))
+    }
+    fn push(&mut self, vm: &Vm, src_r: usize, dst_r: usize) {
+        self.pairs.push((src_r, dst_r));
+        let epoch = vm.heap.minor_gcs.wrapping_add(vm.heap.major_gcs);
+        if !self.index.is_empty()
+            && self.gc_epoch == epoch
+            && let Some(p) = vm.root_at(src_r).as_ptr()
+        {
+            self.index.insert(p, dst_r);
+        }
+    }
+}
+
+/// `structuredClone(value)` builtin entry point.
+pub fn builtin_structured_clone(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let v = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let mut seen = CloneSeen::new();
+    let saved = vm.roots.handles.len();
+    let res = structured_clone_val(vm, v, &mut seen, 0);
+    vm.pop_roots(saved);
+    res
+}
+
+/// Deep structural clone supporting primitives, ArrayBuffer, TypedArrays, DataView, Date, RegExp,
+/// Array, plain Objects, and circular references.
+fn structured_clone_val(
+    vm: &mut Vm,
+    val: Value,
+    seen: &mut CloneSeen,
+    depth: usize,
+) -> Result<Value, Value> {
+    if depth > 256 {
+        return Err(vm.make_range_error("structuredClone: maximum nesting depth exceeded"));
+    }
+    if val.is_symbol() {
+        return Err(vm.make_type_error("Symbol cannot be cloned"));
+    }
+    if !val.is_object() {
+        return Ok(val);
+    }
+    if crate::proxy::is_callable(vm, val) {
+        return Err(vm.make_type_error("Function cannot be cloned"));
+    }
+    let ptr = val.as_ptr().unwrap();
+    if let Some(existing) = seen.get(vm, ptr) {
+        return Ok(existing);
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    match hdr.kind() {
+        Some(CellKind::ArrayBuffer) => {
+            let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell) };
+            let len = ab.header.extra as usize;
+            if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+                return Err(vm.make_type_error("Cannot clone detached ArrayBuffer"));
+            }
+            let r_src = vm.push_root(val);
+            let new_ab = crate::typed_array::alloc_array_buffer(vm, len).map_err(|_| {
+                vm.pop_roots(r_src);
+                vm.make_range_error("Out of memory")
+            })?;
+            let src_ptr = vm.root_at(r_src).as_ptr().unwrap();
+            vm.pop_roots(r_src);
+            if len > 0 {
+                let src_h = unsafe {
+                    (*(vm.heap.ptr_to_raw(src_ptr) as *const ibex_heap::ArrayBufferCell)).ept_handle
+                };
+                let dst_h = unsafe {
+                    (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).ept_handle
+                };
+                if let (Some((sdp, slen)), Some((ddp, dlen))) = (
+                    vm.heap.ept.resolve(src_h, ibex_heap::EPT_KIND_BUFFER),
+                    vm.heap.ept.resolve(dst_h, ibex_heap::EPT_KIND_BUFFER),
+                ) && len <= slen
+                    && len <= dlen
+                {
+                    unsafe { core::ptr::copy_nonoverlapping(sdp, ddp, len) };
+                }
+            }
+            Ok(Value::from_object(new_ab))
+        }
+        Some(CellKind::TypedArray) => {
+            let Some(kind) = crate::typed_array::typed_array_kind_from_u16(hdr.aux()) else {
+                return Err(vm.make_type_error("Cannot clone TypedArray"));
+            };
+            let (elem_len, byte_off, byte_len) = {
+                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+                if crate::typed_array::is_typed_array_detached(vm, ta) {
+                    return Err(vm.make_type_error("Cannot clone detached TypedArray"));
+                }
+                (
+                    typed_array_effective_len(vm, ta),
+                    ta.byte_offset as usize,
+                    crate::typed_array::typed_array_effective_byte_len(vm, ta),
+                )
+            };
+            let r_src = vm.push_root(val);
+            let new_ta = crate::typed_array::alloc_typed_array(vm, kind, elem_len).map_err(|_| {
+                vm.pop_roots(r_src);
+                vm.make_range_error("Out of memory")
+            })?;
+            let src_ptr = vm.root_at(r_src).as_ptr().unwrap();
+            vm.pop_roots(r_src);
+            if byte_len > 0 {
+                let src_h = unsafe { (*(vm.heap.ptr_to_raw(src_ptr) as *const TypedArrayCell)).ept_handle };
+                let dst_h = unsafe { (*(vm.heap.ptr_to_raw(new_ta) as *const TypedArrayCell)).ept_handle };
+                if let (Some((sdp, slen)), Some((ddp, dlen))) = (
+                    vm.heap.ept.resolve(src_h, ibex_heap::EPT_KIND_BUFFER),
+                    vm.heap.ept.resolve(dst_h, ibex_heap::EPT_KIND_BUFFER),
+                ) && byte_off.checked_add(byte_len).is_some_and(|e| e <= slen)
+                    && byte_len <= dlen
+                {
+                    unsafe { core::ptr::copy_nonoverlapping(sdp.add(byte_off), ddp, byte_len) };
+                }
+            }
+            Ok(Value::from_object(new_ta))
+        }
+        Some(CellKind::RegExp) => {
+            let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
+            let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
+            let fl = crate::regexp::flags_to_string(re.flags);
+            crate::regexp_js::alloc_regexp(vm, &pat, &fl)
+        }
+        Some(CellKind::Array) => {
+            let r_src = vm.push_root(val);
+            let (len, is_packed_double, is_packed_values) = unsafe {
+                let ac = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell);
+                let l = ac.header.extra as usize;
+                let aux = ac.header.aux();
+                let no_props = ac.props.is_null();
+                let pd = no_props
+                    && aux == (ElementsKind::PackedDouble as u16)
+                    && (l == 0
+                        || (!ac.storage.is_null()
+                            && (*(vm.heap.ptr_to_raw(ac.storage) as *const ibex_heap::DoubleArrayCell))
+                                .len as usize
+                                == l));
+                let pv = no_props
+                    && aux == (ElementsKind::PackedValues as u16)
+                    && (l == 0
+                        || (!ac.storage.is_null()
+                            && (*(vm.heap.ptr_to_raw(ac.storage)
+                                as *const ibex_heap::SmallValueArrayCell))
+                                .len as usize
+                                == l));
+                (l, pd, pv)
+            };
+            if is_packed_double {
+                let out = alloc_array(vm, len, ElementsKind::PackedDouble)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                let r_dst = vm.push_root(Value::from_object(out));
+                seen.push(vm, r_src, r_dst);
+                if len > 0 {
+                    let sp = vm.root_at(r_src).as_ptr().unwrap();
+                    let dp = vm.root_at(r_dst).as_ptr().unwrap();
+                    unsafe {
+                        let base = vm.heap.cage_base();
+                        let src_st = (*(base.add(sp.raw() as usize) as *const ibex_heap::ArrayCell)).storage;
+                        let dst_ac = &mut *(base.add(dp.raw() as usize) as *mut ibex_heap::ArrayCell);
+                        dst_ac.header.extra = len as u32;
+                        let dst_da = base.add(dst_ac.storage.raw() as usize);
+                        (*(dst_da as *mut ibex_heap::DoubleArrayCell)).len = len as u32;
+                        let s_f64 = base.add(src_st.raw() as usize).add(16) as *const f64;
+                        let d_f64 = dst_da.add(16) as *mut f64;
+                        core::ptr::copy_nonoverlapping(s_f64, d_f64, len);
+                    }
+                }
+                return Ok(vm.root_at(r_dst));
+            }
+            if is_packed_values {
+                let out = alloc_array(vm, len.max(4), ElementsKind::PackedValues)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                let r_dst = vm.push_root(Value::from_object(out));
+                seen.push(vm, r_src, r_dst);
+                for i in 0..len {
+                    let sp = vm.root_at(r_src).as_ptr().unwrap();
+                    let v = crate::array::array_get(vm, sp, i);
+                    let cloned = structured_clone_val(vm, v, seen, depth + 1)?;
+                    array_push(vm, vm.root_at(r_dst).as_ptr().unwrap(), cloned)
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                }
+                return Ok(vm.root_at(r_dst));
+            }
+            let out = alloc_array(vm, len.max(4), ElementsKind::HoleyValues)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            crate::array::array_set_length(vm, out, len as u32)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            let r_dst = vm.push_root(Value::from_object(out));
+            seen.push(vm, r_src, r_dst);
+            for i in 0..len {
+                let sp = vm.root_at(r_src).as_ptr().unwrap();
+                if crate::array::array_has(vm, sp, i) {
+                    let v = crate::array::array_get(vm, sp, i);
+                    let cloned = structured_clone_val(vm, v, seen, depth + 1)?;
+                    crate::array::array_set(vm, vm.root_at(r_dst).as_ptr().unwrap(), i, cloned)
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                }
+            }
+            Ok(vm.root_at(r_dst))
+        }
+        Some(CellKind::Object) => {
+            if let Some((ab_ptr, off, len)) = crate::dataview::try_dataview_parts(vm, val) {
+                let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ibex_heap::ArrayBufferCell) };
+                if !vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) {
+                    return Err(vm.make_type_error("Cannot clone detached DataView"));
+                }
+                let r_src_ab = vm.push_root(Value::from_object(ab_ptr));
+                let new_ab = crate::typed_array::alloc_array_buffer(vm, len).map_err(|_| {
+                    vm.pop_roots(r_src_ab);
+                    vm.make_range_error("Out of memory")
+                })?;
+                if len > 0 {
+                    let sab = vm.root_at(r_src_ab).as_ptr().unwrap();
+                    let src_h = unsafe {
+                        (*(vm.heap.ptr_to_raw(sab) as *const ibex_heap::ArrayBufferCell)).ept_handle
+                    };
+                    let dst_h = unsafe {
+                        (*(vm.heap.ptr_to_raw(new_ab) as *const ibex_heap::ArrayBufferCell)).ept_handle
+                    };
+                    if let (Some((sdp, slen)), Some((ddp, dlen))) = (
+                        vm.heap.ept.resolve(src_h, ibex_heap::EPT_KIND_BUFFER),
+                        vm.heap.ept.resolve(dst_h, ibex_heap::EPT_KIND_BUFFER),
+                    ) && off.checked_add(len).is_some_and(|e| e <= slen)
+                        && len <= dlen
+                    {
+                        unsafe { core::ptr::copy_nonoverlapping(sdp.add(off), ddp, len) };
+                    }
+                }
+                let r_ab = vm.push_root(Value::from_object(new_ab));
+                let ab_live = vm.root_at(r_ab).as_ptr().unwrap();
+                let dv = crate::dataview::alloc_dataview(vm, ab_live, 0, len).map_err(|_| {
+                    vm.pop_roots(r_src_ab);
+                    vm.make_range_error("Out of memory")
+                })?;
+                vm.pop_roots(r_src_ab);
+                return Ok(Value::from_object(dv));
+            }
+            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+            if proto == vm.roots.intrinsics.date_proto {
+                let ms = crate::date::dispatch_date_and_locale(vm, BuiltinId::DateGetTime, val, &[])?;
+                return crate::date::construct_date_obj(vm, &[ms]);
+            }
+            let r_src = vm.push_root(val);
+            let op = vm.roots.intrinsics.object_proto;
+            let dst = alloc_object_with_proto(vm, op, 8)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            let r_dst = vm.push_root(Value::from_object(dst));
+            seen.push(vm, r_src, r_dst);
+            let src_live = vm.root_at(r_src).as_ptr().unwrap();
+            let shape_id =
+                unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const ibex_heap::ObjectCell)).header.extra };
+            let keys: Vec<(u32, crate::shape::PropDesc)> = crate::descriptor::order_own_prop_keys(
+                &vm.roots.atoms,
+                vm.shapes.own_keys_in_order(shape_id),
+            )
+            .into_iter()
+            .filter(|&(a, d)| {
+                (d.attrs & crate::shape::PROP_ENUMERABLE) != 0
+                    && !vm.roots.atoms.is_hidden_atom(a)
+            })
+            .collect();
+            for (atom, desc) in keys {
+                let sv = vm.root_at(r_src);
+                let v = crate::descriptor::read_own_prop_value(vm, sv, sv.as_ptr().unwrap(), desc)?;
+                let cloned = structured_clone_val(vm, v, seen, depth + 1)?;
+                put_own_prop_unchecked(vm, vm.root_at(r_dst).as_ptr().unwrap(), atom, cloned)
+                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+            }
+            Ok(vm.root_at(r_dst))
+        }
+        _ => Err(vm.make_type_error("Value cannot be cloned")),
+    }
+}

@@ -11,6 +11,7 @@ use ibex_vm::coerce::to_string_val;
 use ibex_vm::object::{alloc_object_with_proto, get_prop_by_atom};
 use ibex_vm::typed_array::{
     alloc_array_buffer_from_box, alloc_typed_array_view, is_typed_array_detached,
+    typed_array_effective_byte_len,
 };
 use ibex_vm::{Vm, VmError};
 use ibex_web_data::{
@@ -185,12 +186,13 @@ fn read_bytes(vm: &Vm, val: Value) -> Vec<u8> {
             if is_typed_array_detached(vm, ta) {
                 return Vec::new();
             }
+            let byte_len = typed_array_effective_byte_len(vm, ta);
             unsafe {
                 vm.heap.ept.resolve_subslice(
                     ta.ept_handle,
                     ibex_heap::EPT_KIND_BUFFER,
                     ta.byte_offset as usize,
-                    ta.byte_len as usize,
+                    byte_len,
                 )
             }
             .unwrap_or(&[])
@@ -573,12 +575,34 @@ pub fn ws_deliver_binary_checked(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Resul
     if !admit_inbound_frame(vm, ws_id, bytes.len()) {
         return Ok(false);
     }
+    ws_deliver_binary_checked_owned_admitted(vm, ws_id, bytes.to_vec())
+}
+
+/// Deliver an owned inbound binary frame without an extra copy if admitted by
+/// [`WsHostActions::on_inbound_frame_with_cap`].
+pub fn ws_deliver_binary_checked_owned(
+    vm: &mut Vm,
+    ws_id: u64,
+    bytes: Vec<u8>,
+) -> Result<bool, VmError> {
+    if !admit_inbound_frame(vm, ws_id, bytes.len()) {
+        return Ok(false);
+    }
+    ws_deliver_binary_checked_owned_admitted(vm, ws_id, bytes)
+}
+
+fn ws_deliver_binary_checked_owned_admitted(
+    vm: &mut Vm,
+    ws_id: u64,
+    bytes: Vec<u8>,
+) -> Result<bool, VmError> {
+    let len = bytes.len();
     let mut scope = vm.root_scope();
-    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.to_vec().into_boxed_slice())
+    let ab = alloc_array_buffer_from_box(scope.vm(), bytes.into_boxed_slice())
         .map_err(|_| VmError::OutOfMemory)?;
     let h_ab = scope.root(Value::from_object(ab));
     let ab_ptr = scope.get_ptr(h_ab);
-    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, bytes.len())
+    let ta = alloc_typed_array_view(scope.vm(), TypedArrayKind::Uint8, ab_ptr, 0, len)
         .map_err(|_| VmError::OutOfMemory)?;
     let h_ta = scope.root(Value::from_object(ta));
     let args = [Value::from_f64(ws_id as f64), scope.get(h_ta)];
@@ -588,6 +612,10 @@ pub fn ws_deliver_binary_checked(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Resul
 
 pub fn ws_deliver_binary(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<(), VmError> {
     ws_deliver_binary_checked(vm, ws_id, bytes).map(|_| ())
+}
+
+pub fn ws_deliver_binary_owned(vm: &mut Vm, ws_id: u64, bytes: Vec<u8>) -> Result<(), VmError> {
+    ws_deliver_binary_checked_owned(vm, ws_id, bytes).map(|_| ())
 }
 
 pub fn ws_deliver_error(vm: &mut Vm, ws_id: u64) -> Result<(), VmError> {

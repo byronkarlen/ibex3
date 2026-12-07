@@ -8,11 +8,14 @@ use crate::collections::SYM_ITERATOR;
 use crate::object::{get_prop_result, to_int32};
 use crate::string::js_f64_to_string;
 use crate::typed_array::{
-    alloc_typed_array, is_typed_array_detached, require_typed_array, typed_array_effective_len,
-    typed_array_get_val, typed_array_kind_from_u16, typed_array_set_val,
+    alloc_typed_array, is_typed_array_detached, require_typed_array, ta_resolve_bytes,
+    typed_array_effective_len, typed_array_elem_size, typed_array_get_val,
+    typed_array_kind_from_u16, typed_array_set_val,
 };
 use crate::vm::Vm;
-use ibex_heap::{CellHeader, CellKind, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{
+    ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, TypedArrayCell, TypedArrayKind,
+};
 use ibex_value::{HeapPtr32, Value};
 
 #[inline]
@@ -282,6 +285,228 @@ pub fn ta_define_own_prop(
     Ok(true)
 }
 
+/// Match `this_val` against the 11 intrinsic TypedArray constructors.
+#[inline]
+fn intrinsic_ta_ctor_kind(vm: &Vm, ctor: Value) -> Option<TypedArrayKind> {
+    let ptr = ctor.as_ptr().filter(|_| ctor.is_object())?;
+    let intr = &vm.roots.intrinsics;
+    if ptr == intr.uint8_array_ctor {
+        return Some(TypedArrayKind::Uint8);
+    }
+    if ptr == intr.int32_array_ctor {
+        return Some(TypedArrayKind::Int32);
+    }
+    if ptr == intr.float64_array_ctor {
+        return Some(TypedArrayKind::Float64);
+    }
+    let extra = &intr.extra_ta_ctors;
+    if ptr == extra[0] {
+        Some(TypedArrayKind::Int8)
+    } else if ptr == extra[1] {
+        Some(TypedArrayKind::Uint8Clamped)
+    } else if ptr == extra[2] {
+        Some(TypedArrayKind::Int16)
+    } else if ptr == extra[3] {
+        Some(TypedArrayKind::Uint16)
+    } else if ptr == extra[4] {
+        Some(TypedArrayKind::Uint32)
+    } else if ptr == extra[5] {
+        Some(TypedArrayKind::Float32)
+    } else if ptr == extra[6] {
+        Some(TypedArrayKind::BigInt64)
+    } else if ptr == extra[7] {
+        Some(TypedArrayKind::BigUint64)
+    } else {
+        None
+    }
+}
+
+/// ES2024 `ToUint8Clamp(argument)` (round half to even).
+#[inline]
+fn to_uint8_clamp_f64(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        return 0;
+    }
+    if n >= 255.0 {
+        return 255;
+    }
+    let f = n.floor();
+    let d = n - f;
+    if d < 0.5 || (d == 0.5 && (f as u32) & 1 == 0) {
+        f as u8
+    } else {
+        (f + 1.0) as u8
+    }
+}
+
+/// Bulk-write a slice of `f64` values into a resolved non-BigInt TypedArray byte buffer.
+///
+/// # Safety
+/// `dst_ptr` must be valid for `src.len() * typed_array_elem_size(dst_kind)` writable bytes.
+unsafe fn write_f64_slice_to_ta_bytes(dst_kind: TypedArrayKind, src: &[f64], dst_ptr: *mut u8) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    match dst_kind {
+        TypedArrayKind::Float64 => unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, dst_ptr, n * 8);
+        },
+        TypedArrayKind::Float32 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n * 4) };
+            for (c, &x) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                *c = (x as f32).to_le_bytes();
+            }
+        }
+        TypedArrayKind::Uint8 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n) };
+            for (d, &x) in dst.iter_mut().zip(src.iter()) {
+                *d = to_int32(x) as u8;
+            }
+        }
+        TypedArrayKind::Int8 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n) };
+            for (d, &x) in dst.iter_mut().zip(src.iter()) {
+                *d = to_int32(x) as i8 as u8;
+            }
+        }
+        TypedArrayKind::Uint8Clamped => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n) };
+            for (d, &x) in dst.iter_mut().zip(src.iter()) {
+                *d = to_uint8_clamp_f64(x);
+            }
+        }
+        TypedArrayKind::Int16 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n * 2) };
+            for (c, &x) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                *c = (to_int32(x) as i16).to_le_bytes();
+            }
+        }
+        TypedArrayKind::Uint16 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n * 2) };
+            for (c, &x) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.iter()) {
+                *c = (to_int32(x) as u16).to_le_bytes();
+            }
+        }
+        TypedArrayKind::Int32 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n * 4) };
+            for (c, &x) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                *c = to_int32(x).to_le_bytes();
+            }
+        }
+        TypedArrayKind::Uint32 => {
+            let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, n * 4) };
+            for (c, &x) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                *c = (to_int32(x) as u32).to_le_bytes();
+            }
+        }
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {}
+    }
+}
+
+/// Fast path for `TypedArray.prototype.set(jsArray, offset)` when `src` is a dense `PackedDouble`
+/// JS array (returns `true` if handled, `false` to fall back to generic element iteration).
+pub(crate) fn try_ta_set_from_packed_array(
+    vm: &Vm,
+    dst_ptr: HeapPtr32,
+    dst_kind: TypedArrayKind,
+    offset: usize,
+    src_ptr: HeapPtr32,
+    src_len: usize,
+) -> bool {
+    if is_bigint_ta_kind(dst_kind) {
+        return false;
+    }
+    if src_len == 0 {
+        return true;
+    }
+    unsafe {
+        let ac = &*(vm.heap.ptr_to_raw(src_ptr) as *const ArrayCell);
+        if ac.header.aux() != (ElementsKind::PackedDouble as u16)
+            || !ac.props.is_null()
+            || ac.storage.is_null()
+        {
+            return false;
+        }
+        let st_raw = vm.heap.ptr_to_raw(ac.storage);
+        let da = &*(st_raw as *const DoubleArrayCell);
+        if (da.len as usize) < src_len {
+            return false;
+        }
+        let es = typed_array_elem_size(dst_kind);
+        let d_cell = &*(vm.heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell);
+        let Some(dp) = ta_resolve_bytes(vm, d_cell, offset * es, src_len * es) else {
+            return false;
+        };
+        let src_f64s = core::slice::from_raw_parts(
+            st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+            src_len,
+        );
+        write_f64_slice_to_ta_bytes(dst_kind, src_f64s, dp);
+        true
+    }
+}
+
+/// Bulk fill `[start..end)` of any numeric or BigInt TypedArray in one EPT resolution.
+pub(crate) fn ta_fill_range_fast(
+    vm: &Vm,
+    ta_ptr: HeapPtr32,
+    kind: TypedArrayKind,
+    start: usize,
+    end: usize,
+    num_val: f64,
+    big_bits: u64,
+) {
+    let es = typed_array_elem_size(kind);
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const TypedArrayCell) };
+    let eff_len = typed_array_effective_len(vm, ta);
+    let clamped_end = end.min(eff_len);
+    let count = clamped_end.saturating_sub(start);
+    if count == 0 {
+        return;
+    }
+    let Some(dp) = ta_resolve_bytes(vm, ta, start * es, count * es) else {
+        return;
+    };
+    unsafe {
+        match kind {
+            TypedArrayKind::Uint8 => core::ptr::write_bytes(dp, to_int32(num_val) as u8, count),
+            TypedArrayKind::Int8 => core::ptr::write_bytes(dp, to_int32(num_val) as i8 as u8, count),
+            TypedArrayKind::Uint8Clamped => {
+                core::ptr::write_bytes(dp, to_uint8_clamp_f64(num_val), count);
+            }
+            TypedArrayKind::Int16 => {
+                let b = (to_int32(num_val) as i16).to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 2).as_chunks_mut::<2>().0.fill(b);
+            }
+            TypedArrayKind::Uint16 => {
+                let b = (to_int32(num_val) as u16).to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 2).as_chunks_mut::<2>().0.fill(b);
+            }
+            TypedArrayKind::Int32 => {
+                let b = to_int32(num_val).to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 4).as_chunks_mut::<4>().0.fill(b);
+            }
+            TypedArrayKind::Uint32 => {
+                let b = (to_int32(num_val) as u32).to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 4).as_chunks_mut::<4>().0.fill(b);
+            }
+            TypedArrayKind::Float32 => {
+                let b = (num_val as f32).to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 4).as_chunks_mut::<4>().0.fill(b);
+            }
+            TypedArrayKind::Float64 => {
+                let b = num_val.to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 8).as_chunks_mut::<8>().0.fill(b);
+            }
+            TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {
+                let b = big_bits.to_le_bytes();
+                core::slice::from_raw_parts_mut(dp, count * 8).as_chunks_mut::<8>().0.fill(b);
+            }
+        }
+    }
+}
+
 /// ES2024 §23.2.2.1 `%TypedArray%.from(source [, mapfn [, thisArg]])` honoring `this` constructor,
 /// `[Symbol.iterator]`, and BigInt TypedArrays.
 pub fn builtin_typed_array_from_es2024(
@@ -316,6 +541,117 @@ pub fn builtin_typed_array_from_es2024(
         .atoms
         .intern_symbol(SYM_ITERATOR);
     let iter_fn = get_prop_result(scope.vm(), src, a_iter, None)?;
+
+    // Fast path: intrinsic TypedArray constructor, no `mapFn`, unmodified built-in iterator on a
+    // `TypedArray` or dense `PackedDouble` JS `Array`.
+    if !has_map
+        && let Some(dst_kind) = intrinsic_ta_ctor_kind(scope.vm_ref(), scope.get(h_ctor))
+        && let Some(src_ptr) = scope.get(h_src).as_ptr().filter(|_| scope.get(h_src).is_object())
+    {
+        let src_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const CellHeader) };
+        if src_hdr.kind() == Some(CellKind::TypedArray)
+            && (crate::collections::is_intrinsic_native(
+                scope.vm_ref(),
+                iter_fn,
+                crate::builtin_ids::BuiltinId::TypedArrayValues,
+            ) || crate::collections::is_intrinsic_native(
+                scope.vm_ref(),
+                iter_fn,
+                crate::builtin_ids::BuiltinId::ArrayValues,
+            ))
+            && let Some(src_kind) = typed_array_kind_from_u16(src_hdr.aux())
+        {
+            let (detached, src_len) = unsafe {
+                let ta = &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell);
+                (
+                    is_typed_array_detached(scope.vm_ref(), ta),
+                    typed_array_effective_len(scope.vm_ref(), ta),
+                )
+            };
+            if !detached {
+                if is_bigint_ta_kind(dst_kind) != is_bigint_ta_kind(src_kind) {
+                    return Err(scope.vm().make_type_error(
+                        "Cannot mix BigInt and other types, use explicit conversions",
+                    ));
+                }
+                let out_ptr = alloc_typed_array(scope.vm(), dst_kind, src_len)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_out = scope.root(Value::from_object(out_ptr));
+                if src_len > 0 {
+                    let sp = scope.get_ptr(h_src);
+                    let dp = scope.get_ptr(h_out);
+                    if src_kind == dst_kind {
+                        let es = typed_array_elem_size(dst_kind);
+                        let nbytes = src_len * es;
+                        let vm_ref = scope.vm_ref();
+                        let s_cell = unsafe { &*(vm_ref.heap.ptr_to_raw(sp) as *const TypedArrayCell) };
+                        let d_cell = unsafe { &*(vm_ref.heap.ptr_to_raw(dp) as *const TypedArrayCell) };
+                        if let (Some(sb), Some(db)) = (
+                            ta_resolve_bytes(vm_ref, s_cell, 0, nbytes),
+                            ta_resolve_bytes(vm_ref, d_cell, 0, nbytes),
+                        ) {
+                            unsafe { core::ptr::copy_nonoverlapping(sb, db, nbytes) };
+                        }
+                    } else if is_bigint_ta_kind(dst_kind) {
+                        for k in 0..src_len {
+                            let sp_live = scope.get_ptr(h_src);
+                            let v = typed_array_get_val(scope.vm(), sp_live, k)?;
+                            let dp_live = scope.get_ptr(h_out);
+                            typed_array_set_val(scope.vm(), dp_live, k, v)?;
+                        }
+                    } else {
+                        for k in 0..src_len {
+                            let n = crate::typed_array::typed_array_get_f64(scope.vm_ref(), sp, k);
+                            crate::typed_array::typed_array_set_f64(scope.vm_ref(), dp, k, n);
+                        }
+                    }
+                }
+                return Ok(scope.get(h_out));
+            }
+        } else if src_hdr.kind() == Some(CellKind::Array)
+            && !is_bigint_ta_kind(dst_kind)
+            && crate::collections::is_intrinsic_native(
+                scope.vm_ref(),
+                iter_fn,
+                crate::builtin_ids::BuiltinId::ArrayValues,
+            )
+            && {
+                let sv = scope.get(h_src);
+                crate::iter_ops::builtin_is_fast_array(scope.vm(), &[sv]) == Value::TRUE
+            }
+        {
+            let sp = scope.get_ptr(h_src);
+            let is_packed_double = unsafe {
+                let ac = &*(scope.vm_ref().heap.ptr_to_raw(sp) as *const ArrayCell);
+                let l = ac.header.extra as usize;
+                ac.header.aux() == (ElementsKind::PackedDouble as u16)
+                    && ac.props.is_null()
+                    && (l == 0
+                        || (!ac.storage.is_null()
+                            && (*(scope.vm_ref().heap.ptr_to_raw(ac.storage)
+                                as *const DoubleArrayCell))
+                                .len as usize
+                                >= l))
+            };
+            if is_packed_double {
+                let src_len = crate::array::array_len(scope.vm_ref(), sp);
+                let out_ptr = alloc_typed_array(scope.vm(), dst_kind, src_len)
+                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let h_out = scope.root(Value::from_object(out_ptr));
+                let sp_live = scope.get_ptr(h_src);
+                let dp_live = scope.get_ptr(h_out);
+                let _ = try_ta_set_from_packed_array(
+                    scope.vm_ref(),
+                    dp_live,
+                    dst_kind,
+                    0,
+                    sp_live,
+                    src_len,
+                );
+                return Ok(scope.get(h_out));
+            }
+        }
+    }
     let items = if !iter_fn.is_undefined() && !iter_fn.is_null() {
         if !crate::proxy::is_callable(scope.vm_ref(), iter_fn) {
             return Err(scope

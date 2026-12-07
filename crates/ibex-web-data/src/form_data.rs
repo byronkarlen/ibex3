@@ -146,7 +146,18 @@ impl FormData {
     /// Returns `(content_type_header_value, body_bytes)`.
     pub fn encode_multipart(&self, boundary: &str) -> (String, SharedBytes) {
         let content_type = format!("multipart/form-data; boundary={boundary}");
-        let mut out = Vec::new();
+        let b_len = boundary.len();
+        let mut cap = b_len + 6;
+        for (name, value) in &self.entries {
+            cap += b_len + name.len() + 64;
+            match value {
+                FormValue::Text(text) => cap += text.len() + 8,
+                FormValue::File(file) => {
+                    cap += file.name().len() + file.content_type().len().max(24) + file.bytes().len() + 48;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(cap);
 
         for (name, value) in &self.entries {
             out.extend_from_slice(b"--");
@@ -194,7 +205,19 @@ impl FormData {
 
     /// Encodes this [`FormData`] as `application/x-www-form-urlencoded` per WHATWG URL §5.2.
     pub fn encode_urlencoded(&self) -> String {
-        let mut out = String::new();
+        let cap: usize = self
+            .entries
+            .iter()
+            .map(|(n, v)| {
+                n.len()
+                    + 2
+                    + match v {
+                        FormValue::Text(s) => s.len(),
+                        FormValue::File(f) => f.name().len(),
+                    }
+            })
+            .sum();
+        let mut out = String::with_capacity(cap);
         for (i, (name, value)) in self.entries.iter().enumerate() {
             if i > 0 {
                 out.push('&');

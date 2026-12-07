@@ -9,8 +9,11 @@
 export function init(bridge, coreInternal, dataInternal, streamsInternal) {
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
+  const INTERNAL_RESP_SKIP = Object.create(null);
+  const INTERNAL_OWNED_BODY = Object.create(null);
+  const INTERNAL_BORROW_BODY = Object.create(null);
 
-  function extractBody(object) {
+  function extractBody(object, snapshot = true) {
     if (object === null || object === undefined) {
       return { stream: null, bytes: null, contentType: null };
     }
@@ -18,7 +21,8 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       return { stream: object, bytes: null, contentType: null };
     }
     if (dataInternal.blobIsBlob(object)) {
-      const bytes = dataInternal.blobGetBytes(object).slice();
+      const raw = dataInternal.blobGetBytes(object);
+      const bytes = snapshot ? raw.slice() : raw;
       const ct = object.type ? object.type : null;
       return { stream: null, bytes, contentType: ct };
     }
@@ -36,11 +40,13 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       };
     }
     if (object instanceof ArrayBuffer) {
-      const bytes = new Uint8Array(object).slice();
+      const view = new Uint8Array(object);
+      const bytes = snapshot ? view.slice() : view;
       return { stream: null, bytes, contentType: null };
     }
     if (ArrayBuffer.isView(object)) {
-      const bytes = new Uint8Array(object.buffer, object.byteOffset, object.byteLength).slice();
+      const view = new Uint8Array(object.buffer, object.byteOffset, object.byteLength);
+      const bytes = snapshot ? view.slice() : view;
       return { stream: null, bytes, contentType: null };
     }
     const bytes = UTF8_ENC.encode(String(object));
@@ -51,7 +57,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     };
   }
 
-  async function consumeBodyBytes(stream, markUsed, isUsed) {
+  async function consumeBodyBytes(stream, markUsed, isUsed, allowBorrowSingle = false) {
     if (isUsed()) {
       throw new TypeError("Body has already been consumed");
     }
@@ -62,7 +68,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     if (stream === null) {
       return new Uint8Array(0);
     }
-    return await streamsInternal.readAllBytesFromStream(stream);
+    return await streamsInternal.readAllBytesFromStream(stream, allowBorrowSingle);
   }
 
   // Incremental UTF-8 text decoder for streamed bodies (handles multibyte codepoints split across chunks).
@@ -166,10 +172,10 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       view.set(u8.subarray(0, n));
       byob.respond(n);
       if (n < u8.byteLength) {
-        ctrl.enqueue(u8.subarray(n));
+        streamsInternal.enqueueOwnedByteChunk(ctrl, u8.subarray(n));
       }
     } else {
-      ctrl.enqueue(u8);
+      streamsInternal.enqueueOwnedByteChunk(ctrl, u8);
     }
   }
 
@@ -215,18 +221,17 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
 
     static {
       responseMakeInternal = (status, statusText, url, redirected, headerPairs, bodyBytesOrNull, respType) => {
-        const r = new Response(null, { status: status === 0 ? 200 : status, statusText: statusText ?? "" });
+        const r = new Response(INTERNAL_RESP_SKIP);
         r.#status = status;
         r.#statusText = statusText ?? "";
         r.#url = url ?? "";
         r.#redirected = Boolean(redirected);
         r.#type = respType ?? "default";
-        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        r.#headers = dataInternal.headersMakeImmutableTrusted(headerPairs ?? []);
         if (bodyBytesOrNull !== null && bodyBytesOrNull !== undefined && !bridge.isNullBodyStatus(status)) {
-          const u8 = bodyBytesOrNull instanceof Uint8Array
-            ? bodyBytesOrNull.slice()
-            : new Uint8Array(bodyBytesOrNull).slice();
-          r.#rawBytes = u8;
+          r.#rawBytes = bodyBytesOrNull instanceof Uint8Array
+            ? bodyBytesOrNull
+            : new Uint8Array(bodyBytesOrNull);
           r.#hadBody = true;
         } else {
           r.#body = null;
@@ -236,13 +241,13 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         return r;
       };
       responseMakeStreaming = (streamId, status, statusText, url, redirected, headerPairs, respType, signal) => {
-        const r = new Response(null, { status: status === 0 ? 200 : status, statusText: statusText ?? "" });
+        const r = new Response(INTERNAL_RESP_SKIP);
         r.#status = status;
         r.#statusText = statusText ?? "";
         r.#url = url ?? "";
         r.#redirected = Boolean(redirected);
         r.#type = respType ?? "default";
-        r.#headers = dataInternal.headersMakeImmutable(headerPairs ?? []);
+        r.#headers = dataInternal.headersMakeImmutableTrusted(headerPairs ?? []);
         if (!bridge.isNullBodyStatus(status)) {
           r.#body = createHostByteStream(streamId, signal ?? null);
           r.#hadBody = true;
@@ -254,7 +259,10 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       };
     }
 
-    constructor(body = null, init = undefined) {
+    constructor(body = null, init = undefined, _internal = undefined) {
+      if (body === INTERNAL_RESP_SKIP) {
+        return;
+      }
       let status = 200;
       let statusText = "";
       let initHeaders = undefined;
@@ -282,7 +290,9 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       this.#status = status;
       this.#statusText = statusText;
       this.#headers = new Headers(initHeaders);
-      const extracted = extractBody(body);
+      const extracted = _internal === INTERNAL_OWNED_BODY
+        ? { stream: null, bytes: body, contentType: null }
+        : extractBody(body, true);
       this.#body = extracted.stream;
       this.#rawBytes = extracted.bytes;
       this.#hadBody = extracted.stream !== null || extracted.bytes !== null;
@@ -326,16 +336,14 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       } else if (this.#rawBytes !== null) {
         rawClone = this.#rawBytes.slice();
       }
-      const cloned = new Response(null, {
-        status: this.#status === 0 ? 200 : this.#status,
-        statusText: this.#statusText,
-      });
+      const cloned = new Response(INTERNAL_RESP_SKIP);
       cloned.#status = this.#status;
+      cloned.#statusText = this.#statusText;
       cloned.#url = this.#url;
       cloned.#redirected = this.#redirected;
       cloned.#type = this.#type;
       cloned.#headers = dataInternal.headersIsImmutable(this.#headers)
-        ? dataInternal.headersMakeImmutable(dataInternal.headersGetRawEntries(this.#headers))
+        ? dataInternal.headersMakeImmutableTrusted(dataInternal.headersGetRawEntries(this.#headers))
         : new Headers(this.#headers);
       cloned.#body = bodyClone;
       cloned.#rawBytes = rawClone;
@@ -373,13 +381,22 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async json() {
-      return JSON.parse(await this.text());
+      if (this.#body === null && this.#rawBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        const u8 = this.#rawBytes;
+        this.#rawBytes = null;
+        return bridge.parseJsonUtf8(u8);
+      }
+      const u8 = await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed, true);
+      return bridge.parseJsonUtf8(u8);
     }
 
     async blob() {
       const u8 = await this.bytes();
-      const ct = this.#headers.get("content-type") ?? "";
-      return new Blob([u8], { type: ct });
+      const rawCt = this.#headers.get("content-type");
+      const ct = rawCt ? bridge.normalizeMimeType(rawCt) : "";
+      return dataInternal.blobFromOwnedBytes(u8, ct);
     }
 
     async formData() {
@@ -408,7 +425,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       if (encoded === undefined) {
         throw new TypeError("Failed to execute 'json' on 'Response': Value is not JSON serializable");
       }
-      const r = new Response(UTF8_ENC.encode(encoded), init);
+      const r = new Response(UTF8_ENC.encode(encoded), init, INTERNAL_OWNED_BODY);
       if (!r.#headers.has("content-type")) {
         r.#headers.set("content-type", "application/json");
       }
@@ -441,7 +458,9 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     static {
       requestIsRequest = (v) => v !== null && v !== undefined && typeof v === "object" && (#method in v);
       requestExtractSync = (input, init) => {
-        const req = (init === undefined && requestIsRequest(input)) ? input : new Request(input, init);
+        const req = (init === undefined && requestIsRequest(input))
+          ? input
+          : new Request(input, init, INTERNAL_BORROW_BODY);
         if (req.bodyUsed) {
           throw new TypeError("Failed to execute 'fetch': Request body has already been used.");
         }
@@ -462,7 +481,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       };
     }
 
-    constructor(input, init = undefined) {
+    constructor(input, init = undefined, _internal = undefined) {
       if (__ibex_argc() < 1) {
         throw new TypeError("Failed to construct 'Request': 1 argument required.");
       }
@@ -549,7 +568,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
           if (method === "GET" || method === "HEAD") {
             throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
           }
-          const extracted = extractBody(init.body);
+          const extracted = extractBody(init.body, _internal !== INTERNAL_BORROW_BODY);
           bodyStream = extracted.stream;
           bodyBytes = extracted.bytes;
           if (extracted.contentType !== null && !headers.has("content-type")) {
@@ -653,13 +672,20 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     }
 
     async json() {
-      return JSON.parse(await this.text());
+      if (this.#body === null && this.#bodyBytes !== null) {
+        if (this.bodyUsed) throw new TypeError("Body has already been consumed");
+        this.#bodyUsed = true;
+        return bridge.parseJsonUtf8(this.#bodyBytes);
+      }
+      const u8 = await consumeBodyBytes(this.#body, () => { this.#bodyUsed = true; }, () => this.bodyUsed, true);
+      return bridge.parseJsonUtf8(u8);
     }
 
     async blob() {
       const u8 = await this.bytes();
-      const ct = this.#headers.get("content-type") ?? "";
-      return new Blob([u8], { type: ct });
+      const rawCt = this.#headers.get("content-type");
+      const ct = rawCt ? bridge.normalizeMimeType(rawCt) : "";
+      return dataInternal.blobFromOwnedBytes(u8, ct);
     }
 
     async formData() {
@@ -681,6 +707,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
     streamDeliverError,
     requestExtractSync,
     headersMakeImmutable: dataInternal.headersMakeImmutable,
+    headersMakeImmutableTrusted: dataInternal.headersMakeImmutableTrusted,
     headersGetRawEntries: dataInternal.headersGetRawEntries,
     blobIsBlob: dataInternal.blobIsBlob,
     blobGetBytes: dataInternal.blobGetBytes,

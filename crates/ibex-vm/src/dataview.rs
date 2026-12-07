@@ -42,14 +42,44 @@ pub fn is_dataview(vm: &Vm, v: Value) -> bool {
 
 /// Extract `(array_buffer_ptr, byte_offset, byte_length)` if `v` is a `DataView` instance.
 /// Does NOT check whether the underlying `ArrayBuffer` is detached.
+#[inline]
 pub fn try_dataview_parts(vm: &Vm, v: Value) -> Option<(HeapPtr32, usize, usize)> {
     let ptr = v.as_ptr().filter(|_| v.is_object())?;
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Object) {
         return None;
     }
-    let a_buf = vm.roots.atoms.lookup_internal(DV_BUF_KEY)?;
     let shape_id = hdr.extra;
+    // Fast path: standard DataView shape always has (buf, off, len) in inline slots 0, 1, 2.
+    if shape_id != 0 && shape_id == vm.state.dataview_shape_id {
+        let buf_val = crate::object::read_own_slot(vm, ptr, 0);
+        let ab_ptr = buf_val.as_ptr().filter(|_| buf_val.is_object())?;
+        let ab_hdr = unsafe { *(vm.heap.ptr_to_raw(ab_ptr) as *const CellHeader) };
+        if ab_hdr.kind() != Some(CellKind::ArrayBuffer) {
+            return None;
+        }
+        let off = crate::object::read_own_slot(vm, ptr, 1)
+            .as_f64()
+            .filter(|&n| n.is_finite() && n >= 0.0)? as usize;
+        let len = crate::object::read_own_slot(vm, ptr, 2)
+            .as_f64()
+            .filter(|&n| n.is_finite() && n >= 0.0)? as usize;
+        let ab_byte_len = ab_hdr.extra as usize;
+        if off.checked_add(len).is_none_or(|end| end > ab_byte_len) {
+            return None;
+        }
+        return Some((ab_ptr, off, len));
+    }
+    try_dataview_parts_slow(vm, ptr, shape_id)
+}
+
+#[cold]
+fn try_dataview_parts_slow(
+    vm: &Vm,
+    ptr: HeapPtr32,
+    shape_id: u32,
+) -> Option<(HeapPtr32, usize, usize)> {
+    let a_buf = vm.roots.atoms.lookup_internal(DV_BUF_KEY)?;
     let desc_buf = vm.shapes.lookup(shape_id, a_buf)?;
     let buf_val = crate::object::read_own_slot(vm, ptr, desc_buf.slot);
     let ab_ptr = buf_val.as_ptr().filter(|_| buf_val.is_object())?;
@@ -74,6 +104,27 @@ pub fn try_dataview_parts(vm: &Vm, v: Value) -> Option<(HeapPtr32, usize, usize)
         return None;
     }
     Some((ab_ptr, off, len))
+}
+
+#[inline]
+fn try_fast_index(v: Value) -> Option<Result<usize, ()>> {
+    if let Some(n) = v.as_f64() {
+        if n == 0.0 || n.is_nan() {
+            return Some(Ok(0));
+        }
+        if !n.is_finite() {
+            return Some(Err(()));
+        }
+        let t = n.trunc();
+        if t < 0.0 || t > 9_007_199_254_740_991.0 || t > (usize::MAX as f64) {
+            return Some(Err(()));
+        }
+        return Some(Ok(t as usize));
+    }
+    if v.is_undefined() {
+        return Some(Ok(0));
+    }
+    None
 }
 
 fn require_dataview(vm: &mut Vm, v: Value) -> Result<(HeapPtr32, usize, usize), Value> {
@@ -346,6 +397,7 @@ pub fn builtin_dataview_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value
     Ok(Value::from_object(dv))
 }
 
+#[inline]
 fn view_byte_ptr_for_access(
     vm: &mut Vm,
     ab_ptr: HeapPtr32,
@@ -354,16 +406,8 @@ fn view_byte_ptr_for_access(
     get_off: usize,
     elem_size: usize,
 ) -> Result<*mut u8, Value> {
-    if is_ab_detached(vm, ab_ptr) {
-        return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
-    }
-    let end = get_off
-        .checked_add(elem_size)
-        .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
-    if end > view_len {
-        return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
-    }
     let ab = unsafe { &*(vm.heap.ptr_to_raw(ab_ptr) as *const ArrayBufferCell) };
+    let ab_extra = ab.header.extra as usize;
     let Some((ab_dp, ab_ept_len)) = vm
         .heap
         .ept
@@ -371,10 +415,16 @@ fn view_byte_ptr_for_access(
     else {
         return Err(vm.make_type_error("Cannot perform DataView operation on a detached ArrayBuffer"));
     };
+    let end = get_off
+        .checked_add(elem_size)
+        .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
+    if end > view_len {
+        return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
+    }
     let total_end = view_off
         .checked_add(end)
         .ok_or_else(|| vm.make_range_error("Offset is outside the bounds of the DataView"))?;
-    if total_end > (ab.header.extra as usize).min(ab_ept_len) {
+    if total_end > ab_extra.min(ab_ept_len) {
         return Err(vm.make_range_error("Offset is outside the bounds of the DataView"));
     }
     Ok(unsafe { ab_dp.add(view_off + get_off) })
@@ -417,14 +467,8 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewGetFloat64
         | BuiltinId::DataViewGetBigInt64
         | BuiltinId::DataViewGetBigUint64 => {
-            let saved = vm.push_root(this_val);
-            let r_off = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-            let r_le = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
-            let get_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
-            let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
-            let (ab_ptr, view_off, view_len) =
-                require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+            let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
             let elem_size = match id {
                 BuiltinId::DataViewGetInt8 | BuiltinId::DataViewGetUint8 => 1,
                 BuiltinId::DataViewGetInt16 | BuiltinId::DataViewGetUint16 => 2,
@@ -433,9 +477,26 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewGetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, get_off, elem_size)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.pop_roots(saved);
+            let (ptr, le) = if let Some(fast_res) = try_fast_index(arg0) {
+                let (ab_ptr, view_off, view_len) = require_dataview(vm, this_val)?;
+                let get_off = fast_res.map_err(|()| vm.make_range_error("Invalid DataView index"))?;
+                let le = unsafe { value_to_bool(vm.heap.cage_base(), arg1) };
+                let p = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, get_off, elem_size)?;
+                (p, le)
+            } else {
+                let saved = vm.push_root(this_val);
+                let r_off = vm.push_root(arg0);
+                let r_le = vm.push_root(arg1);
+                let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+                let get_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
+                let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
+                let (ab_ptr, view_off, view_len) =
+                    require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+                let p = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, get_off, elem_size)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                vm.pop_roots(saved);
+                (p, le)
+            };
             match id {
                 BuiltinId::DataViewGetInt8 => Ok(Value::from_f64(unsafe { *(ptr as *const i8) } as f64)),
                 BuiltinId::DataViewGetUint8 => Ok(Value::from_f64(unsafe { *ptr } as f64)),
@@ -494,27 +555,13 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64
         | BuiltinId::DataViewSetBigUint64 => {
-            let saved = vm.push_root(this_val);
-            let r_off = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
-            let r_val = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let r_le = vm.push_root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
-            let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
-            let set_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
+            let arg0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let arg1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let arg2 = args.get(2).copied().unwrap_or(Value::UNDEFINED);
             let is_big = matches!(
                 id,
                 BuiltinId::DataViewSetBigInt64 | BuiltinId::DataViewSetBigUint64
             );
-            let (num_v, big_v) = if is_big {
-                let u = to_bigint_64(vm, vm.root_at(r_val)).inspect_err(|_| vm.pop_roots(saved))?;
-                (0.0, u)
-            } else {
-                let n = crate::coerce::to_number(vm, vm.root_at(r_val))
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-                (n, 0u64)
-            };
-            let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
-            let (ab_ptr, view_off, view_len) =
-                require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
             let elem_size = match id {
                 BuiltinId::DataViewSetInt8 | BuiltinId::DataViewSetUint8 => 1,
                 BuiltinId::DataViewSetInt16 | BuiltinId::DataViewSetUint16 => 2,
@@ -523,9 +570,38 @@ pub fn dispatch_dataview(
                 | BuiltinId::DataViewSetFloat32 => 4,
                 _ => 8,
             };
-            let ptr = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, set_off, elem_size)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.pop_roots(saved);
+            let (ptr, num_v, big_v, le) = if !is_big
+                && let Some(fast_res) = try_fast_index(arg0)
+                && let Some(n) = arg1.as_f64()
+            {
+                let (ab_ptr, view_off, view_len) = require_dataview(vm, this_val)?;
+                let set_off = fast_res.map_err(|()| vm.make_range_error("Invalid DataView index"))?;
+                let le = unsafe { value_to_bool(vm.heap.cage_base(), arg2) };
+                let p = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, set_off, elem_size)?;
+                (p, n, 0u64, le)
+            } else {
+                let saved = vm.push_root(this_val);
+                let r_off = vm.push_root(arg0);
+                let r_val = vm.push_root(arg1);
+                let r_le = vm.push_root(arg2);
+                let _ = require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+                let set_off = to_index(vm, vm.root_at(r_off)).inspect_err(|_| vm.pop_roots(saved))?;
+                let (num_v, big_v) = if is_big {
+                    let u = to_bigint_64(vm, vm.root_at(r_val)).inspect_err(|_| vm.pop_roots(saved))?;
+                    (0.0, u)
+                } else {
+                    let n = crate::coerce::to_number(vm, vm.root_at(r_val))
+                        .inspect_err(|_| vm.pop_roots(saved))?;
+                    (n, 0u64)
+                };
+                let le = unsafe { value_to_bool(vm.heap.cage_base(), vm.root_at(r_le)) };
+                let (ab_ptr, view_off, view_len) =
+                    require_dataview(vm, vm.root_at(saved)).inspect_err(|_| vm.pop_roots(saved))?;
+                let p = view_byte_ptr_for_access(vm, ab_ptr, view_off, view_len, set_off, elem_size)
+                    .inspect_err(|_| vm.pop_roots(saved))?;
+                vm.pop_roots(saved);
+                (p, num_v, big_v, le)
+            };
             unsafe {
                 match id {
                     BuiltinId::DataViewSetInt8 => *(ptr as *mut i8) = to_int32(num_v) as i8,

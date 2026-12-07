@@ -818,7 +818,7 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
 }
 
 #[inline]
-fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
+pub(crate) fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
     if let Some(p) = val.as_ptr()
         && val.is_object()
     {
@@ -895,19 +895,19 @@ pub fn collect_iterable_with_method(
                 return Ok(res);
             }
             Some(CellKind::TypedArray)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues) =>
+                if (is_intrinsic_native(vm, iter_fn, BuiltinId::TypedArrayValues)
+                    || is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues))
+                    && !crate::typed_array::typed_array_kind_from_u16(hdr.aux())
+                        .is_some_and(crate::typed_array_es2024::is_bigint_ta_kind) =>
             {
-                let len = unsafe {
-                    (*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell))
-                        .header
-                        .extra as usize
-                };
-                let mut res = Vec::with_capacity(len);
-                for i in 0..len {
-                    res.push(typed_array_get(vm, ptr, i));
+                let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+                if !crate::typed_array::is_typed_array_detached(vm, ta) {
+                    let len = crate::typed_array::typed_array_effective_len(vm, ta);
+                    let mut res = Vec::with_capacity(len);
+                    for i in 0..len { res.push(typed_array_get(vm, ptr, i)); }
+                    vm.pop_roots(saved);
+                    return Ok(res);
                 }
-                vm.pop_roots(saved);
-                return Ok(res);
             }
             Some(CellKind::Set) if is_intrinsic_native(vm, iter_fn, BuiltinId::SetValues) => {
                 let entries =

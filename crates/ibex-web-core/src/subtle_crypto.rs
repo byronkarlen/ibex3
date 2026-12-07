@@ -180,6 +180,8 @@ pub trait SubtleCryptoBackend: Send + Sync + 'static {
 pub struct PureRustCryptoBackend;
 
 enum AesCipher {
+    #[cfg(target_arch = "aarch64")]
+    ArmHw(crate::crypto_hw::ArmAesKey),
     Aes128(Aes128),
     Aes192(Aes192),
     Aes256(Aes256),
@@ -187,6 +189,10 @@ enum AesCipher {
 
 impl AesCipher {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(hw) = crate::crypto_hw::ArmAesKey::new(key) {
+            return Ok(Self::ArmHw(hw));
+        }
         match key.len() {
             16 => Ok(Self::Aes128(
                 <Aes128 as KeyInit>::new_from_slice(key).unwrap(),
@@ -204,8 +210,15 @@ impl AesCipher {
     }
 
     fn encrypt_block(&self, block: &mut [u8; 16]) {
+        #[cfg(target_arch = "aarch64")]
+        if let Self::ArmHw(hw) = self {
+            hw.encrypt_block(block);
+            return;
+        }
         let ga = GenericArray::from_mut_slice(block);
         match self {
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmHw(_) => unreachable!(),
             Self::Aes128(c) => c.encrypt_block(ga),
             Self::Aes192(c) => c.encrypt_block(ga),
             Self::Aes256(c) => c.encrypt_block(ga),
@@ -218,6 +231,13 @@ impl AesCipher {
             dst.copy_from_slice(src);
         }
         match self {
+            #[cfg(target_arch = "aarch64")]
+            Self::ArmHw(hw) => {
+                for b in blocks.iter_mut() {
+                    hw.encrypt_block(b);
+                }
+                return;
+            }
             Self::Aes128(c) => c.encrypt_blocks(&mut ga),
             Self::Aes192(c) => c.encrypt_blocks(&mut ga),
             Self::Aes256(c) => c.encrypt_blocks(&mut ga),
@@ -304,18 +324,43 @@ impl GhashTable {
     }
 }
 
-fn ghash(tbl: &GhashTable, aad: &[u8], ct: &[u8]) -> [u8; 16] {
+enum GhashKey {
+    Hw(u128),
+    Soft(Box<GhashTable>),
+}
+
+impl GhashKey {
+    fn new(h: u128) -> Self {
+        let mut probe = 0u128;
+        if crate::crypto_hw::try_ghash_update_hw(&mut probe, h, &[]) {
+            Self::Hw(h)
+        } else {
+            Self::Soft(Box::new(GhashTable::new(h)))
+        }
+    }
+
+    fn update(&self, state: &mut u128, data: &[u8]) {
+        match self {
+            Self::Hw(h) => {
+                let _ = crate::crypto_hw::try_ghash_update_hw(state, *h, data);
+            }
+            Self::Soft(tbl) => tbl.update(state, data),
+        }
+    }
+}
+
+fn ghash(key: &GhashKey, aad: &[u8], ct: &[u8]) -> [u8; 16] {
     let mut state: u128 = 0;
-    tbl.update(&mut state, aad);
-    tbl.update(&mut state, ct);
+    key.update(&mut state, aad);
+    key.update(&mut state, ct);
     let mut len_block = [0u8; 16];
     len_block[..8].copy_from_slice(&((aad.len() as u64).wrapping_mul(8)).to_be_bytes());
     len_block[8..].copy_from_slice(&((ct.len() as u64).wrapping_mul(8)).to_be_bytes());
-    tbl.update(&mut state, &len_block);
+    key.update(&mut state, &len_block);
     state.to_be_bytes()
 }
 
-fn compute_j0(tbl: &GhashTable, iv: &[u8]) -> [u8; 16] {
+fn compute_j0(key: &GhashKey, iv: &[u8]) -> [u8; 16] {
     if iv.len() == 12 {
         let mut j0 = [0u8; 16];
         j0[..12].copy_from_slice(iv);
@@ -323,10 +368,10 @@ fn compute_j0(tbl: &GhashTable, iv: &[u8]) -> [u8; 16] {
         j0
     } else {
         let mut state: u128 = 0;
-        tbl.update(&mut state, iv);
+        key.update(&mut state, iv);
         let mut len_block = [0u8; 16];
         len_block[8..].copy_from_slice(&((iv.len() as u64).wrapping_mul(8)).to_be_bytes());
-        tbl.update(&mut state, &len_block);
+        key.update(&mut state, &len_block);
         state.to_be_bytes()
     }
 }
@@ -338,6 +383,11 @@ fn inc32(cb: &mut [u8; 16]) {
 }
 
 fn gctr(cipher: &AesCipher, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if let AesCipher::ArmHw(hw) = cipher {
+        hw.gctr(icb, input, out);
+        return;
+    }
     let mut cb = *icb;
     let mut off = 0usize;
     while off + 128 <= input.len() {
@@ -380,20 +430,26 @@ fn validate_gcm_params(iv: &[u8], tag_bits: u32) -> Result<usize, CryptoError> {
     }
 }
 
-fn gcm_setup(key: &[u8], iv: &[u8]) -> Result<(AesCipher, GhashTable, [u8; 16]), CryptoError> {
+fn gcm_setup(key: &[u8], iv: &[u8]) -> Result<(AesCipher, GhashKey, [u8; 16]), CryptoError> {
     let cipher = AesCipher::new(key)?;
     let mut h_bytes = [0u8; 16];
     cipher.encrypt_block(&mut h_bytes);
-    let tbl = GhashTable::new(u128::from_be_bytes(h_bytes));
-    let j0 = compute_j0(&tbl, iv);
-    Ok((cipher, tbl, j0))
+    let gkey = GhashKey::new(u128::from_be_bytes(h_bytes));
+    let j0 = compute_j0(&gkey, iv);
+    Ok((cipher, gkey, j0))
 }
 
 impl SubtleCryptoBackend for PureRustCryptoBackend {
     fn digest(&self, hash: HashAlg, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
         Ok(match hash {
             HashAlg::Sha1 => Sha1::digest(data).to_vec(),
-            HashAlg::Sha256 => Sha256::digest(data).to_vec(),
+            HashAlg::Sha256 => {
+                if let Some(d) = crate::crypto_hw::try_sha256_hw(data) {
+                    d.to_vec()
+                } else {
+                    Sha256::digest(data).to_vec()
+                }
+            }
             HashAlg::Sha384 => Sha384::digest(data).to_vec(),
             HashAlg::Sha512 => Sha512::digest(data).to_vec(),
         })
@@ -410,7 +466,13 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         }
         match hash {
             HashAlg::Sha1 => run_hmac!(Sha1),
-            HashAlg::Sha256 => run_hmac!(Sha256),
+            HashAlg::Sha256 => {
+                if let Some(mac) = crate::crypto_hw::try_hmac_sha256_hw(key, data) {
+                    Ok(mac.to_vec())
+                } else {
+                    run_hmac!(Sha256)
+                }
+            }
             HashAlg::Sha384 => run_hmac!(Sha384),
             HashAlg::Sha512 => run_hmac!(Sha512),
         }
@@ -542,9 +604,18 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
             HashAlg::Sha1 => {
                 pbkdf2_chunked::<Hmac<Sha1>>(password, salt, iterations, h_len, &mut out, charge)
             }
-            HashAlg::Sha256 => {
+            HashAlg::Sha256 => crate::crypto_hw::try_pbkdf2_sha256_hw(
+                password,
+                salt,
+                iterations,
+                PBKDF2_CHUNK_ITERS,
+                PBKDF2_FUEL_PER_ITER,
+                &mut out,
+                charge,
+            )
+            .unwrap_or_else(|| {
                 pbkdf2_chunked::<Hmac<Sha256>>(password, salt, iterations, h_len, &mut out, charge)
-            }
+            }),
             HashAlg::Sha384 => {
                 pbkdf2_chunked::<Hmac<Sha384>>(password, salt, iterations, h_len, &mut out, charge)
             }
@@ -585,7 +656,13 @@ impl SubtleCryptoBackend for PureRustCryptoBackend {
         let mut out = vec![0u8; byte_len];
         let res = match hash {
             HashAlg::Sha1 => Hkdf::<Sha1>::new(salt_opt, ikm).expand(info, &mut out),
-            HashAlg::Sha256 => Hkdf::<Sha256>::new(salt_opt, ikm).expand(info, &mut out),
+            HashAlg::Sha256 => {
+                if crate::crypto_hw::try_hkdf_sha256_hw(salt_opt, ikm, info, &mut out).is_some() {
+                    Ok(())
+                } else {
+                    Hkdf::<Sha256>::new(salt_opt, ikm).expand(info, &mut out)
+                }
+            }
             HashAlg::Sha384 => Hkdf::<Sha384>::new(salt_opt, ikm).expand(info, &mut out),
             HashAlg::Sha512 => Hkdf::<Sha512>::new(salt_opt, ikm).expand(info, &mut out),
         };
@@ -625,7 +702,8 @@ fn alloc_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Result<Value, Value> {
     Ok(Value::from_object(ta))
 }
 
-fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
+/// Zero-copy borrow of the underlying bytes of a non-detached `TypedArray`, `ArrayBuffer`, or `DataView`.
+fn borrow_buffer_source(vm: &Vm, val: Value) -> Result<&[u8], &'static str> {
     let ptr = val
         .as_ptr()
         .filter(|_| val.is_object())
@@ -639,9 +717,9 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             }
             let len = ibex_vm::typed_array::typed_array_effective_byte_len(vm, ta);
             if len == 0 {
-                return Ok(Vec::new());
+                return Ok(&[]);
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap.ept.resolve_subslice(
                     ta.ept_handle,
                     ibex_heap::EPT_KIND_BUFFER,
@@ -649,8 +727,7 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
                     len,
                 )
             }
-            .ok_or("Detached ArrayBufferView")?;
-            Ok(slice.to_vec())
+            .ok_or("Detached ArrayBufferView")
         }
         Some(CellKind::ArrayBuffer) => {
             let ab = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
@@ -659,15 +736,14 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             }
             let len = ab.header.extra as usize;
             if len == 0 {
-                return Ok(Vec::new());
+                return Ok(&[]);
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap
                     .ept
                     .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, 0, len)
             }
-            .ok_or("Detached ArrayBuffer")?;
-            Ok(slice.to_vec())
+            .ok_or("Detached ArrayBuffer")
         }
         Some(CellKind::Object) => {
             let (ab_ptr, off, len) =
@@ -679,15 +755,22 @@ fn read_buffer_source(vm: &Vm, val: Value) -> Result<Vec<u8>, &'static str> {
             if off.saturating_add(len) > ab.header.extra as usize {
                 return Err("DataView out of bounds");
             }
-            let slice = unsafe {
+            unsafe {
                 vm.heap
                     .ept
                     .resolve_subslice(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER, off, len)
             }
-            .ok_or("DataView out of bounds")?;
-            Ok(slice.to_vec())
+            .ok_or("DataView out of bounds")
         }
         _ => Err("Expected ArrayBuffer or ArrayBufferView"),
+    }
+}
+
+/// Resolve raw `(ptr, len)` for zero-copy crypto input across non-allocating `charge_runtime_fuel`.
+fn resolve_buffer_arg(vm: &mut Vm, val: Value) -> Result<(*const u8, usize), Value> {
+    match borrow_buffer_source(vm, val) {
+        Ok(slice) => Ok((slice.as_ptr(), slice.len())),
+        Err(msg) => Err(vm.make_type_error(msg)),
     }
 }
 
@@ -741,18 +824,21 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
         ));
     }
     if byte_len > 0 {
-        let mut tmp = vec![0u8; byte_len];
-        vm.host_crypto_random_bytes(&mut tmp)
-            .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
-        if let Some(dst) = unsafe {
+        let dst_ptr = unsafe {
             vm.heap.ept.resolve_subslice_mut(
                 ept_handle,
                 ibex_heap::EPT_KIND_BUFFER,
                 byte_offset,
                 byte_len,
             )
-        } {
-            dst.copy_from_slice(&tmp);
+        }
+        .map(|s| s.as_mut_ptr());
+        if let Some(p) = dst_ptr {
+            // SAFETY: `host_crypto_random_bytes` only reads `HostEnv::crypto_rng` and updates
+            // `entropy_draws` — it never touches the GC heap or EPT.
+            let dst = unsafe { core::slice::from_raw_parts_mut(p, byte_len) };
+            vm.host_crypto_random_bytes(dst)
+                .map_err(|msg| dom_err(vm, "OperationError", &msg))?;
         }
     }
     Ok(val)
@@ -790,10 +876,6 @@ fn parse_u32_arg(vm: &mut Vm, val: Value, name: &str) -> Result<u32, Value> {
         return Err(dom_err(vm, "OperationError", &format!("Invalid {name}")));
     }
     Ok(n as u32)
-}
-
-fn read_bytes_arg(vm: &mut Vm, val: Value) -> Result<Vec<u8>, Value> {
-    read_buffer_source(vm, val).map_err(|m| vm.make_type_error(m))
 }
 
 fn hash_byte_len(hash: HashAlg) -> usize {
@@ -891,71 +973,106 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             alloc_u8_array(vm, buf)
         }
         OP_SUBTLE_DIGEST => {
-            let hash = read_hash_arg(vm, arg(0))?;
-            let data = read_bytes_arg(vm, arg(1))?;
-            charge_crypto_bytes(vm, data.len())?;
-            let out = backend(vm)
-                .digest(hash, &data)
-                .map_err(|e| crypto_err_to_js(vm, e))?;
-            alloc_array_buffer(vm, out)
+            let mut scope = vm.root_scope();
+            let h_data = scope.root(arg(1));
+            let hash = read_hash_arg(scope.vm(), arg(0))?;
+            let d_val = scope.get(h_data);
+            let (d_ptr, d_len) = resolve_buffer_arg(scope.vm(), d_val)?;
+            charge_crypto_bytes(scope.vm(), d_len)?;
+            let data = unsafe { core::slice::from_raw_parts(d_ptr, d_len) };
+            let out = backend(scope.vm_ref())
+                .digest(hash, data)
+                .map_err(|e| crypto_err_to_js(scope.vm(), e))?;
+            alloc_array_buffer(scope.vm(), out)
         }
         OP_SUBTLE_HMAC_SIGN => {
-            let hash = read_hash_arg(vm, arg(0))?;
-            let (key, data) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
-            charge_crypto_bytes(vm, key.len().saturating_add(data.len()))?;
-            let out = backend(vm)
-                .hmac_sign(hash, &key, &data)
-                .map_err(|e| crypto_err_to_js(vm, e))?;
-            alloc_array_buffer(vm, out)
+            let mut scope = vm.root_scope();
+            let h_key = scope.root(arg(1));
+            let h_data = scope.root(arg(2));
+            let hash = read_hash_arg(scope.vm(), arg(0))?;
+            let kv = scope.get(h_key);
+            let dv = scope.get(h_data);
+            let (k_ptr, k_len) = resolve_buffer_arg(scope.vm(), kv)?;
+            let (d_ptr, d_len) = resolve_buffer_arg(scope.vm(), dv)?;
+            charge_crypto_bytes(scope.vm(), k_len.saturating_add(d_len))?;
+            let key = unsafe { core::slice::from_raw_parts(k_ptr, k_len) };
+            let data = unsafe { core::slice::from_raw_parts(d_ptr, d_len) };
+            let out = backend(scope.vm_ref())
+                .hmac_sign(hash, key, data)
+                .map_err(|e| crypto_err_to_js(scope.vm(), e))?;
+            alloc_array_buffer(scope.vm(), out)
         }
         OP_SUBTLE_HMAC_VERIFY => {
-            let hash = read_hash_arg(vm, arg(0))?;
-            let (key, sig, data) = (
-                read_bytes_arg(vm, arg(1))?,
-                read_bytes_arg(vm, arg(2))?,
-                read_bytes_arg(vm, arg(3))?,
-            );
-            charge_crypto_bytes(vm, key.len().saturating_add(data.len()))?;
-            let ok = backend(vm)
-                .hmac_verify(hash, &key, &data, &sig)
-                .map_err(|e| crypto_err_to_js(vm, e))?;
+            let mut scope = vm.root_scope();
+            let h_key = scope.root(arg(1));
+            let h_sig = scope.root(arg(2));
+            let h_data = scope.root(arg(3));
+            let hash = read_hash_arg(scope.vm(), arg(0))?;
+            let kv = scope.get(h_key);
+            let sv = scope.get(h_sig);
+            let dv = scope.get(h_data);
+            let (k_ptr, k_len) = resolve_buffer_arg(scope.vm(), kv)?;
+            let (s_ptr, s_len) = resolve_buffer_arg(scope.vm(), sv)?;
+            let (d_ptr, d_len) = resolve_buffer_arg(scope.vm(), dv)?;
+            charge_crypto_bytes(scope.vm(), k_len.saturating_add(d_len))?;
+            let key = unsafe { core::slice::from_raw_parts(k_ptr, k_len) };
+            let sig = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
+            let data = unsafe { core::slice::from_raw_parts(d_ptr, d_len) };
+            let ok = backend(scope.vm_ref())
+                .hmac_verify(hash, key, data, sig)
+                .map_err(|e| crypto_err_to_js(scope.vm(), e))?;
             Ok(Value::from_bool(ok))
         }
         OP_SUBTLE_AES_GCM_ENCRYPT | OP_SUBTLE_AES_GCM_DECRYPT => {
-            let (key, iv) = (read_bytes_arg(vm, arg(0))?, read_bytes_arg(vm, arg(1))?);
-            let aad = if arg(2).is_undefined() {
-                Vec::new()
-            } else {
-                read_bytes_arg(vm, arg(2))?
-            };
-            let data = read_bytes_arg(vm, arg(3))?;
             let tag_bits = parse_u32_arg(vm, arg(4), "tagLength")?;
-            charge_crypto_bytes(vm, aad.len().saturating_add(data.len()))?;
-            let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
-                backend(vm).aes_gcm_encrypt(&key, &iv, &aad, &data, tag_bits)
+            let (k_ptr, k_len) = resolve_buffer_arg(vm, arg(0))?;
+            let (i_ptr, i_len) = resolve_buffer_arg(vm, arg(1))?;
+            let (a_ptr, a_len) = if arg(2).is_undefined() {
+                (core::ptr::NonNull::<u8>::dangling().as_ptr().cast_const(), 0usize)
             } else {
-                backend(vm).aes_gcm_decrypt(&key, &iv, &aad, &data, tag_bits)
+                resolve_buffer_arg(vm, arg(2))?
+            };
+            let (d_ptr, d_len) = resolve_buffer_arg(vm, arg(3))?;
+            charge_crypto_bytes(vm, a_len.saturating_add(d_len))?;
+            let key = unsafe { core::slice::from_raw_parts(k_ptr, k_len) };
+            let iv = unsafe { core::slice::from_raw_parts(i_ptr, i_len) };
+            let aad = unsafe { core::slice::from_raw_parts(a_ptr, a_len) };
+            let data = unsafe { core::slice::from_raw_parts(d_ptr, d_len) };
+            let res = if op == OP_SUBTLE_AES_GCM_ENCRYPT {
+                backend(vm).aes_gcm_encrypt(key, iv, aad, data, tag_bits)
+            } else {
+                backend(vm).aes_gcm_decrypt(key, iv, aad, data, tag_bits)
             };
             let out = res.map_err(|e| crypto_err_to_js(vm, e))?;
             alloc_array_buffer(vm, out)
         }
         OP_SUBTLE_PBKDF2 => {
-            let hash = read_hash_arg(vm, arg(0))?;
-            let (pwd, salt) = (read_bytes_arg(vm, arg(1))?, read_bytes_arg(vm, arg(2))?);
-            let iters = parse_u32_arg(vm, arg(3), "iterations")?;
-            let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
+            let mut scope = vm.root_scope();
+            let h_pwd = scope.root(arg(1));
+            let h_salt = scope.root(arg(2));
+            let hash = read_hash_arg(scope.vm(), arg(0))?;
+            let iters = parse_u32_arg(scope.vm(), arg(3), "iterations")?;
+            let bits = parse_u32_arg(scope.vm(), arg(4), "length")? as usize;
+            let pv = scope.get(h_pwd);
+            let sv = scope.get(h_salt);
+            let (p_ptr, p_len) = resolve_buffer_arg(scope.vm(), pv)?;
+            let (s_ptr, s_len) = resolve_buffer_arg(scope.vm(), sv)?;
             if iters > MAX_PBKDF2_ITERATIONS {
                 return Err(dom_err(
-                    vm,
+                    scope.vm(),
                     "OperationError",
                     &format!("PBKDF2 iterations exceeds maximum ({MAX_PBKDF2_ITERATIONS})"),
                 ));
             }
             let byte_len = bits / 8;
-            let free_heap = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            let free_heap = scope
+                .vm_ref()
+                .heap
+                .max_heap_bytes
+                .saturating_sub(scope.vm_ref().heap.charged_bytes());
             if byte_len > MAX_DERIVE_BYTES || byte_len > free_heap {
                 return Err(dom_err(
-                    vm,
+                    scope.vm(),
                     "OperationError",
                     "PBKDF2 output length too large",
                 ));
@@ -964,18 +1081,20 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let total_iters = (iters as u64).saturating_mul(blocks);
             if total_iters > MAX_PBKDF2_TOTAL_ITERATIONS {
                 return Err(dom_err(
-                    vm,
+                    scope.vm(),
                     "OperationError",
                     &format!(
                         "PBKDF2 total work ({total_iters} HMAC rounds) exceeds maximum ({MAX_PBKDF2_TOTAL_ITERATIONS})"
                     ),
                 ));
             }
-            charge_crypto_bytes(vm, pwd.len().saturating_add(salt.len()))?;
-            let b = backend(vm);
+            charge_crypto_bytes(scope.vm(), p_len.saturating_add(s_len))?;
+            let b = backend(scope.vm_ref());
+            let pwd = unsafe { core::slice::from_raw_parts(p_ptr, p_len) };
+            let salt = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
             let mut aborted = false;
-            let res = b.pbkdf2_derive_bits_metered(hash, &pwd, &salt, iters, bits, &mut |units| {
-                if vm.charge_runtime_fuel(units).is_err() {
+            let res = b.pbkdf2_derive_bits_metered(hash, pwd, salt, iters, bits, &mut |units| {
+                if scope.vm().charge_runtime_fuel(units).is_err() {
                     aborted = true;
                     Err(())
                 } else {
@@ -985,37 +1104,49 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             if aborted {
                 return Err(Value::UNDEFINED);
             }
-            let out = res.map_err(|e| crypto_err_to_js(vm, e))?;
-            alloc_array_buffer(vm, out)
+            let out = res.map_err(|e| crypto_err_to_js(scope.vm(), e))?;
+            alloc_array_buffer(scope.vm(), out)
         }
         OP_SUBTLE_HKDF => {
-            let hash = read_hash_arg(vm, arg(0))?;
-            let (ikm, salt, info) = (
-                read_bytes_arg(vm, arg(1))?,
-                read_bytes_arg(vm, arg(2))?,
-                read_bytes_arg(vm, arg(3))?,
-            );
-            let bits = parse_u32_arg(vm, arg(4), "length")? as usize;
+            let mut scope = vm.root_scope();
+            let h_ikm = scope.root(arg(1));
+            let h_salt = scope.root(arg(2));
+            let h_info = scope.root(arg(3));
+            let hash = read_hash_arg(scope.vm(), arg(0))?;
+            let bits = parse_u32_arg(scope.vm(), arg(4), "length")? as usize;
+            let iv = scope.get(h_ikm);
+            let sv = scope.get(h_salt);
+            let fv = scope.get(h_info);
+            let (i_ptr, i_len) = resolve_buffer_arg(scope.vm(), iv)?;
+            let (s_ptr, s_len) = resolve_buffer_arg(scope.vm(), sv)?;
+            let (f_ptr, f_len) = resolve_buffer_arg(scope.vm(), fv)?;
             let byte_len = bits / 8;
-            let free_heap = vm.heap.max_heap_bytes.saturating_sub(vm.heap.charged_bytes());
+            let free_heap = scope
+                .vm_ref()
+                .heap
+                .max_heap_bytes
+                .saturating_sub(scope.vm_ref().heap.charged_bytes());
             if byte_len > MAX_DERIVE_BYTES || byte_len > free_heap {
                 return Err(dom_err(
-                    vm,
+                    scope.vm(),
                     "OperationError",
                     "HKDF output length too large",
                 ));
             }
             charge_crypto_bytes(
-                vm,
-                ikm.len()
-                    .saturating_add(salt.len())
-                    .saturating_add(info.len())
+                scope.vm(),
+                i_len
+                    .saturating_add(s_len)
+                    .saturating_add(f_len)
                     .saturating_add(bits / 8),
             )?;
-            let out = backend(vm)
-                .hkdf_derive_bits(hash, &ikm, &salt, &info, bits)
-                .map_err(|e| crypto_err_to_js(vm, e))?;
-            alloc_array_buffer(vm, out)
+            let ikm = unsafe { core::slice::from_raw_parts(i_ptr, i_len) };
+            let salt = unsafe { core::slice::from_raw_parts(s_ptr, s_len) };
+            let info = unsafe { core::slice::from_raw_parts(f_ptr, f_len) };
+            let out = backend(scope.vm_ref())
+                .hkdf_derive_bits(hash, ikm, salt, info, bits)
+                .map_err(|e| crypto_err_to_js(scope.vm(), e))?;
+            alloc_array_buffer(scope.vm(), out)
         }
         _ => Ok(Value::UNDEFINED),
     }
@@ -1214,5 +1345,124 @@ mod tests {
             b.aes_gcm_decrypt(&k256, &iv12, b"wrong aad", &ct256, 128)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn hw_crypto_matches_software_reference_bit_for_bit() {
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_byte = || -> u8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 24) as u8
+        };
+
+        // 1. Hardware GHASH (PMULL / PCLMULQDQ) vs software Shoup-table GhashTable
+        for round in 0..64 {
+            let mut h_bytes = [0u8; 16];
+            for b in &mut h_bytes {
+                *b = next_byte();
+            }
+            let h = u128::from_be_bytes(h_bytes);
+            let tbl = GhashTable::new(h);
+            let len = match round % 10 {
+                0 => 0,
+                1 => 1,
+                2 => 15,
+                3 => 16,
+                4 => 48,
+                5 => 63,
+                6 => 64,
+                7 => 65,
+                8 => 128,
+                _ => 319,
+            };
+            let data: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            let init = u128::from_be_bytes(h_bytes) ^ ((round as u128) << 64);
+            let mut soft = init;
+            tbl.update(&mut soft, &data);
+            let mut hw = init;
+            if crate::crypto_hw::try_ghash_update_hw(&mut hw, h, &data) {
+                assert_eq!(hw, soft, "GHASH mismatch at round={round} len={len}");
+            }
+        }
+
+        // 2. Hardware SHA-256 vs sha2::Sha256 across every 64-byte padding boundary
+        for len in [0usize, 1, 2, 54, 55, 56, 57, 63, 64, 65, 119, 120, 128, 256, 4097] {
+            let data: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+            let soft = Sha256::digest(&data);
+            if let Some(hw) = crate::crypto_hw::try_sha256_hw(&data) {
+                assert_eq!(&hw[..], &soft[..], "SHA-256 mismatch at len={len}");
+            }
+        }
+
+        // 3. Hardware ARMv8 AES-128/192/256 GCTR (including 32-bit counter wraparound) vs software `aes`
+        #[cfg(target_arch = "aarch64")]
+        for key_len in [16usize, 24, 32] {
+            let key: Vec<u8> = (0..key_len).map(|_| next_byte()).collect();
+            let Some(arm) = crate::crypto_hw::ArmAesKey::new(&key) else {
+                continue;
+            };
+            let soft_cipher = match key_len {
+                16 => AesCipher::Aes128(<Aes128 as KeyInit>::new_from_slice(&key).unwrap()),
+                24 => AesCipher::Aes192(<Aes192 as KeyInit>::new_from_slice(&key).unwrap()),
+                _ => AesCipher::Aes256(<Aes256 as KeyInit>::new_from_slice(&key).unwrap()),
+            };
+            // Start counter at 0xFFFF_FFFE to exercise 32-bit inc32 wraparound across 4-way unroll
+            let icb: [u8; 16] = [
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xFF, 0xFF, 0xFF, 0xFE,
+            ];
+            for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 259] {
+                let pt: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+                let mut out_hw = vec![0u8; len];
+                let mut out_sw = vec![0u8; len];
+                arm.gctr(&icb, &pt, &mut out_hw);
+                gctr(&soft_cipher, &icb, &pt, &mut out_sw);
+                assert_eq!(out_hw, out_sw, "AES-{key_len} GCTR mismatch at len={len}");
+            }
+        }
+
+        // 4. Hardware HMAC-SHA256, PBKDF2-SHA256, and HKDF-SHA256 vs software crates
+        for klen in [0usize, 1, 32, 63, 64, 65, 100] {
+            let key: Vec<u8> = (0..klen).map(|_| next_byte()).collect();
+            for mlen in [0usize, 1, 55, 56, 64, 129, 512] {
+                let msg: Vec<u8> = (0..mlen).map(|_| next_byte()).collect();
+                if let Some(hw) = crate::crypto_hw::try_hmac_sha256_hw(&key, &msg) {
+                    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
+                    mac.update(&msg);
+                    assert_eq!(&hw[..], &mac.finalize().into_bytes()[..], "HMAC k={klen} m={mlen}");
+                }
+            }
+        }
+        for (plen, slen, iters, olen) in [
+            (0usize, 0usize, 1u32, 16usize),
+            (12, 16, 2, 32),
+            (72, 64, 17, 48),
+            (32, 80, 100, 64),
+        ] {
+            let pwd: Vec<u8> = (0..plen).map(|_| next_byte()).collect();
+            let salt: Vec<u8> = (0..slen).map(|_| next_byte()).collect();
+            let mut out_hw = vec![0u8; olen];
+            if let Some(ok) = crate::crypto_hw::try_pbkdf2_sha256_hw(
+                &pwd, &salt, iters, 8, 1, &mut out_hw, &mut |_| Ok(()),
+            ) {
+                assert!(ok);
+                let mut out_sw = vec![0u8; olen];
+                assert!(pbkdf2_chunked::<Hmac<Sha256>>(&pwd, &salt, iters, 32, &mut out_sw, &mut |_| Ok(())));
+                assert_eq!(out_hw, out_sw, "PBKDF2 p={plen} s={slen} i={iters} o={olen}");
+            }
+        }
+        for (has_salt, ilen, olen) in [(false, 0usize, 1usize), (true, 16, 32), (true, 70, 96)] {
+            let salt_v: Vec<u8> = (0..20).map(|_| next_byte()).collect();
+            let salt = has_salt.then_some(salt_v.as_slice());
+            let ikm: Vec<u8> = (0..32).map(|_| next_byte()).collect();
+            let info: Vec<u8> = (0..ilen).map(|_| next_byte()).collect();
+            let mut out_hw = vec![0u8; olen];
+            if crate::crypto_hw::try_hkdf_sha256_hw(salt, &ikm, &info, &mut out_hw).is_some() {
+                let mut out_sw = vec![0u8; olen];
+                Hkdf::<Sha256>::new(salt, &ikm).expand(&info, &mut out_sw).unwrap();
+                assert_eq!(out_hw, out_sw, "HKDF salt={has_salt} info={ilen} out={olen}");
+            }
+        }
     }
 }

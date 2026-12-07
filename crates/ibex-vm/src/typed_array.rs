@@ -594,12 +594,33 @@ pub fn alloc_ta_from_arg(
                 let ta = alloc_typed_array(vm, kind, n)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
                 let tr = vm.push_root(Value::from_object(ta));
-                for i in 0..n {
+                if n > 0 {
                     let src_live = vm.root_at(saved).as_ptr().unwrap();
-                    let v = typed_array_get_val(vm, src_live, i)
-                        .inspect_err(|_| vm.pop_roots(saved))?;
                     let dst_live = vm.root_at(tr).as_ptr().unwrap();
-                    typed_array_set_val(vm, dst_live, i, v).inspect_err(|_| vm.pop_roots(saved))?;
+                    if src_kind == kind {
+                        let nbytes = n * typed_array_elem_size(kind);
+                        let s_cell =
+                            unsafe { &*(vm.heap.ptr_to_raw(src_live) as *const TypedArrayCell) };
+                        let d_cell =
+                            unsafe { &*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell) };
+                        if let (Some(sp), Some(dp)) = (
+                            ta_resolve_bytes(vm, s_cell, 0, nbytes),
+                            ta_resolve_bytes(vm, d_cell, 0, nbytes),
+                        ) {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(sp, dp, nbytes);
+                            }
+                        }
+                    } else {
+                        for i in 0..n {
+                            let src_live = vm.root_at(saved).as_ptr().unwrap();
+                            let v = typed_array_get_val(vm, src_live, i)
+                                .inspect_err(|_| vm.pop_roots(saved))?;
+                            let dst_live = vm.root_at(tr).as_ptr().unwrap();
+                            typed_array_set_val(vm, dst_live, i, v)
+                                .inspect_err(|_| vm.pop_roots(saved))?;
+                        }
+                    }
                 }
                 let out = vm.root_at(tr);
                 vm.pop_roots(saved);
@@ -947,6 +968,11 @@ pub fn builtin_typed_array_set(
                 if offset > dst_len || src_len > dst_len - offset {
                     return Err(vm.make_range_error("offset is out of bounds"));
                 }
+                if crate::typed_array_es2024::try_ta_set_from_packed_array(
+                    vm, dst, dst_kind, offset, src, src_len,
+                ) {
+                    return Ok(Value::UNDEFINED);
+                }
                 let mut scope = vm.root_scope();
                 let h_d = scope.root(Value::from_object(dst));
                 let h_s = scope.root(Value::from_object(src));
@@ -1010,19 +1036,11 @@ pub fn builtin_typed_array_fill(
     let h_start = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let h_end = scope.root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
     let raw_val = scope.get(h_val);
-    let coerced_val = if crate::typed_array_es2024::is_bigint_ta_kind(kind) {
-        let bits = to_bigint_u64(scope.vm(), raw_val)?;
-        let bi = if kind == TypedArrayKind::BigInt64 {
-            crate::bigint::BigIntVal::from_i64(bits as i64)
-        } else {
-            crate::bigint::BigIntVal::from_u64(bits)
-        };
-        crate::bigint::alloc_bigint(scope.vm(), &bi)
-            .map_err(|_| scope.vm().make_range_error("Out of memory"))?
+    let (num_val, big_bits) = if crate::typed_array_es2024::is_bigint_ta_kind(kind) {
+        (0.0, to_bigint_u64(scope.vm(), raw_val)?)
     } else {
-        Value::from_f64(crate::coerce::to_number(scope.vm(), raw_val)?)
+        (crate::coerce::to_number(scope.vm(), raw_val)?, 0u64)
     };
-    let h_cv = scope.root(coerced_val);
     let s_arg = scope.get(h_start);
     let start = crate::typed_array_es2024::ta_relative_index(scope.vm(), s_arg, 0, len)? as usize;
     let e_arg = scope.get(h_end);
@@ -1035,21 +1053,15 @@ pub fn builtin_typed_array_fill(
         ));
     }
     if start < end {
-        if kind == TypedArrayKind::Uint8 {
-            let b = to_int32(scope.get(h_cv).as_f64().unwrap_or(0.0)) as u8;
-            let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
-            if let Some(dp) = ta_resolve_bytes(scope.vm_ref(), ta, start, end - start) {
-                unsafe {
-                    core::ptr::write_bytes(dp, b, end - start);
-                }
-            }
-        } else {
-            for i in start..end {
-                let p = scope.get_ptr(h_this);
-                let cv = scope.get(h_cv);
-                typed_array_set_val(scope.vm(), p, i, cv)?;
-            }
-        }
+        crate::typed_array_es2024::ta_fill_range_fast(
+            scope.vm_ref(),
+            ptr,
+            kind,
+            start,
+            end,
+            num_val,
+            big_bits,
+        );
     }
     Ok(scope.get(h_this))
 }
@@ -1112,41 +1124,97 @@ pub fn builtin_typed_array_slice(
     let h_out = scope.root(out);
     if count > 0 {
         let src_ptr = scope.get_ptr(h_this);
-        let ta_check =
-            unsafe { &*(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const TypedArrayCell) };
-        if is_typed_array_detached(scope.vm_ref(), ta_check) {
+        let dst_ptr = scope.get_ptr(h_out);
+        let (src_detached, fast_copied) = unsafe {
+            let vm_ref = scope.vm_ref();
+            let s_cell = &*(vm_ref.heap.ptr_to_raw(src_ptr) as *const TypedArrayCell);
+            if is_typed_array_detached(vm_ref, s_cell) {
+                (true, false)
+            } else {
+                let d_hdr = *(vm_ref.heap.ptr_to_raw(dst_ptr) as *const CellHeader);
+                let mut copied = false;
+                if d_hdr.kind() == Some(CellKind::TypedArray) && d_hdr.aux() == s_cell.header.aux() {
+                    let d_cell = &*(vm_ref.heap.ptr_to_raw(dst_ptr) as *const TypedArrayCell);
+                    let begin_u = begin as usize;
+                    let src_eff = typed_array_effective_len(vm_ref, s_cell);
+                    let dst_eff = typed_array_effective_len(vm_ref, d_cell);
+                    if !is_typed_array_detached(vm_ref, d_cell)
+                        && begin_u.checked_add(count).is_some_and(|e| e <= src_eff)
+                        && count <= dst_eff
+                    {
+                        let es = typed_array_elem_size(kind);
+                        let nbytes = count * es;
+                        if let (Some(sp), Some(dp)) = (
+                            ta_resolve_bytes(vm_ref, s_cell, begin_u * es, nbytes),
+                            ta_resolve_bytes(vm_ref, d_cell, 0, nbytes),
+                        ) {
+                            core::ptr::copy(sp, dp, nbytes);
+                            copied = true;
+                        }
+                    }
+                }
+                (false, copied)
+            }
+        };
+        if src_detached {
             return Err(scope.vm().make_type_error(
                 "Cannot perform TypedArray.prototype.slice on a detached ArrayBuffer",
             ));
         }
-        for i in 0..count {
-            let sp = scope.get_ptr(h_this);
-            let v = typed_array_get_val(scope.vm(), sp, begin as usize + i)?;
-            let dp = scope.get_ptr(h_out);
-            typed_array_set_val(scope.vm(), dp, i, v)?;
+        if !fast_copied {
+            for i in 0..count {
+                let sp = scope.get_ptr(h_this);
+                let v = typed_array_get_val(scope.vm(), sp, begin as usize + i)?;
+                let dp = scope.get_ptr(h_out);
+                typed_array_set_val(scope.vm(), dp, i, v)?;
+            }
         }
     }
     Ok(scope.get(h_out))
 }
 
-/// `TypedArray.prototype.toReversed()` — ES2023 non-mutating reversed TypedArray copy.
-pub fn builtin_typed_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    let (_ptr, kind, len) = require_typed_array(vm, this_val, "toReversed")?;
+fn alloc_copied_typed_array(
+    vm: &mut Vm,
+    this_val: Value,
+    kind: TypedArrayKind,
+    len: usize,
+    post: unsafe fn(*mut u8, usize, TypedArrayKind),
+) -> Result<Value, Value> {
     let saved = vm.push_root(this_val);
     let out = alloc_typed_array(vm, kind, len).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
     let r_out = vm.push_root(Value::from_object(out));
-    let src_live = vm.root_at(saved).as_ptr().unwrap();
-    let dst_live = vm.root_at(r_out).as_ptr().unwrap();
-    for i in 0..len {
-        let v = typed_array_get_f64(vm, src_live, len - 1 - i);
-        typed_array_set_f64(vm, dst_live, i, v);
+    if len > 0 {
+        let src_live = vm.root_at(saved).as_ptr().unwrap();
+        let dst_live = vm.root_at(r_out).as_ptr().unwrap();
+        let nbytes = len * typed_array_elem_size(kind);
+        let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src_live) as *const TypedArrayCell) };
+        let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell) };
+        if let (Some(sp), Some(dp)) = (
+            ta_resolve_bytes(vm, s_cell, 0, nbytes),
+            ta_resolve_bytes(vm, d_cell, 0, nbytes),
+        ) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(sp, dp, nbytes);
+                post(dp, len, kind);
+            }
+        }
     }
     let res = vm.root_at(r_out);
     vm.pop_roots(saved);
     Ok(res)
+}
+
+unsafe fn reverse_copied_ta(dp: *mut u8, len: usize, kind: TypedArrayKind) {
+    unsafe { crate::typed_array_methods::reverse_raw_elements(dp, len, typed_array_elem_size(kind)) };
+}
+
+/// `TypedArray.prototype.toReversed()` — ES2023 non-mutating reversed TypedArray copy.
+pub fn builtin_typed_array_to_reversed(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    let (_ptr, kind, len) = require_typed_array(vm, this_val, "toReversed")?;
+    alloc_copied_typed_array(vm, this_val, kind, len, reverse_copied_ta)
 }
 
 /// `TypedArray.prototype.with(index, value)` — ES2023 non-mutating replacement.
@@ -1184,13 +1252,28 @@ pub fn builtin_typed_array_with(
     let r_out = vm.push_root(Value::from_object(out));
     let src_live = vm.root_at(saved).as_ptr().unwrap();
     let dst_live = vm.root_at(r_out).as_ptr().unwrap();
-    for i in 0..len {
-        let v = if i == actual as usize {
-            num_v
+    if len > 0 {
+        let nbytes = len * typed_array_elem_size(kind);
+        let s_cell = unsafe { &*(vm.heap.ptr_to_raw(src_live) as *const TypedArrayCell) };
+        let d_cell = unsafe { &*(vm.heap.ptr_to_raw(dst_live) as *const TypedArrayCell) };
+        if let (Some(sp), Some(dp)) = (
+            ta_resolve_bytes(vm, s_cell, 0, nbytes),
+            ta_resolve_bytes(vm, d_cell, 0, nbytes),
+        ) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(sp, dp, nbytes);
+            }
+            typed_array_set_f64(vm, dst_live, actual as usize, num_v);
         } else {
-            typed_array_get_f64(vm, src_live, i)
-        };
-        typed_array_set_f64(vm, dst_live, i, v);
+            for i in 0..len {
+                let v = if i == actual as usize {
+                    num_v
+                } else {
+                    typed_array_get_f64(vm, src_live, i)
+                };
+                typed_array_set_f64(vm, dst_live, i, v);
+            }
+        }
     }
     let res = vm.root_at(r_out);
     vm.pop_roots(saved);
@@ -1210,6 +1293,15 @@ pub fn builtin_typed_array_to_sorted(
         );
     }
     let (_ptr, kind, len) = require_typed_array(vm, this_val, "toSorted")?;
+    if cmp_fn.is_undefined() {
+        return alloc_copied_typed_array(
+            vm,
+            this_val,
+            kind,
+            len,
+            crate::typed_array_methods::sort_typed_array_default,
+        );
+    }
     if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
         let mut scope = vm.root_scope();
         let h_src = scope.root(this_val);
@@ -1233,40 +1325,23 @@ pub fn builtin_typed_array_to_sorted(
     let mut vals: Vec<f64> = (0..len)
         .map(|i| typed_array_get_f64(vm, src_live, i))
         .collect();
-    if cmp_fn.is_undefined() {
-        // ECMA-262 CompareTypedArrayElements: -0 < +0, NaN sorts last.
-        vals.sort_by(|a, b| {
-            if a.is_nan() && b.is_nan() {
-                core::cmp::Ordering::Equal
-            } else if a.is_nan() {
-                core::cmp::Ordering::Greater
-            } else if b.is_nan() {
-                core::cmp::Ordering::Less
-            } else if *a == 0.0 && *b == 0.0 {
-                a.is_sign_positive().cmp(&b.is_sign_positive())
+    for i in 1..vals.len() {
+        let mut j = i;
+        while j > 0 {
+            let cb = vm.root_at(r_cmp);
+            let r = vm
+                .call_value(
+                    cb,
+                    Value::UNDEFINED,
+                    &[Value::from_f64(vals[j - 1]), Value::from_f64(vals[j])],
+                )
+                .inspect_err(|_| vm.pop_roots(saved))?;
+            let cn = crate::coerce::to_number(vm, r).inspect_err(|_| vm.pop_roots(saved))?;
+            if cn > 0.0 {
+                vals.swap(j - 1, j);
+                j -= 1;
             } else {
-                a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal)
-            }
-        });
-    } else {
-        for i in 1..vals.len() {
-            let mut j = i;
-            while j > 0 {
-                let cb = vm.root_at(r_cmp);
-                let r = vm
-                    .call_value(
-                        cb,
-                        Value::UNDEFINED,
-                        &[Value::from_f64(vals[j - 1]), Value::from_f64(vals[j])],
-                    )
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-                let cn = crate::coerce::to_number(vm, r).inspect_err(|_| vm.pop_roots(saved))?;
-                if cn > 0.0 {
-                    vals.swap(j - 1, j);
-                    j -= 1;
-                } else {
-                    break;
-                }
+                break;
             }
         }
     }

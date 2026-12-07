@@ -784,9 +784,9 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if (((bid >= 424u && bid <= 431u && bid != 430u) || (bid >= 434u && bid <= 441u && bid != 440u))
+    } else if (((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u))
         && vm->dataview_shape_id != 0u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
-        /* DataView.prototype.{get,set}{Int8,Uint8,Int16,Uint16,Int32,Uint32,Float64} C fast path */
+        /* DataView.prototype.{get,set}{Int8,Uint8,Int16,Uint16,Int32,Uint32,Float32,Float64} C fast path */
         const uint8_t *dvo = cage + (uint32_t)slow_this;
         uint64_t dhdr; memcpy(&dhdr, dvo, 8);
         if (__builtin_expect(((uint32_t)dhdr & 0xffu) == CELL_OBJECT
@@ -813,7 +813,7 @@ int ibex_try_call_native_fast(
                     uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
                     int is_get = (bid <= 431u);
                     uint32_t k = is_get ? (bid - 424u) : (bid - 434u);
-                    uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 5u) ? 4u : 8u;
+                    uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 6u) ? 4u : 8u;
                     if (__builtin_expect(((uint32_t)abhdr & 0xffu) == CELL_ARRAY_BUFFER
                         && ept_resolve(vm, ab_h, EPT_KIND_BUFFER, &ab_dp, &ab_ept_len)
                         && (uint64_t)voff + (uint64_t)vlen <= (uint64_t)ab_len
@@ -835,10 +835,12 @@ int ibex_try_call_native_fast(
                                     uint16_t raw; memcpy(&raw, cell_p, 2);
                                     if (!le) raw = __builtin_bswap16(raw);
                                     dv = (k == 2u) ? (double)(int16_t)raw : (double)raw;
-                                } else if (k <= 5u) {
+                                } else if (k <= 6u) {
                                     uint32_t raw; memcpy(&raw, cell_p, 4);
                                     if (!le) raw = __builtin_bswap32(raw);
-                                    dv = (k == 4u) ? (double)(int32_t)raw : (double)raw;
+                                    if (k == 4u) dv = (double)(int32_t)raw;
+                                    else if (k == 5u) dv = (double)raw;
+                                    else { float fv; memcpy(&fv, &raw, 4); dv = (double)fv; }
                                 } else {
                                     uint64_t raw; memcpy(&raw, cell_p, 8);
                                     if (!le) raw = __builtin_bswap64(raw);
@@ -862,8 +864,10 @@ int ibex_try_call_native_fast(
                                     uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
                                     if (!le) raw = __builtin_bswap16(raw);
                                     memcpy(cell_p, &raw, 2);
-                                } else if (k <= 5u) {
-                                    uint32_t raw = (uint32_t)js_to_i32(sv_d);
+                                } else if (k <= 6u) {
+                                    uint32_t raw;
+                                    if (k == 6u) { float fv = (float)sv_d; memcpy(&raw, &fv, 4); }
+                                    else raw = (uint32_t)js_to_i32(sv_d);
                                     if (!le) raw = __builtin_bswap32(raw);
                                     memcpy(cell_p, &raw, 4);
                                 } else {

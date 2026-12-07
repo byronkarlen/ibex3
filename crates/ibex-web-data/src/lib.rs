@@ -58,7 +58,7 @@ pub use ws::{
 ///          "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA`
 #[cfg(any(feature = "headers", feature = "http-types", feature = "ws-types"))]
 #[inline]
-pub(crate) fn is_tchar(b: u8) -> bool {
+pub fn is_tchar(b: u8) -> bool {
     matches!(
         b,
         b'!' | b'#'

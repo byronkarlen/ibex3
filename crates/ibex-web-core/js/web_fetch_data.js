@@ -12,13 +12,16 @@ export function init(bridge, streamsInternal) {
   let headersIsImmutable;
   let headersGetRawEntries;
   let headersMakeImmutable;
+  let headersMakeImmutableTrusted;
   let headersCheckBrand;
   let blobGetBytes;
   let blobIsBlob;
+  let blobFromOwnedBytes;
   let fileIsFile;
   let formDataGetEntries;
   let formDataIsFormData;
   let formDataFromEntries;
+  const INTERNAL_BLOB_OWNED = Object.create(null);
 
   function toByteView(part) {
     if (part instanceof ArrayBuffer) {
@@ -64,6 +67,14 @@ export function init(bridge, streamsInternal) {
         h.#guard = "immutable";
         return h;
       };
+      headersMakeImmutableTrusted = (pairs) => {
+        const h = new Headers();
+        if (pairs !== undefined && pairs !== null) {
+          h.#entries = pairs;
+        }
+        h.#guard = "immutable";
+        return h;
+      };
     }
 
     constructor(init = undefined) {
@@ -74,7 +85,7 @@ export function init(bridge, streamsInternal) {
       if (#entries in init) {
         const src = init.#entries;
         for (let i = 0; i < src.length; i++) {
-          this.append(src[i][0], src[i][1]);
+          this.#entries.push([src[i][0], src[i][1]]);
         }
         return;
       }
@@ -266,9 +277,18 @@ export function init(bridge, streamsInternal) {
     static {
       blobIsBlob = (v) => v !== null && v !== undefined && typeof v === "object" && (#bytes in v);
       blobGetBytes = (b) => b.#bytes;
+      blobFromOwnedBytes = (u8, normalizedType) => {
+        const b = new Blob(INTERNAL_BLOB_OWNED);
+        b.#bytes = u8;
+        b.#type = normalizedType;
+        return b;
+      };
     }
 
     constructor(blobParts = undefined, options = undefined) {
+      if (blobParts === INTERNAL_BLOB_OWNED) {
+        return;
+      }
       let endings = "transparent";
       let type = "";
       if (options !== undefined && options !== null) {
@@ -282,7 +302,8 @@ export function init(bridge, streamsInternal) {
           }
         }
         if (options.type !== undefined) {
-          type = bridge.normalizeMimeType(String(options.type));
+          const rawType = String(options.type);
+          type = rawType === "" ? "" : bridge.normalizeMimeType(rawType);
         }
       }
       this.#type = type;
@@ -313,13 +334,19 @@ export function init(bridge, streamsInternal) {
         chunks.push(u8);
         total += u8.byteLength;
       }
-      const merged = new Uint8Array(total);
-      let off = 0;
-      for (let i = 0; i < chunks.length; i++) {
-        merged.set(chunks[i], off);
-        off += chunks[i].byteLength;
+      if (chunks.length === 0) {
+        this.#bytes = new Uint8Array(0);
+      } else if (chunks.length === 1) {
+        this.#bytes = chunks[0];
+      } else {
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          merged.set(chunks[i], off);
+          off += chunks[i].byteLength;
+        }
+        this.#bytes = merged;
       }
-      this.#bytes = merged;
     }
 
     get size() { return this.#bytes.byteLength; }
@@ -340,8 +367,9 @@ export function init(bridge, streamsInternal) {
       const relEnd = clampIdx(end, size);
       const span = Math.max(relEnd - relStart, 0);
       const sliced = this.#bytes.slice(relStart, relStart + span);
-      const ct = contentType === undefined ? "" : bridge.normalizeMimeType(String(contentType));
-      return new Blob([sliced], { type: ct });
+      const rawCt = contentType === undefined ? "" : String(contentType);
+      const ct = rawCt === "" ? "" : bridge.normalizeMimeType(rawCt);
+      return blobFromOwnedBytes(sliced, ct);
     }
 
     async arrayBuffer() {
@@ -566,8 +594,10 @@ export function init(bridge, streamsInternal) {
     headersIsImmutable,
     headersGetRawEntries,
     headersMakeImmutable,
+    headersMakeImmutableTrusted,
     blobIsBlob,
     blobGetBytes,
+    blobFromOwnedBytes,
     fileIsFile,
     formDataIsFormData,
     formDataGetEntries,

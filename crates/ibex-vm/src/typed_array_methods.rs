@@ -85,6 +85,243 @@ fn ta_at(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     get_elem_checked(vm, ptr, k as usize)
 }
 
+fn bigint_exact_u64(vm: &Vm, val: Value, signed: bool) -> Option<u64> {
+    let bi = crate::bigint::read_bigint(vm, val.as_ptr()?);
+    if bi.limbs.len() > 2 {
+        return None;
+    }
+    let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+    let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+    let mag = lo | (hi << 32);
+    if !signed {
+        if bi.neg && mag != 0 {
+            return None;
+        }
+        Some(mag)
+    } else if !bi.neg {
+        (mag <= i64::MAX as u64).then_some(mag)
+    } else if mag == 0 {
+        Some(0)
+    } else {
+        (mag <= (i64::MIN as u64)).then_some(mag.wrapping_neg())
+    }
+}
+
+#[derive(Copy, Clone)]
+struct SearchRange {
+    start: usize,
+    end_inclusive: usize,
+    reverse: bool,
+}
+
+/// Fast raw-memory search for `TypedArray.prototype.{indexOf,lastIndexOf,includes}`.
+/// Resolves EPT once and uses NEON/SSE2 SIMD for 1-byte and 2-byte kinds.
+fn ta_find_numeric(
+    vm: &Vm,
+    ptr: HeapPtr32,
+    kind: TypedArrayKind,
+    len: usize,
+    range: SearchRange,
+    target: f64,
+    same_value_zero: bool,
+) -> Option<usize> {
+    let SearchRange {
+        start,
+        end_inclusive,
+        reverse,
+    } = range;
+    if len == 0 || start > end_inclusive || end_inclusive >= len {
+        return None;
+    }
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    let es = typed_array_elem_size(kind);
+    let base = crate::typed_array::ta_resolve_bytes(vm, ta, 0, len * es)?;
+    let count = end_inclusive - start + 1;
+    match kind {
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped | TypedArrayKind::Int8 => {
+            let needle = if kind == TypedArrayKind::Int8 {
+                if !target.is_finite() || target.fract() != 0.0 || !(-128.0..=127.0).contains(&target) {
+                    return None;
+                }
+                (target as i8) as u8
+            } else {
+                if !target.is_finite() || target.fract() != 0.0 || !(0.0..=255.0).contains(&target) {
+                    return None;
+                }
+                target as u8
+            };
+            let slice = unsafe { core::slice::from_raw_parts(base.add(start), count) };
+            if reverse {
+                slice.iter().rposition(|&b| b == needle).map(|i| start + i)
+            } else {
+                crate::simd::find_byte_simd(slice, needle).map(|i| start + i)
+            }
+        }
+        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => {
+            let needle = if kind == TypedArrayKind::Int16 {
+                if !target.is_finite() || target.fract() != 0.0 || !(-32768.0..=32767.0).contains(&target) {
+                    return None;
+                }
+                (target as i16) as u16
+            } else {
+                if !target.is_finite() || target.fract() != 0.0 || !(0.0..=65535.0).contains(&target) {
+                    return None;
+                }
+                target as u16
+            };
+            let bytes = unsafe { core::slice::from_raw_parts(base.add(start * 2), count * 2) };
+            if reverse {
+                for i in (0..count).rev() {
+                    let v = unsafe { core::ptr::read_unaligned(bytes.as_ptr().add(i * 2) as *const u16) };
+                    if v == needle {
+                        return Some(start + i);
+                    }
+                }
+                None
+            } else {
+                crate::simd::find_u16_le_bytes_simd(bytes, needle).map(|i| start + i)
+            }
+        }
+        TypedArrayKind::Int32 | TypedArrayKind::Uint32 => {
+            let needle = if kind == TypedArrayKind::Int32 {
+                if !target.is_finite()
+                    || target.fract() != 0.0
+                    || !(i32::MIN as f64..=i32::MAX as f64).contains(&target)
+                {
+                    return None;
+                }
+                (target as i32) as u32
+            } else {
+                if !target.is_finite()
+                    || target.fract() != 0.0
+                    || !(0.0..=u32::MAX as f64).contains(&target)
+                {
+                    return None;
+                }
+                target as u32
+            };
+            let p = unsafe { base.add(start * 4) };
+            if (p as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+                let slice = unsafe { core::slice::from_raw_parts(p as *const u32, count) };
+                if reverse {
+                    slice.iter().rposition(|&x| x == needle).map(|i| start + i)
+                } else {
+                    slice.iter().position(|&x| x == needle).map(|i| start + i)
+                }
+            } else if reverse {
+                for i in (0..count).rev() {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 4) as *const u32) };
+                    if v == needle {
+                        return Some(start + i);
+                    }
+                }
+                None
+            } else {
+                for i in 0..count {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 4) as *const u32) };
+                    if v == needle {
+                        return Some(start + i);
+                    }
+                }
+                None
+            }
+        }
+        TypedArrayKind::Float32 => {
+            let find_nan = same_value_zero && target.is_nan();
+            if !find_nan {
+                if target.is_nan() {
+                    return None;
+                }
+                let f = target as f32;
+                if (f as f64) != target {
+                    return None;
+                }
+            }
+            let f_target = target as f32;
+            let p = unsafe { base.add(start * 4) };
+            if reverse {
+                for i in (0..count).rev() {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 4) as *const f32) };
+                    if (find_nan && v.is_nan()) || (!find_nan && v == f_target) {
+                        return Some(start + i);
+                    }
+                }
+            } else {
+                for i in 0..count {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 4) as *const f32) };
+                    if (find_nan && v.is_nan()) || (!find_nan && v == f_target) {
+                        return Some(start + i);
+                    }
+                }
+            }
+            None
+        }
+        TypedArrayKind::Float64 => {
+            let find_nan = same_value_zero && target.is_nan();
+            if !find_nan && target.is_nan() {
+                return None;
+            }
+            let p = unsafe { base.add(start * 8) };
+            if reverse {
+                for i in (0..count).rev() {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 8) as *const f64) };
+                    if (find_nan && v.is_nan()) || (!find_nan && v == target) {
+                        return Some(start + i);
+                    }
+                }
+            } else {
+                for i in 0..count {
+                    let v = unsafe { core::ptr::read_unaligned(p.add(i * 8) as *const f64) };
+                    if (find_nan && v.is_nan()) || (!find_nan && v == target) {
+                        return Some(start + i);
+                    }
+                }
+            }
+            None
+        }
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => None,
+    }
+}
+
+fn ta_find_bigint(
+    vm: &Vm,
+    ptr: HeapPtr32,
+    kind: TypedArrayKind,
+    len: usize,
+    range: SearchRange,
+    search_val: Value,
+) -> Option<usize> {
+    let SearchRange {
+        start,
+        end_inclusive,
+        reverse,
+    } = range;
+    if len == 0 || start > end_inclusive || end_inclusive >= len || !search_val.is_bigint() {
+        return None;
+    }
+    let needle = bigint_exact_u64(vm, search_val, kind == TypedArrayKind::BigInt64)?;
+    let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    let base = crate::typed_array::ta_resolve_bytes(vm, ta, 0, len * 8)?;
+    let count = end_inclusive - start + 1;
+    let p = unsafe { base.add(start * 8) };
+    if reverse {
+        for i in (0..count).rev() {
+            let v = unsafe { core::ptr::read_unaligned(p.add(i * 8) as *const u64) };
+            if v == needle {
+                return Some(start + i);
+            }
+        }
+    } else {
+        for i in 0..count {
+            let v = unsafe { core::ptr::read_unaligned(p.add(i * 8) as *const u64) };
+            if v == needle {
+                return Some(start + i);
+            }
+        }
+    }
+    None
+}
+
 fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, kind, len) = require_typed_array(vm, this_val, "indexOf")?;
     if len == 0 {
@@ -100,8 +337,8 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     };
     let ptr = vm.root_at(saved).as_ptr().unwrap();
     let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
     if from >= len as f64 {
-        vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
     let start = if from >= 0.0 {
@@ -111,40 +348,21 @@ fn ta_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     };
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
     if is_typed_array_detached(vm, ta) {
-        vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
-    if matches!(kind, ibex_heap::TypedArrayKind::BigInt64 | ibex_heap::TypedArrayKind::BigUint64) {
-        if !search_live.is_bigint() {
-            vm.pop_roots(saved);
-            return Ok(Value::from_f64(-1.0));
-        }
-        for i in start..len {
-            let p_live = vm.root_at(saved).as_ptr().unwrap();
-            let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
-            let s_live = vm.root_at(r_search);
-            if crate::bigint::bigint_cmp(vm, v.as_ptr().unwrap(), s_live.as_ptr().unwrap()) == std::cmp::Ordering::Equal {
-                vm.pop_roots(saved);
-                return Ok(Value::from_f64(i as f64));
-            }
-        }
-        vm.pop_roots(saved);
-        return Ok(Value::from_f64(-1.0));
-    }
-    vm.pop_roots(saved);
-    if !search_live.is_number() {
-        return Ok(Value::from_f64(-1.0));
-    }
-    let target = search_live.as_f64().unwrap();
-    if target.is_nan() {
-        return Ok(Value::from_f64(-1.0));
-    }
-    for i in start..len {
-        if typed_array_get_f64(vm, ptr, i) == target {
-            return Ok(Value::from_f64(i as f64));
-        }
-    }
-    Ok(Value::from_f64(-1.0))
+    let range = SearchRange {
+        start,
+        end_inclusive: len - 1,
+        reverse: false,
+    };
+    let found = if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+        ta_find_bigint(vm, ptr, kind, len, range, search_live)
+    } else if let Some(target) = search_live.as_f64() {
+        ta_find_numeric(vm, ptr, kind, len, range, target, false)
+    } else {
+        None
+    };
+    Ok(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
 }
 
 fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -162,51 +380,32 @@ fn ta_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Valu
     };
     let ptr = vm.root_at(saved).as_ptr().unwrap();
     let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
     let k = if from >= 0.0 {
         from.min((len - 1) as f64)
     } else {
         (len as f64) + from
     };
     if k < 0.0 {
-        vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
     if is_typed_array_detached(vm, ta) {
-        vm.pop_roots(saved);
         return Ok(Value::from_f64(-1.0));
     }
-    if matches!(kind, ibex_heap::TypedArrayKind::BigInt64 | ibex_heap::TypedArrayKind::BigUint64) {
-        if !search_live.is_bigint() {
-            vm.pop_roots(saved);
-            return Ok(Value::from_f64(-1.0));
-        }
-        for i in (0..=(k as usize)).rev() {
-            let p_live = vm.root_at(saved).as_ptr().unwrap();
-            let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
-            let s_live = vm.root_at(r_search);
-            if crate::bigint::bigint_cmp(vm, v.as_ptr().unwrap(), s_live.as_ptr().unwrap()) == std::cmp::Ordering::Equal {
-                vm.pop_roots(saved);
-                return Ok(Value::from_f64(i as f64));
-            }
-        }
-        vm.pop_roots(saved);
-        return Ok(Value::from_f64(-1.0));
-    }
-    vm.pop_roots(saved);
-    if !search_live.is_number() {
-        return Ok(Value::from_f64(-1.0));
-    }
-    let target = search_live.as_f64().unwrap();
-    if target.is_nan() {
-        return Ok(Value::from_f64(-1.0));
-    }
-    for i in (0..=(k as usize)).rev() {
-        if typed_array_get_f64(vm, ptr, i) == target {
-            return Ok(Value::from_f64(i as f64));
-        }
-    }
-    Ok(Value::from_f64(-1.0))
+    let range = SearchRange {
+        start: 0,
+        end_inclusive: k as usize,
+        reverse: true,
+    };
+    let found = if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+        ta_find_bigint(vm, ptr, kind, len, range, search_live)
+    } else if let Some(target) = search_live.as_f64() {
+        ta_find_numeric(vm, ptr, kind, len, range, target, false)
+    } else {
+        None
+    };
+    Ok(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
 }
 
 fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -224,8 +423,8 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     };
     let ptr = vm.root_at(saved).as_ptr().unwrap();
     let search_live = vm.root_at(r_search);
+    vm.pop_roots(saved);
     if from >= len as f64 {
-        vm.pop_roots(saved);
         return Ok(Value::FALSE);
     }
     let start = if from >= 0.0 {
@@ -235,38 +434,21 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     };
     let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
     if is_typed_array_detached(vm, ta) {
-        vm.pop_roots(saved);
         return Ok(Value::FALSE);
     }
-    if matches!(kind, ibex_heap::TypedArrayKind::BigInt64 | ibex_heap::TypedArrayKind::BigUint64) {
-        if !search_live.is_bigint() {
-            vm.pop_roots(saved);
-            return Ok(Value::FALSE);
-        }
-        for i in start..len {
-            let p_live = vm.root_at(saved).as_ptr().unwrap();
-            let v = typed_array_get_val(vm, p_live, i).inspect_err(|_| vm.pop_roots(saved))?;
-            let s_live = vm.root_at(r_search);
-            if crate::bigint::bigint_cmp(vm, v.as_ptr().unwrap(), s_live.as_ptr().unwrap()) == std::cmp::Ordering::Equal {
-                vm.pop_roots(saved);
-                return Ok(Value::TRUE);
-            }
-        }
-        vm.pop_roots(saved);
-        return Ok(Value::FALSE);
-    }
-    vm.pop_roots(saved);
-    if !search_live.is_number() {
-        return Ok(Value::FALSE);
-    }
-    let target = search_live.as_f64().unwrap();
-    for i in start..len {
-        let v = typed_array_get_f64(vm, ptr, i);
-        if (target.is_nan() && v.is_nan()) || v == target {
-            return Ok(Value::TRUE);
-        }
-    }
-    Ok(Value::FALSE)
+    let range = SearchRange {
+        start,
+        end_inclusive: len - 1,
+        reverse: false,
+    };
+    let found = if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
+        ta_find_bigint(vm, ptr, kind, len, range, search_live)
+    } else if let Some(target) = search_live.as_f64() {
+        ta_find_numeric(vm, ptr, kind, len, range, target, true)
+    } else {
+        None
+    };
+    Ok(Value::from_bool(found.is_some()))
 }
 
 fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
@@ -336,24 +518,193 @@ fn ta_copy_within(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value,
     Ok(scope.get(h_this))
 }
 
-fn ta_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
-    let (_, _, len) = require_typed_array(vm, this_val, "reverse")?;
-    let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
-    for i in 0..(len / 2) {
-        let j = len - 1 - i;
-        let ptr = scope.get_ptr(h_this);
-        let a = typed_array_get_val(scope.vm(), ptr, i)?;
-        let h_a = scope.root(a);
-        let ptr = scope.get_ptr(h_this);
-        let b = typed_array_get_val(scope.vm(), ptr, j)?;
-        let ptr = scope.get_ptr(h_this);
-        typed_array_set_val(scope.vm(), ptr, i, b)?;
-        let ptr = scope.get_ptr(h_this);
-        let av = scope.get(h_a);
-        typed_array_set_val(scope.vm(), ptr, j, av)?;
+/// Reverse `len` contiguous `elem_size`-byte elements in-place (works for all 11 TypedArray kinds).
+pub(crate) unsafe fn reverse_raw_elements(base: *mut u8, len: usize, elem_size: usize) {
+    if len <= 1 {
+        return;
     }
-    Ok(scope.get(h_this))
+    match elem_size {
+        1 => unsafe { core::slice::from_raw_parts_mut(base, len) }.reverse(),
+        2 => {
+            if (base as usize).is_multiple_of(2) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut u16, len) }.reverse();
+            } else {
+                for i in 0..(len / 2) {
+                    let j = len - 1 - i;
+                    unsafe {
+                        let a = core::ptr::read_unaligned(base.add(i * 2) as *const u16);
+                        let b = core::ptr::read_unaligned(base.add(j * 2) as *const u16);
+                        core::ptr::write_unaligned(base.add(i * 2) as *mut u16, b);
+                        core::ptr::write_unaligned(base.add(j * 2) as *mut u16, a);
+                    }
+                }
+            }
+        }
+        4 => {
+            if (base as usize).is_multiple_of(4) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut u32, len) }.reverse();
+            } else {
+                for i in 0..(len / 2) {
+                    let j = len - 1 - i;
+                    unsafe {
+                        let a = core::ptr::read_unaligned(base.add(i * 4) as *const u32);
+                        let b = core::ptr::read_unaligned(base.add(j * 4) as *const u32);
+                        core::ptr::write_unaligned(base.add(i * 4) as *mut u32, b);
+                        core::ptr::write_unaligned(base.add(j * 4) as *mut u32, a);
+                    }
+                }
+            }
+        }
+        8 => {
+            if (base as usize).is_multiple_of(8) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut u64, len) }.reverse();
+            } else {
+                for i in 0..(len / 2) {
+                    let j = len - 1 - i;
+                    unsafe {
+                        let a = core::ptr::read_unaligned(base.add(i * 8) as *const u64);
+                        let b = core::ptr::read_unaligned(base.add(j * 8) as *const u64);
+                        core::ptr::write_unaligned(base.add(i * 8) as *mut u64, b);
+                        core::ptr::write_unaligned(base.add(j * 8) as *mut u64, a);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn ta_reverse(vm: &mut Vm, this_val: Value) -> Result<Value, Value> {
+    let (ptr, kind, len) = require_typed_array(vm, this_val, "reverse")?;
+    if len > 1 {
+        let es = typed_array_elem_size(kind);
+        let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+        if let Some(base) = crate::typed_array::ta_resolve_bytes(vm, ta, 0, len * es) {
+            unsafe { reverse_raw_elements(base, len, es) };
+        }
+    }
+    Ok(this_val)
+}
+
+#[inline]
+fn compare_f32_ecma(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if a < b {
+                Ordering::Less
+            } else if a > b {
+                Ordering::Greater
+            } else if a == 0.0 {
+                a.is_sign_positive().cmp(&b.is_sign_positive())
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+/// Sort `len` elements of `kind` in-place using ECMA-262 default numeric order (`-0 < +0`, `NaN` last).
+pub(crate) unsafe fn sort_typed_array_default(base: *mut u8, len: usize, kind: TypedArrayKind) {
+    if len <= 1 {
+        return;
+    }
+    macro_rules! sort_int_slice {
+        ($ty:ty) => {{
+            if (base as usize).is_multiple_of(core::mem::align_of::<$ty>()) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut $ty, len) }.sort_unstable();
+            } else {
+                let mut tmp = Vec::with_capacity(len);
+                for i in 0..len {
+                    tmp.push(unsafe {
+                        core::ptr::read_unaligned(base.add(i * core::mem::size_of::<$ty>()) as *const $ty)
+                    });
+                }
+                tmp.sort_unstable();
+                for (i, v) in tmp.into_iter().enumerate() {
+                    unsafe {
+                        core::ptr::write_unaligned(base.add(i * core::mem::size_of::<$ty>()) as *mut $ty, v);
+                    }
+                }
+            }
+        }};
+    }
+    match kind {
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+            let slice = unsafe { core::slice::from_raw_parts_mut(base, len) };
+            if len >= 256 {
+                let mut counts = [0usize; 256];
+                for &b in slice.iter() {
+                    counts[b as usize] += 1;
+                }
+                let mut off = 0usize;
+                for (val, &c) in counts.iter().enumerate() {
+                    if c > 0 {
+                        slice[off..off + c].fill(val as u8);
+                        off += c;
+                    }
+                }
+            } else {
+                slice.sort_unstable();
+            }
+        }
+        TypedArrayKind::Int8 => {
+            let slice = unsafe { core::slice::from_raw_parts_mut(base as *mut i8, len) };
+            if len >= 256 {
+                let mut counts = [0usize; 256];
+                for &b in slice.iter() {
+                    counts[((b as i16) + 128) as usize] += 1;
+                }
+                let mut off = 0usize;
+                for (idx, &c) in counts.iter().enumerate() {
+                    if c > 0 {
+                        slice[off..off + c].fill((idx as i16 - 128) as i8);
+                        off += c;
+                    }
+                }
+            } else {
+                slice.sort_unstable();
+            }
+        }
+        TypedArrayKind::Int16 => sort_int_slice!(i16),
+        TypedArrayKind::Uint16 => sort_int_slice!(u16),
+        TypedArrayKind::Int32 => sort_int_slice!(i32),
+        TypedArrayKind::Uint32 => sort_int_slice!(u32),
+        TypedArrayKind::BigInt64 => sort_int_slice!(i64),
+        TypedArrayKind::BigUint64 => sort_int_slice!(u64),
+        TypedArrayKind::Float32 => {
+            if (base as usize).is_multiple_of(4) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut f32, len) }
+                    .sort_unstable_by(|a, b| compare_f32_ecma(*a, *b));
+            } else {
+                let mut tmp = Vec::with_capacity(len);
+                for i in 0..len {
+                    tmp.push(unsafe { core::ptr::read_unaligned(base.add(i * 4) as *const f32) });
+                }
+                tmp.sort_unstable_by(|a, b| compare_f32_ecma(*a, *b));
+                for (i, v) in tmp.into_iter().enumerate() {
+                    unsafe { core::ptr::write_unaligned(base.add(i * 4) as *mut f32, v) };
+                }
+            }
+        }
+        TypedArrayKind::Float64 => {
+            if (base as usize).is_multiple_of(8) {
+                unsafe { core::slice::from_raw_parts_mut(base as *mut f64, len) }
+                    .sort_unstable_by(|a, b| compare_ta_numeric(*a, *b));
+            } else {
+                let mut tmp = Vec::with_capacity(len);
+                for i in 0..len {
+                    tmp.push(unsafe { core::ptr::read_unaligned(base.add(i * 8) as *const f64) });
+                }
+                tmp.sort_unstable_by(|a, b| compare_ta_numeric(*a, *b));
+                for (i, v) in tmp.into_iter().enumerate() {
+                    unsafe { core::ptr::write_unaligned(base.add(i * 8) as *mut f64, v) };
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -486,17 +837,20 @@ fn ta_sort(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
         return Err(vm.make_type_error("TypedArray.prototype.sort comparator is not a function"));
     }
     let (ptr, kind, len) = require_typed_array(vm, this_val, "sort")?;
+    if cmp_fn.is_undefined() {
+        if len > 1 {
+            let es = typed_array_elem_size(kind);
+            let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+            if let Some(base) = crate::typed_array::ta_resolve_bytes(vm, ta, 0, len * es) {
+                unsafe { sort_typed_array_default(base, len, kind) };
+            }
+        }
+        return Ok(this_val);
+    }
     if matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64) {
         return sort_bigint_typed_array(vm, this_val, this_val, kind, len, cmp_fn);
     }
     let mut vals: Vec<f64> = (0..len).map(|i| typed_array_get_f64(vm, ptr, i)).collect();
-    if cmp_fn.is_undefined() {
-        vals.sort_by(|a, b| compare_ta_numeric(*a, *b));
-        for (i, v) in vals.into_iter().enumerate() {
-            typed_array_set_f64(vm, ptr, i, v);
-        }
-        return Ok(this_val);
-    }
     // Stable insertion/merge sort when a JS comparefn is supplied
     let saved = vm.push_root(this_val);
     let r_cmp = vm.push_root(cmp_fn);

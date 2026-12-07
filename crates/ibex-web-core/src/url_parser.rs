@@ -3,6 +3,8 @@
 //!
 //! @ref LLP 0006.002#1-ota-safe-modular-linking-only-pay-for-what-you-use — pure-Rust WHATWG URL parser
 
+use std::borrow::Cow;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub scheme: String,
@@ -33,12 +35,17 @@ fn is_c0_or_space(c: char) -> bool {
     (c as u32) <= 0x20
 }
 
-fn strip_tab_newline(s: &str) -> String {
+fn strip_tab_newline(s: &str) -> Cow<'_, str> {
     let trimmed = s.trim_matches(is_c0_or_space);
-    trimmed
-        .chars()
-        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect()
+    if !trimmed.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(
+        trimmed
+            .chars()
+            .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect(),
+    )
 }
 
 fn pct_encode_byte(out: &mut String, b: u8) {
@@ -49,7 +56,10 @@ fn pct_encode_byte(out: &mut String, b: u8) {
 }
 
 fn percent_encode_str(s: &str, encode_pred: fn(u8) -> bool) -> String {
-    let mut out = String::with_capacity(s.len());
+    if !s.bytes().any(encode_pred) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
     for &b in s.as_bytes() {
         if encode_pred(b) {
             pct_encode_byte(&mut out, b);
@@ -133,7 +143,12 @@ fn parse_host(raw: &str, special: bool) -> Result<String, &'static str> {
         }
         return Ok(percent_encode_str(raw, encode_c0));
     }
-    let decoded = percent_decode_lossy(raw);
+    let decoded: Cow<'_, str> = if raw.as_bytes().contains(&b'%') {
+        Cow::Owned(percent_decode_lossy(raw))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let mut has_upper = false;
     for &b in decoded.as_bytes() {
         if matches!(
             b,
@@ -141,15 +156,30 @@ fn parse_host(raw: &str, special: bool) -> Result<String, &'static str> {
         ) {
             return Err("forbidden domain code point");
         }
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        }
     }
-    let lower = decoded.to_ascii_lowercase();
+    let lower: Cow<'_, str> = if has_upper {
+        Cow::Owned(decoded.to_ascii_lowercase())
+    } else {
+        decoded
+    };
     if let Some(ipv4) = try_parse_ipv4(&lower)? {
         return Ok(ipv4.to_string());
     }
-    Ok(lower)
+    Ok(lower.into_owned())
 }
 
 fn try_parse_ipv4(s: &str) -> Result<Option<std::net::Ipv4Addr>, &'static str> {
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let last_label = trimmed.rsplit('.').next().unwrap_or("");
+    if last_label.is_empty() || !last_label.as_bytes()[0].is_ascii_digit() {
+        return Ok(None);
+    }
     let mut parts: Vec<&str> = s.split('.').collect();
     if parts.last() == Some(&"") {
         parts.pop();
@@ -284,7 +314,9 @@ fn is_double_dot(seg: &str) -> bool {
 }
 
 fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool) {
-    let mut cur = String::new();
+    let bytes = raw_path.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
     let flush = |segs: &mut Vec<String>, s: &str, is_end: bool| {
         if is_double_dot(s) {
             segs.pop();
@@ -299,20 +331,15 @@ fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool)
             segs.push(percent_encode_str(s, encode_path));
         }
     };
-    let bytes = raw_path.as_bytes();
-    let mut i = 0;
     while i < bytes.len() {
-        let ch = raw_path[i..].chars().next().unwrap();
-        let is_sep = ch == '/' || (special && ch == '\\');
-        if is_sep {
-            flush(segments, &cur, false);
-            cur.clear();
-        } else {
-            cur.push(ch);
+        let b = bytes[i];
+        if b == b'/' || (special && b == b'\\') {
+            flush(segments, &raw_path[start..i], false);
+            start = i + 1;
         }
-        i += ch.len_utf8();
+        i += 1;
     }
-    flush(segments, &cur, true);
+    flush(segments, &raw_path[start..], true);
 }
 
 fn split_query_and_fragment(s: &str) -> (&str, Option<&str>, Option<&str>) {
@@ -592,7 +619,24 @@ impl ParsedUrl {
     }
 
     pub fn href(&self) -> String {
-        let mut out = String::new();
+        use core::fmt::Write;
+        let path_len: usize = if let Some(ref op) = self.opaque_path {
+            op.len()
+        } else if self.path.is_empty() {
+            usize::from(is_special_scheme(&self.scheme))
+        } else {
+            self.path.iter().map(|s| s.len() + 1).sum()
+        };
+        let cap = self.scheme.len()
+            + 3
+            + self.username.len()
+            + self.password.len()
+            + self.host.as_ref().map_or(0, String::len)
+            + 8
+            + path_len
+            + self.query.as_ref().map_or(0, |q| q.len() + 1)
+            + self.fragment.as_ref().map_or(0, |f| f.len() + 1);
+        let mut out = String::with_capacity(cap);
         out.push_str(&self.scheme);
         out.push(':');
         if let Some(ref h) = self.host {
@@ -607,11 +651,21 @@ impl ParsedUrl {
             }
             out.push_str(h);
             if let Some(p) = self.port {
-                out.push(':');
-                out.push_str(&p.to_string());
+                let _ = write!(out, ":{p}");
             }
         }
-        out.push_str(&self.pathname());
+        if let Some(ref op) = self.opaque_path {
+            out.push_str(op);
+        } else if self.path.is_empty() {
+            if is_special_scheme(&self.scheme) {
+                out.push('/');
+            }
+        } else {
+            for seg in &self.path {
+                out.push('/');
+                out.push_str(seg);
+            }
+        }
         if let Some(ref q) = self.query {
             out.push('?');
             out.push_str(q);
@@ -669,7 +723,7 @@ impl ParsedUrl {
                 Some(end) => {
                     let after = &cleaned[end + 1..];
                     if after.is_empty() {
-                        (cleaned.as_str(), None)
+                        (cleaned.as_ref(), None)
                     } else if let Some(p) = after.strip_prefix(':') {
                         (&cleaned[..=end], Some(p))
                     } else {
@@ -681,7 +735,7 @@ impl ParsedUrl {
         } else if let Some(c) = cleaned.rfind(':') {
             (&cleaned[..c], Some(&cleaned[c + 1..]))
         } else {
-            (cleaned.as_str(), None)
+            (cleaned.as_ref(), None)
         };
         if let Ok(h) = parse_host(h_raw, special) {
             if special && h.is_empty() && self.scheme != "file" {
@@ -800,6 +854,36 @@ fn percent_decode_lossy(s: &str) -> String {
     String::from_utf8_lossy(&raw).into_owned()
 }
 
+/// Decode a single `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> UTF-8).
+pub fn decode_urlencoded_component(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
+        return Cow::Borrowed(s);
+    }
+    let mut raw = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            raw.push(b' ');
+            i += 1;
+        } else if b == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h1), Some(h2)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            raw.push(((h1 << 4) | h2) as u8);
+            i += 3;
+        } else {
+            raw.push(b);
+            i += 1;
+        }
+    }
+    Cow::Owned(String::from_utf8_lossy(&raw).into_owned())
+}
+
 /// Decode an `application/x-www-form-urlencoded` string (`+` -> space, `%XX` -> UTF-8).
 pub fn parse_urlencoded(input: &str) -> Vec<(String, String)> {
     let s = input.strip_prefix('?').unwrap_or(input);
@@ -815,37 +899,79 @@ pub fn parse_urlencoded(input: &str) -> Vec<(String, String)> {
             Some(i) => (&part[..i], &part[i + 1..]),
             None => (part, ""),
         };
-        let k = percent_decode_lossy(&k_raw.replace('+', " "));
-        let v = percent_decode_lossy(&v_raw.replace('+', " "));
-        out.push((k, v));
+        out.push((
+            decode_urlencoded_component(k_raw).into_owned(),
+            decode_urlencoded_component(v_raw).into_owned(),
+        ));
     }
     out
 }
 
-fn form_urlencode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Encode a single component per WHATWG `application/x-www-form-urlencoded` directly into `out`.
+pub fn form_urlencode_into(out: &mut String, s: &str) {
     for &b in s.as_bytes() {
         if b == b' ' {
             out.push('+');
         } else if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
             out.push(b as char);
         } else {
-            pct_encode_byte(&mut out, b);
+            pct_encode_byte(out, b);
         }
+    }
+}
+
+/// Encode a single component per WHATWG `application/x-www-form-urlencoded`, borrowing when already safe.
+pub fn form_urlencode_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_'))
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    form_urlencode_into(&mut out, s);
+    Cow::Owned(out)
+}
+
+/// Canonicalize a raw query string into `application/x-www-form-urlencoded` in a single pass.
+pub fn canonicalize_urlencoded(input: &str) -> String {
+    let s = input.strip_prefix('?').unwrap_or(input);
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut first = true;
+    for part in s.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        let (k_raw, v_raw) = match part.find('=') {
+            Some(i) => (&part[..i], &part[i + 1..]),
+            None => (part, ""),
+        };
+        let k = decode_urlencoded_component(k_raw);
+        let v = decode_urlencoded_component(v_raw);
+        form_urlencode_into(&mut out, &k);
+        out.push('=');
+        form_urlencode_into(&mut out, &v);
     }
     out
 }
 
 /// Serialize `URLSearchParams` pairs to `application/x-www-form-urlencoded`.
 pub fn serialize_urlencoded(pairs: &[(String, String)]) -> String {
-    let mut out = String::new();
+    let cap: usize = pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+    let mut out = String::with_capacity(cap);
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
             out.push('&');
         }
-        out.push_str(&form_urlencode_component(k));
+        form_urlencode_into(&mut out, k);
         out.push('=');
-        out.push_str(&form_urlencode_component(v));
+        form_urlencode_into(&mut out, v);
     }
     out
 }
