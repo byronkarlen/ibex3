@@ -60,7 +60,7 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if uses_alloc {
         out.push_str(IBX_KERNEL_ALLOC_H);
     }
-    if module_uses_print(module) {
+    if opts.emit_main || module_uses_print(module) {
         out.push_str("#include <stdio.h>\n");
     }
     out.push('\n');
@@ -992,6 +992,12 @@ impl<'a> FnCEmitter<'a> {
                         }
                         Ty::Bool => {
                             let _ = write!(self.out, "fputs(({v}) ? \"true\" : \"false\", stdout); ");
+                        }
+                        Ty::BytesView | Ty::StrSlice => {
+                            let _ = write!(
+                                self.out,
+                                "if (({v}).len > 0u) fwrite(({v}).ptr, 1, (size_t)(({v}).len), stdout); "
+                            );
                         }
                         _ => {
                             self.out.push_str("fputs(\"[value]\", stdout); ");

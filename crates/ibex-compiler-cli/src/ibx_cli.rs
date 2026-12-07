@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ibex_ts::{
-    CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, ModuleTheoremLock, SelfAuditOptions,
-    analyze_spec_strength, apply_diagnostic_fixes, check_and_certify_path,
-    check_and_certify_path_with_entry_src, check_and_certify_path_with_report,
-    check_and_certify_with_report, check_embeddable_module, check_theorem_lock,
-    compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c, emit_dts, emit_h_named,
-    emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift,
-    falsify_module, format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
-    format_facts_at_file_line_json, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
-    self_audit_module,
+    CEmitOptions, ContractMode, Diagnostic, FalsifyOptions, JsEmitOptions, ModuleTheoremLock,
+    SelfAuditOptions, Severity, analyze_spec_strength, apply_diagnostic_fixes,
+    check_and_certify_path, check_and_certify_path_with_entry_src,
+    check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
+    check_theorem_lock, compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c,
+    emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs,
+    emit_seam_rs, emit_swift, falsify_module, format_diagnostics_human, format_diagnostics_json,
+    format_facts_at_file_line, format_facts_at_file_line_json, format_repair_packets_json,
+    ibex_ts_prelude, sanitize_c_stem, self_audit_module,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -347,7 +347,10 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         return fail_early(2, "missing input file".into());
     };
 
-    if auto_fix && input_path != Path::new("-") {
+    if auto_fix {
+        if input_path == Path::new("-") {
+            return fail_early(2, "--fix / --fix-dry-run cannot be used with stdin (`-`)".into());
+        }
         let Ok(orig_src) = std::fs::read_to_string(&input_path) else {
             return fail_early(2, format!("failed to read {}", input_path.display()));
         };
@@ -356,6 +359,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         let canon_str = canon_in.to_string_lossy().into_owned();
         let raw_str = input_path.to_string_lossy().into_owned();
         let mut total_edits = 0usize;
+        let mut final_diags: Vec<Diagnostic> = Vec::new();
         for _ in 0..4 {
             let res = if fix_dry_run {
                 check_and_certify_path_with_entry_src(&input_path, Some(&src), certify_strict)
@@ -364,14 +368,19 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 check_and_certify_path(&input_path, certify_strict)
             };
             match res {
-                Ok(_) => break,
+                Ok(_) => {
+                    final_diags.clear();
+                    break;
+                }
                 Err(diags) => {
                     let entry_diags: Vec<_> = diags
-                        .into_iter()
+                        .iter()
                         .filter(|d| d.file == canon_str || d.file == raw_str)
+                        .cloned()
                         .collect();
                     let (next, applied) = apply_diagnostic_fixes(&src, &entry_diags);
                     if applied == 0 {
+                        final_diags = diags;
                         break;
                     }
                     src = next;
@@ -381,19 +390,32 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     {
                         return fail_early(2, format!("failed to write {}: {e}", input_path.display()));
                     }
+                    final_diags = diags;
                 }
             }
         }
         if fix_dry_run {
+            let dry_res = check_and_certify_path_with_entry_src(&input_path, Some(&src), certify_strict);
+            let rem_diags = match dry_res {
+                Ok(_) => Vec::new(),
+                Err((d, _)) => d,
+            };
+            let _ = final_diags;
+            let dry_ok = rem_diags.is_empty();
             if early_json {
+                let dj = format_diagnostics_json(&rem_diags);
+                let d_inner = strip_json_braces_and_ok(&dj).unwrap_or("\"diagnostics\":[]");
                 println!(
-                    "{{\"ok\":true,\"diagnostics\":[],\"editsApplied\":{total_edits},\"fixedSource\":{}}}",
+                    "{{\"ok\":{dry_ok},{d_inner},\"editsApplied\":{total_edits},\"fixedSource\":{}}}",
                     json_quote(&src)
                 );
             } else {
                 print!("{src}");
+                if !dry_ok {
+                    eprintln!("{}", format_diagnostics_human(&rem_diags));
+                }
             }
-            return ExitCode::SUCCESS;
+            return if dry_ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
         }
         eprintln!(
             "ibex3c --ibx --fix: applied {total_edits} edit(s) to {}",
@@ -456,7 +478,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
 
     let mut json_parts: Vec<String> = Vec::new();
     let mut overall_ok = true;
-    let mut has_diagnostics_field = false;
+    let mut top_diags: Vec<Diagnostic> = Vec::new();
+    let want_diagnostics_field = diagnostics_json || (certify && certify_json);
 
     if certify {
         if json_stdout_active && (certify_json || diagnostics_json) {
@@ -468,10 +491,6 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         } else {
             eprint!("{}", checked.report.format_human());
         }
-    }
-    if diagnostics_json || (certify && certify_json) {
-        json_parts.push("\"diagnostics\":[]".to_owned());
-        has_diagnostics_field = true;
     }
     if run_explain {
         let pj = format_repair_packets_json(&checked.report.repair_packets);
@@ -496,6 +515,19 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             Ok(ar) => {
                 if !ar.ok {
                     overall_ok = false;
+                    for v in &ar.violations {
+                        top_diags.push(Diagnostic {
+                            code: "IBX4002",
+                            severity: Severity::Error,
+                            file: checked.module.filename.clone(),
+                            line: 1,
+                            col: 1,
+                            message: format!("[SELF_AUDIT] `{}` ({}): {}", v.fn_name, v.kind, v.message),
+                            why: "Differential audit between checked and optimized lowerings detected a soundness or parity mismatch.".to_owned(),
+                            fix_hint: "Report this compiler soundness violation with the minimal reproducer.".to_owned(),
+                            edits: Vec::new(),
+                        });
+                    }
                 }
                 if json_stdout_active {
                     json_parts.push(format!("\"selfAudit\":{}", ar.format_json()));
@@ -506,7 +538,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             Err(e) => {
                 eprintln!("ibex3c --ibx --self-audit: {e}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
                 }
                 return ExitCode::from(2);
             }
@@ -521,6 +553,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 let lrep = check_theorem_lock(&base_lock, &cur_lock);
                 if !lrep.ok {
                     overall_ok = false;
+                    top_diags.extend(lrep.diagnostics.iter().cloned());
                 }
                 if json_stdout_active {
                     if lrep.ok {
@@ -542,7 +575,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 );
                 eprintln!("{msg}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &msg);
                 }
                 return ExitCode::from(2);
             }
@@ -561,7 +594,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             Err(e) => {
                 eprintln!("ibex3c --ibx --spec-strength: {e}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
                 }
                 return ExitCode::from(2);
             }
@@ -574,6 +607,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 if !frep.ok {
                     overall_ok = false;
                 }
+                if !frep.diagnostics.is_empty() {
+                    top_diags.extend(frep.diagnostics.iter().cloned());
+                }
                 if json_stdout_active {
                     json_parts.push(format!("\"falsify\":{}", frep.format_json().trim()));
                 } else if run_falsify || !frep.findings.is_empty() {
@@ -583,7 +619,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             Err(e) => {
                 eprintln!("ibex3c --ibx --falsify: {e}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
                 }
                 return ExitCode::from(1);
             }
@@ -592,7 +628,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
 
     if !overall_ok {
         if json_stdout_active {
-            emit_cli_json(false, &json_parts);
+            emit_cli_json_with_diags(false, &json_parts, want_diagnostics_field || !top_diags.is_empty(), &top_diags);
         }
         return ExitCode::from(1);
     }
@@ -627,7 +663,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     if wants_embed && let Err(e) = check_embeddable_module(&checked.module, &checked.report) {
         eprintln!("ibex3c --ibx: {e}");
         if json_stdout_active {
-            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+            emit_cli_json_error(&mut json_parts, &top_diags, &e);
         }
         return ExitCode::from(1);
     }
@@ -637,7 +673,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             let msg = format!("failed to write {}: {e}", path.display());
             eprintln!("ibex3c --ibx: {msg}");
             if json_stdout_active {
-                emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                emit_cli_json_error(&mut json_parts, &top_diags, &msg);
             }
             return Err(ExitCode::from(2));
         }
@@ -700,17 +736,24 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     {
         eprintln!("ibex3c --ibx: bundle failed: {e}");
         if json_stdout_active {
-            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &format!("bundle failed: {e}"));
+            emit_cli_json_error(&mut json_parts, &top_diags, &format!("bundle failed: {e}"));
         }
         return ExitCode::from(1);
     }
 
     let Some(out_path) = output else {
         if json_stdout_active {
-            emit_cli_json(true, &json_parts);
+            emit_cli_json_with_diags(true, &json_parts, want_diagnostics_field || !top_diags.is_empty(), &top_diags);
         }
         return ExitCode::SUCCESS;
     };
+
+    if out_path == Path::new("-") && json_stdout_active {
+        let msg = "cannot combine `-o -` (stdout) with JSON output flags".to_owned();
+        eprintln!("ibex3c --ibx: {msg}");
+        emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+        return ExitCode::from(2);
+    }
 
     let eff_target = target.unwrap_or_else(|| {
         match out_path.extension().and_then(|e| e.to_str()) {
@@ -726,7 +769,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             if let Err(e) = compile_c_to_binary(&c_src, &out_path, &c_opts) {
                 eprintln!("ibex3c --ibx: {e}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &e);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
                 }
                 return ExitCode::from(1);
             }
@@ -748,7 +791,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 let msg = format!("failed to write {}: {e}", out_path.display());
                 eprintln!("ibex3c --ibx: {msg}");
                 if json_stdout_active {
-                    emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                    emit_cli_json_error(&mut json_parts, &top_diags, &msg);
                 }
                 return ExitCode::from(2);
             }
@@ -760,7 +803,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                         let msg = format!("failed to write {}: {e}", out_path.display());
                         eprintln!("ibex3c --ibx: {msg}");
                         if json_stdout_active {
-                            emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                            emit_cli_json_error(&mut json_parts, &top_diags, &msg);
                         }
                         return ExitCode::from(2);
                     }
@@ -769,7 +812,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     let msg = format!(".ibc compile failed: {e}");
                     eprintln!("ibex3c --ibx: {msg}");
                     if json_stdout_active {
-                        emit_cli_json_error(&mut json_parts, has_diagnostics_field, &msg);
+                        emit_cli_json_error(&mut json_parts, &top_diags, &msg);
                     }
                     return ExitCode::from(1);
                 }
@@ -777,7 +820,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     }
     if json_stdout_active {
-        emit_cli_json(true, &json_parts);
+        emit_cli_json_with_diags(true, &json_parts, want_diagnostics_field || !top_diags.is_empty(), &top_diags);
     }
     ExitCode::SUCCESS
 }
@@ -795,20 +838,26 @@ fn strip_json_braces_and_ok(s: &str) -> Option<&str> {
     }
 }
 
-fn emit_cli_json(ok: bool, parts: &[String]) {
-    if parts.is_empty() {
+fn emit_cli_json_with_diags(ok: bool, parts: &[String], include_diags: bool, diags: &[Diagnostic]) {
+    let mut all = parts.to_vec();
+    if include_diags {
+        let dj = format_diagnostics_json(diags);
+        let d_inner = strip_json_braces_and_ok(&dj).unwrap_or("\"diagnostics\":[]");
+        all.push(d_inner.to_owned());
+    }
+    if all.is_empty() {
         println!("{{\"ok\":{ok}}}");
     } else {
-        println!("{{\"ok\":{ok},{}}}", parts.join(","));
+        println!("{{\"ok\":{ok},{}}}", all.join(","));
     }
 }
 
-fn emit_cli_json_error(parts: &mut Vec<String>, has_diagnostics_field: bool, err: &str) {
-    if !has_diagnostics_field {
-        parts.push("\"diagnostics\":[]".to_owned());
-    }
+fn emit_cli_json_error(parts: &mut Vec<String>, diags: &[Diagnostic], err: &str) {
+    let dj = format_diagnostics_json(diags);
+    let d_inner = strip_json_braces_and_ok(&dj).unwrap_or("\"diagnostics\":[]");
+    parts.push(d_inner.to_owned());
     parts.push(format!("\"error\":{}", json_quote(err)));
-    emit_cli_json(false, parts);
+    println!("{{\"ok\":false,{}}}", parts.join(","));
 }
 
 fn json_quote(s: &str) -> String {

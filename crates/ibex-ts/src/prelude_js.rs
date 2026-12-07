@@ -513,4 +513,8 @@ export class ValueArray {
   }
   clear() { this._items.length = 0; }
 }
+export function print(...args) {
+  const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;
+  console.log(...args.map((a) => (a instanceof Uint8Array && dec ? dec.decode(a) : a)));
+}
 "#;

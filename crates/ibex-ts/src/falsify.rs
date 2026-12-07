@@ -155,7 +155,8 @@ impl FalsifyReport {
 pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<FalsifyReport, String> {
     let t0 = Instant::now();
     let module = &checked.module;
-    let mut js = emit_js(
+    let mut js = String::from("const __ibxOrigLog = console.log.bind(console);\nconst print = () => {};\nconsole.log = () => {};\n");
+    js.push_str(&emit_js(
         module,
         &JsEmitOptions {
             esm_exports: false,
@@ -163,7 +164,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
             contracts: ContractMode::Check,
             force_checked_bounds: true,
         },
-    );
+    ));
 
     let import_spec = opts.import_specifier.clone().unwrap_or_else(|| {
         let base = module
@@ -231,7 +232,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
         js.push_str("] },\n");
     }
     js.push_str("];\n");
-    js.push_str("console.log(JSON.stringify(__ibxRunFalsify(__ibxTargets)));\n");
+    js.push_str("__ibxOrigLog(JSON.stringify(__ibxRunFalsify(__ibxTargets)));\n");
 
     let seq = FALSIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = std::env::temp_dir().join(format!(
@@ -701,7 +702,8 @@ function __ibxRunFalsify(targets) {
   for (const t of targets) {
     let tested = 0, skippedRequires = 0, bugMsg = null, argsExpr = "";
     // Deterministic execution-count budget (independent of machine wall clock).
-    for (let r = 0; r < __ibxFalsifyMaxVec; r++) {
+    const maxVec = t.params.length === 0 ? 1 : __ibxFalsifyMaxVec;
+    for (let r = 0; r < maxVec; r++) {
       const args = __ibxMakeVec(t.params, r);
       tested++;
       const res = __ibxTestOnce(t.name, t.fn, args, t.params);

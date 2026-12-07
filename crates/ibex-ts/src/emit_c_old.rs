@@ -249,6 +249,12 @@ impl<'a> FnCEmitter<'a> {
         if is_rec {
             self.out.push_str("    (void)ibx_depth;\n");
         }
+        for &vid in owned_vas {
+            let _ = writeln!(self.out, "    (void)l_{};", vid.0);
+        }
+        for ti in 0..va_temps.len() {
+            let _ = writeln!(self.out, "    (void)ibx_vatmp_{ti};");
+        }
         self.old_param_snaps.clear();
         for &pid in targets.buf_params.iter().chain(targets.val_params.iter()) {
             self.old_param_snaps.push((pid, format!("ibx_old_p_{}", pid.0)));
@@ -307,6 +313,12 @@ impl<'a> FnCEmitter<'a> {
             self.out.push_str(") {\n    (void)ibx_budget;\n    (void)ibx_msg;\n");
             if is_rec {
                 self.out.push_str("    (void)ibx_depth;\n");
+            }
+            for &pid in &self.func.params {
+                let _ = writeln!(self.out, "    (void)l_{};", pid.0);
+            }
+            for ti in 0..va_temps.len() {
+                let _ = writeln!(self.out, "    (void)ibx_vatmp_{ti};");
             }
             self.va_temp_slots = va_temps.to_vec();
             for stmt in &self.func.body[..req_prefix] {

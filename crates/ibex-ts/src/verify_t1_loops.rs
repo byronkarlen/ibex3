@@ -134,11 +134,14 @@ impl<'a> FnVerifier<'a> {
             self.facts = base_facts.clone();
             let o = self.exec_stmts(&mut a.body, arm_s);
             let arm_exit = o.normal.join(&o.breaks);
-            if !arm_exit.is_bottom() {
-                merged_facts = Some(match merged_facts {
-                    Some(prev) => prev.intersect(&self.facts),
-                    None => self.facts.clone(),
-                });
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
             }
             normal = join_preserving_union_arms(&normal, &arm_exit, self.vmap);
             continues = continues.join(&o.continues);
@@ -148,11 +151,14 @@ impl<'a> FnVerifier<'a> {
             self.facts = base_facts.clone();
             let o = self.exec_stmts(default_body, state);
             let arm_exit = o.normal.join(&o.breaks);
-            if !arm_exit.is_bottom() {
-                merged_facts = Some(match merged_facts {
-                    Some(prev) => prev.intersect(&self.facts),
-                    None => self.facts.clone(),
-                });
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
             }
             normal = normal.join(&arm_exit);
             continues = continues.join(&o.continues);
@@ -163,6 +169,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal,
             breaks,
+            break_facts: None,
             continues,
             returns,
         }
@@ -196,11 +203,14 @@ impl<'a> FnVerifier<'a> {
             self.facts = base_facts.clone();
             let o = self.exec_stmts(body, arm_s);
             let arm_exit = o.normal.join(&o.breaks);
-            if !arm_exit.is_bottom() {
-                merged_facts = Some(match merged_facts {
-                    Some(prev) => prev.intersect(&self.facts),
-                    None => self.facts.clone(),
-                });
+            if !o.normal.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+            }
+            if !o.breaks.is_bottom() {
+                merged_facts = crate::verify_t1::join_opt_facts(
+                    merged_facts,
+                    Some(o.break_facts.unwrap_or_default()),
+                );
             }
             normal = normal.join(&arm_exit);
             continues = continues.join(&o.continues);
@@ -213,11 +223,14 @@ impl<'a> FnVerifier<'a> {
             self.exec_stmts(default_body, state)
         };
         let def_exit = o_def.normal.join(&o_def.breaks);
-        if !def_exit.is_bottom() {
-            merged_facts = Some(match merged_facts {
-                Some(prev) => prev.intersect(&self.facts),
-                None => self.facts.clone(),
-            });
+        if !o_def.normal.is_bottom() {
+            merged_facts = crate::verify_t1::join_opt_facts(merged_facts, Some(self.facts.clone()));
+        }
+        if !o_def.breaks.is_bottom() {
+            merged_facts = crate::verify_t1::join_opt_facts(
+                merged_facts,
+                Some(o_def.break_facts.unwrap_or_default()),
+            );
         }
         self.cur_stmt_in_block = prev_in_block;
         self.facts = merged_facts.unwrap_or(base_facts);
@@ -227,6 +240,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal,
             breaks: Dbm::bottom(n),
+            break_facts: None,
             continues,
             returns,
         }
@@ -385,10 +399,16 @@ impl<'a> FnVerifier<'a> {
             let mut modified = BTreeSet::new();
             modified.insert(cf.iv);
             collect_assigned_locals(&cf.body, &mut modified);
+            let mut touched_param_va = false;
             for l in modified {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l))
+                    && self.vmap.param_va_len_vars.contains(&lv)
+                {
+                    touched_param_va = true;
+                }
                 forget_local_dbm(&mut fallback, l, self.vmap);
             }
-            if crate::verify_v010::stmts_touch_global_va(&cf.body) {
+            if touched_param_va || crate::verify_v010::stmts_touch_global_va(&cf.body) {
                 crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
                 crate::verify_v010::havoc_all_param_va_lens(&mut fallback, self.vmap);
             }
@@ -435,10 +455,16 @@ impl<'a> FnVerifier<'a> {
         loop_mod_locals.insert(cf.iv);
         collect_assigned_locals(&cf.body, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
+        let mut loop_touched_param_va = false;
         for l in &loop_mod_locals {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
+                && self.vmap.param_va_len_vars.contains(&lv)
+            {
+                loop_touched_param_va = true;
+            }
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
         }
-        if crate::verify_v010::stmts_touch_global_va(&cf.body) {
+        if loop_touched_param_va || crate::verify_v010::stmts_touch_global_va(&cf.body) {
             for &glv in &self.vmap.global_va_len_vars {
                 loop_mod_vars.insert(glv);
             }
@@ -519,6 +545,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal: exit_normal,
             breaks: Dbm::bottom(self.vmap.n()),
+            break_facts: None,
             continues: Dbm::bottom(self.vmap.n()),
             returns: body_out.returns,
         }
@@ -620,10 +647,17 @@ impl<'a> FnVerifier<'a> {
             let mut modified = BTreeSet::new();
             collect_assigned_locals(body, &mut modified);
             collect_pushed_locals_expr(cond, &mut modified);
+            let mut touched_param_va = false;
             for l in modified {
+                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l))
+                    && self.vmap.param_va_len_vars.contains(&lv)
+                {
+                    touched_param_va = true;
+                }
                 forget_local_dbm(&mut fallback, l, self.vmap);
             }
-            if crate::verify_v010::stmts_touch_global_va(body)
+            if touched_param_va
+                || crate::verify_v010::stmts_touch_global_va(body)
                 || crate::verify_v010::expr_touches_global_va(cond)
             {
                 crate::verify_v010::havoc_all_global_va_lens(&mut fallback, self.vmap);
@@ -722,10 +756,17 @@ impl<'a> FnVerifier<'a> {
         collect_assigned_locals(body, &mut loop_mod_locals);
         collect_pushed_locals_expr(cond, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
+        let mut loop_touched_param_va = false;
         for l in &loop_mod_locals {
+            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l))
+                && self.vmap.param_va_len_vars.contains(&lv)
+            {
+                loop_touched_param_va = true;
+            }
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
         }
-        if crate::verify_v010::stmts_touch_global_va(body)
+        if loop_touched_param_va
+            || crate::verify_v010::stmts_touch_global_va(body)
             || crate::verify_v010::expr_touches_global_va(cond)
         {
             for &glv in &self.vmap.global_va_len_vars {
@@ -760,6 +801,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal: exit_normal,
             breaks: Dbm::bottom(self.vmap.n()),
+            break_facts: None,
             continues: Dbm::bottom(self.vmap.n()),
             returns: body_out.returns,
         }

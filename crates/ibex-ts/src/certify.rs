@@ -602,7 +602,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             visited.insert(func.id.0 as usize);
             while let Some(cur_idx) = queue.pop() {
                 let target_fn = &module.functions[cur_idx];
-                let violations = verify_fn_finite_f64(target_fn);
+                let violations = verify_fn_finite_f64(target_fn, cur_idx == func.id.0 as usize);
                 for (vspan, why) in violations {
                     let msg = if cur_idx == func.id.0 as usize {
                         format!("Function `{}` failed `finite` certification ({why})", func.name)
@@ -994,7 +994,11 @@ fn certify_counted_for(
     }
 
     let has_early_exit = stmts_have_early_exit(&cf.body);
-    let body_touches_global_va = crate::verify_v010::stmts_touch_global_va(&cf.body);
+    let body_touches_global_va = crate::verify_v010::stmts_touch_global_va(&cf.body)
+        || pushed_bufs.iter().any(|b| match b {
+            BufRef::Global(_) => true,
+            BufRef::Local(l) => matches!(fn_roots.get(l), Some(BufRoot::Param(_))),
+        });
     if direction_safe && iv_clean {
         for (&bref, &max_off) in &iv_indexed_bufs {
             let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));

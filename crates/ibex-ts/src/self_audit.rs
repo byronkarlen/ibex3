@@ -503,6 +503,9 @@ function __run(fn, args, params) {
     return { ok: false, msg: e && e.message ? String(e.message) : String(e) };
   }
 }
+const __origLog = console.log.bind(console);
+const print = () => {};
+console.log = () => {};
 let totalVecs = 0;
 for (const t of __auditTargets) {
   const cfn = __checkedMod[t.name];
@@ -519,6 +522,7 @@ for (const t of __auditTargets) {
     if (!rc.ok && ro.ok) {
       const isSafetyOrProved =
         rc.msg.indexOf("index out of bounds") !== -1 ||
+        rc.msg.indexOf("ibex-ts trap: bounds") !== -1 ||
         rc.msg.indexOf("binary read") !== -1 ||
         rc.msg.indexOf("binary write") !== -1 ||
         rc.msg.indexOf("division by zero") !== -1 ||
@@ -534,13 +538,13 @@ for (const t of __auditTargets) {
         rc.msg.indexOf("ranged brand") !== -1 ||
         (t.provedEnsures && rc.msg.indexOf("ensures failed") !== -1);
       if (isSafetyOrProved) {
-        console.log("VIOLATION " + t.name + "\tdischarged_check_violated\t" + rc.msg);
+        __origLog("VIOLATION " + t.name + "\tdischarged_check_violated\t" + rc.msg);
         break;
       }
     }
     // Violation 2: both succeeded, check return parity!
     if (rc.ok && ro.ok && !Object.is(rc.ret, ro.ret)) {
-      console.log("VIOLATION " + t.name + "\topt_checked_divergence\tchecked=" + rc.ret + " opt=" + ro.ret);
+      __origLog("VIOLATION " + t.name + "\topt_checked_divergence\tchecked=" + rc.ret + " opt=" + ro.ret);
       break;
     }
     // Violation 3: Out<T> poison determinism check (if Out param exists and succeeded).
@@ -551,11 +555,11 @@ for (const t of __auditTargets) {
       }
       const rc2 = __run(cfn, args2, t.params);
       if (!rc2.ok || !Object.is(rc.ret, rc2.ret)) {
-        console.log("VIOLATION " + t.name + "\tuninit_out_read\treturn depends on initial Out<T> memory (" + rc.ret + " vs " + (rc2.ok ? rc2.ret : rc2.msg) + ")");
+        __origLog("VIOLATION " + t.name + "\tuninit_out_read\treturn depends on initial Out<T> memory (" + rc.ret + " vs " + (rc2.ok ? rc2.ret : rc2.msg) + ")");
         break;
       }
     }
   }
 }
-console.log("VECTORS " + totalVecs);
+__origLog("VECTORS " + totalVecs);
 "#;

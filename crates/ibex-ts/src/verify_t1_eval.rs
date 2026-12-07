@@ -236,6 +236,11 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
     };
+    let clamp_bounds = |lo: Option<i128>, hi: Option<i128>, tlo: i128, thi: i128| -> (i128, i128) {
+        let cl = lo.unwrap_or(tlo).max(tlo);
+        let ch = hi.unwrap_or(thi).min(thi);
+        if cl <= ch { (cl, ch) } else { (tlo, thi) }
+    };
     match &e.kind {
         ExprKind::RangedCheck {
             expr,
@@ -261,14 +266,14 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let &v = vmap.local_var.get(l)?;
             let (lo, hi) = state.bounds(v);
             let (tlo, thi) = type_bounds(e.ty)?;
-            Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
+            Some(clamp_bounds(lo, hi, tlo, thi))
         }
         ExprKind::Global(g) => intersect(type_bounds(e.ty), vmap.global_ranges.get(g).copied()),
         ExprKind::ResultVal => {
             let v = vmap.result_var?;
             let (lo, hi) = state.bounds(v);
             let (tlo, thi) = type_bounds(e.ty)?;
-            Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
+            Some(clamp_bounds(lo, hi, tlo, thi))
         }
         ExprKind::FieldGet { base, struct_id, field_idx } => {
             let mut iv = type_bounds(e.ty);
@@ -276,7 +281,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 && let Some(&v) = vmap.struct_field_var.get(&(l, *field_idx))
             {
                 let (lo, hi) = state.bounds(v);
-                if let Some((tlo, thi)) = iv { iv = Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi))); }
+                if let Some((tlo, thi)) = iv { iv = Some(clamp_bounds(lo, hi, tlo, thi)); }
             }
             intersect(iv, vmap.struct_field_ranges.get(&(*struct_id, *field_idx)).copied())
         }
@@ -286,7 +291,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             {
                 let (lo, hi) = state.bounds(v);
                 let (tlo, thi) = type_bounds(e.ty)?;
-                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+                return Some(clamp_bounds(lo, hi, tlo, thi));
             }
             type_bounds(e.ty)
         }
@@ -296,7 +301,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 && let Some(&v) = vmap.union_field_var.get(&(l, *arm_tag, *field_idx))
             {
                 let (lo, hi) = state.bounds(v);
-                if let Some((tlo, thi)) = iv { iv = Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi))); }
+                if let Some((tlo, thi)) = iv { iv = Some(clamp_bounds(lo, hi, tlo, thi)); }
             }
             intersect(iv, vmap.struct_field_ranges.get(&(*struct_id, *field_idx)).copied())
         }
@@ -307,7 +312,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             {
                 let (lo, hi) = state.bounds(v);
                 let (tlo, thi) = type_bounds(e.ty)?;
-                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+                return Some(clamp_bounds(lo, hi, tlo, thi));
             }
             type_bounds(e.ty)
         }
@@ -875,12 +880,13 @@ fn extract_var_plus_interval(
         let (vlo, vhi) = state.bounds(lv.var);
         let (vlo, vhi) = (vlo?, vhi?);
         let (rlo, rhi) = (vlo + dlo, vhi + dhi);
-        let no_wrap = match inner.ty {
+        let fits_ty = |ty: Ty| match ty {
             Ty::I32 => rlo >= I32_MIN_128 && rhi <= I32_MAX_128,
             Ty::U32 => rlo >= 0 && rhi <= U32_MAX_128,
             Ty::I53 => rlo >= I53_MIN_128 && rhi <= I53_MAX_128,
             _ => false,
         };
+        let no_wrap = fits_ty(inner.ty) && fits_ty(rhs.ty);
         no_wrap.then_some((lv.var, dlo, dhi))
     };
     if let Some(res) = try_side(left, right, op == BinOp::Sub) {
@@ -1008,6 +1014,16 @@ pub(crate) fn refine_cond(state: &Dbm, cond: &Expr, want_true: bool, vmap: &FnVa
             ) && left.ty.is_int()
                 && right.ty.is_int() =>
         {
+            if crate::verify_v010::expr_has_va_havoc(left)
+                || crate::verify_v010::expr_has_va_havoc(right)
+            {
+                // Side-effecting operand may mutate `ValueArray` lengths between LHS and RHS;
+                // havoc both operands in evaluation order without collapsing pre-havoc facts.
+                let mut d = state.clone();
+                crate::verify_v010::havoc_push_effects(&mut d, left, vmap);
+                crate::verify_v010::havoc_push_effects(&mut d, right, vmap);
+                return d;
+            }
             let eff_op = if want_true { *op } else { negate_cmp(*op) };
             let mut d = state.clone();
             if let (Some(ll), Some(rl)) =
@@ -1034,7 +1050,11 @@ pub(crate) fn refine_cond(state: &Dbm, cond: &Expr, want_true: bool, vmap: &FnVa
             }
             d
         }
-        _ => state.clone(),
+        _ => {
+            let mut d = state.clone();
+            crate::verify_v010::havoc_push_effects(&mut d, cond, vmap);
+            d
+        }
     }
 }
 
@@ -1078,6 +1098,9 @@ pub(crate) fn add_lin_cmp(d: &mut Dbm, op: BinOp, l: LinVal, r: LinVal) {
 pub(crate) fn is_cond_proved(state: &Dbm, cond: &Expr, vmap: &FnVarMap) -> bool {
     if state.is_bottom() {
         return true;
+    }
+    if crate::verify_v010::expr_has_va_havoc(cond) {
+        return false;
     }
     match &cond.kind {
         ExprKind::LitBool(b) => *b,

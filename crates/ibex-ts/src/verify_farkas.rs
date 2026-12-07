@@ -454,6 +454,9 @@ impl LinFactStore {
 
     /// Extract linear inequalities and 2D product guards from a boolean condition `cond == want_true`.
     pub(crate) fn refine_cond(&mut self, cond: &Expr, want_true: bool, dbm: &Dbm, vmap: &FnVarMap) {
+        if crate::verify_v010::expr_has_va_havoc(cond) {
+            return;
+        }
         match &cond.kind {
             ExprKind::Un { op: UnOp::Not, arg } => self.refine_cond(arg, !want_true, dbm, vmap),
             ExprKind::Bin {
@@ -578,14 +581,14 @@ fn unwrap_mul_vars(
     vmap: &FnVarMap,
     require_no_wrap: bool,
 ) -> Option<(usize, usize)> {
-    let inner = match &e.kind {
+    let (inner, wrapped_by_outer) = match &e.kind {
         ExprKind::Bin {
             op: BinOp::BitOr,
             left,
             right,
-        } if matches!(right.kind, ExprKind::LitI32(0)) => left.as_ref(),
-        ExprKind::Cast { arg, .. } => arg.as_ref(),
-        _ => e,
+        } if matches!(right.kind, ExprKind::LitI32(0)) => (left.as_ref(), true),
+        ExprKind::Cast { arg, .. } => (arg.as_ref(), true),
+        _ => (e, false),
     };
     let (l, r, is_checked_i53) = match &inner.kind {
         ExprKind::Bin {
@@ -605,15 +608,23 @@ fn unwrap_mul_vars(
         } if args.len() == 2 => (&args[0], &args[1], false),
         _ => return None,
     };
-    if require_no_wrap && !is_checked_i53 {
+    if require_no_wrap && (!is_checked_i53 || wrapped_by_outer || e.ty != inner.ty) {
         let (ll, lh) = eval_interval(l, dbm, vmap)?;
         let (rl, rh) = eval_interval(r, dbm, vmap)?;
         let cands = [ll * rl, ll * rh, lh * rl, lh * rh];
         let rlo = *cands.iter().min().unwrap();
         let rhi = *cands.iter().max().unwrap();
-        let (tlo, thi) = ty_int_bounds(inner.ty)?;
-        if rlo < tlo || rhi > thi {
-            return None;
+        if !is_checked_i53 {
+            let (tlo, thi) = ty_int_bounds(inner.ty)?;
+            if rlo < tlo || rhi > thi {
+                return None;
+            }
+        }
+        if wrapped_by_outer || e.ty != inner.ty {
+            let (elo, ehi) = ty_int_bounds(e.ty)?;
+            if rlo < elo || rhi > ehi {
+                return None;
+            }
         }
     }
     let vl = match l.kind {

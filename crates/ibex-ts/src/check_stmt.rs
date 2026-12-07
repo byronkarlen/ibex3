@@ -1337,7 +1337,8 @@ fn ast_expr_mutates_any(e: &Expression<'_>, names: &HashSet<String>, limit_is_va
                 &c.callee,
                 Expression::StaticMemberExpression(m)
                     if matches!(m.property.name.as_str(), "push" | "pop" | "clear")
-                        && matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str()))
+                        && (limit_is_va
+                            || matches!(&m.object, Expression::Identifier(id) if names.contains(id.name.as_str())))
             );
             let call_may_mut_va = limit_is_va
                 && matches!(&c.callee, Expression::Identifier(id) if !crate::check_v010::is_reserved_intrinsic_name(id.name.as_str()));

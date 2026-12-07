@@ -1269,7 +1269,7 @@ pub(crate) fn emit_standalone_main(
                 .find(|f| f.name == "main" && f.params.is_empty())
         });
 
-    out.push_str("#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n\n");
+    out.push_str("#include <inttypes.h>\n#include <stdlib.h>\n#include <time.h>\n\n");
     out.push_str("static double ibx_now_ms(void) {\n");
     out.push_str("    struct timespec ts;\n");
     out.push_str("    timespec_get(&ts, TIME_UTC);\n");

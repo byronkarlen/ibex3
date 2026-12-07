@@ -129,8 +129,10 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                     scan_expr_alloc_calls(a, alloc, calls);
                 }
             }
-            Stmt::Contract { .. }
-            | Stmt::Return { value: None, .. }
+            Stmt::Contract { cond, .. } => {
+                scan_expr_alloc_calls(cond, alloc, calls);
+            }
+            Stmt::Return { value: None, .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. } => {}
         }

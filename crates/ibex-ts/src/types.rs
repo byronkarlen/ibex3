@@ -743,12 +743,16 @@ declare function checkedBrand<B extends Brand<number, string>>(
   hi: number,
 ): B;
 declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
-declare function clamp<X extends number, L extends number, H extends number>(
+declare function clamp<
+  X extends number,
+  L extends ClampReturn<X>,
+  H extends ClampReturn<X>,
+>(
   x: Unbranded<X>,
   lo: Unbranded<L>,
   hi: Unbranded<H>,
 ): ClampReturn<X>;
-declare function asBytes(u8: Uint8Array): Bytes;
+declare function asBytes(u8: Uint8Array | Bytes): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
 type Value<T extends Record<string, unknown>> = Readonly<T>;
@@ -792,10 +796,10 @@ type BytesView = Bytes;
 type StrSlice = Bytes;
 
 /** Checked scalar conversions & trapping-unless-proven integer division/modulo. */
-declare function i32(x: number): i32;
-declare function u32(x: number): u32;
-declare function i53(x: number): i53;
-declare function f64(x: number): f64;
+declare function i32(x: number | boolean): i32;
+declare function u32(x: number | boolean): u32;
+declare function i53(x: number | boolean): i53;
+declare function f64(x: number | boolean): f64;
 declare function idiv(a: i32, b: i32): i32;
 declare function idiv(a: i53, b: i53): i53;
 declare function idiv53(a: i53, b: i53): i53;

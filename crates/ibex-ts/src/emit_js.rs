@@ -218,7 +218,7 @@ pub(crate) struct JsEmitter<'a> {
 }
 
 impl<'a> JsEmitter<'a> {
-    fn allow_unchecked(&self) -> bool {
+    pub(crate) fn allow_unchecked(&self) -> bool {
         !self.opts.force_checked_bounds
             && (!self.func.unchecked_depends_on_requires || self.opts.contracts != ContractMode::Erase)
     }
@@ -644,7 +644,13 @@ impl<'a> JsEmitter<'a> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    self.emit_expr(a);
+                    if matches!(a.ty, Ty::BytesView | Ty::StrSlice) {
+                        self.out.push_str("new TextDecoder().decode(");
+                        self.emit_expr(a);
+                        self.out.push(')');
+                    } else {
+                        self.emit_expr(a);
+                    }
                 }
                 self.out.push_str(");\n");
             }
@@ -1444,48 +1450,6 @@ impl<'a> JsEmitter<'a> {
         self.out.push_str("(__ibxT = ");
         self.emit_expr(e);
         self.out.push_str("), 0, __ibxT.length");
-    }
-
-    fn emit_slab_offset_checked(
-        &mut self,
-        slab: &Expr,
-        index: &Expr,
-        unchecked: bool,
-        stride_elems: u32,
-        offset_elems: u32,
-    ) {
-        if unchecked && self.allow_unchecked() {
-            self.emit_slab_offset(index, stride_elems, offset_elems);
-        } else {
-            self.used.slab_idx = true;
-            if stride_elems != 1 {
-                self.out.push('(');
-            }
-            self.out.push_str("__ibxSlabIdx(");
-            self.emit_expr(slab);
-            self.out.push_str(".length, ");
-            self.emit_expr(index);
-            self.out.push(')');
-            if stride_elems != 1 {
-                let _ = write!(self.out, ") * {stride_elems}");
-            }
-            if offset_elems != 0 {
-                let _ = write!(self.out, " + {offset_elems}");
-            }
-        }
-    }
-
-    fn emit_slab_offset(&mut self, index: &Expr, stride_elems: u32, offset_elems: u32) {
-        if stride_elems == 1 {
-            self.emit_expr(index);
-        } else {
-            self.out.push('(');
-            self.emit_expr(index);
-            let _ = write!(self.out, ") * {stride_elems}");
-        }
-        if offset_elems != 0 {
-            let _ = write!(self.out, " + {offset_elems}");
-        }
     }
 
     fn contracts_boundary_or_check(&self) -> bool {

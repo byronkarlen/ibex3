@@ -68,6 +68,7 @@ pub(crate) fn run_no_requires_ranged_closure(
                 types: &module.types,
                 ret_brand_alias: ret_alias,
                 ret_is_branded: f.ret_brand.is_some(),
+                fn_no_trap: f.req.no_trap,
                 req_allowed_idents: &req_idents,
                 requires_exprs: &[],
                 fn_body_open_brace_end: f.body_open_brace_end,
@@ -470,9 +471,7 @@ pub(crate) fn refine_cond_after_havoc(
     want_true: bool,
     vmap: &FnVarMap,
 ) -> Dbm {
-    let mut refined = crate::verify_t1_eval::refine_cond(state, cond, want_true, vmap);
-    havoc_push_effects(&mut refined, cond, vmap);
-    refined
+    crate::verify_t1_eval::refine_cond(state, cond, want_true, vmap)
 }
 
 pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {

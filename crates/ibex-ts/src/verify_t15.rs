@@ -392,7 +392,7 @@ impl FloatInterval {
 
 /// Verify `@ibx:require(finite)` on a function using outward-rounded IEEE-754 interval analysis!
 /// Returns spans + reasons of any operation that could produce NaN or ±Infinity.
-pub(crate) fn verify_fn_finite_f64(func: &Function) -> Vec<(u32, String)> {
+pub(crate) fn verify_fn_finite_f64(func: &Function, assume_requires: bool) -> Vec<(u32, String)> {
     let mut env: BTreeMap<LocalId, FloatInterval> = BTreeMap::new();
     for &pid in &func.params {
         let ty = func.locals[pid.0 as usize].ty;
@@ -412,19 +412,22 @@ pub(crate) fn verify_fn_finite_f64(func: &Function) -> Vec<(u32, String)> {
             _ => {}
         }
     }
-    // Refine `f64` parameters from leading `requires(...)` clauses!
-    for s in &func.body {
-        match s {
-            Stmt::Contract {
-                kind: ContractKind::Requires,
-                cond,
-                ..
-            } => refine_float_cond(cond, true, &mut env),
-            Stmt::Contract {
-                kind: ContractKind::Ensures,
-                ..
-            } => {}
-            _ => break,
+    // Refine `f64` parameters from leading `requires(...)` clauses ONLY on the certified entry
+    // function itself (never on transitive callees whose erasable `requires` aren't proved at call sites).
+    if assume_requires {
+        for s in &func.body {
+            match s {
+                Stmt::Contract {
+                    kind: ContractKind::Requires,
+                    cond,
+                    ..
+                } => refine_float_cond(cond, true, &mut env),
+                Stmt::Contract {
+                    kind: ContractKind::Ensures,
+                    ..
+                } => {}
+                _ => break,
+            }
         }
     }
     let mut violations = Vec::new();
@@ -776,7 +779,8 @@ fn check_finite_stmts(
                 for l in modified {
                     env.insert(l, FloatInterval::TOP);
                 }
-                check_finite_stmts(&cf.body, env, violations);
+                let mut eb = env.clone();
+                check_finite_stmts(&cf.body, &mut eb, violations);
             }
             Stmt::SwitchUnion { arms, default_body, .. } => {
                 let base = env.clone();

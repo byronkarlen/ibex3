@@ -99,8 +99,20 @@ type ReturnState = (Dbm, Option<LinVal>, Option<(i128, i128)>);
 pub(crate) struct FlowOut {
     pub(crate) normal: Dbm,
     pub(crate) breaks: Dbm,
+    pub(crate) break_facts: Option<LinFactStore>,
     pub(crate) continues: Dbm,
     pub(crate) returns: Vec<ReturnState>,
+}
+
+pub(crate) fn join_opt_facts(
+    a: Option<LinFactStore>,
+    b: Option<LinFactStore>,
+) -> Option<LinFactStore> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.intersect(&y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 impl FlowOut {
@@ -109,6 +121,7 @@ impl FlowOut {
         Self {
             normal: d,
             breaks: Dbm::bottom(n),
+            break_facts: None,
             continues: Dbm::bottom(n),
             returns: Vec::new(),
         }
@@ -386,6 +399,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             types: &module.types,
             ret_brand_alias: ret_brand_alias.as_deref(),
             ret_is_branded: module.functions[fi].ret_brand.is_some(),
+            fn_no_trap: module.functions[fi].req.no_trap,
             req_allowed_idents: &req_allowed_idents,
             requires_exprs: &requires_exprs,
             fn_body_open_brace_end,
@@ -529,12 +543,16 @@ impl<'a> FnVerifier<'a> {
     pub(crate) fn kill_pushed_facts(&mut self, e: &Expr) {
         let mut pushed = BTreeSet::new();
         collect_pushed_locals_expr(e, &mut pushed);
+        let mut touched_param_va = false;
         for l in pushed {
             if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
                 self.facts.kill_var(lv);
+                if self.vmap.param_va_len_vars.contains(&lv) {
+                    touched_param_va = true;
+                }
             }
         }
-        if crate::verify_v010::expr_touches_global_va(e) {
+        if touched_param_va || crate::verify_v010::expr_touches_global_va(e) {
             for &glv in &self.vmap.global_va_len_vars {
                 self.facts.kill_var(glv);
             }
@@ -624,6 +642,7 @@ impl<'a> FnVerifier<'a> {
     pub(crate) fn exec_stmts(&mut self, stmts: &mut [Stmt], mut state: Dbm) -> FlowOut {
         let n = self.vmap.n();
         let mut breaks = Dbm::bottom(n);
+        let mut break_facts: Option<LinFactStore> = None;
         let mut continues = Dbm::bottom(n);
         let mut returns = Vec::new();
 
@@ -634,6 +653,7 @@ impl<'a> FnVerifier<'a> {
             let out = self.exec_stmt(s, state);
             state = out.normal;
             breaks = breaks.join(&out.breaks);
+            break_facts = join_opt_facts(break_facts, out.break_facts);
             continues = continues.join(&out.continues);
             returns.extend(out.returns);
         }
@@ -641,6 +661,7 @@ impl<'a> FnVerifier<'a> {
         FlowOut {
             normal: state,
             breaks,
+            break_facts,
             continues,
             returns,
         }
@@ -833,12 +854,14 @@ impl<'a> FnVerifier<'a> {
                 FlowOut {
                     normal: Dbm::bottom(n),
                     breaks: Dbm::bottom(n),
+                    break_facts: None,
                     continues: Dbm::bottom(n),
                     returns: vec![(state, ret_lin, ret_iv)],
                 }
             }
             Stmt::Break { .. } => FlowOut {
                 normal: Dbm::bottom(n),
+                break_facts: (!state.is_bottom()).then(|| self.facts.clone()),
                 breaks: state,
                 continues: Dbm::bottom(n),
                 returns: Vec::new(),
@@ -846,6 +869,7 @@ impl<'a> FnVerifier<'a> {
             Stmt::Continue { .. } => FlowOut {
                 normal: Dbm::bottom(n),
                 breaks: Dbm::bottom(n),
+                break_facts: None,
                 continues: state,
                 returns: Vec::new(),
             },
@@ -889,6 +913,7 @@ impl<'a> FnVerifier<'a> {
                         self.vmap,
                     ),
                     breaks: o_then.breaks.join(&o_else.breaks),
+                    break_facts: join_opt_facts(o_then.break_facts, o_else.break_facts),
                     continues: o_then.continues.join(&o_else.continues),
                     returns,
                 }
@@ -918,6 +943,7 @@ impl<'a> FnVerifier<'a> {
                 FlowOut {
                     normal: Dbm::bottom(n),
                     breaks: Dbm::bottom(n),
+                    break_facts: None,
                     continues: Dbm::bottom(n),
                     returns: Vec::new(),
                 }

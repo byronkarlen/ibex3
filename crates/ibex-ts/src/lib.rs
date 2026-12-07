@@ -42,6 +42,7 @@ mod repair_cti;
 pub mod repair_packet;
 pub mod self_audit;
 pub mod spec_guard;
+mod spec_guard_mut;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
@@ -233,3 +234,5 @@ mod v09_tests;
 mod v010_tests;
 #[cfg(test)]
 mod v0101_tests;
+#[cfg(test)]
+mod v0105_tests;
