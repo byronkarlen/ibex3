@@ -1083,7 +1083,10 @@ int main(void) {
         "clang v04 harness failed:\n{}",
         String::from_utf8_lossy(&cc.stderr)
     );
-    let run = Command::new(&bin).output().expect("run v04 harness");
+    let run = Command::new(&bin)
+        .env("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+        .output()
+        .expect("run v04 harness");
     assert!(
         run.status.success(),
         "v04 harness failed:\nstdout={}\nstderr={}",

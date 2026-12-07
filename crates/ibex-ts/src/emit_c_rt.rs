@@ -1270,6 +1270,19 @@ pub(crate) fn emit_standalone_main(
         });
 
     out.push_str("#include <inttypes.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n\n");
+    if opts.ubsan {
+        // Standalone `benchMain`/`main` harnesses intentionally use process-lifetime arena
+        // `calloc` buffers without freeing on exit; disable Linux LSan while keeping ASan+UBSan
+        // fatal on memory safety and undefined behavior errors.
+        out.push_str("#if defined(__SANITIZE_ADDRESS__)\n");
+        out.push_str("const char *__asan_default_options(void);\n");
+        out.push_str("const char *__asan_default_options(void) { return \"detect_leaks=0:halt_on_error=1\"; }\n");
+        out.push_str("#elif defined(__has_feature)\n");
+        out.push_str("#if __has_feature(address_sanitizer)\n");
+        out.push_str("const char *__asan_default_options(void);\n");
+        out.push_str("const char *__asan_default_options(void) { return \"detect_leaks=0:halt_on_error=1\"; }\n");
+        out.push_str("#endif\n#endif\n\n");
+    }
     out.push_str("static double ibx_now_ms(void) {\n");
     out.push_str("    struct timespec ts;\n");
     out.push_str("    timespec_get(&ts, TIME_UTC);\n");
@@ -1406,6 +1419,7 @@ pub(crate) fn emit_standalone_main(
             let _ = writeln!(out, "    }}");
         }
     }
+    let _ = writeln!(out, "    fflush(stdout);");
     let _ = writeln!(out, "    return 0;");
     let _ = writeln!(out, "}}");
 }
