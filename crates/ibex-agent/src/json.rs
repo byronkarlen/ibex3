@@ -3,7 +3,7 @@
 //!
 //! @ref LLP 0014.002#22-toolregistry-standard-json-schema-effect-classes-taint-latch--task-budgets — JSON Schema validation & .d.ts printer
 
-use ibex_heap::{CellHeader, CellKind, ObjectCell};
+use ibex_heap::{ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, ObjectCell};
 use ibex_seam::direct::{
     new_plain_array, new_plain_object, push_plain_array, set_plain_prop,
 };
@@ -13,13 +13,43 @@ use ibex_vm::Vm;
 use ibex_vm::array::{array_get, array_len};
 use ibex_vm::object::read_own_slot;
 use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
-use ibex_vm::string::heap_string_to_rust;
+use ibex_vm::string::{heap_string_to_rust, string_parts};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 
 pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_JSON_NODES: usize = 65_536;
 pub const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+struct ActiveStack {
+    ptrs: [u32; MAX_JSON_DEPTH + 2],
+    len: usize,
+}
+
+impl ActiveStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ptrs: [0; MAX_JSON_DEPTH + 2],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn push(&mut self, raw: u32) -> bool {
+        if self.ptrs[..self.len].contains(&raw) {
+            return false;
+        }
+        if self.len < self.ptrs.len() {
+            self.ptrs[self.len] = raw;
+            self.len += 1;
+        }
+        true
+    }
+    #[inline]
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+}
 
 struct JsonBudget {
     remaining_nodes: usize,
@@ -160,7 +190,7 @@ impl JsonValue {
 
     /// Serialize to compact RFC 8259 JSON.
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(64);
         self.write_json(&mut out);
         out
     }
@@ -176,7 +206,7 @@ impl JsonValue {
                 } else if *n == 0.0 {
                     out.push('0');
                 } else if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-                    let _ = write!(out, "{}", *n as i64);
+                    push_i64_str(out, *n as i64);
                 } else {
                     let _ = write!(out, "{n}");
                 }
@@ -208,22 +238,73 @@ impl JsonValue {
     }
 }
 
+#[inline]
+fn push_u64_str(out: &mut String, mut u: u64) {
+    if u < 10 {
+        out.push((b'0' + u as u8) as char);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 20usize;
+    while u > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    // SAFETY: `tmp[i..]` contains only ASCII digits.
+    out.push_str(unsafe { core::str::from_utf8_unchecked(&tmp[i..]) });
+}
+
+#[inline]
+fn push_i64_str(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+        push_u64_str(out, n.wrapping_neg() as u64);
+    } else {
+        push_u64_str(out, n as u64);
+    }
+}
+
 pub fn write_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
         }
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            _ => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0f) as usize],
+                ];
+                out.push_str(unsafe { core::str::from_utf8_unchecked(&esc) });
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -286,7 +367,24 @@ impl<'a> JsonParser<'a> {
             return Err(format!("expected '\"' at offset {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
+        let fast_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = std::str::from_utf8(&self.bytes[fast_start..self.pos])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+                self.pos += 1;
+                return Ok(s.to_owned());
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            self.pos += 1;
+        }
+        let prefix = std::str::from_utf8(&self.bytes[fast_start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON string".to_owned())?;
+        let mut out = String::with_capacity(prefix.len() + 16);
+        out.push_str(prefix);
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
@@ -369,16 +467,34 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let neg = self.peek() == Some(b'-');
+        if neg {
             self.pos += 1;
         }
-        while self.pos < self.bytes.len()
-            && matches!(
-                self.bytes[self.pos],
-                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
-            )
-        {
-            self.pos += 1;
+        let d_start = self.pos;
+        let mut acc: u64 = 0;
+        let mut pure_int = true;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_digit() {
+                if pure_int {
+                    if self.pos - d_start < 15 {
+                        acc = acc * 10 + (b - b'0') as u64;
+                    } else {
+                        pure_int = false;
+                    }
+                }
+                self.pos += 1;
+            } else if matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+                pure_int = false;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if pure_int && self.pos > d_start {
+            let n = if neg { -(acc as f64) } else { acc as f64 };
+            return Ok(JsonValue::Number(n));
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid number UTF-8".to_owned())?;
@@ -458,11 +574,19 @@ fn json_to_js_depth(vm: &mut Vm, val: &JsonValue, depth: usize) -> Result<Value,
         JsonValue::Bool(b) => Ok(Value::from_bool(*b)),
         JsonValue::Number(n) => Ok(Value::from_f64(*n)),
         JsonValue::String(s) => {
-            let p = vm.alloc_str(s).map_err(|_| "out of memory".to_owned())?;
+            let p = if s.is_empty() {
+                vm.get_empty_str()
+            } else if s.is_ascii() {
+                vm.alloc_ascii(s.as_bytes())
+            } else {
+                vm.alloc_str(s)
+            }
+            .map_err(|_| "out of memory".to_owned())?;
             Ok(Value::from_string(p))
         }
         JsonValue::Array(items) => {
-            let arr = new_plain_array(vm, items.len().min(1024)).map_err(|e| e.to_string())?;
+            let arr =
+                new_plain_array(vm, items.len().min(MAX_JSON_NODES)).map_err(|e| e.to_string())?;
             let r = vm.push_root(arr);
             for item in items {
                 let elem = match json_to_js_depth(vm, item, depth + 1) {
@@ -512,9 +636,21 @@ pub fn js_to_json(vm: &Vm, val: Value) -> Result<JsonValue, String> {
     if vm.heap.is_corrupt() {
         return Err("cannot read value from corrupt heap".to_owned());
     }
-    let mut seen = HashSet::new();
+    let mut seen = ActiveStack::new();
     let mut budget = JsonBudget::new();
-    js_to_json_inner(vm, val, 0, &mut seen, &mut budget)
+    let mut path = String::new();
+    let mut dummy = Vec::new();
+    js_to_json_inner_ext(
+        vm,
+        val,
+        &mut path,
+        0,
+        &mut seen,
+        &mut budget,
+        None,
+        None,
+        &mut dummy,
+    )
 }
 
 /// Convert a JS `Value` to [`JsonValue`] while extracting any authentic brand-verified
@@ -531,13 +667,18 @@ pub fn js_to_json_with_artifacts(
     if vm.heap.is_corrupt() {
         return Err("cannot read value from corrupt heap".to_owned());
     }
-    let mut seen = HashSet::new();
+    let mut seen = ActiveStack::new();
     let mut budget = JsonBudget::new();
+    let mut path = if brand.is_some() {
+        String::with_capacity(64)
+    } else {
+        String::new()
+    };
     let mut artifacts = Vec::new();
     let json = js_to_json_inner_ext(
         vm,
         val,
-        "",
+        &mut path,
         0,
         &mut seen,
         &mut budget,
@@ -548,13 +689,14 @@ pub fn js_to_json_with_artifacts(
     Ok((json, artifacts))
 }
 
-/// RFC 6901 JSON Pointer segment escape (`~` -> `~0`, `/` -> `~1`) preventing property-name
-/// collisions such as `{ "a.b": ref, a: { b: {} } }`.
-fn escape_json_pointer_segment(seg: &str) -> String {
-    if !seg.contains('~') && !seg.contains('/') {
-        return seg.to_owned();
+/// Push RFC 6901 JSON Pointer segment (`~` -> `~0`, `/` -> `~1`) onto `out` without allocating.
+#[inline]
+fn push_json_pointer_segment(out: &mut String, seg: &str) {
+    out.push('/');
+    if !seg.as_bytes().iter().any(|&b| b == b'~' || b == b'/') {
+        out.push_str(seg);
+        return;
     }
-    let mut out = String::with_capacity(seg.len() + 4);
     for ch in seg.chars() {
         match ch {
             '~' => out.push_str("~0"),
@@ -562,31 +704,22 @@ fn escape_json_pointer_segment(seg: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }
 
 fn join_json_pointer(parent: &str, seg: &str) -> String {
-    format!("{parent}/{}", escape_json_pointer_segment(seg))
-}
-
-fn js_to_json_inner(
-    vm: &Vm,
-    val: Value,
-    depth: usize,
-    seen: &mut HashSet<u32>,
-    budget: &mut JsonBudget,
-) -> Result<JsonValue, String> {
-    let mut dummy = Vec::new();
-    js_to_json_inner_ext(vm, val, "", depth, seen, budget, None, None, &mut dummy)
+    let mut out = String::with_capacity(parent.len() + 1 + seg.len());
+    out.push_str(parent);
+    push_json_pointer_segment(&mut out, seg);
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn js_to_json_inner_ext(
     vm: &Vm,
     val: Value,
-    path: &str,
+    path: &mut String,
     depth: usize,
-    seen: &mut HashSet<u32>,
+    seen: &mut ActiveStack,
     budget: &mut JsonBudget,
     brand: Option<OpaqueHandleBrand>,
     expected_tag: Option<u16>,
@@ -610,8 +743,16 @@ fn js_to_json_inner_ext(
         });
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
-        budget.charge_bytes(s.len())?;
+        let ptr = val.as_ptr().unwrap();
+        let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+        let s = if !is_tb && raw.is_ascii() {
+            budget.charge_bytes(raw.len())?;
+            unsafe { core::str::from_utf8_unchecked(raw) }.to_owned()
+        } else {
+            let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
+            budget.charge_bytes(s.len())?;
+            s
+        };
         return Ok(JsonValue::String(s));
     }
     let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
@@ -620,30 +761,73 @@ fn js_to_json_inner_ext(
     if let Some(b) = brand
         && let Ok(handle_id) = read_opaque_handle_js(vm, b, val, expected_tag)
     {
-        out_artifacts.push((path.to_owned(), handle_id));
+        out_artifacts.push((path.clone(), handle_id));
         return Ok(JsonValue::Object(BTreeMap::new()));
     }
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
         Some(CellKind::Array) => {
-            if !seen.insert(ptr.raw()) {
+            if !seen.push(ptr.raw()) {
                 return Err("circular reference in Array".to_owned());
             }
             let len = array_len(vm, ptr);
             if len > budget.remaining_nodes {
-                seen.remove(&ptr.raw());
+                seen.pop();
                 return Err(format!(
                     "Array length {len} exceeds JSON conversion node limit ({MAX_JSON_NODES})"
                 ));
             }
-            let mut items = Vec::with_capacity(len.min(1024));
+            // Fast path: `PackedDouble` dense array contains only `f64`s (never opaque handles).
+            let packed_f64 = unsafe {
+                let ac = &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell);
+                if ac.header.aux() == (ElementsKind::PackedDouble as u16)
+                    && ac.props.is_null()
+                    && !ac.storage.is_null()
+                {
+                    let st = vm.heap.ptr_to_raw(ac.storage);
+                    let da = &*(st as *const DoubleArrayCell);
+                    if (da.len as usize) >= len {
+                        Some(core::slice::from_raw_parts(
+                            st.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+                            len,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(slice) = packed_f64 {
+                if depth + 1 > MAX_JSON_DEPTH {
+                    seen.pop();
+                    return Err(format!("object nesting depth exceeded ({MAX_JSON_DEPTH})"));
+                }
+                budget.remaining_nodes -= len;
+                let mut items = Vec::with_capacity(len);
+                for &n in slice {
+                    items.push(if n.is_finite() {
+                        JsonValue::Number(n)
+                    } else {
+                        JsonValue::Null
+                    });
+                }
+                seen.pop();
+                return Ok(JsonValue::Array(items));
+            }
+            let mut items = Vec::with_capacity(len);
+            let track_path = brand.is_some();
             for i in 0..len {
                 let elem = array_get(vm, ptr, i);
-                let child_path = format!("{path}/{i}");
+                let mark = path.len();
+                if track_path {
+                    path.push('/');
+                    push_u64_str(path, i as u64);
+                }
                 let j = js_to_json_inner_ext(
                     vm,
                     elem,
-                    &child_path,
+                    path,
                     depth + 1,
                     seen,
                     budget,
@@ -651,30 +835,34 @@ fn js_to_json_inner_ext(
                     expected_tag,
                     out_artifacts,
                 );
+                if track_path {
+                    path.truncate(mark);
+                }
                 match j {
                     Ok(v) => items.push(v),
                     Err(e) => {
-                        seen.remove(&ptr.raw());
+                        seen.pop();
                         return Err(e);
                     }
                 }
             }
-            seen.remove(&ptr.raw());
+            seen.pop();
             Ok(JsonValue::Array(items))
         }
         Some(CellKind::Object) => {
-            if !seen.insert(ptr.raw()) {
+            if !seen.push(ptr.raw()) {
                 return Err("circular reference in Object".to_owned());
             }
             let sh = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
             let prop_count = vm.shapes.get(sh).prop_count as usize;
             if prop_count > budget.remaining_nodes {
-                seen.remove(&ptr.raw());
+                seen.pop();
                 return Err(format!(
                     "Object property count {prop_count} exceeds JSON conversion node limit ({MAX_JSON_NODES})"
                 ));
             }
             let mut map = BTreeMap::new();
+            let track_path = brand.is_some();
             for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
                 if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
                     continue;
@@ -691,31 +879,38 @@ fn js_to_json_inner_ext(
                     continue;
                 }
                 if let Err(e) = budget.charge_bytes(key.len()) {
-                    seen.remove(&ptr.raw());
+                    seen.pop();
                     return Err(e);
                 }
-                let child_path = join_json_pointer(path, key);
-                match js_to_json_inner_ext(
+                let mark = path.len();
+                if track_path {
+                    push_json_pointer_segment(path, key);
+                }
+                let res = js_to_json_inner_ext(
                     vm,
                     prop,
-                    &child_path,
+                    path,
                     depth + 1,
                     seen,
                     budget,
                     brand,
                     expected_tag,
                     out_artifacts,
-                ) {
+                );
+                if track_path {
+                    path.truncate(mark);
+                }
+                match res {
                     Ok(v) => {
                         map.insert(key.to_owned(), v);
                     }
                     Err(e) => {
-                        seen.remove(&ptr.raw());
+                        seen.pop();
                         return Err(e);
                     }
                 }
             }
-            seen.remove(&ptr.raw());
+            seen.pop();
             Ok(JsonValue::Object(map))
         }
         _ => Err("non-plain JS value cannot be converted to JSON".to_owned()),
@@ -1158,88 +1353,141 @@ fn primitive_ts(ty: &str, obj: &BTreeMap<String, JsonValue>, depth: usize) -> St
     }
 }
 
+const fn build_b64_dec_lut() -> [u8; 256] {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 { t[b'A' as usize + i] = i as u8; t[b'a' as usize + i] = (26 + i) as u8; i += 1; }
+    let mut d = 0usize;
+    while d < 10 { t[b'0' as usize + d] = (52 + d) as u8; d += 1; }
+    t[b'+' as usize] = 62; t[b'/' as usize] = 63; t[b'=' as usize] = 0xFE;
+    t[b' ' as usize] = 0xFD; t[b'\t' as usize] = 0xFD; t[b'\n' as usize] = 0xFD; t[b'\r' as usize] = 0xFD; t[0x0C] = 0xFD;
+    t
+}
+
+static B64_DEC_LUT: [u8; 256] = build_b64_dec_lut();
+
 /// Pure-Rust RFC 4648 base64 encoder (zero external crates).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let t = ((b0 as usize) << 16) | ((b1 as usize) << 8) | (b2 as usize);
+        out.extend_from_slice(&[
+            TABLE[(t >> 18) & 0x3f],
+            TABLE[(t >> 12) & 0x3f],
+            TABLE[(t >> 6) & 0x3f],
+            TABLE[t & 0x3f],
+        ]);
     }
-    out
+    match rem {
+        [b0] => {
+            let t = (*b0 as usize) << 16;
+            out.extend_from_slice(&[TABLE[(t >> 18) & 0x3f], TABLE[(t >> 12) & 0x3f], b'=', b'=']);
+        }
+        [b0, b1] => {
+            let t = ((*b0 as usize) << 16) | ((*b1 as usize) << 8);
+            out.extend_from_slice(&[
+                TABLE[(t >> 18) & 0x3f],
+                TABLE[(t >> 12) & 0x3f],
+                TABLE[(t >> 6) & 0x3f],
+                b'=',
+            ]);
+        }
+        _ => {}
+    }
+    // SAFETY: `TABLE` and `b'='` are pure ASCII.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 /// Pure-Rust RFC 4648 base64 decoder with bounded output size check (zero external crates).
 pub fn base64_decode(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let bytes: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let raw = input.as_bytes();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Fast path: input has no ASCII whitespace (common case for JSON/replay blobs).
+    if raw.len().is_multiple_of(4) && !raw.iter().any(|&b| B64_DEC_LUT[b as usize] == 0xFD) {
+        return decode_b64_clean(raw, max_bytes);
+    }
+    let mut filtered = Vec::with_capacity(raw.len());
+    for &b in raw {
+        if B64_DEC_LUT[b as usize] != 0xFD {
+            filtered.push(b);
+        }
+    }
+    decode_b64_clean(&filtered, max_bytes)
+}
+
+fn decode_b64_clean(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     if !bytes.len().is_multiple_of(4) {
         return Err("invalid base64 length".into());
     }
-    let approx = (bytes.len() / 4) * 3;
-    if approx > max_bytes.saturating_add(3) {
-        return Err(format!("base64 payload exceeds limit ({max_bytes} bytes)"));
+    if bytes.is_empty() {
+        return Ok(Vec::new());
     }
-    let val_of = |b: u8| -> Option<u32> {
-        match b {
-            b'A'..=b'Z' => Some((b - b'A') as u32),
-            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+    let n_chunks = bytes.len() / 4;
+    let pad = if bytes[bytes.len() - 1] == b'=' {
+        if bytes[bytes.len() - 2] == b'=' { 2 } else { 1 }
+    } else {
+        0
     };
-    let mut out = Vec::with_capacity(approx);
-    for (ci, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (ci + 1) * 4 == bytes.len();
-        let a = val_of(chunk[0]).ok_or("invalid base64 char")?;
-        let b = val_of(chunk[1]).ok_or("invalid base64 char")?;
-        let c_pad = chunk[2] == b'=';
-        let d_pad = chunk[3] == b'=';
-        if (c_pad || d_pad) && !is_last {
-            return Err("unexpected base64 padding".into());
+    let out_len = n_chunks * 3 - pad;
+    if out_len > max_bytes {
+        return Err(format!("decoded payload exceeds limit ({max_bytes} bytes)"));
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let chunks = bytes.as_chunks::<4>().0;
+    for &[c0, c1, c2, c3] in &chunks[..n_chunks - 1] {
+        let a = B64_DEC_LUT[c0 as usize];
+        let b = B64_DEC_LUT[c1 as usize];
+        let c = B64_DEC_LUT[c2 as usize];
+        let d = B64_DEC_LUT[c3 as usize];
+        if ((a | b | c | d) & 0xC0) != 0 {
+            if a == 0xFE || b == 0xFE || c == 0xFE || d == 0xFE {
+                return Err("unexpected base64 padding".into());
+            }
+            return Err("invalid base64 char".into());
         }
-        if c_pad && !d_pad {
-            return Err("invalid base64 padding".into());
+        let t = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.extend_from_slice(&[((t >> 16) & 0xff) as u8, ((t >> 8) & 0xff) as u8, (t & 0xff) as u8]);
+    }
+    let [c0, c1, c2, c3] = chunks[n_chunks - 1];
+    let a = B64_DEC_LUT[c0 as usize];
+    let b = B64_DEC_LUT[c1 as usize];
+    if a >= 64 || b >= 64 {
+        return Err("invalid base64 char".into());
+    }
+    let c_pad = c2 == b'=';
+    let d_pad = c3 == b'=';
+    if c_pad && !d_pad {
+        return Err("invalid base64 padding".into());
+    }
+    let c = if c_pad {
+        0
+    } else {
+        let v = B64_DEC_LUT[c2 as usize];
+        if v >= 64 {
+            return Err("invalid base64 char".into());
         }
-        let c = if c_pad {
-            0
-        } else {
-            val_of(chunk[2]).ok_or("invalid base64 char")?
-        };
-        let d = if d_pad {
-            0
-        } else {
-            val_of(chunk[3]).ok_or("invalid base64 char")?
-        };
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push(((triple >> 16) & 0xff) as u8);
-        if !c_pad {
-            out.push(((triple >> 8) & 0xff) as u8);
+        v
+    };
+    let d = if d_pad {
+        0
+    } else {
+        let v = B64_DEC_LUT[c3 as usize];
+        if v >= 64 {
+            return Err("invalid base64 char".into());
         }
-        if !d_pad {
-            out.push((triple & 0xff) as u8);
-        }
-        if out.len() > max_bytes {
-            return Err(format!("decoded payload exceeds limit ({max_bytes} bytes)"));
-        }
+        v
+    };
+    let t = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+    out.push(((t >> 16) & 0xff) as u8);
+    if !c_pad {
+        out.push(((t >> 8) & 0xff) as u8);
+    }
+    if !d_pad {
+        out.push((t & 0xff) as u8);
     }
     Ok(out)
 }

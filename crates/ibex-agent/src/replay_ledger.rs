@@ -187,6 +187,10 @@ pub fn compute_idempotency_key(
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
+    #[cfg(feature = "subtle-crypto")]
+    if let Some(digest) = ibex_web_core::try_sha256_hw(bytes) {
+        return hex_encode(&digest);
+    }
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(bytes);
@@ -195,12 +199,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    out
+    // SAFETY: `HEX` contains only ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub(crate) fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -223,5 +228,93 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(format!("invalid hex digit '{}'", b as char)),
+    }
+}
+
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+    use crate::json::{
+        JsonValue, base64_decode, base64_encode, js_to_json, js_to_json_with_artifacts, json_to_js,
+    };
+    use crate::replay::ReplayValue;
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_seam::handle::{OpaqueHandleBrand, OpaqueHandleId, mint_opaque_handle_js};
+    use ibex_vm::{Vm, VmConfig};
+
+    #[test]
+    fn sha256_hex_matches_reference_and_base64_handles_all_edges() {
+        use sha2::{Digest, Sha256};
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 129, 1024] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let got = sha256_hex(&data);
+            let mut h = Sha256::new();
+            h.update(&data);
+            let want = hex_encode(&h.finalize());
+            assert_eq!(got, want, "sha256_hex mismatch at len={len}");
+
+            let b64 = base64_encode(&data);
+            assert_eq!(base64_decode(&b64, len).unwrap(), data);
+        }
+        // Whitespace-containing base64 + padding validation + max_bytes cap
+        assert_eq!(base64_decode(" SGVs\r\nbG8= \n", 16).unwrap(), b"Hello");
+        assert!(base64_decode("AB=C", 16).is_err());
+        assert!(base64_decode("AAAA==AA", 16).is_err());
+        assert!(base64_decode("SGVsbG8=", 4).is_err());
+    }
+
+    #[test]
+    fn js_json_with_artifacts_packed_double_and_replay_roundtrip() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let brand = OpaqueHandleBrand::register_in_vm(&mut vm);
+        let hid = OpaqueHandleId {
+            id: 42,
+            generation: 1,
+            tag: 1,
+            account_partition_epoch: 0,
+        };
+        let h_val = mint_opaque_handle_js(&mut vm, brand, hid).unwrap();
+        let r_h = vm.push_root(h_val);
+        let ibc = compile_source(
+            r#"
+            globalThis.pd = [1.5, -0, NaN, Infinity, 42];
+            globalThis.makePayload = (h) => ({ "a/b~c": [1, h], text: "hi \"there\"\n", n: -12345 });
+            globalThis.cyc = {}; globalThis.cyc.self = globalThis.cyc;
+            "#,
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+        let mk = vm.get_global("makePayload");
+        let h_live = vm.root_at(r_h);
+        let payload = vm.call_value(mk, ibex_value::Value::UNDEFINED, &[h_live]).unwrap();
+        vm.pop_roots(r_h);
+
+        let (jv, arts) = js_to_json_with_artifacts(&vm, payload, Some(brand), Some(1)).unwrap();
+        assert_eq!(arts, vec![("/a~1b~0c/1".to_owned(), hid)]);
+        let wire = jv.to_json_string();
+        assert_eq!(JsonValue::parse(&wire).unwrap(), jv);
+        let back_js = json_to_js(&mut vm, &jv).unwrap();
+        assert_eq!(js_to_json(&vm, back_js).unwrap(), jv);
+
+        let pd_val = vm.get_global("pd");
+        let pd_json = js_to_json(&vm, pd_val).unwrap();
+        assert_eq!(
+            pd_json,
+            JsonValue::Array(vec![
+                JsonValue::Number(1.5),
+                JsonValue::Number(-0.0),
+                JsonValue::Null,
+                JsonValue::Null,
+                JsonValue::Number(42.0),
+            ])
+        );
+        let rv = ReplayValue::from_js(&vm, pd_val).unwrap();
+        let rv_js = rv.to_js(&mut vm).unwrap();
+        assert_eq!(ReplayValue::from_js(&vm, rv_js).unwrap(), rv);
+
+        let cyc = vm.get_global("cyc");
+        assert!(js_to_json(&vm, cyc).is_err());
+        assert!(ReplayValue::from_js(&vm, cyc).is_err());
     }
 }

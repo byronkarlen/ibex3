@@ -43,6 +43,8 @@ pub use fetch_bridge::{
     set_http_stream_host,
 };
 #[cfg(feature = "subtle-crypto")]
+pub use crypto_hw::try_sha256_hw;
+#[cfg(feature = "subtle-crypto")]
 pub use subtle_crypto::{
     CryptoError, HashAlg, PureRustCryptoBackend, SubtleCryptoBackend, install_subtle_crypto,
     set_subtle_crypto_backend,

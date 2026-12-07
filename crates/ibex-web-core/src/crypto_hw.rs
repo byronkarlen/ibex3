@@ -536,7 +536,7 @@ pub(crate) fn try_ghash_update_hw(state: &mut u128, h: u128, data: &[u8]) -> boo
 
 /// Hardware-accelerated SHA-256 digest on `aarch64` (`sha2`) or `x86_64` (SHA-NI).
 /// Returns `None` on CPUs without hardware SHA-256 so callers fall back to `sha2::Sha256`.
-pub(crate) fn try_sha256_hw(data: &[u8]) -> Option<[u8; 32]> {
+pub fn try_sha256_hw(data: &[u8]) -> Option<[u8; 32]> {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         return Some(unsafe { sha256_aarch64(data) });

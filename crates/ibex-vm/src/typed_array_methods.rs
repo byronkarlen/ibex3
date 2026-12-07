@@ -461,95 +461,6 @@ fn ta_write_u64(out: &mut Vec<u8>, u: u64) {
     }
 }
 
-struct TaStackFmt {
-    buf: [u8; 40],
-    len: usize,
-}
-
-impl core::fmt::Write for TaStackFmt {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(self.buf.len() - self.len);
-        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
-        self.len += n;
-        Ok(())
-    }
-}
-
-/// Zero-heap-alloc ECMA-262 `Number::toString(n, 10)` directly into an ASCII byte buffer.
-#[inline]
-fn ta_write_f64(out: &mut Vec<u8>, n: f64) {
-    if n.is_nan() {
-        out.extend_from_slice(b"NaN");
-        return;
-    }
-    if n == 0.0 {
-        out.push(b'0');
-        return;
-    }
-    if n.is_infinite() {
-        out.extend_from_slice(if n.is_sign_positive() { b"Infinity" } else { b"-Infinity" });
-        return;
-    }
-    let i = n as i64;
-    if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
-        crate::json::write_i64(out, i);
-        return;
-    }
-    let neg = n.is_sign_negative();
-    let abs = n.abs();
-    let mut sf = TaStackFmt { buf: [0u8; 40], len: 0 };
-    let _ = core::fmt::write(&mut sf, format_args!("{abs:e}"));
-    let sci = &sf.buf[..sf.len];
-    let e_pos = sci.iter().position(|&b| b == b'e').unwrap_or(sci.len());
-    let (mantissa, exp_bytes) = (&sci[..e_pos], &sci[e_pos + 1..]);
-    let (exp_neg, exp_digits) = match exp_bytes.first() {
-        Some(b'-') => (true, &exp_bytes[1..]),
-        Some(b'+') => (false, &exp_bytes[1..]),
-        _ => (false, exp_bytes),
-    };
-    let mut exp_abs: i32 = 0;
-    for &b in exp_digits {
-        exp_abs = exp_abs * 10 + (b - b'0') as i32;
-    }
-    let exp = if exp_neg { -exp_abs } else { exp_abs };
-    let mut digits = [0u8; 24];
-    let mut k = 0usize;
-    for &b in mantissa {
-        if b != b'.' {
-            digits[k] = b;
-            k += 1;
-        }
-    }
-    let (k_i32, dec_exp) = (k as i32, exp + 1);
-    if neg {
-        out.push(b'-');
-    }
-    if k_i32 <= dec_exp && dec_exp <= 21 {
-        out.extend_from_slice(&digits[..k]);
-        out.resize(out.len() + (dec_exp - k_i32) as usize, b'0');
-    } else if dec_exp > 0 && dec_exp <= 21 {
-        let split = dec_exp as usize;
-        out.extend_from_slice(&digits[..split]);
-        out.push(b'.');
-        out.extend_from_slice(&digits[split..k]);
-    } else if dec_exp > -6 && dec_exp <= 0 {
-        out.extend_from_slice(b"0.");
-        out.resize(out.len() + (-dec_exp) as usize, b'0');
-        out.extend_from_slice(&digits[..k]);
-    } else {
-        out.push(digits[0]);
-        if k > 1 {
-            out.push(b'.');
-            out.extend_from_slice(&digits[1..k]);
-        }
-        out.push(b'e');
-        out.push(if exp >= 0 { b'+' } else { b'-' });
-        crate::json::write_i64(out, exp.unsigned_abs() as i64);
-    }
-}
-
 fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
     let (_, kind, len) = require_typed_array(vm, this_val, "join")?;
     let mut scope = vm.root_scope();
@@ -632,11 +543,11 @@ fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value>
             ),
             TypedArrayKind::Float32 => emit_elems!(
                 raw.as_chunks::<4>().0.iter().map(|&c| f32::from_ne_bytes(c) as f64),
-                ta_write_f64
+                crate::json_stringify::write_js_f64
             ),
             TypedArrayKind::Float64 => emit_elems!(
                 raw.as_chunks::<8>().0.iter().map(|&c| f64::from_ne_bytes(c)),
-                ta_write_f64
+                crate::json_stringify::write_js_f64
             ),
             TypedArrayKind::BigInt64 => emit_elems!(
                 raw.as_chunks::<8>().0.iter().map(|&c| i64::from_ne_bytes(c)),

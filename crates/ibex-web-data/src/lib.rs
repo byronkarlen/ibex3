@@ -38,7 +38,9 @@ pub use headers::{
 pub use blob::{Blob, BlobPart, File, normalize_line_endings, normalize_mime_type};
 
 #[cfg(feature = "form-data")]
-pub use form_data::{FormData, FormValue, decode_multipart, decode_urlencoded};
+pub use form_data::{
+    FormData, FormValue, decode_multipart, decode_multipart_shared, decode_urlencoded,
+};
 
 #[cfg(feature = "http-types")]
 pub use http::{

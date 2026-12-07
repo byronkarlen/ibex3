@@ -21,6 +21,37 @@ use icu_time::{DateTime, Time};
 use std::fmt;
 use writeable::Writeable;
 
+thread_local! {
+    static LOCALE_CANON: LocaleCanonicalizer = const { LocaleCanonicalizer::new_common() };
+}
+
+fn canonicalize_one_tag(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('_') {
+        return Err(format!("Invalid language tag: {raw}"));
+    }
+    let mut loc: Locale = raw
+        .parse()
+        .map_err(|_| format!("Invalid language tag: {raw}"))?;
+    LOCALE_CANON.with(|c| c.canonicalize(&mut loc));
+    Ok(loc.write_to_string().into_owned())
+}
+
+struct IntlStackFmt {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl core::fmt::Write for IntlStackFmt {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
 /// Error kind raised by ECMA-402 option resolution (`RangeError` vs `TypeError`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IntlError {
@@ -38,17 +69,9 @@ impl fmt::Display for IntlError {
 
 /// Canonicalize and deduplicate BCP 47 locale tags per ECMA-402 `Intl.getCanonicalLocales`.
 pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
-    let canon = LocaleCanonicalizer::new_common();
     let mut out = Vec::with_capacity(tags.len());
     for raw in tags {
-        if raw.is_empty() || raw.contains('_') {
-            return Err(format!("Invalid language tag: {raw}"));
-        }
-        let mut loc: Locale = raw
-            .parse()
-            .map_err(|_| format!("Invalid language tag: {raw}"))?;
-        canon.canonicalize(&mut loc);
-        let s = loc.write_to_string().into_owned();
+        let s = canonicalize_one_tag(raw)?;
         if !out.contains(&s) {
             out.push(s);
         }
@@ -58,14 +81,16 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
 
 /// Resolve the first valid locale from `requested` or fall back to `default_locale` (then `"en-US"`).
 pub fn resolve_locale(requested: &[String], default_locale: &str) -> Result<(Locale, String), String> {
-    let canonical = get_canonical_locales(requested)?;
-    let chosen_str = if let Some(first) = canonical.into_iter().next() {
-        first
-    } else {
-        get_canonical_locales(&[default_locale.to_string()])
-            .ok()
-            .and_then(|v| v.into_iter().next())
-            .unwrap_or_else(|| "en-US".to_string())
+    let mut chosen: Option<String> = None;
+    for raw in requested {
+        let s = canonicalize_one_tag(raw)?;
+        if chosen.is_none() {
+            chosen = Some(s);
+        }
+    }
+    let chosen_str = match chosen {
+        Some(first) => first,
+        None => canonicalize_one_tag(default_locale).unwrap_or_else(|_| "en-US".to_string()),
     };
     let loc: Locale = chosen_str
         .parse()
@@ -299,27 +324,39 @@ impl NumberFormatter {
 
         // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
         // decimal digits (avoids Rust `{:.N}` half-to-even divergence).
-        let mut dec = Decimal::try_from_str(&format!("{abs_val:e}"))
-            .unwrap_or_else(|_| Decimal::from(0));
-        dec.round_with_mode(
-            -max_f,
-            SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
-        );
-        dec.trim_end();
+        let mut dec = if abs_val < 9_007_199_254_740_992.0 && abs_val.fract() == 0.0 {
+            Decimal::from(abs_val as u64)
+        } else {
+            let mut sf = IntlStackFmt { buf: [0u8; 40], len: 0 };
+            let _ = core::fmt::write(&mut sf, format_args!("{abs_val:e}"));
+            let s = unsafe { core::str::from_utf8_unchecked(&sf.buf[..sf.len]) };
+            let mut d = Decimal::try_from_str(s).unwrap_or_else(|_| Decimal::from(0));
+            d.round_with_mode(
+                -max_f,
+                SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
+            );
+            d.trim_end();
+            d
+        };
         if min_f > 0 {
             dec.pad_end(-min_f);
         }
-        let num_str = self.inner.format(&dec).write_to_string().into_owned();
-        let sign = if neg { "-" } else { "" };
 
+        let mut out = String::with_capacity(24);
+        if neg {
+            out.push('-');
+        }
         match self.resolved.style {
-            NumberStyle::Decimal => format!("{sign}{num_str}"),
+            NumberStyle::Decimal => {
+                let _ = self.inner.format(&dec).write_to(&mut out);
+            }
             NumberStyle::Percent => {
+                let _ = self.inner.format(&dec).write_to(&mut out);
                 let lang = self.locale.id.language.as_str();
                 if matches!(lang, "fr" | "de" | "es" | "ru" | "sv" | "fi") {
-                    format!("{sign}{num_str}\u{00A0}%")
+                    out.push_str("\u{00A0}%");
                 } else {
-                    format!("{sign}{num_str}%")
+                    out.push('%');
                 }
             }
             NumberStyle::Currency => {
@@ -327,18 +364,20 @@ impl NumberFormatter {
                 let sym = currency_symbol(code);
                 let lang = self.locale.id.language.as_str();
                 if matches!(lang, "de" | "fr" | "es" | "it" | "ru" | "sv" | "fi") {
-                    match sym {
-                        Some(s) => format!("{sign}{num_str}\u{00A0}{s}"),
-                        None => format!("{sign}{num_str}\u{00A0}{code}"),
-                    }
+                    let _ = self.inner.format(&dec).write_to(&mut out);
+                    out.push('\u{00A0}');
+                    out.push_str(sym.unwrap_or(code));
+                } else if let Some(s) = sym {
+                    out.push_str(s);
+                    let _ = self.inner.format(&dec).write_to(&mut out);
                 } else {
-                    match sym {
-                        Some(s) => format!("{sign}{s}{num_str}"),
-                        None => format!("{sign}{code}\u{00A0}{num_str}"),
-                    }
+                    out.push_str(code);
+                    out.push('\u{00A0}');
+                    let _ = self.inner.format(&dec).write_to(&mut out);
                 }
             }
         }
+        out
     }
 }
 
@@ -532,9 +571,90 @@ fn validate_month_opt(v: Option<&str>) -> Result<(), IntlError> {
     Ok(())
 }
 
+enum CompiledDtf {
+    Ymde(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::YMDE>>),
+    Ymd(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::YMD>>),
+    Time(Box<NoCalendarFormatter<fieldsets::T>>),
+    Ymdet(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::YMDET>>),
+    Ymdt(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::YMDT>>),
+    Ym(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::YM>>),
+    Md(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::MD>>),
+    YearTwoDigit,
+    Year(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::Y>>),
+    Month(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::M>>),
+    Day(Box<FixedCalendarDateTimeFormatter<Gregorian, fieldsets::D>>),
+}
+
+impl CompiledDtf {
+    fn build(locale: &Locale, mode: DtfMode) -> Result<Self, IntlError> {
+        let prefs = DateTimeFormatterPreferences::from(locale);
+        macro_rules! mk_cal {
+            ($fs:expr, $var:ident) => {{
+                let fs = $fs;
+                let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
+                    .or_else(|_| {
+                        FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
+                            Default::default(),
+                            fs,
+                        )
+                    })
+                    .map_err(|e| IntlError::Range(format!("DateTimeFormatter init failed: {e}")))?;
+                Ok(Self::$var(Box::new(f)))
+            }};
+        }
+        match mode {
+            DtfMode::Date {
+                len,
+                year_style,
+                with_weekday,
+            } => {
+                if with_weekday {
+                    mk_cal!(fieldsets::YMDE::long().with_year_style(YearStyle::Full), Ymde)
+                } else {
+                    mk_cal!(fieldsets::YMD::for_length(len).with_year_style(year_style), Ymd)
+                }
+            }
+            DtfMode::Time(tp) => {
+                let fs = fieldsets::T::for_length(Length::Short).with_time_precision(tp);
+                let f = NoCalendarFormatter::try_new(prefs, fs)
+                    .or_else(|_| NoCalendarFormatter::try_new(Default::default(), fs))
+                    .map_err(|e| IntlError::Range(format!("TimeFormatter init failed: {e}")))?;
+                Ok(Self::Time(Box::new(f)))
+            }
+            DtfMode::DateTime {
+                len,
+                year_style,
+                with_weekday,
+                tp,
+            } => {
+                if with_weekday {
+                    mk_cal!(
+                        fieldsets::YMDE::long().with_year_style(YearStyle::Full).with_time(tp),
+                        Ymdet
+                    )
+                } else {
+                    mk_cal!(
+                        fieldsets::YMD::for_length(len).with_year_style(year_style).with_time(tp),
+                        Ymdt
+                    )
+                }
+            }
+            DtfMode::YearMonth { len, year_style } => {
+                mk_cal!(fieldsets::YM::for_length(len).with_year_style(year_style), Ym)
+            }
+            DtfMode::MonthDay(len) => mk_cal!(fieldsets::MD::for_length(len), Md),
+            DtfMode::YearOnly { two_digit: true } => Ok(Self::YearTwoDigit),
+            DtfMode::YearOnly { two_digit: false } => {
+                mk_cal!(fieldsets::Y::short().with_year_style(YearStyle::Full), Year)
+            }
+            DtfMode::MonthOnly(len) => mk_cal!(fieldsets::M::for_length(len), Month),
+            DtfMode::DayOnly => mk_cal!(fieldsets::D::short(), Day),
+        }
+    }
+}
+
 pub struct DateTimeFormatter {
-    locale: Locale,
-    mode: DtfMode,
+    inner: CompiledDtf,
     resolved: ResolvedDateTimeFormatOptions,
 }
 
@@ -691,9 +811,9 @@ impl DateTimeFormatter {
             )
         };
 
+        let inner = CompiledDtf::build(&locale, mode)?;
         Ok(Self {
-            locale,
-            mode,
+            inner,
             resolved: ResolvedDateTimeFormatOptions {
                 locale: locale_str,
                 calendar: "gregory".to_string(),
@@ -776,150 +896,68 @@ impl DateTimeFormatter {
         }
         let local_ms = (utc_ms.trunc() as i64) + (self.resolved.tz_offset_minutes as i64) * 60_000;
         let (year, month, day, hour, minute, second, ns) = split_epoch_ms(local_ms);
-        let date = Date::try_new_gregorian(year, month, day)
-            .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
-        let time = Time::try_new(hour, minute, second, ns)
-            .map_err(|e| format!("Invalid time: {e}"))?;
-        let dt = DateTime { date, time };
-        let prefs = DateTimeFormatterPreferences::from(&self.locale);
-
-        let formatted = match self.mode {
-            DtfMode::Date {
-                len,
-                year_style,
-                with_weekday,
-            } => {
-                if with_weekday {
-                    let fs = fieldsets::YMDE::long().with_year_style(YearStyle::Full);
-                    let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                        .or_else(|_| {
-                            FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                                Default::default(),
-                                fs,
-                            )
-                        })
-                        .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                    f.format(&date).write_to_string().into_owned()
-                } else {
-                    let fs = fieldsets::YMD::for_length(len).with_year_style(year_style);
-                    let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                        .or_else(|_| {
-                            FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                                Default::default(),
-                                fs,
-                            )
-                        })
-                        .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                    f.format(&date).write_to_string().into_owned()
-                }
+        if matches!(self.inner, CompiledDtf::YearTwoDigit) {
+            return Ok(format!("{:02}", year.rem_euclid(100)));
+        }
+        let mut out = String::with_capacity(32);
+        match &self.inner {
+            CompiledDtf::Ymde(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
             }
-            DtfMode::Time(tp) => {
-                let fs = fieldsets::T::for_length(Length::Short).with_time_precision(tp);
-                let f = NoCalendarFormatter::try_new(prefs, fs)
-                    .or_else(|_| NoCalendarFormatter::try_new(Default::default(), fs))
-                    .map_err(|e| format!("TimeFormatter init failed: {e}"))?;
-                f.format(&time).write_to_string().into_owned()
+            CompiledDtf::Ymd(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
             }
-            DtfMode::DateTime {
-                len,
-                year_style,
-                with_weekday,
-                tp,
-            } => {
-                if with_weekday {
-                    let fs = fieldsets::YMDE::long()
-                        .with_year_style(YearStyle::Full)
-                        .with_time(tp);
-                    let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                        .or_else(|_| {
-                            FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                                Default::default(),
-                                fs,
-                            )
-                        })
-                        .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                    f.format(&dt).write_to_string().into_owned()
-                } else {
-                    let fs = fieldsets::YMD::for_length(len)
-                        .with_year_style(year_style)
-                        .with_time(tp);
-                    let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                        .or_else(|_| {
-                            FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                                Default::default(),
-                                fs,
-                            )
-                        })
-                        .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                    f.format(&dt).write_to_string().into_owned()
-                }
+            CompiledDtf::Time(f) => {
+                let time = Time::try_new(hour, minute, second, ns)
+                    .map_err(|e| format!("Invalid time: {e}"))?;
+                let _ = f.format(&time).write_to(&mut out);
             }
-            DtfMode::YearMonth { len, year_style } => {
-                let fs = fieldsets::YM::for_length(len).with_year_style(year_style);
-                let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                    .or_else(|_| {
-                        FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                            Default::default(),
-                            fs,
-                        )
-                    })
-                    .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                f.format(&date).write_to_string().into_owned()
+            CompiledDtf::Ymdet(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let time = Time::try_new(hour, minute, second, ns)
+                    .map_err(|e| format!("Invalid time: {e}"))?;
+                let _ = f.format(&DateTime { date, time }).write_to(&mut out);
             }
-            DtfMode::MonthDay(len) => {
-                let fs = fieldsets::MD::for_length(len);
-                let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                    .or_else(|_| {
-                        FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                            Default::default(),
-                            fs,
-                        )
-                    })
-                    .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                f.format(&date).write_to_string().into_owned()
+            CompiledDtf::Ymdt(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let time = Time::try_new(hour, minute, second, ns)
+                    .map_err(|e| format!("Invalid time: {e}"))?;
+                let _ = f.format(&DateTime { date, time }).write_to(&mut out);
             }
-            DtfMode::YearOnly { two_digit } => {
-                if two_digit {
-                    format!("{:02}", year.rem_euclid(100))
-                } else {
-                    let fs = fieldsets::Y::short().with_year_style(YearStyle::Full);
-                    let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                        .or_else(|_| {
-                            FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                                Default::default(),
-                                fs,
-                            )
-                        })
-                        .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                    f.format(&date).write_to_string().into_owned()
-                }
+            CompiledDtf::Ym(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
             }
-            DtfMode::MonthOnly(len) => {
-                let fs = fieldsets::M::for_length(len);
-                let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                    .or_else(|_| {
-                        FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                            Default::default(),
-                            fs,
-                        )
-                    })
-                    .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                f.format(&date).write_to_string().into_owned()
+            CompiledDtf::Md(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
             }
-            DtfMode::DayOnly => {
-                let fs = fieldsets::D::short();
-                let f = FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(prefs, fs)
-                    .or_else(|_| {
-                        FixedCalendarDateTimeFormatter::<Gregorian, _>::try_new(
-                            Default::default(),
-                            fs,
-                        )
-                    })
-                    .map_err(|e| format!("DateTimeFormatter init failed: {e}"))?;
-                f.format(&date).write_to_string().into_owned()
+            CompiledDtf::Year(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
             }
-        };
-        Ok(formatted)
+            CompiledDtf::Month(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
+            }
+            CompiledDtf::Day(f) => {
+                let date = Date::try_new_gregorian(year, month, day)
+                    .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
+                let _ = f.format(&date).write_to(&mut out);
+            }
+            CompiledDtf::YearTwoDigit => unreachable!(),
+        }
+        Ok(out)
     }
 }
 
@@ -1244,5 +1282,40 @@ mod tests {
             ),
             Err(IntlError::Type(_))
         ));
+    }
+
+    #[test]
+    fn wave5_integer_fast_path_and_precompiled_dtf_consistency() {
+        let nf = NumberFormatter::try_new(
+            &["en-US".into()],
+            "en-US",
+            NumberFormatOptions {
+                minimum_fraction_digits: Some(2),
+                maximum_fraction_digits: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(nf.format(0.0), "0.00");
+        assert_eq!(nf.format(-0.0), "0.00");
+        assert_eq!(nf.format(1234567.0), "1,234,567.00");
+        assert_eq!(nf.format(-42.0), "-42.00");
+        assert_eq!(nf.format(1.005), "1.01");
+
+        let dtf = DateTimeFormatter::try_new(
+            &["en-US".into()],
+            "en-US",
+            0,
+            DateTimeFormatOptions {
+                date_style: Some(StyleLength::Medium),
+                time_style: Some(StyleLength::Short),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let a = dtf.format(1_700_000_000_000.0).unwrap();
+        let b = dtf.format(1_700_000_000_000.0).unwrap();
+        assert_eq!(a, b);
+        assert!(!a.is_empty());
     }
 }

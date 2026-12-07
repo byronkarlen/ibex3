@@ -162,31 +162,23 @@ impl FormData {
         for (name, value) in &self.entries {
             out.extend_from_slice(b"--");
             out.extend_from_slice(boundary.as_bytes());
-            out.extend_from_slice(b"\r\n");
-
-            let norm_name = normalize_crlf(name);
-            let esc_name = escape_multipart_param(&norm_name);
+            out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+            push_escaped_multipart_param(&mut out, name, true);
 
             match value {
                 FormValue::Text(text) => {
-                    let norm_text = normalize_crlf(text);
-                    out.extend_from_slice(b"Content-Disposition: form-data; name=\"");
-                    out.extend_from_slice(esc_name.as_bytes());
                     out.extend_from_slice(b"\"\r\n\r\n");
-                    out.extend_from_slice(norm_text.as_bytes());
+                    push_normalized_crlf(&mut out, text);
                     out.extend_from_slice(b"\r\n");
                 }
                 FormValue::File(file) => {
-                    let esc_filename = escape_multipart_param(file.name());
                     let ct = if file.content_type().is_empty() {
                         "application/octet-stream"
                     } else {
                         file.content_type()
                     };
-                    out.extend_from_slice(b"Content-Disposition: form-data; name=\"");
-                    out.extend_from_slice(esc_name.as_bytes());
                     out.extend_from_slice(b"\"; filename=\"");
-                    out.extend_from_slice(esc_filename.as_bytes());
+                    push_escaped_multipart_param(&mut out, file.name(), false);
                     out.extend_from_slice(b"\"\r\nContent-Type: ");
                     out.extend_from_slice(ct.as_bytes());
                     out.extend_from_slice(b"\r\n\r\n");
@@ -217,19 +209,20 @@ impl FormData {
                     }
             })
             .sum();
-        let mut out = String::with_capacity(cap);
+        let mut out = Vec::with_capacity(cap);
         for (i, (name, value)) in self.entries.iter().enumerate() {
             if i > 0 {
-                out.push('&');
+                out.push(b'&');
             }
-            urlencoded_serialize_str(name, &mut out);
-            out.push('=');
+            urlencoded_serialize_bytes(name.as_bytes(), &mut out);
+            out.push(b'=');
             match value {
-                FormValue::Text(s) => urlencoded_serialize_str(s, &mut out),
-                FormValue::File(f) => urlencoded_serialize_str(f.name(), &mut out),
+                FormValue::Text(s) => urlencoded_serialize_bytes(s.as_bytes(), &mut out),
+                FormValue::File(f) => urlencoded_serialize_bytes(f.name().as_bytes(), &mut out),
             }
         }
-        out
+        // SAFETY: `urlencoded_serialize_bytes` emits only pure ASCII bytes.
+        unsafe { String::from_utf8_unchecked(out) }
     }
 }
 
@@ -237,6 +230,25 @@ impl FormData {
 pub fn decode_multipart(
     content_type: &str,
     body: &[u8],
+    now_ms: i64,
+) -> Result<FormData, WebDataError> {
+    decode_multipart_impl(content_type, body, None, now_ms)
+}
+
+/// Zero-copy `SharedBytes` variant of [`decode_multipart`]: file parts share slices of `body`
+/// without copying their payload bytes.
+pub fn decode_multipart_shared(
+    content_type: &str,
+    body: &SharedBytes,
+    now_ms: i64,
+) -> Result<FormData, WebDataError> {
+    decode_multipart_impl(content_type, body.as_slice(), Some(body), now_ms)
+}
+
+fn decode_multipart_impl(
+    content_type: &str,
+    body: &[u8],
+    shared: Option<&SharedBytes>,
     now_ms: i64,
 ) -> Result<FormData, WebDataError> {
     let boundary = extract_multipart_boundary(content_type)?;
@@ -291,13 +303,20 @@ pub fn decode_multipart(
                 WebDataError::InvalidMultipart("missing closing boundary in body".to_owned())
             })?;
 
-        let part_bytes = &body[body_start..next_nl_pos];
         if let Some(fname) = filename {
             let ct = part_ct.as_deref().unwrap_or("application/octet-stream");
-            let blob = Blob::new(SharedBytes::from_slice(part_bytes), ct);
+            let file_bytes = match shared {
+                Some(sb) => sb.slice(body_start, next_nl_pos),
+                None => SharedBytes::from_slice(&body[body_start..next_nl_pos]),
+            };
+            let blob = Blob::new(file_bytes, ct);
             form.append_file(name, File::new(blob, fname, now_ms));
         } else {
-            let text = String::from_utf8_lossy(part_bytes).into_owned();
+            let part_bytes = &body[body_start..next_nl_pos];
+            let text = match core::str::from_utf8(part_bytes) {
+                Ok(s) => s.to_owned(),
+                Err(_) => String::from_utf8_lossy(part_bytes).into_owned(),
+            };
             form.append_text(name, text);
         }
 
@@ -324,40 +343,77 @@ pub fn decode_urlencoded(bytes: &[u8]) -> FormData {
     form
 }
 
-fn normalize_crlf(s: &str) -> String {
+fn push_normalized_crlf(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    let mut start = 0usize;
+    let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            out.extend_from_slice(b"\r\n");
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else if bytes[i] == b'\n' {
-            out.extend_from_slice(b"\r\n");
+        let b = bytes[i];
+        if b != b'\r' && b != b'\n' {
             i += 1;
+            continue;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        out.extend_from_slice(b"\r\n");
+        if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            i += 2;
         } else {
-            out.push(bytes[i]);
             i += 1;
         }
+        start = i;
     }
-    String::from_utf8(out).expect("UTF-8 validity preserved after ASCII CR/LF normalization")
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
 }
 
-fn escape_multipart_param(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\r' => out.push_str("%0D"),
-            '\n' => out.push_str("%0A"),
-            '"' => out.push_str("%22"),
-            other => out.push(other),
+fn push_escaped_multipart_param(out: &mut Vec<u8>, s: &str, normalize_newlines: bool) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b != b'\r' && b != b'\n' && b != b'"' {
+            i += 1;
+            continue;
         }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        match b {
+            b'"' => {
+                out.extend_from_slice(b"%22");
+                i += 1;
+            }
+            b'\r' => {
+                if normalize_newlines {
+                    out.extend_from_slice(b"%0D%0A");
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    out.extend_from_slice(b"%0D");
+                    i += 1;
+                }
+            }
+            _ => {
+                if normalize_newlines {
+                    out.extend_from_slice(b"%0D%0A");
+                } else {
+                    out.extend_from_slice(b"%0A");
+                }
+                i += 1;
+            }
+        }
+        start = i;
     }
-    out
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
 }
 
 fn unescape_multipart_param(s: &str) -> String {
@@ -494,25 +550,81 @@ fn is_valid_boundary_suffix(after_delim: &[u8]) -> bool {
         || after_delim.starts_with(b"\t")
 }
 
+#[inline]
+fn find_byte_fast(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+        let vn = vdupq_n_u8(needle);
+        while i + 16 <= len {
+            let chunk = vld1q_u8(haystack.as_ptr().add(i));
+            if vmaxvq_u8(vceqq_u8(chunk, vn)) != 0 {
+                for j in 0..16 {
+                    if haystack[i + j] == needle {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        let vn = _mm_set1_epi8(needle as i8);
+        while i + 16 <= len {
+            let chunk = _mm_loadu_si128(haystack.as_ptr().add(i) as *const __m128i);
+            let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vn)) as u32;
+            if mask != 0 {
+                return Some(i + mask.trailing_zeros() as usize);
+            }
+            i += 16;
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let rep = (needle as u64).wrapping_mul(LO);
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
+            let x = w ^ rep;
+            if x.wrapping_sub(LO) & !x & HI != 0 {
+                for j in 0..8 {
+                    if haystack[i + j] == needle {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_next_boundary(body: &[u8], start: usize, delim: &[u8]) -> Option<(usize, usize)> {
     let mut i = start;
     while i < body.len() {
-        if body[i] == b'\r' && i + 1 < body.len() && body[i + 1] == b'\n' {
-            let after_nl = i + 2;
-            if body[after_nl..].starts_with(delim)
-                && is_valid_boundary_suffix(&body[after_nl + delim.len()..])
-            {
-                return Some((i, 2));
+        let rel = find_byte_fast(&body[i..], b'\n')?;
+        let lf = i + rel;
+        let after_nl = lf + 1;
+        if body[after_nl..].starts_with(delim)
+            && is_valid_boundary_suffix(&body[after_nl + delim.len()..])
+        {
+            if lf > start && body[lf - 1] == b'\r' {
+                return Some((lf - 1, 2));
             }
-        } else if body[i] == b'\n' {
-            let after_nl = i + 1;
-            if body[after_nl..].starts_with(delim)
-                && is_valid_boundary_suffix(&body[after_nl + delim.len()..])
-            {
-                return Some((i, 1));
-            }
+            return Some((lf, 1));
         }
-        i += 1;
+        i = after_nl;
     }
     None
 }
@@ -527,13 +639,20 @@ fn find_header_body_split(body: &[u8], start: usize) -> Option<(&[u8], usize)> {
     }
     let mut i = start;
     while i < body.len() {
-        if body[i..].starts_with(b"\r\n\r\n") {
-            return Some((&body[start..i], i + 4));
+        let rel = find_byte_fast(&body[i..], b'\n')?;
+        let lf = i + rel;
+        if lf + 1 < body.len() && body[lf + 1] == b'\n' {
+            return Some((&body[start..lf], lf + 2));
         }
-        if body[i..].starts_with(b"\n\n") {
-            return Some((&body[start..i], i + 2));
+        if lf > start
+            && body[lf - 1] == b'\r'
+            && lf + 2 < body.len()
+            && body[lf + 1] == b'\r'
+            && body[lf + 2] == b'\n'
+        {
+            return Some((&body[start..lf - 1], lf + 3));
         }
-        i += 1;
+        i = lf + 1;
     }
     None
 }
@@ -589,35 +708,111 @@ fn parse_part_headers(
     Ok((name, filename, content_type))
 }
 
-fn urlencoded_serialize_str(s: &str, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        match b {
-            b' ' => out.push('+'),
-            b'*' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                out.push(HEX[(b >> 4) as usize] as char);
-                out.push(HEX[(b & 0x0F) as usize] as char);
-            }
-        }
+const fn build_urlenc_safe_lut() -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        let c = b as u8;
+        t[b] = c.is_ascii_alphanumeric() || matches!(c, b'*' | b'-' | b'.' | b'_');
+        b += 1;
     }
+    t
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
+const fn build_hex_dec_lut() -> [u8; 256] {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'A' as usize + j] = (10 + j) as u8;
+        t[b'a' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+}
+
+static URLENC_SAFE: [bool; 256] = build_urlenc_safe_lut();
+static URLENC_HEX_DEC: [u8; 256] = build_hex_dec_lut();
+
+fn urlencoded_serialize_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if URLENC_SAFE[b as usize] {
+            i += 1;
+            continue;
+        }
+        if i > start {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        if b == b' ' {
+            out.push(b'+');
+        } else {
+            out.extend_from_slice(&[b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize]]);
+        }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
     }
 }
 
 fn urlencoded_decode_bytes(raw: &[u8]) -> String {
+    // Fast path: no '+' or '%' -> avoid intermediate Vec entirely.
+    let first_special = raw.iter().position(|&b| b == b'+' || b == b'%');
+    let Some(first) = first_special else {
+        return match core::str::from_utf8(raw) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(raw).into_owned(),
+        };
+    };
+    let mut stack = [0u8; 256];
+    if raw.len() <= stack.len() {
+        stack[..first].copy_from_slice(&raw[..first]);
+        let mut pos = first;
+        let mut i = first;
+        while i < raw.len() {
+            match raw[i] {
+                b'+' => {
+                    stack[pos] = b' ';
+                    pos += 1;
+                    i += 1;
+                }
+                b'%' if i + 2 < raw.len() => {
+                    let hi = URLENC_HEX_DEC[raw[i + 1] as usize];
+                    let lo = URLENC_HEX_DEC[raw[i + 2] as usize];
+                    if (hi | lo) != 0xFF {
+                        stack[pos] = (hi << 4) | lo;
+                        pos += 1;
+                        i += 3;
+                    } else {
+                        stack[pos] = b'%';
+                        pos += 1;
+                        i += 1;
+                    }
+                }
+                b => {
+                    stack[pos] = b;
+                    pos += 1;
+                    i += 1;
+                }
+            }
+        }
+        return match core::str::from_utf8(&stack[..pos]) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(&stack[..pos]).into_owned(),
+        };
+    }
     let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
+    out.extend_from_slice(&raw[..first]);
+    let mut i = first;
     while i < raw.len() {
         match raw[i] {
             b'+' => {
@@ -625,7 +820,9 @@ fn urlencoded_decode_bytes(raw: &[u8]) -> String {
                 i += 1;
             }
             b'%' if i + 2 < raw.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                let hi = URLENC_HEX_DEC[raw[i + 1] as usize];
+                let lo = URLENC_HEX_DEC[raw[i + 2] as usize];
+                if (hi | lo) != 0xFF {
                     out.push((hi << 4) | lo);
                     i += 3;
                 } else {
@@ -639,7 +836,10 @@ fn urlencoded_decode_bytes(raw: &[u8]) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -821,5 +1021,45 @@ mod tests {
             Some(FormValue::File(f)) => assert_eq!(f.name(), "a\u{00e9}b"),
             other => panic!("expected file, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wave5_decode_multipart_shared_zero_copy_and_long_urlencoded() {
+        let mut fd = FormData::new();
+        fd.append_text("line\r\n\"quote\"", "a\rb\nc\r\nd");
+        let payload = SharedBytes::from_vec((0..8192).map(|i| (i % 251) as u8).collect());
+        fd.append_file(
+            "bin",
+            File::new(Blob::new(payload.clone(), "application/octet-stream"), "f\"1\n.bin", 77),
+        );
+        let (ct, encoded) = fd.encode_multipart("----Wave5Boundary");
+        let dec = decode_multipart_shared(&ct, &encoded, 77).unwrap();
+        assert_eq!(dec.len(), 2);
+        assert_eq!(
+            dec.get("line\r\n\"quote\""),
+            Some(&FormValue::Text("a\r\nb\r\nc\r\nd".to_owned()))
+        );
+        match dec.get("bin") {
+            Some(FormValue::File(f)) => {
+                assert_eq!(f.name(), "f\"1\n.bin");
+                assert_eq!(f.bytes().as_slice(), payload.as_slice());
+                // Zero-copy slice points directly inside `encoded`'s backing buffer!
+                let base = encoded.as_slice().as_ptr() as usize;
+                let end = base + encoded.len();
+                let ptr = f.bytes().as_slice().as_ptr() as usize;
+                assert!(ptr >= base && ptr < end, "file bytes must be zero-copy sliced");
+            }
+            other => panic!("expected file, got {other:?}"),
+        }
+
+        // Long (>256-byte) urlencoded value exercises Vec fallback + clean-ASCII fast path
+        let mut long_fd = FormData::new();
+        let long_val = "hello world! ".repeat(40);
+        long_fd.append_text("clean_key", "clean_value_123");
+        long_fd.append_text("long_key", long_val.clone());
+        let enc = long_fd.encode_urlencoded();
+        let dec_u = decode_urlencoded(enc.as_bytes());
+        assert_eq!(dec_u.get("clean_key"), Some(&FormValue::Text("clean_value_123".to_owned())));
+        assert_eq!(dec_u.get("long_key"), Some(&FormValue::Text(long_val)));
     }
 }

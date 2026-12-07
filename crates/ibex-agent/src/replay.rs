@@ -10,7 +10,10 @@
 
 use crate::json::{JsonValue, base64_decode, base64_encode, json_to_js};
 use crate::tools::EffectClass;
-use ibex_heap::{ArrayBufferCell, BigIntCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
+use ibex_heap::{
+    ArrayBufferCell, ArrayCell, BigIntCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind,
+    ObjectCell, TypedArrayCell,
+};
 use ibex_seam::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
     set_plain_prop,
@@ -21,8 +24,8 @@ use ibex_vm::array::{array_get, array_len};
 use ibex_vm::bigint::{BigIntVal, alloc_bigint, bigint_to_string};
 use ibex_vm::object::read_own_slot;
 use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
-use ibex_vm::string::heap_string_to_rust;
-use std::collections::{BTreeMap, HashSet};
+use ibex_vm::string::{heap_string_to_rust, string_parts};
+use std::collections::BTreeMap;
 
 pub const REPLAY_FORMAT_VERSION: u32 = 2;
 const MAX_REPLAY_DEPTH: usize = 64;
@@ -32,6 +35,36 @@ const MAX_REPLAY_BIGINT_LIMBS: usize = 256;
 const MAX_REPLAY_BIGINT_DIGITS: usize = 2_500;
 pub const MAX_REPLAY_HEAP_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_REPLAY_FUEL_BUDGET: u64 = 50_000_000;
+
+struct ReplayActiveStack {
+    ptrs: [u32; MAX_REPLAY_DEPTH + 2],
+    len: usize,
+}
+
+impl ReplayActiveStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ptrs: [0; MAX_REPLAY_DEPTH + 2],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn push(&mut self, raw: u32) -> bool {
+        if self.ptrs[..self.len].contains(&raw) {
+            return false;
+        }
+        if self.len < self.ptrs.len() {
+            self.ptrs[self.len] = raw;
+            self.len += 1;
+        }
+        true
+    }
+    #[inline]
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+}
 
 struct ReplayBudget {
     remaining_nodes: usize,
@@ -101,7 +134,7 @@ impl ReplayValue {
         if vm.heap.is_corrupt() {
             return Err("cannot capture ReplayValue from corrupt heap".into());
         }
-        let mut seen = HashSet::new();
+        let mut seen = ReplayActiveStack::new();
         let mut budget = ReplayBudget::new();
         Self::from_js_inner(vm, val, 0, &mut seen, &mut budget)
     }
@@ -110,7 +143,7 @@ impl ReplayValue {
         vm: &Vm,
         val: Value,
         depth: usize,
-        seen: &mut HashSet<u32>,
+        seen: &mut ReplayActiveStack,
         budget: &mut ReplayBudget,
     ) -> Result<Self, String> {
         if depth > MAX_REPLAY_DEPTH {
@@ -143,8 +176,16 @@ impl ReplayValue {
             return Ok(Self::BigInt(s));
         }
         if val.is_string() {
-            let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
-            budget.charge_bytes(s.len())?;
+            let ptr = val.as_ptr().unwrap();
+            let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+            let s = if !is_tb && raw.is_ascii() {
+                budget.charge_bytes(raw.len())?;
+                unsafe { core::str::from_utf8_unchecked(raw) }.to_owned()
+            } else {
+                let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
+                budget.charge_bytes(s.len())?;
+                s
+            };
             return Ok(Self::String(s));
         }
         let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
@@ -189,44 +230,77 @@ impl ReplayValue {
                 Ok(Self::Bytes(slice.to_vec()))
             }
             Some(CellKind::Array) => {
-                if !seen.insert(ptr.raw()) {
+                if !seen.push(ptr.raw()) {
                     return Err("circular Array in ReplayValue".into());
                 }
                 let len = array_len(vm, ptr);
                 if len > budget.remaining_nodes {
-                    seen.remove(&ptr.raw());
+                    seen.pop();
                     return Err(format!(
                         "Array length {len} exceeds ReplayValue node budget ({MAX_REPLAY_NODES})"
                     ));
                 }
-                let mut items = Vec::with_capacity(len.min(1024));
+                let packed_f64 = unsafe {
+                    let ac = &*(vm.heap.ptr_to_raw(ptr) as *const ArrayCell);
+                    if ac.header.aux() == (ElementsKind::PackedDouble as u16)
+                        && ac.props.is_null()
+                        && !ac.storage.is_null()
+                    {
+                        let st = vm.heap.ptr_to_raw(ac.storage);
+                        let da = &*(st as *const DoubleArrayCell);
+                        if (da.len as usize) >= len {
+                            Some(core::slice::from_raw_parts(
+                                st.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+                                len,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(slice) = packed_f64 {
+                    if depth + 1 > MAX_REPLAY_DEPTH {
+                        seen.pop();
+                        return Err("ReplayValue depth exceeded".into());
+                    }
+                    budget.remaining_nodes -= len;
+                    let mut items = Vec::with_capacity(len);
+                    for &n in slice {
+                        items.push(Self::NumberBits(n.to_bits()));
+                    }
+                    seen.pop();
+                    return Ok(Self::Array(items));
+                }
+                let mut items = Vec::with_capacity(len);
                 for i in 0..len {
                     let item =
                         Self::from_js_inner(vm, array_get(vm, ptr, i), depth + 1, seen, budget);
                     match item {
                         Ok(rv) => items.push(rv),
                         Err(e) => {
-                            seen.remove(&ptr.raw());
+                            seen.pop();
                             return Err(e);
                         }
                     }
                 }
-                seen.remove(&ptr.raw());
+                seen.pop();
                 Ok(Self::Array(items))
             }
             Some(CellKind::Object) => {
-                if !seen.insert(ptr.raw()) {
+                if !seen.push(ptr.raw()) {
                     return Err("circular Object in ReplayValue".into());
                 }
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
                 let prop_count = vm.shapes.get(sh).prop_count as usize;
                 if prop_count > budget.remaining_nodes {
-                    seen.remove(&ptr.raw());
+                    seen.pop();
                     return Err(format!(
                         "Object property count {prop_count} exceeds ReplayValue node budget ({MAX_REPLAY_NODES})"
                     ));
                 }
-                let mut entries = Vec::new();
+                let mut entries = Vec::with_capacity(prop_count);
                 for (atom, desc) in vm.shapes.own_keys_in_order(sh) {
                     if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
                         continue;
@@ -239,7 +313,7 @@ impl ReplayValue {
                     }
                     let k = vm.roots.atoms.get_str(atom);
                     if let Err(e) = budget.charge_bytes(k.len()) {
-                        seen.remove(&ptr.raw());
+                        seen.pop();
                         return Err(e);
                     }
                     match Self::from_js_inner(
@@ -251,12 +325,12 @@ impl ReplayValue {
                     ) {
                         Ok(rv) => entries.push((k.to_owned(), rv)),
                         Err(e) => {
-                            seen.remove(&ptr.raw());
+                            seen.pop();
                             return Err(e);
                         }
                     }
                 }
-                seen.remove(&ptr.raw());
+                seen.pop();
                 Ok(Self::Object(entries))
             }
             _ => {
@@ -295,14 +369,22 @@ impl ReplayValue {
                 alloc_bigint(vm, &bi).map_err(|_| "out of memory".to_owned())
             }
             Self::String(s) => {
-                let p = vm.alloc_str(s).map_err(|_| "out of memory".to_owned())?;
+                let p = if s.is_empty() {
+                    vm.get_empty_str()
+                } else if s.is_ascii() {
+                    vm.alloc_ascii(s.as_bytes())
+                } else {
+                    vm.alloc_str(s)
+                }
+                .map_err(|_| "out of memory".to_owned())?;
                 Ok(Value::from_string(p))
             }
             Self::Bytes(bytes) => alloc_uint8_array_from_bytes(vm, bytes)
                 .map(|(view, _)| view)
                 .map_err(|e| e.to_string()),
             Self::Array(items) => {
-                let arr = new_plain_array(vm, items.len().min(1024)).map_err(|e| e.to_string())?;
+                let arr = new_plain_array(vm, items.len().min(MAX_REPLAY_NODES))
+                    .map_err(|e| e.to_string())?;
                 let r = vm.push_root(arr);
                 for item in items {
                     let elem = match item.to_js_depth(vm, depth + 1) {
