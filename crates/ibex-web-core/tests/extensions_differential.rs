@@ -1420,3 +1420,72 @@ async function runTests() {
     );
     assert_eq!(extra, "[true,true,false,true,1050000,77]");
 }
+
+#[test]
+fn wave4_date_uri_and_ta_join_match_node() {
+    let shared_body = r#"
+function runWave4() {
+    const out = {};
+    // 1. Date getters, toISOString, toUTCString, Date.parse, extended years, brand checks
+    const ds = [0, 1700000000123, Date.UTC(-1, 0, 1, 2, 3, 4, 5), Date.UTC(10000, 11, 31, 23, 59, 59, 999), NaN];
+    out.dates = ds.map((t) => {
+        const d = new Date(t);
+        let iso = "ERR";
+        try { iso = d.toISOString(); } catch (e) { iso = e.name; }
+        return [d.getTime(), d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), iso, d.toUTCString()];
+    });
+    const dCopy = new Date(new Date(1700000000123));
+    const parsed = [Date.parse("2023-11-14T22:13:20.123Z"), Date.parse("Tue, 14 Nov 2023 22:13:20 GMT"), new Date("2023-11-14T22:13:20.123Z").getTime()];
+    let brand1 = false, brand2 = false;
+    try { Date.prototype.getTime.call({}); } catch (e) { brand1 = e instanceof TypeError; }
+    try { Object.create(new Date(0)).getTime(); } catch (e) { brand2 = e instanceof TypeError; }
+    out.dateExtra = { copy: dCopy.getTime(), parsed, brand1, brand2 };
+
+    // 2. encodeURI / decodeURI / encodeURIComponent / decodeURIComponent
+    const clean = "https://example.com/a-b_c.d!e~f*g'h(i)j?k=1&m=2#frag";
+    const mixed = "hi world! a/b?c=1&d=2#3 + café 🚀";
+    const uriErrs = ["%", "%2", "%ZZ", "%C0%AF", "%E0%80%80", "%F4%90%80%80"].map((s) => {
+        try { decodeURIComponent(s); return "ok"; } catch (e) { return e.name; }
+    });
+    let loneSurr = "ok";
+    try { encodeURIComponent("\uD800"); } catch (e) { loneSurr = e.name; }
+    out.uri = {
+        cleanEnc: encodeURI(clean), cleanDec: decodeURI(clean),
+        compEnc: encodeURIComponent(mixed), compDec: decodeURIComponent(encodeURIComponent(mixed)),
+        fullEnc: encodeURI(mixed), fullDec: decodeURI(encodeURI(mixed)),
+        decUriPreservesReserved: decodeURI("%2F%3F%23%20%C3%A9"),
+        uriErrs, loneSurr,
+    };
+
+    // 3. TypedArray.prototype.join across all 11 kinds + edge floats + non-ASCII sep + detach during sep.toString
+    let emptySepRan = false;
+    const emptyRes = new Uint8Array(0).join({ toString() { emptySepRan = true; return "|"; } });
+    const detTa = new Uint8Array([1, 2, 3, 4]);
+    const detRes = detTa.join({ toString() { detTa.buffer.transfer(); return "-"; } });
+    const rab = new ArrayBuffer(4, { maxByteLength: 8 });
+    const rabTa = new Uint8Array(rab);
+    rabTa.set([10, 20, 30, 40]);
+    const rabRes = rabTa.join({ toString() { rab.resize(2); return ","; } });
+    out.taJoin = {
+        u8: new Uint8Array([0, 9, 10, 99, 100, 255]).join(),
+        i8: new Int8Array([-128, -1, 0, 127]).join("|"),
+        u8c: new Uint8ClampedArray([0, 255]).join("—"),
+        i16: new Int16Array([-32768, 0, 32767]).join(),
+        u16: new Uint16Array([0, 65535]).join(),
+        i32: new Int32Array([-2147483648, 0, 2147483647]).join(),
+        u32: new Uint32Array([0, 4294967295]).join(),
+        f32: new Float32Array([-0, 0, 1.5, NaN, Infinity, -Infinity]).join(),
+        f64: new Float64Array([-0, 0, 0.125, 1e20, 1e21, 1e-6, 1e-7, NaN, Infinity, -Infinity]).join(),
+        bi64: new BigInt64Array([-9223372036854775808n, 0n, 9223372036854775807n]).join(),
+        bu64: new BigUint64Array([0n, 9223372036854775807n, 18446744073709551615n]).join(),
+        emptyRes, emptySepRan, detRes, rabRes,
+    };
+    return JSON.stringify(out);
+}
+"#;
+    let node_out = run_node_v24(&format!("{shared_body}\nconsole.log(runWave4());"));
+    let mut vm = Vm::new(VmConfig::default()).expect("vm");
+    ibex_web_core::install(&mut vm).expect("install web-core");
+    let ibex_out = run_js(&mut vm, &format!("{shared_body}\nglobalThis.__out = runWave4();"));
+    assert_eq!(ibex_out, node_out, "Wave 4 fast paths must match Node.js v24 bit-for-bit!");
+}

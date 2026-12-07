@@ -180,8 +180,8 @@ pub trait SubtleCryptoBackend: Send + Sync + 'static {
 pub struct PureRustCryptoBackend;
 
 enum AesCipher {
-    #[cfg(target_arch = "aarch64")]
-    ArmHw(crate::crypto_hw::ArmAesKey),
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    Hw(crate::crypto_hw::HwAesKey),
     Aes128(Aes128),
     Aes192(Aes192),
     Aes256(Aes256),
@@ -189,9 +189,9 @@ enum AesCipher {
 
 impl AesCipher {
     fn new(key: &[u8]) -> Result<Self, CryptoError> {
-        #[cfg(target_arch = "aarch64")]
-        if let Some(hw) = crate::crypto_hw::ArmAesKey::new(key) {
-            return Ok(Self::ArmHw(hw));
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if let Some(hw) = crate::crypto_hw::HwAesKey::new(key) {
+            return Ok(Self::Hw(hw));
         }
         match key.len() {
             16 => Ok(Self::Aes128(
@@ -210,15 +210,15 @@ impl AesCipher {
     }
 
     fn encrypt_block(&self, block: &mut [u8; 16]) {
-        #[cfg(target_arch = "aarch64")]
-        if let Self::ArmHw(hw) = self {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if let Self::Hw(hw) = self {
             hw.encrypt_block(block);
             return;
         }
         let ga = GenericArray::from_mut_slice(block);
         match self {
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmHw(_) => unreachable!(),
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            Self::Hw(_) => unreachable!(),
             Self::Aes128(c) => c.encrypt_block(ga),
             Self::Aes192(c) => c.encrypt_block(ga),
             Self::Aes256(c) => c.encrypt_block(ga),
@@ -231,8 +231,8 @@ impl AesCipher {
             dst.copy_from_slice(src);
         }
         match self {
-            #[cfg(target_arch = "aarch64")]
-            Self::ArmHw(hw) => {
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            Self::Hw(hw) => {
                 for b in blocks.iter_mut() {
                     hw.encrypt_block(b);
                 }
@@ -383,8 +383,8 @@ fn inc32(cb: &mut [u8; 16]) {
 }
 
 fn gctr(cipher: &AesCipher, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
-    #[cfg(target_arch = "aarch64")]
-    if let AesCipher::ArmHw(hw) = cipher {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    if let AesCipher::Hw(hw) = cipher {
         hw.gctr(icb, input, out);
         return;
     }
@@ -1396,11 +1396,11 @@ mod tests {
             }
         }
 
-        // 3. Hardware ARMv8 AES-128/192/256 GCTR (including 32-bit counter wraparound) vs software `aes`
-        #[cfg(target_arch = "aarch64")]
+        // 3. Hardware ARMv8 AES / x86-64 AES-NI 128/192/256 GCTR (including 32-bit counter wraparound) vs software `aes`
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         for key_len in [16usize, 24, 32] {
             let key: Vec<u8> = (0..key_len).map(|_| next_byte()).collect();
-            let Some(arm) = crate::crypto_hw::ArmAesKey::new(&key) else {
+            let Some(hw_aes) = crate::crypto_hw::HwAesKey::new(&key) else {
                 continue;
             };
             let soft_cipher = match key_len {
@@ -1416,7 +1416,7 @@ mod tests {
                 let pt: Vec<u8> = (0..len).map(|_| next_byte()).collect();
                 let mut out_hw = vec![0u8; len];
                 let mut out_sw = vec![0u8; len];
-                arm.gctr(&icb, &pt, &mut out_hw);
+                hw_aes.gctr(&icb, &pt, &mut out_hw);
                 gctr(&soft_cipher, &icb, &pt, &mut out_sw);
                 assert_eq!(out_hw, out_sw, "AES-{key_len} GCTR mismatch at len={len}");
             }

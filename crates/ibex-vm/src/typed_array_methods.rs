@@ -451,35 +451,216 @@ fn ta_includes(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Va
     Ok(Value::from_bool(found.is_some()))
 }
 
-fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
-    let (_, _, len) = require_typed_array(vm, this_val, "join")?;
-    let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
-    let sep = match args.first().copied() {
-        None => ",".to_owned(),
-        Some(v) if v.is_undefined() => ",".to_owned(),
-        Some(v) => to_string_val(scope.vm(), v)?,
+#[inline(always)]
+fn ta_write_u64(out: &mut Vec<u8>, u: u64) {
+    if u <= i64::MAX as u64 {
+        crate::json::write_i64(out, u as i64);
+    } else {
+        crate::json::write_i64(out, (u / 10) as i64);
+        out.push(b'0' + (u % 10) as u8);
+    }
+}
+
+struct TaStackFmt {
+    buf: [u8; 40],
+    len: usize,
+}
+
+impl core::fmt::Write for TaStackFmt {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Zero-heap-alloc ECMA-262 `Number::toString(n, 10)` directly into an ASCII byte buffer.
+#[inline]
+fn ta_write_f64(out: &mut Vec<u8>, n: f64) {
+    if n.is_nan() {
+        out.extend_from_slice(b"NaN");
+        return;
+    }
+    if n == 0.0 {
+        out.push(b'0');
+        return;
+    }
+    if n.is_infinite() {
+        out.extend_from_slice(if n.is_sign_positive() { b"Infinity" } else { b"-Infinity" });
+        return;
+    }
+    let i = n as i64;
+    if (i as f64) == n && i.unsigned_abs() < 1_000_000_000_000_000 {
+        crate::json::write_i64(out, i);
+        return;
+    }
+    let neg = n.is_sign_negative();
+    let abs = n.abs();
+    let mut sf = TaStackFmt { buf: [0u8; 40], len: 0 };
+    let _ = core::fmt::write(&mut sf, format_args!("{abs:e}"));
+    let sci = &sf.buf[..sf.len];
+    let e_pos = sci.iter().position(|&b| b == b'e').unwrap_or(sci.len());
+    let (mantissa, exp_bytes) = (&sci[..e_pos], &sci[e_pos + 1..]);
+    let (exp_neg, exp_digits) = match exp_bytes.first() {
+        Some(b'-') => (true, &exp_bytes[1..]),
+        Some(b'+') => (false, &exp_bytes[1..]),
+        _ => (false, exp_bytes),
     };
-    let mut out = String::with_capacity(len.saturating_mul(4));
-    for i in 0..len {
-        if i > 0 {
-            out.push_str(&sep);
-        }
-        let ptr = scope.get_ptr(h_this);
-        let detached = unsafe {
-            let ta = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell);
-            is_typed_array_detached(scope.vm_ref(), ta)
-        };
-        if !detached {
-            let v = typed_array_get_val(scope.vm(), ptr, i)?;
-            let s_item = scope.vm().format_value(v);
-            out.push_str(&s_item);
+    let mut exp_abs: i32 = 0;
+    for &b in exp_digits {
+        exp_abs = exp_abs * 10 + (b - b'0') as i32;
+    }
+    let exp = if exp_neg { -exp_abs } else { exp_abs };
+    let mut digits = [0u8; 24];
+    let mut k = 0usize;
+    for &b in mantissa {
+        if b != b'.' {
+            digits[k] = b;
+            k += 1;
         }
     }
-    let s = scope
-        .vm()
-        .alloc_str(&out)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let (k_i32, dec_exp) = (k as i32, exp + 1);
+    if neg {
+        out.push(b'-');
+    }
+    if k_i32 <= dec_exp && dec_exp <= 21 {
+        out.extend_from_slice(&digits[..k]);
+        out.resize(out.len() + (dec_exp - k_i32) as usize, b'0');
+    } else if dec_exp > 0 && dec_exp <= 21 {
+        let split = dec_exp as usize;
+        out.extend_from_slice(&digits[..split]);
+        out.push(b'.');
+        out.extend_from_slice(&digits[split..k]);
+    } else if dec_exp > -6 && dec_exp <= 0 {
+        out.extend_from_slice(b"0.");
+        out.resize(out.len() + (-dec_exp) as usize, b'0');
+        out.extend_from_slice(&digits[..k]);
+    } else {
+        out.push(digits[0]);
+        if k > 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits[1..k]);
+        }
+        out.push(b'e');
+        out.push(if exp >= 0 { b'+' } else { b'-' });
+        crate::json::write_i64(out, exp.unsigned_abs() as i64);
+    }
+}
+
+fn ta_join(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let (_, kind, len) = require_typed_array(vm, this_val, "join")?;
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let sep_owned: Option<String> = match args.first().copied() {
+        None => None,
+        Some(v) if v.is_undefined() => None,
+        Some(v) => Some(to_string_val(scope.vm(), v)?),
+    };
+    if len == 0 {
+        let s = scope
+            .vm()
+            .get_empty_str()
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        return Ok(Value::from_string(s));
+    }
+    let sep: &str = sep_owned.as_deref().unwrap_or(",");
+    let sep_bytes = sep.as_bytes();
+    let ptr = scope.get_ptr(h_this);
+    let ta = unsafe { &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
+    let live_len = len.min(typed_array_effective_len(scope.vm_ref(), ta));
+    let es = typed_array_elem_size(kind);
+    let per_elem: usize = match kind {
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped | TypedArrayKind::Int8 => 3,
+        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 5,
+        TypedArrayKind::Int32 | TypedArrayKind::Uint32 => 8,
+        _ => 12,
+    };
+    let mut out = Vec::new();
+    let est = len.saturating_mul(per_elem.saturating_add(sep_bytes.len()));
+    let _ = out.try_reserve(est.min(16 * 1024 * 1024));
+
+    if live_len > 0
+        && let Some(base) = crate::typed_array::ta_resolve_bytes(scope.vm_ref(), ta, 0, live_len * es)
+    {
+        let raw = unsafe { core::slice::from_raw_parts(base, live_len * es) };
+        macro_rules! emit_elems {
+            ($iter:expr, $writer:expr) => {{
+                if sep_bytes.len() == 1 {
+                    let sb = sep_bytes[0];
+                    for (i, item) in $iter.enumerate() {
+                        if i > 0 {
+                            out.push(sb);
+                        }
+                        $writer(&mut out, item);
+                    }
+                } else {
+                    for (i, item) in $iter.enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(sep_bytes);
+                        }
+                        $writer(&mut out, item);
+                    }
+                }
+            }};
+        }
+        use crate::json::write_i64;
+        match kind {
+            TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+                emit_elems!(raw.iter().map(|&b| b as i64), write_i64);
+            }
+            TypedArrayKind::Int8 => {
+                emit_elems!(raw.iter().map(|&b| b as i8 as i64), write_i64);
+            }
+            TypedArrayKind::Int16 => emit_elems!(
+                raw.as_chunks::<2>().0.iter().map(|&c| i16::from_ne_bytes(c) as i64),
+                write_i64
+            ),
+            TypedArrayKind::Uint16 => emit_elems!(
+                raw.as_chunks::<2>().0.iter().map(|&c| u16::from_ne_bytes(c) as i64),
+                write_i64
+            ),
+            TypedArrayKind::Int32 => emit_elems!(
+                raw.as_chunks::<4>().0.iter().map(|&c| i32::from_ne_bytes(c) as i64),
+                write_i64
+            ),
+            TypedArrayKind::Uint32 => emit_elems!(
+                raw.as_chunks::<4>().0.iter().map(|&c| u32::from_ne_bytes(c) as i64),
+                write_i64
+            ),
+            TypedArrayKind::Float32 => emit_elems!(
+                raw.as_chunks::<4>().0.iter().map(|&c| f32::from_ne_bytes(c) as f64),
+                ta_write_f64
+            ),
+            TypedArrayKind::Float64 => emit_elems!(
+                raw.as_chunks::<8>().0.iter().map(|&c| f64::from_ne_bytes(c)),
+                ta_write_f64
+            ),
+            TypedArrayKind::BigInt64 => emit_elems!(
+                raw.as_chunks::<8>().0.iter().map(|&c| i64::from_ne_bytes(c)),
+                write_i64
+            ),
+            TypedArrayKind::BigUint64 => emit_elems!(
+                raw.as_chunks::<8>().0.iter().map(|&c| u64::from_ne_bytes(c)),
+                ta_write_u64
+            ),
+        }
+    }
+    for i in live_len..len {
+        if i > 0 {
+            out.extend_from_slice(sep_bytes);
+        }
+    }
+    let s = if sep.is_ascii() {
+        scope.vm().alloc_ascii(&out)
+    } else {
+        // SAFETY: all formatted numeric elements are ASCII and `sep` is valid UTF-8.
+        let text = unsafe { core::str::from_utf8_unchecked(&out) };
+        scope.vm().alloc_str(text)
+    }
+    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     Ok(Value::from_string(s))
 }
 

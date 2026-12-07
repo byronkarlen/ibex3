@@ -1,11 +1,11 @@
-//! Runtime-detected hardware crypto accelerators (ARMv8 AES/PMULL/SHA-256 & x86-64 PCLMULQDQ)
-//! for `PureRustCryptoBackend` with automatic portable software fallback.
+//! Runtime-detected hardware crypto accelerators (ARMv8 AES/PMULL/SHA-256 & x86-64
+//! AES-NI/PCLMULQDQ/SHA-NI) for `PureRustCryptoBackend` with automatic portable software fallback.
 //!
 //! Zero extra Cargo dependencies and zero platform-private APIs — uses only stable `core::arch`
 //! intrinsics guarded by `std::arch::is_*_feature_detected!`.
 
 /// Standard FIPS-197 AES S-box for key expansion.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const AES_SBOX: [u8; 256] = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
     0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
@@ -25,20 +25,26 @@ const AES_SBOX: [u8; 256] = [
     0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ];
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const AES_RCON: [u8; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
 
-/// Hardware-accelerated AES encryption key schedule on `aarch64` (`vaeseq_u8` / `vaesmcq_u8`).
-#[cfg(target_arch = "aarch64")]
-pub(crate) struct ArmAesKey {
+/// Hardware-accelerated AES encryption key schedule on `aarch64` (`vaeseq_u8`/`vaesmcq_u8`)
+/// and `x86_64` (AES-NI `_mm_aesenc_si128`/`_mm_aesenclast_si128`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) struct HwAesKey {
     round_keys: [[u8; 16]; 15],
     rounds: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
-impl ArmAesKey {
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl HwAesKey {
     pub(crate) fn new(key: &[u8]) -> Option<Self> {
+        #[cfg(target_arch = "aarch64")]
         if !std::arch::is_aarch64_feature_detected!("aes") {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if !std::arch::is_x86_feature_detected!("aes") {
             return None;
         }
         let nk = match key.len() {
@@ -87,11 +93,15 @@ impl ArmAesKey {
     }
 
     pub(crate) fn encrypt_block(&self, block: &mut [u8; 16]) {
-        unsafe { self.encrypt_block_hw(block) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { self.encrypt_block_arm_hw(block) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { self.encrypt_block_x86_hw(block) };
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "aes")]
-    unsafe fn encrypt_block_hw(&self, block: &mut [u8; 16]) {
+    unsafe fn encrypt_block_arm_hw(&self, block: &mut [u8; 16]) {
         use core::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
         let mut s = unsafe { vld1q_u8(block.as_ptr()) };
         for r in 0..(self.rounds - 1) {
@@ -104,13 +114,37 @@ impl ArmAesKey {
         unsafe { vst1q_u8(block.as_mut_ptr(), s) };
     }
 
-    /// 4-way interleaved AES-CTR (`GCTR`) using ARMv8 `vaeseq_u8` / `vaesmcq_u8`.
-    pub(crate) fn gctr(&self, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
-        unsafe { self.gctr_hw(icb, input, out) };
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "aes")]
+    unsafe fn encrypt_block_x86_hw(&self, block: &mut [u8; 16]) {
+        use core::arch::x86_64::{
+            __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128,
+            _mm_xor_si128,
+        };
+        let mut s = unsafe { _mm_loadu_si128(block.as_ptr() as *const __m128i) };
+        let rk0 = unsafe { _mm_loadu_si128(self.round_keys[0].as_ptr() as *const __m128i) };
+        s = _mm_xor_si128(s, rk0);
+        for r in 1..self.rounds {
+            let rk = unsafe { _mm_loadu_si128(self.round_keys[r].as_ptr() as *const __m128i) };
+            s = _mm_aesenc_si128(s, rk);
+        }
+        let rk_last =
+            unsafe { _mm_loadu_si128(self.round_keys[self.rounds].as_ptr() as *const __m128i) };
+        s = _mm_aesenclast_si128(s, rk_last);
+        unsafe { _mm_storeu_si128(block.as_mut_ptr() as *mut __m128i, s) };
     }
 
+    /// 4-way interleaved AES-CTR (`GCTR`) using ARMv8 AES or x86-64 AES-NI.
+    pub(crate) fn gctr(&self, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
+        #[cfg(target_arch = "aarch64")]
+        unsafe { self.gctr_arm_hw(icb, input, out) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe { self.gctr_x86_hw(icb, input, out) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "aes")]
-    unsafe fn gctr_hw(&self, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
+    unsafe fn gctr_arm_hw(&self, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
         use core::arch::aarch64::{vaeseq_u8, vaesmcq_u8, veorq_u8, vld1q_u8, vst1q_u8};
         let nr = self.rounds;
         let mut rks = [unsafe { vld1q_u8(self.round_keys[0].as_ptr()) }; 15];
@@ -171,7 +205,89 @@ impl ArmAesKey {
             cb[12..16].copy_from_slice(&ctr.to_be_bytes());
             ctr = ctr.wrapping_add(1);
             let mut ks = cb;
-            unsafe { self.encrypt_block_hw(&mut ks) };
+            unsafe { self.encrypt_block_arm_hw(&mut ks) };
+            for i in 0..src.len() {
+                dst[i] = src[i] ^ ks[i];
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "aes")]
+    unsafe fn gctr_x86_hw(&self, icb: &[u8; 16], input: &[u8], out: &mut [u8]) {
+        use core::arch::x86_64::{
+            __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_loadu_si128, _mm_storeu_si128,
+            _mm_xor_si128,
+        };
+        let nr = self.rounds;
+        let rk0 = unsafe { _mm_loadu_si128(self.round_keys[0].as_ptr() as *const __m128i) };
+        let mut rks = [rk0; 15];
+        for (dst, src) in rks[..=nr].iter_mut().zip(self.round_keys[..=nr].iter()) {
+            *dst = unsafe { _mm_loadu_si128(src.as_ptr() as *const __m128i) };
+        }
+        let mut cb = *icb;
+        let mut ctr = u32::from_be_bytes([cb[12], cb[13], cb[14], cb[15]]);
+        let mut off = 0usize;
+        while off + 64 <= input.len() {
+            let mut b0 = cb;
+            b0[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+            let mut b1 = cb;
+            b1[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+            let mut b2 = cb;
+            b2[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+            let mut b3 = cb;
+            b3[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+
+            let (mut s0, mut s1, mut s2, mut s3) = unsafe {
+                (
+                    _mm_xor_si128(_mm_loadu_si128(b0.as_ptr() as *const __m128i), rk0),
+                    _mm_xor_si128(_mm_loadu_si128(b1.as_ptr() as *const __m128i), rk0),
+                    _mm_xor_si128(_mm_loadu_si128(b2.as_ptr() as *const __m128i), rk0),
+                    _mm_xor_si128(_mm_loadu_si128(b3.as_ptr() as *const __m128i), rk0),
+                )
+            };
+            for &rk in &rks[1..nr] {
+                s0 = _mm_aesenc_si128(s0, rk);
+                s1 = _mm_aesenc_si128(s1, rk);
+                s2 = _mm_aesenc_si128(s2, rk);
+                s3 = _mm_aesenc_si128(s3, rk);
+            }
+            let rk_last = rks[nr];
+            s0 = _mm_aesenclast_si128(s0, rk_last);
+            s1 = _mm_aesenclast_si128(s1, rk_last);
+            s2 = _mm_aesenclast_si128(s2, rk_last);
+            s3 = _mm_aesenclast_si128(s3, rk_last);
+
+            unsafe {
+                let p0 = _mm_loadu_si128(input.as_ptr().add(off) as *const __m128i);
+                let p1 = _mm_loadu_si128(input.as_ptr().add(off + 16) as *const __m128i);
+                let p2 = _mm_loadu_si128(input.as_ptr().add(off + 32) as *const __m128i);
+                let p3 = _mm_loadu_si128(input.as_ptr().add(off + 48) as *const __m128i);
+                _mm_storeu_si128(out.as_mut_ptr().add(off) as *mut __m128i, _mm_xor_si128(p0, s0));
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(off + 16) as *mut __m128i,
+                    _mm_xor_si128(p1, s1),
+                );
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(off + 32) as *mut __m128i,
+                    _mm_xor_si128(p2, s2),
+                );
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(off + 48) as *mut __m128i,
+                    _mm_xor_si128(p3, s3),
+                );
+            }
+            off += 64;
+        }
+        for (src, dst) in input[off..].chunks(16).zip(out[off..].chunks_mut(16)) {
+            cb[12..16].copy_from_slice(&ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+            let mut ks = cb;
+            unsafe { self.encrypt_block_x86_hw(&mut ks) };
             for i in 0..src.len() {
                 dst[i] = src[i] ^ ks[i];
             }
@@ -418,28 +534,36 @@ pub(crate) fn try_ghash_update_hw(state: &mut u128, h: u128, data: &[u8]) -> boo
     false
 }
 
-/// Hardware-accelerated SHA-256 digest on `aarch64` (`sha2` Crypto Extension).
-/// Returns `None` on CPUs without ARMv8 SHA-256 so callers fall back to `sha2::Sha256`.
+/// Hardware-accelerated SHA-256 digest on `aarch64` (`sha2`) or `x86_64` (SHA-NI).
+/// Returns `None` on CPUs without hardware SHA-256 so callers fall back to `sha2::Sha256`.
 pub(crate) fn try_sha256_hw(data: &[u8]) -> Option<[u8; 32]> {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         return Some(unsafe { sha256_aarch64(data) });
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3") {
+        return Some(unsafe { sha256_x86_64(data) });
+    }
     let _ = data;
     None
 }
 
-/// Hardware-accelerated `HMAC-SHA256` on `aarch64` (`sha2` Crypto Extension).
+/// Hardware-accelerated `HMAC-SHA256` on `aarch64` (`sha2`) or `x86_64` (SHA-NI).
 pub(crate) fn try_hmac_sha256_hw(key: &[u8], data: &[u8]) -> Option<[u8; 32]> {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("sha2") {
         return Some(unsafe { hmac_sha256_aarch64(key, data) });
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3") {
+        return Some(unsafe { hmac_sha256_x86_64(key, data) });
+    }
     let _ = (key, data);
     None
 }
 
-/// Hardware-accelerated chunked `PBKDF2-HMAC-SHA256` on `aarch64` (`sha2` Crypto Extension).
+/// Hardware-accelerated chunked `PBKDF2-HMAC-SHA256` on `aarch64` (`sha2`) or `x86_64` (SHA-NI).
 /// Returns `Some(true)` on completion, `Some(false)` if `charge` aborted on fuel exhaustion,
 /// or `None` if hardware SHA-256 is unavailable on this CPU.
 pub(crate) fn try_pbkdf2_sha256_hw(
@@ -457,11 +581,17 @@ pub(crate) fn try_pbkdf2_sha256_hw(
             pbkdf2_sha256_aarch64(password, salt, iterations, chunk_iters, fuel_per_iter, out, charge)
         });
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3") {
+        return Some(unsafe {
+            pbkdf2_sha256_x86_64(password, salt, iterations, chunk_iters, fuel_per_iter, out, charge)
+        });
+    }
     let _ = (password, salt, iterations, chunk_iters, fuel_per_iter, out, charge);
     None
 }
 
-/// Hardware-accelerated `HKDF-SHA256` (RFC 5869 Extract + Expand) on `aarch64`.
+/// Hardware-accelerated `HKDF-SHA256` (RFC 5869 Extract + Expand) on `aarch64` or `x86_64`.
 pub(crate) fn try_hkdf_sha256_hw(
     salt: Option<&[u8]>,
     ikm: &[u8],
@@ -473,11 +603,16 @@ pub(crate) fn try_hkdf_sha256_hw(
         unsafe { hkdf_sha256_aarch64(salt, ikm, info, out) };
         return Some(());
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sha") && std::arch::is_x86_feature_detected!("ssse3") {
+        unsafe { hkdf_sha256_x86_64(salt, ikm, info, out) };
+        return Some(());
+    }
     let _ = (salt, ikm, info, out);
     None
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -688,9 +823,9 @@ unsafe fn hmac_sha256_midstates(key: &[u8]) -> HmacMidstates {
     (ip0, ip1, op0, op1)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const PAD_96B_M2: [u32; 4] = [0x8000_0000, 0, 0, 0];
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const PAD_96B_M3: [u32; 4] = [0, 0, 0, 768];
 
 #[cfg(target_arch = "aarch64")]
@@ -789,6 +924,337 @@ unsafe fn hkdf_sha256_aarch64(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out:
             unsafe { hmac_sha256_with_midstates(mid, &[info, &ctr_b]) }
         };
         prev = unsafe { sha256_state_to_bytes(r0, r1) };
+        has_prev = true;
+        chunk.copy_from_slice(&prev[..chunk.len()]);
+        ctr = ctr.wrapping_add(1);
+    }
+}
+
+// =========================================================================
+// x86-64 SHA-NI (`sha` + `ssse3`) SHA-256 / HMAC / PBKDF2 / HKDF
+// =========================================================================
+
+/// SHA-256 IV packed in Intel SHA-NI state layout: `abef = [F, E, B, A]`, `cdgh = [H, G, D, C]`.
+#[cfg(target_arch = "x86_64")]
+const SHA256_IV_ABEF: [u32; 4] = [0x9b05_688c, 0x510e_527f, 0xbb67_ae85, 0x6a09_e667];
+#[cfg(target_arch = "x86_64")]
+const SHA256_IV_CDGH: [u32; 4] = [0x5be0_cd19, 0x1f83_d9ab, 0xa54f_f53a, 0x3c6e_f372];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+#[inline]
+unsafe fn sha256_x86_compress_words(
+    state_abef: &mut core::arch::x86_64::__m128i,
+    state_cdgh: &mut core::arch::x86_64::__m128i,
+    mut m0: core::arch::x86_64::__m128i,
+    mut m1: core::arch::x86_64::__m128i,
+    mut m2: core::arch::x86_64::__m128i,
+    mut m3: core::arch::x86_64::__m128i,
+) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_loadu_si128, _mm_sha256msg1_epu32,
+        _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
+    };
+    let mut abef = *state_abef;
+    let mut cdgh = *state_cdgh;
+
+    macro_rules! round4 {
+        ($k_off:expr, $m:expr) => {{
+            let k = unsafe { _mm_loadu_si128(SHA256_K.as_ptr().add($k_off) as *const __m128i) };
+            let msg = _mm_add_epi32($m, k);
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, msg);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(msg, 0x0E));
+        }};
+    }
+    macro_rules! sched4 {
+        ($a:ident, $b:ident, $c:ident, $d:ident) => {{
+            let t = _mm_add_epi32(_mm_sha256msg1_epu32($a, $b), _mm_alignr_epi8($d, $c, 4));
+            $a = _mm_sha256msg2_epu32(t, $d);
+        }};
+    }
+
+    round4!(0, m0);
+    sched4!(m0, m1, m2, m3);
+    round4!(4, m1);
+    sched4!(m1, m2, m3, m0);
+    round4!(8, m2);
+    sched4!(m2, m3, m0, m1);
+    round4!(12, m3);
+    sched4!(m3, m0, m1, m2);
+
+    round4!(16, m0);
+    sched4!(m0, m1, m2, m3);
+    round4!(20, m1);
+    sched4!(m1, m2, m3, m0);
+    round4!(24, m2);
+    sched4!(m2, m3, m0, m1);
+    round4!(28, m3);
+    sched4!(m3, m0, m1, m2);
+
+    round4!(32, m0);
+    sched4!(m0, m1, m2, m3);
+    round4!(36, m1);
+    sched4!(m1, m2, m3, m0);
+    round4!(40, m2);
+    sched4!(m2, m3, m0, m1);
+    round4!(44, m3);
+    sched4!(m3, m0, m1, m2);
+
+    round4!(48, m0);
+    round4!(52, m1);
+    round4!(56, m2);
+    round4!(60, m3);
+
+    *state_abef = _mm_add_epi32(*state_abef, abef);
+    *state_cdgh = _mm_add_epi32(*state_cdgh, cdgh);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+#[inline]
+unsafe fn sha256_x86_compress_block(
+    abef: &mut core::arch::x86_64::__m128i,
+    cdgh: &mut core::arch::x86_64::__m128i,
+    blk: *const u8,
+) {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_set_epi64x, _mm_shuffle_epi8};
+    let shuf = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b_u64 as i64, 0x0405_0607_0001_0203_u64 as i64);
+    let m0 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk as *const __m128i) }, shuf);
+    let m1 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk.add(16) as *const __m128i) }, shuf);
+    let m2 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk.add(32) as *const __m128i) }, shuf);
+    let m3 = _mm_shuffle_epi8(unsafe { _mm_loadu_si128(blk.add(48) as *const __m128i) }, shuf);
+    unsafe { sha256_x86_compress_words(abef, cdgh, m0, m1, m2, m3) };
+}
+
+/// Convert SHA-NI `(abef = [F,E,B,A], cdgh = [H,G,D,C])` to message word order
+/// `([A,B,C,D], [E,F,G,H])`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+#[inline]
+unsafe fn sha256_x86_state_to_words(
+    abef: core::arch::x86_64::__m128i,
+    cdgh: core::arch::x86_64::__m128i,
+) -> (core::arch::x86_64::__m128i, core::arch::x86_64::__m128i) {
+    use core::arch::x86_64::{_mm_shuffle_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi64};
+    let t_abef = _mm_shuffle_epi32(abef, 0xB1); // [E, F, A, B]
+    let t_cdgh = _mm_shuffle_epi32(cdgh, 0xB1); // [G, H, C, D]
+    let abcd = _mm_unpackhi_epi64(t_abef, t_cdgh); // [A, B, C, D]
+    let efgh = _mm_unpacklo_epi64(t_abef, t_cdgh); // [E, F, G, H]
+    (abcd, efgh)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+#[inline]
+unsafe fn sha256_x86_state_to_bytes(
+    abef: core::arch::x86_64::__m128i,
+    cdgh: core::arch::x86_64::__m128i,
+) -> [u8; 32] {
+    use core::arch::x86_64::{__m128i, _mm_set_epi64x, _mm_shuffle_epi8, _mm_storeu_si128};
+    let (abcd, efgh) = unsafe { sha256_x86_state_to_words(abef, cdgh) };
+    let shuf = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b_u64 as i64, 0x0405_0607_0001_0203_u64 as i64);
+    let mut out = [0u8; 32];
+    unsafe {
+        _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, _mm_shuffle_epi8(abcd, shuf));
+        _mm_storeu_si128(
+            out.as_mut_ptr().add(16) as *mut __m128i,
+            _mm_shuffle_epi8(efgh, shuf),
+        );
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn sha256_x86_finalize_from_state(
+    mut abef: core::arch::x86_64::__m128i,
+    mut cdgh: core::arch::x86_64::__m128i,
+    prefix_bytes: u64,
+    slices: &[&[u8]],
+) -> (core::arch::x86_64::__m128i, core::arch::x86_64::__m128i) {
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut total_bytes = prefix_bytes;
+    for &data in slices {
+        total_bytes = total_bytes.wrapping_add(data.len() as u64);
+        let mut rest = data;
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(rest.len());
+            buf[buf_len..buf_len + take].copy_from_slice(&rest[..take]);
+            buf_len += take;
+            rest = &rest[take..];
+            if buf_len == 64 {
+                unsafe { sha256_x86_compress_block(&mut abef, &mut cdgh, buf.as_ptr()) };
+                buf_len = 0;
+            }
+        }
+        let (blocks, rem) = rest.as_chunks::<64>();
+        for b in blocks {
+            unsafe { sha256_x86_compress_block(&mut abef, &mut cdgh, b.as_ptr()) };
+        }
+        if !rem.is_empty() {
+            buf[..rem.len()].copy_from_slice(rem);
+            buf_len = rem.len();
+        }
+    }
+    let mut pad = [0u8; 128];
+    pad[..buf_len].copy_from_slice(&buf[..buf_len]);
+    pad[buf_len] = 0x80;
+    let pad_blocks = if buf_len < 56 { 1 } else { 2 };
+    let bit_len = total_bytes.wrapping_mul(8);
+    let len_off = pad_blocks * 64 - 8;
+    pad[len_off..len_off + 8].copy_from_slice(&bit_len.to_be_bytes());
+    unsafe { sha256_x86_compress_block(&mut abef, &mut cdgh, pad.as_ptr()) };
+    if pad_blocks == 2 {
+        unsafe { sha256_x86_compress_block(&mut abef, &mut cdgh, pad.as_ptr().add(64)) };
+    }
+    (abef, cdgh)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn sha256_x86_64(data: &[u8]) -> [u8; 32] {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128};
+    let abef = unsafe { _mm_loadu_si128(SHA256_IV_ABEF.as_ptr() as *const __m128i) };
+    let cdgh = unsafe { _mm_loadu_si128(SHA256_IV_CDGH.as_ptr() as *const __m128i) };
+    let (r0, r1) = unsafe { sha256_x86_finalize_from_state(abef, cdgh, 0, &[data]) };
+    unsafe { sha256_x86_state_to_bytes(r0, r1) }
+}
+
+#[cfg(target_arch = "x86_64")]
+type X86HmacMidstates = (
+    core::arch::x86_64::__m128i,
+    core::arch::x86_64::__m128i,
+    core::arch::x86_64::__m128i,
+    core::arch::x86_64::__m128i,
+);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn hmac_sha256_x86_midstates(key: &[u8]) -> X86HmacMidstates {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128};
+    let mut kblock = [0u8; 64];
+    if key.len() <= 64 {
+        kblock[..key.len()].copy_from_slice(key);
+    } else {
+        let h = unsafe { sha256_x86_64(key) };
+        kblock[..32].copy_from_slice(&h);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = kblock[i] ^ 0x36;
+        opad[i] = kblock[i] ^ 0x5c;
+    }
+    let iv0 = unsafe { _mm_loadu_si128(SHA256_IV_ABEF.as_ptr() as *const __m128i) };
+    let iv1 = unsafe { _mm_loadu_si128(SHA256_IV_CDGH.as_ptr() as *const __m128i) };
+    let (mut ip0, mut ip1) = (iv0, iv1);
+    let (mut op0, mut op1) = (iv0, iv1);
+    unsafe {
+        sha256_x86_compress_block(&mut ip0, &mut ip1, ipad.as_ptr());
+        sha256_x86_compress_block(&mut op0, &mut op1, opad.as_ptr());
+    }
+    (ip0, ip1, op0, op1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn hmac_sha256_x86_with_midstates(
+    mid: X86HmacMidstates,
+    slices: &[&[u8]],
+) -> (core::arch::x86_64::__m128i, core::arch::x86_64::__m128i) {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128};
+    let (ip0, ip1, mut op0, mut op1) = mid;
+    let (in0, in1) = unsafe { sha256_x86_finalize_from_state(ip0, ip1, 64, slices) };
+    let (m0, m1) = unsafe { sha256_x86_state_to_words(in0, in1) };
+    let m2 = unsafe { _mm_loadu_si128(PAD_96B_M2.as_ptr() as *const __m128i) };
+    let m3 = unsafe { _mm_loadu_si128(PAD_96B_M3.as_ptr() as *const __m128i) };
+    unsafe { sha256_x86_compress_words(&mut op0, &mut op1, m0, m1, m2, m3) };
+    (op0, op1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn hmac_sha256_x86_64(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mid = unsafe { hmac_sha256_x86_midstates(key) };
+    let (r0, r1) = unsafe { hmac_sha256_x86_with_midstates(mid, &[data]) };
+    unsafe { sha256_x86_state_to_bytes(r0, r1) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn pbkdf2_sha256_x86_64(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    chunk_iters: u32,
+    fuel_per_iter: u64,
+    out: &mut [u8],
+    charge: &mut dyn FnMut(u64) -> Result<(), ()>,
+) -> bool {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_xor_si128};
+    let pwd_cost = ((password.len() / 64) as u64).saturating_add(1);
+    if charge(pwd_cost).is_err() {
+        return false;
+    }
+    let mid = unsafe { hmac_sha256_x86_midstates(password) };
+    let (ip0, ip1, op0, op1) = mid;
+    let m2 = unsafe { _mm_loadu_si128(PAD_96B_M2.as_ptr() as *const __m128i) };
+    let m3 = unsafe { _mm_loadu_si128(PAD_96B_M3.as_ptr() as *const __m128i) };
+    let salt_cost = ((salt.len() / 64) as u64).saturating_add(1);
+
+    for (block_idx, chunk_out) in out.chunks_mut(32).enumerate() {
+        let block_num = ((block_idx as u32) + 1).to_be_bytes();
+        if charge(salt_cost.saturating_add(fuel_per_iter)).is_err() {
+            return false;
+        }
+        let (mut u0, mut u1) =
+            unsafe { hmac_sha256_x86_with_midstates(mid, &[salt, &block_num]) };
+        let (mut acc0, mut acc1) = (u0, u1);
+        let mut done = 1u32;
+        while done < iterations {
+            let step_end = done.saturating_add(chunk_iters).min(iterations);
+            let step_count = (step_end - done) as u64;
+            if charge(step_count.saturating_mul(fuel_per_iter).max(1)).is_err() {
+                return false;
+            }
+            for _ in done..step_end {
+                let (um0, um1) = unsafe { sha256_x86_state_to_words(u0, u1) };
+                let (mut in0, mut in1) = (ip0, ip1);
+                unsafe { sha256_x86_compress_words(&mut in0, &mut in1, um0, um1, m2, m3) };
+                let (om0, om1) = unsafe { sha256_x86_state_to_words(in0, in1) };
+                let (mut o0, mut o1) = (op0, op1);
+                unsafe { sha256_x86_compress_words(&mut o0, &mut o1, om0, om1, m2, m3) };
+                u0 = o0;
+                u1 = o1;
+                acc0 = _mm_xor_si128(acc0, u0);
+                acc1 = _mm_xor_si128(acc1, u1);
+            }
+            done = step_end;
+        }
+        let bytes = unsafe { sha256_x86_state_to_bytes(acc0, acc1) };
+        chunk_out.copy_from_slice(&bytes[..chunk_out.len()]);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn hkdf_sha256_x86_64(salt: Option<&[u8]>, ikm: &[u8], info: &[u8], out: &mut [u8]) {
+    let zero_salt = [0u8; 32];
+    let prk = unsafe { hmac_sha256_x86_64(salt.unwrap_or(&zero_salt), ikm) };
+    let mid = unsafe { hmac_sha256_x86_midstates(&prk) };
+    let mut prev = [0u8; 32];
+    let mut has_prev = false;
+    let mut ctr = 1u8;
+    for chunk in out.chunks_mut(32) {
+        let ctr_b = [ctr];
+        let (r0, r1) = if has_prev {
+            unsafe { hmac_sha256_x86_with_midstates(mid, &[&prev, info, &ctr_b]) }
+        } else {
+            unsafe { hmac_sha256_x86_with_midstates(mid, &[info, &ctr_b]) }
+        };
+        prev = unsafe { sha256_x86_state_to_bytes(r0, r1) };
         has_prev = true;
         chunk.copy_from_slice(&prev[..chunk.len()]);
         ctr = ctr.wrapping_add(1);

@@ -559,21 +559,75 @@ pub fn call_builtin_extra(
         }
         // URI encoding / decoding
         BuiltinId::EncodeURIComponent | BuiltinId::EncodeURI => {
-            let units = crate::string_es2024::value_to_utf16_units(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
+            let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
             let full_uri = id == BuiltinId::EncodeURI;
+            if arg.is_string() {
+                let ptr = arg.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    let lut = if full_uri { &URI_FULL_UNESCAPED } else { &URI_COMP_UNESCAPED };
+                    if let Some(first_esc) = raw.iter().position(|&b| !lut[b as usize]) {
+                        let mut stack = [0u8; 512];
+                        let worst_len = first_esc.saturating_add((raw.len() - first_esc).saturating_mul(6));
+                        let (stack_len, heap_opt) = if worst_len <= stack.len() {
+                            let len = encode_latin1_into_slice(raw, first_esc, lut, &mut stack);
+                            (len, None)
+                        } else {
+                            (0, Some(encode_latin1_to_vec(raw, first_esc, lut)))
+                        };
+                        let p = if let Some(ref v) = heap_opt {
+                            vm.alloc_ascii(v)
+                        } else {
+                            vm.alloc_ascii(&stack[..stack_len])
+                        }
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                    return Ok(arg);
+                }
+            }
+            let units = crate::string_es2024::value_to_utf16_units(vm, arg)?;
             let enc = percent_encode_utf16(&units, full_uri).map_err(|e| make_uri_error(vm, &e))?;
-            let p = vm.alloc_str(&enc).map_err(|_| vm.make_range_error("Out of memory"))?;
+            let p = vm.alloc_ascii(enc.as_bytes()).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(p))
         }
         BuiltinId::DecodeURIComponent | BuiltinId::DecodeURI => {
-            let units = crate::string_es2024::value_to_utf16_units(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
+            let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
             let preserve_reserved = id == BuiltinId::DecodeURI;
+            if arg.is_string() {
+                let ptr = arg.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+                if !is_tb {
+                    let Some(first_pct) = crate::simd::find_byte_simd(raw, b'%') else {
+                        return Ok(arg);
+                    };
+                    if crate::simd::is_ascii_simd(raw) {
+                        let mut stack = [0u8; 512];
+                        let res = if raw.len() <= stack.len() {
+                            decode_ascii_uri_into(raw, first_pct, preserve_reserved, &mut stack)
+                                .map(|(len, ascii)| (len, ascii, None))
+                        } else {
+                            decode_ascii_uri_vec(raw, first_pct, preserve_reserved)
+                                .map(|(v, ascii)| (0, ascii, Some(v)))
+                        };
+                        let (stack_len, all_ascii, heap_opt) =
+                            res.map_err(|e| make_uri_error(vm, e))?;
+                        let bytes: &[u8] = match &heap_opt {
+                            Some(v) => v.as_slice(),
+                            None => &stack[..stack_len],
+                        };
+                        let p = if all_ascii {
+                            vm.alloc_ascii(bytes)
+                        } else {
+                            // SAFETY: `decode_ascii_uri_*` validates every decoded UTF-8 sequence.
+                            vm.alloc_str(unsafe { core::str::from_utf8_unchecked(bytes) })
+                        }
+                        .map_err(|_| vm.make_range_error("Out of memory"))?;
+                        return Ok(Value::from_string(p));
+                    }
+                }
+            }
+            let units = crate::string_es2024::value_to_utf16_units(vm, arg)?;
             let dec =
                 percent_decode_utf16(&units, preserve_reserved).map_err(|e| make_uri_error(vm, &e))?;
             let p = crate::string_es2024::alloc_utf16_units(vm, &dec)?;
@@ -831,24 +885,164 @@ fn make_uri_error(vm: &mut Vm, msg: &str) -> Value {
     vm.make_error_with_proto(proto, "URIError", msg)
 }
 
+const URI_HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+const fn build_uri_unescaped(full_uri: bool) -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        let c = b as u8;
+        t[b] = c.is_ascii_alphanumeric()
+            || matches!(c, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+            || (full_uri
+                && matches!(
+                    c,
+                    b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+                ));
+        b += 1;
+    }
+    t
+}
+
+const fn build_hex_lut() -> [u8; 256] {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 { t[b'0' as usize + i] = i as u8; i += 1; }
+    let mut j = 0usize;
+    while j < 6 { t[b'A' as usize + j] = (10 + j) as u8; t[b'a' as usize + j] = (10 + j) as u8; j += 1; }
+    t
+}
+
+static URI_COMP_UNESCAPED: [bool; 256] = build_uri_unescaped(false);
+static URI_FULL_UNESCAPED: [bool; 256] = build_uri_unescaped(true);
+static URI_HEX_LUT: [u8; 256] = build_hex_lut();
+
+#[inline]
+fn is_uri_reserved(b: u8) -> bool {
+    matches!(b, b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#')
+}
+
+#[inline]
+fn push_pct_bytes(out: &mut Vec<u8>, b: u8) {
+    out.extend_from_slice(&[b'%', URI_HEX_UPPER[(b >> 4) as usize], URI_HEX_UPPER[(b & 0x0F) as usize]]);
+}
+
+#[inline]
+fn write_pct_slice(dst: &mut [u8], pos: &mut usize, b: u8) {
+    dst[*pos] = b'%';
+    dst[*pos + 1] = URI_HEX_UPPER[(b >> 4) as usize];
+    dst[*pos + 2] = URI_HEX_UPPER[(b & 0x0F) as usize];
+    *pos += 3;
+}
+
+fn encode_latin1_into_slice(raw: &[u8], first_esc: usize, lut: &[bool; 256], dst: &mut [u8]) -> usize {
+    dst[..first_esc].copy_from_slice(&raw[..first_esc]);
+    let mut pos = first_esc;
+    for &b in &raw[first_esc..] {
+        if lut[b as usize] { dst[pos] = b; pos += 1; }
+        else if b < 0x80 { write_pct_slice(dst, &mut pos, b); }
+        else { write_pct_slice(dst, &mut pos, 0xC0 | (b >> 6)); write_pct_slice(dst, &mut pos, 0x80 | (b & 0x3F)); }
+    }
+    pos
+}
+
+fn encode_latin1_to_vec(raw: &[u8], first_esc: usize, lut: &[bool; 256]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + ((raw.len() - first_esc) * 2).min(raw.len()));
+    out.extend_from_slice(&raw[..first_esc]);
+    for &b in &raw[first_esc..] {
+        if lut[b as usize] { out.push(b); }
+        else if b < 0x80 { push_pct_bytes(&mut out, b); }
+        else { push_pct_bytes(&mut out, 0xC0 | (b >> 6)); push_pct_bytes(&mut out, 0x80 | (b & 0x3F)); }
+    }
+    out
+}
+
+#[inline]
+fn parse_hex_pair(raw: &[u8], off: usize) -> Result<u8, &'static str> {
+    let (h1, h2) = (URI_HEX_LUT[raw[off] as usize], URI_HEX_LUT[raw[off + 1] as usize]);
+    if (h1 | h2) == 0xFF { Err("URI malformed") } else { Ok((h1 << 4) | h2) }
+}
+
+fn decode_ascii_uri_core(
+    raw: &[u8],
+    first_pct: usize,
+    preserve_reserved: bool,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<bool, &'static str> {
+    emit(&raw[..first_pct]);
+    let mut i = first_pct;
+    let mut all_ascii = true;
+    while i < raw.len() {
+        if raw[i] != b'%' {
+            let start = i;
+            i += 1;
+            while i < raw.len() && raw[i] != b'%' { i += 1; }
+            emit(&raw[start..i]);
+            continue;
+        }
+        if i + 2 >= raw.len() { return Err("URI malformed"); }
+        let b0 = parse_hex_pair(raw, i + 1)?;
+        if (b0 & 0x80) == 0 {
+            if preserve_reserved && is_uri_reserved(b0) { emit(&raw[i..i + 3]); } else { emit(&[b0]); }
+            i += 3;
+            continue;
+        }
+        let n = b0.leading_ones() as usize;
+        if !(2..=4).contains(&n) || i + 3 * n > raw.len() { return Err("URI malformed"); }
+        let mut octets = [b0, 0, 0, 0];
+        for (k, slot) in octets.iter_mut().enumerate().take(n).skip(1) {
+            let off = i + 3 * k;
+            if raw[off] != b'%' { return Err("URI malformed"); }
+            let bk = parse_hex_pair(raw, off + 1)?;
+            if (bk & 0xC0) != 0x80 { return Err("URI malformed"); }
+            *slot = bk;
+        }
+        if core::str::from_utf8(&octets[..n]).is_err() { return Err("URI malformed"); }
+        all_ascii = false;
+        emit(&octets[..n]);
+        i += 3 * n;
+    }
+    Ok(all_ascii)
+}
+
+fn decode_ascii_uri_into(
+    raw: &[u8],
+    first_pct: usize,
+    preserve_reserved: bool,
+    dst: &mut [u8],
+) -> Result<(usize, bool), &'static str> {
+    let mut pos = 0usize;
+    let all_ascii = decode_ascii_uri_core(raw, first_pct, preserve_reserved, |chunk| {
+        dst[pos..pos + chunk.len()].copy_from_slice(chunk);
+        pos += chunk.len();
+    })?;
+    Ok((pos, all_ascii))
+}
+
+fn decode_ascii_uri_vec(
+    raw: &[u8],
+    first_pct: usize,
+    preserve_reserved: bool,
+) -> Result<(Vec<u8>, bool), &'static str> {
+    let mut out = Vec::with_capacity(raw.len());
+    let all_ascii = decode_ascii_uri_core(raw, first_pct, preserve_reserved, |chunk| {
+        out.extend_from_slice(chunk);
+    })?;
+    Ok((out, all_ascii))
+}
+
 fn percent_encode_utf16(units: &[u16], full_uri: bool) -> Result<String, String> {
-    let mut out = String::with_capacity(units.len());
+    let lut = if full_uri { &URI_FULL_UNESCAPED } else { &URI_COMP_UNESCAPED };
+    let mut out = Vec::with_capacity(units.len());
     let mut i = 0usize;
     while i < units.len() {
         let u = units[i];
         if u < 128 {
             let b = u as u8;
-            let unescaped = b.is_ascii_alphanumeric()
-                || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
-                || (full_uri
-                    && matches!(
-                        b,
-                        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
-                    ));
-            if unescaped {
-                out.push(b as char);
+            if lut[b as usize] {
+                out.push(b);
             } else {
-                out.push_str(&format!("%{b:02X}"));
+                push_pct_bytes(&mut out, b);
             }
             i += 1;
             continue;
@@ -870,10 +1064,11 @@ fn percent_encode_utf16(units: &[u16], full_uri: bool) -> Result<String, String>
         let ch = char::from_u32(cp).ok_or_else(|| "URI malformed".to_string())?;
         let mut buf = [0u8; 4];
         for &b in ch.encode_utf8(&mut buf).as_bytes() {
-            out.push_str(&format!("%{b:02X}"));
+            push_pct_bytes(&mut out, b);
         }
     }
-    Ok(out)
+    // SAFETY: `out` only contains ASCII unescaped bytes and `%XX` hex escapes.
+    Ok(unsafe { String::from_utf8_unchecked(out) })
 }
 
 fn hex_u16(u: u16) -> Option<u8> {

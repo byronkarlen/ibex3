@@ -4,9 +4,13 @@
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — complete Date.prototype & HostEnv determinism
 
 use crate::builtins::BuiltinId;
-use crate::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
+use crate::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
+use crate::string::string_parts;
 use crate::vm::Vm;
+use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
+
+const DATE_MS_KEY: &str = "\0@date_ms";
 
 const MS_PER_SECOND: i64 = 1_000;
 const MS_PER_MINUTE: i64 = 60_000;
@@ -132,22 +136,27 @@ fn tz_offset_ms(vm: &Vm) -> f64 {
     (vm.host_env.tz_offset_minutes as i64 * MS_PER_MINUTE) as f64
 }
 
+#[inline]
+fn try_read_date_ms(vm: &Vm, val: Value) -> Option<f64> {
+    let ptr = val.as_ptr().filter(|_| val.is_object())?;
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Object) {
+        return None;
+    }
+    let a_ms = vm.roots.atoms.lookup_internal(DATE_MS_KEY)?;
+    let desc = vm.shapes.lookup(hdr.extra, a_ms)?;
+    read_own_slot(vm, ptr, desc.slot).as_f64()
+}
+
+#[inline]
 fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
-    if !this.is_object() {
-        return Err(vm.make_type_error("this is not a Date object"));
-    }
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
-    let v = get_prop_by_atom(vm, this, a_ms);
-    if !v.is_number() {
-        return Err(vm.make_type_error("this is not a Date object"));
-    }
-    Ok(v.as_f64().unwrap_or(f64::NAN))
+    try_read_date_ms(vm, this).ok_or_else(|| vm.make_type_error("this is not a Date object"))
 }
 
 fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
     let clipped = time_clip(ms);
     let r = vm.push_root(this);
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
+    let a_ms = vm.roots.atoms.intern_internal(DATE_MS_KEY);
     let ptr = vm.root_at(r).as_ptr().unwrap();
     put_own_prop_unchecked(vm, ptr, a_ms, Value::from_f64(clipped))
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -155,53 +164,115 @@ fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
     Ok(Value::from_f64(clipped))
 }
 
-fn format_year_iso(year: i32) -> String {
-    if (0..=9999).contains(&year) {
-        format!("{year:04}")
-    } else if year < 0 {
-        format!("-{:06}", -(year as i64))
-    } else {
-        format!("+{year:06}")
-    }
+#[inline]
+fn write_2d(dst: &mut [u8], pos: usize, v: u8) {
+    dst[pos] = b'0' + (v / 10);
+    dst[pos + 1] = b'0' + (v % 10);
 }
 
-pub(crate) fn format_iso_string(ms_f64: f64) -> Option<String> {
+#[inline]
+fn write_3d(dst: &mut [u8], pos: usize, v: u16) {
+    dst[pos] = b'0' + (v / 100) as u8;
+    dst[pos + 1] = b'0' + ((v / 10) % 10) as u8;
+    dst[pos + 2] = b'0' + (v % 10) as u8;
+}
+
+#[inline]
+fn write_4d(dst: &mut [u8], pos: usize, v: u32) {
+    dst[pos] = b'0' + ((v / 1000) % 10) as u8;
+    dst[pos + 1] = b'0' + ((v / 100) % 10) as u8;
+    dst[pos + 2] = b'0' + ((v / 10) % 10) as u8;
+    dst[pos + 3] = b'0' + (v % 10) as u8;
+}
+
+/// Zero-alloc stack formatter for `Date.prototype.toISOString()` (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+#[inline]
+pub(crate) fn format_iso_bytes(ms_f64: f64, buf: &mut [u8; 27]) -> Option<usize> {
     if !ms_f64.is_finite() {
         return None;
     }
     let p = split_ms(ms_f64 as i64);
-    Some(format!(
-        "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        format_year_iso(p.year),
-        p.month0 + 1,
-        p.day,
-        p.hour,
-        p.minute,
-        p.second,
-        p.ms
-    ))
+    let pos = if (0..=9999).contains(&p.year) {
+        write_4d(buf, 0, p.year as u32);
+        4
+    } else {
+        buf[0] = if p.year < 0 { b'-' } else { b'+' };
+        let y = (p.year as i64).unsigned_abs() as u32;
+        buf[1] = b'0' + ((y / 100_000) % 10) as u8;
+        buf[2] = b'0' + ((y / 10_000) % 10) as u8;
+        write_4d(buf, 3, y % 10_000);
+        7
+    };
+    buf[pos] = b'-';
+    write_2d(buf, pos + 1, p.month0 + 1);
+    buf[pos + 3] = b'-';
+    write_2d(buf, pos + 4, p.day);
+    buf[pos + 6] = b'T';
+    write_2d(buf, pos + 7, p.hour);
+    buf[pos + 9] = b':';
+    write_2d(buf, pos + 10, p.minute);
+    buf[pos + 12] = b':';
+    write_2d(buf, pos + 13, p.second);
+    buf[pos + 15] = b'.';
+    write_3d(buf, pos + 16, p.ms);
+    buf[pos + 19] = b'Z';
+    Some(pos + 20)
 }
 
-fn format_utc_string(ms_f64: f64) -> String {
+/// Zero-alloc stack formatter for `Date.prototype.toUTCString()` (`Day, DD Mon YYYY HH:MM:SS GMT`).
+#[inline]
+fn format_utc_bytes(ms_f64: f64, buf: &mut [u8; 40]) -> usize {
     if !ms_f64.is_finite() {
-        return "Invalid Date".to_string();
+        let s = b"Invalid Date";
+        buf[..s.len()].copy_from_slice(s);
+        return s.len();
     }
     let p = split_ms(ms_f64 as i64);
-    let y = if p.year < 0 {
-        format!("-{:04}", -(p.year as i64))
+    let wd = WEEKDAYS[p.weekday as usize].as_bytes();
+    let mo = MONTHS[p.month0 as usize].as_bytes();
+    buf[0..3].copy_from_slice(wd);
+    buf[3] = b',';
+    buf[4] = b' ';
+    write_2d(buf, 5, p.day);
+    buf[7] = b' ';
+    buf[8..11].copy_from_slice(mo);
+    buf[11] = b' ';
+    let mut pos = 12usize;
+    if p.year < 0 {
+        buf[pos] = b'-';
+        pos += 1;
+    }
+    let y = (p.year as i64).unsigned_abs() as u32;
+    if y < 10_000 {
+        write_4d(buf, pos, y);
+        pos += 4;
     } else {
-        format!("{:04}", p.year)
-    };
-    format!(
-        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
-        WEEKDAYS[p.weekday as usize],
-        p.day,
-        MONTHS[p.month0 as usize],
-        y,
-        p.hour,
-        p.minute,
-        p.second
-    )
+        let mut tmp = [0u8; 10];
+        let mut n = y;
+        let mut i = 10usize;
+        while n > 0 {
+            i -= 1;
+            tmp[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        let dlen = 10 - i;
+        buf[pos..pos + dlen].copy_from_slice(&tmp[i..]);
+        pos += dlen;
+    }
+    buf[pos] = b' ';
+    write_2d(buf, pos + 1, p.hour);
+    buf[pos + 3] = b':';
+    write_2d(buf, pos + 4, p.minute);
+    buf[pos + 6] = b':';
+    write_2d(buf, pos + 7, p.second);
+    buf[pos + 9..pos + 13].copy_from_slice(b" GMT");
+    pos + 13
+}
+
+pub(crate) fn format_iso_string(ms_f64: f64) -> Option<String> {
+    let mut buf = [0u8; 27];
+    let len = format_iso_bytes(ms_f64, &mut buf)?;
+    Some(unsafe { core::str::from_utf8_unchecked(&buf[..len]) }.to_owned())
 }
 
 fn format_date_string(ms_f64: f64, tz_min: i32) -> String {
@@ -559,10 +630,8 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         let mut scope = vm.root_scope();
         let h_a0 = scope.root(a0);
         if a0.is_object() {
-            let a_ms = scope.vm().roots.atoms.intern_internal("\0@date_ms");
-            let existing = get_prop_by_atom(scope.vm(), a0, a_ms);
-            if existing.is_number() {
-                time_clip(existing.as_f64().unwrap_or(f64::NAN))
+            if let Some(existing) = try_read_date_ms(scope.vm_ref(), a0) {
+                time_clip(existing)
             } else {
                 let v = scope.get(h_a0);
                 let prim =
@@ -575,8 +644,15 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 }
             }
         } else if a0.is_string() {
-            let s = crate::coerce::to_string_val(scope.vm(), a0)?;
-            parse_date_string(&s, scope.vm_ref().host_env.tz_offset_minutes)
+            let ptr = a0.as_ptr().unwrap();
+            let (raw, is_tb, _, _) = unsafe { string_parts(&scope.vm_ref().heap, ptr) };
+            if !is_tb && raw.is_ascii() {
+                let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                parse_date_string(s, scope.vm_ref().host_env.tz_offset_minutes)
+            } else {
+                let s = crate::coerce::to_string_val(scope.vm(), a0)?;
+                parse_date_string(&s, scope.vm_ref().host_env.tz_offset_minutes)
+            }
         } else {
             time_clip(crate::coerce::to_number(scope.vm(), a0)?)
         }
@@ -601,9 +677,12 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
 }
 
 fn alloc_string_val(vm: &mut Vm, s: &str) -> Result<Value, Value> {
-    let p = vm
-        .alloc_str(s)
-        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let p = if s.is_ascii() {
+        vm.alloc_ascii(s.as_bytes())
+    } else {
+        vm.alloc_str(s)
+    }
+    .map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_string(p))
 }
 
@@ -628,10 +707,19 @@ pub(crate) fn dispatch_date_and_locale(
             Ok(Value::from_f64(eval_date_args(vm, args, true)?))
         }
         BuiltinId::DateParse => {
-            let s = crate::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
+            let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
+            if a0.is_string() {
+                let ptr = a0.as_ptr().unwrap();
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
+                if !is_tb && raw.is_ascii() {
+                    let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                    return Ok(Value::from_f64(parse_date_string(
+                        s,
+                        vm.host_env.tz_offset_minutes,
+                    )));
+                }
+            }
+            let s = crate::coerce::to_string_val(vm, a0)?;
             Ok(Value::from_f64(parse_date_string(
                 &s,
                 vm.host_env.tz_offset_minutes,
@@ -844,14 +932,23 @@ pub(crate) fn dispatch_date_and_locale(
         }
         BuiltinId::DateToISOString => {
             let ms = read_date_ms(vm, this)?;
-            let Some(iso) = format_iso_string(ms) else {
+            let mut buf = [0u8; 27];
+            let Some(len) = format_iso_bytes(ms, &mut buf) else {
                 return Err(vm.make_range_error("Invalid time value"));
             };
-            alloc_string_val(vm, &iso)
+            let p = vm
+                .alloc_ascii(&buf[..len])
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            Ok(Value::from_string(p))
         }
         BuiltinId::DateToUtcString => {
             let ms = read_date_ms(vm, this)?;
-            alloc_string_val(vm, &format_utc_string(ms))
+            let mut buf = [0u8; 40];
+            let len = format_utc_bytes(ms, &mut buf);
+            let p = vm
+                .alloc_ascii(&buf[..len])
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            Ok(Value::from_string(p))
         }
         BuiltinId::DateToDateString => {
             let ms = read_date_ms(vm, this)?;

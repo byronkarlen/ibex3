@@ -9,24 +9,58 @@ use crate::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, push_plain_array,
     set_plain_prop,
 };
-use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ObjectCell, TypedArrayCell};
+use ibex_heap::{
+    ArrayBufferCell, ArrayCell, CellHeader, CellKind, DoubleArrayCell, ElementsKind, ObjectCell,
+    TypedArrayCell,
+};
 use ibex_value::{HeapPtr32, Value};
 use ibex_vm::Vm;
 use ibex_vm::array::{array_get, array_len};
 use ibex_vm::object::read_own_slot;
 use ibex_vm::shape::{PROP_ACCESSOR, PROP_ENUMERABLE};
-use ibex_vm::string::heap_string_to_rust;
+use ibex_vm::string::{heap_string_to_rust, string_parts};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{
     self, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
     SerializeTupleStruct, SerializeTupleVariant,
 };
-use std::collections::HashSet;
 use std::fmt;
 
 pub const MAX_SERDE_DEPTH: usize = 64;
 pub const MAX_SERDE_NODES: usize = 65_536;
 pub const MAX_SERDE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Fixed-capacity stack of active ancestor object pointers (bounded by `MAX_SERDE_DEPTH`).
+/// Zero heap allocations and faster than `HashSet` at typical object nesting depths (1–8).
+struct ActiveStack {
+    ptrs: [u32; MAX_SERDE_DEPTH + 2],
+    len: usize,
+}
+
+impl ActiveStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            ptrs: [0; MAX_SERDE_DEPTH + 2],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn push(&mut self, raw: u32) -> bool {
+        if self.ptrs[..self.len].contains(&raw) {
+            return false;
+        }
+        if self.len < self.ptrs.len() {
+            self.ptrs[self.len] = raw;
+            self.len += 1;
+        }
+        true
+    }
+    #[inline]
+    fn pop(&mut self) {
+        self.len = self.len.saturating_sub(1);
+    }
+}
 
 struct DeserBudget {
     remaining_nodes: usize,
@@ -102,7 +136,7 @@ pub fn from_js<'de, T: serde::Deserialize<'de>>(
     if vm.heap.is_corrupt() {
         return Err(SerdeSeamError("cannot deserialize from corrupt heap".into()));
     }
-    let mut seen = HashSet::new();
+    let mut seen = ActiveStack::new();
     let mut budget = DeserBudget::new();
     T::deserialize(JsDeserializer {
         vm,
@@ -182,10 +216,14 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         self.serialize_str(s)
     }
     fn serialize_str(self, v: &str) -> Result<Value, Self::Error> {
-        let ptr = self
-            .vm
-            .alloc_str(v)
-            .map_err(|_| SerdeSeamError("out of memory".into()))?;
+        let ptr = if v.is_empty() {
+            self.vm.get_empty_str()
+        } else if v.is_ascii() {
+            self.vm.alloc_ascii(v.as_bytes())
+        } else {
+            self.vm.alloc_str(v)
+        }
+        .map_err(|_| SerdeSeamError("out of memory".into()))?;
         Ok(Value::from_string(ptr))
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<Value, Self::Error> {
@@ -259,8 +297,8 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
     }
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
         let next = self.check_depth()?;
-        let arr =
-            new_plain_array(self.vm, len.unwrap_or(0).min(1024)).map_err(|e| SerdeSeamError(e.to_string()))?;
+        let arr = new_plain_array(self.vm, len.unwrap_or(0).min(MAX_SERDE_NODES))
+            .map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(arr);
         Ok(JsSeqSer {
             vm: self.vm,
@@ -561,22 +599,26 @@ struct JsDeserializer<'a> {
     vm: &'a Vm,
     val: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut ActiveStack,
     budget: &'a mut DeserBudget,
 }
 
 impl<'a> JsDeserializer<'a> {
-    fn read_bytes(&mut self, ptr: HeapPtr32, kind: CellKind) -> Result<Option<Vec<u8>>, SerdeSeamError> {
+    fn borrow_bytes(
+        &mut self,
+        ptr: HeapPtr32,
+        kind: CellKind,
+    ) -> Result<Option<&'a [u8]>, SerdeSeamError> {
         match kind {
             CellKind::TypedArray => {
                 let ta = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const TypedArrayCell) };
                 if ibex_vm::typed_array::is_typed_array_detached(self.vm, ta) {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(&[]));
                 }
                 let byte_len = ibex_vm::typed_array::typed_array_effective_byte_len(self.vm, ta);
                 self.budget.charge_bytes(byte_len)?;
                 if byte_len == 0 {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(&[]));
                 }
                 let slice = unsafe {
                     self.vm.heap.ept.resolve_subslice(
@@ -587,14 +629,14 @@ impl<'a> JsDeserializer<'a> {
                     )
                 }
                 .unwrap_or(&[]);
-                Ok(Some(slice.to_vec()))
+                Ok(Some(slice))
             }
             CellKind::ArrayBuffer => {
                 let ab = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
                 let len = ab.header.extra as usize;
                 if !self.vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0
                 {
-                    return Ok(Some(Vec::new()));
+                    return Ok(Some(&[]));
                 }
                 self.budget.charge_bytes(len)?;
                 let slice = unsafe {
@@ -606,16 +648,20 @@ impl<'a> JsDeserializer<'a> {
                     )
                 }
                 .unwrap_or(&[]);
-                Ok(Some(slice.to_vec()))
+                Ok(Some(slice))
             }
             _ => Ok(None),
         }
     }
 
-    fn collect_object_entries(&mut self, ptr: HeapPtr32) -> Result<Vec<(String, Value)>, SerdeSeamError> {
+    fn collect_object_entries(
+        &mut self,
+        ptr: HeapPtr32,
+    ) -> Result<Vec<(&'a str, Value)>, SerdeSeamError> {
         let sh = unsafe { (*(self.vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
-        let mut entries = Vec::new();
-        for (atom, desc) in self.vm.shapes.own_keys_in_order(sh) {
+        let own = self.vm.shapes.own_keys_in_order(sh);
+        let mut entries = Vec::with_capacity(own.len());
+        for (atom, desc) in own {
             if (desc.attrs & PROP_ENUMERABLE) == 0 || (desc.attrs & PROP_ACCESSOR) != 0 {
                 continue;
             }
@@ -627,7 +673,7 @@ impl<'a> JsDeserializer<'a> {
                 continue;
             }
             self.budget.charge_bytes(name.len())?;
-            entries.push((name.to_owned(), read_own_slot(self.vm, ptr, desc.slot)));
+            entries.push((name, read_own_slot(self.vm, ptr, desc.slot)));
         }
         Ok(entries)
     }
@@ -666,6 +712,12 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         }
         if self.val.is_string() {
             let ptr = self.val.as_ptr().unwrap();
+            let (raw, is_tb, _, _) = unsafe { string_parts(&self.vm.heap, ptr) };
+            if !is_tb && raw.is_ascii() {
+                self.budget.charge_bytes(raw.len())?;
+                let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                return visitor.visit_str(s);
+            }
             let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
             self.budget.charge_bytes(s.len())?;
             return visitor.visit_string(s);
@@ -676,45 +728,66 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         let hdr = unsafe { *(self.vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
             Some(kind @ (CellKind::TypedArray | CellKind::ArrayBuffer)) => {
-                let bytes = self.read_bytes(ptr, kind)?.unwrap_or_default();
-                visitor.visit_byte_buf(bytes)
+                let bytes = self.borrow_bytes(ptr, kind)?.unwrap_or(&[]);
+                visitor.visit_bytes(bytes)
             }
             Some(CellKind::Array) => {
-                if !self.seen.insert(ptr.raw()) {
+                if !self.seen.push(ptr.raw()) {
                     return Err(SerdeSeamError("circular reference in JS Array".into()));
                 }
                 let len = array_len(self.vm, ptr);
                 if len > self.budget.remaining_nodes {
-                    self.seen.remove(&ptr.raw());
+                    self.seen.pop();
                     return Err(SerdeSeamError(format!(
                         "JS Array length {len} exceeds deserialization node budget ({MAX_SERDE_NODES})"
                     )));
                 }
+                let packed_f64 = unsafe {
+                    let ac = &*(self.vm.heap.ptr_to_raw(ptr) as *const ArrayCell);
+                    if ac.header.aux() == (ElementsKind::PackedDouble as u16)
+                        && ac.props.is_null()
+                        && !ac.storage.is_null()
+                    {
+                        let st = self.vm.heap.ptr_to_raw(ac.storage);
+                        let da = &*(st as *const DoubleArrayCell);
+                        if (da.len as usize) >= len {
+                            Some(core::slice::from_raw_parts(
+                                st.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64,
+                                len,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
                 let out = visitor.visit_seq(JsSeqDe {
                     vm: self.vm,
                     ptr,
+                    packed_f64,
                     idx: 0,
                     len,
                     depth: self.depth + 1,
                     seen: self.seen,
                     budget: self.budget,
                 });
-                self.seen.remove(&ptr.raw());
+                self.seen.pop();
                 out
             }
             Some(CellKind::Object) => {
-                if !self.seen.insert(ptr.raw()) {
+                if !self.seen.push(ptr.raw()) {
                     return Err(SerdeSeamError("circular reference in JS Object".into()));
                 }
                 let entries = match self.collect_object_entries(ptr) {
                     Ok(e) => e,
                     Err(err) => {
-                        self.seen.remove(&ptr.raw());
+                        self.seen.pop();
                         return Err(err);
                     }
                 };
                 if entries.len() > self.budget.remaining_nodes {
-                    self.seen.remove(&ptr.raw());
+                    self.seen.pop();
                     return Err(SerdeSeamError(format!(
                         "JS Object property count {} exceeds deserialization node budget ({MAX_SERDE_NODES})",
                         entries.len()
@@ -728,7 +801,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
                     seen: self.seen,
                     budget: self.budget,
                 });
-                self.seen.remove(&ptr.raw());
+                self.seen.pop();
                 out
             }
             _ => Err(SerdeSeamError(
@@ -788,9 +861,14 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         }
         self.budget.charge_node()?;
         if self.val.is_string() {
-            let s = unsafe {
-                heap_string_to_rust(&self.vm.heap, self.val.as_ptr().unwrap())
-            };
+            let ptr = self.val.as_ptr().unwrap();
+            let (raw, is_tb, _, _) = unsafe { string_parts(&self.vm.heap, ptr) };
+            if !is_tb && raw.is_ascii() {
+                self.budget.charge_bytes(raw.len())?;
+                let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                return visitor.visit_enum(de::value::StrDeserializer::<SerdeSeamError>::new(s));
+            }
+            let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
             self.budget.charge_bytes(s.len())?;
             return visitor.visit_enum(de::value::StringDeserializer::<SerdeSeamError>::new(s));
         }
@@ -803,18 +881,18 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
         if hdr.kind() != Some(CellKind::Object) {
             return Err(SerdeSeamError("expected plain object for enum variant".into()));
         }
-        if !self.seen.insert(ptr.raw()) {
+        if !self.seen.push(ptr.raw()) {
             return Err(SerdeSeamError("circular reference in JS enum Object".into()));
         }
         let entries = match self.collect_object_entries(ptr) {
             Ok(e) => e,
             Err(err) => {
-                self.seen.remove(&ptr.raw());
+                self.seen.pop();
                 return Err(err);
             }
         };
         if entries.len() != 1 {
-            self.seen.remove(&ptr.raw());
+            self.seen.pop();
             return Err(SerdeSeamError(
                 "enum object must have exactly one variant property".into(),
             ));
@@ -828,7 +906,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
             seen: self.seen,
             budget: self.budget,
         });
-        self.seen.remove(&ptr.raw());
+        self.seen.pop();
         out
     }
 
@@ -842,15 +920,21 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'a> {
 struct JsSeqDe<'a> {
     vm: &'a Vm,
     ptr: HeapPtr32,
+    packed_f64: Option<&'a [f64]>,
     idx: usize,
     len: usize,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut ActiveStack,
     budget: &'a mut DeserBudget,
 }
 
 impl<'de> SeqAccess<'de> for JsSeqDe<'_> {
     type Error = SerdeSeamError;
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.len.saturating_sub(self.idx))
+    }
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
@@ -859,7 +943,11 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'_> {
         if self.idx >= self.len {
             return Ok(None);
         }
-        let val = array_get(self.vm, self.ptr, self.idx);
+        let val = if let Some(f64s) = self.packed_f64 {
+            Value::from_f64(f64s[self.idx])
+        } else {
+            array_get(self.vm, self.ptr, self.idx)
+        };
         self.idx += 1;
         seed.deserialize(JsDeserializer {
             vm: self.vm,
@@ -874,15 +962,20 @@ impl<'de> SeqAccess<'de> for JsSeqDe<'_> {
 
 struct JsMapDe<'a> {
     vm: &'a Vm,
-    entries: std::vec::IntoIter<(String, Value)>,
+    entries: std::vec::IntoIter<(&'a str, Value)>,
     pending_val: Option<Value>,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut ActiveStack,
     budget: &'a mut DeserBudget,
 }
 
 impl<'de> MapAccess<'de> for JsMapDe<'_> {
     type Error = SerdeSeamError;
+
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.entries.len())
+    }
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
@@ -892,7 +985,7 @@ impl<'de> MapAccess<'de> for JsMapDe<'_> {
             return Ok(None);
         };
         self.pending_val = Some(v);
-        seed.deserialize(de::value::StringDeserializer::<SerdeSeamError>::new(k))
+        seed.deserialize(de::value::StrDeserializer::<SerdeSeamError>::new(k))
             .map(Some)
     }
 
@@ -916,10 +1009,10 @@ impl<'de> MapAccess<'de> for JsMapDe<'_> {
 
 struct JsEnumDe<'a> {
     vm: &'a Vm,
-    variant: String,
+    variant: &'a str,
     payload: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut ActiveStack,
     budget: &'a mut DeserBudget,
 }
 
@@ -931,7 +1024,7 @@ impl<'de, 'a> de::EnumAccess<'de> for JsEnumDe<'a> {
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let v = seed.deserialize(de::value::StringDeserializer::<SerdeSeamError>::new(
+        let v = seed.deserialize(de::value::StrDeserializer::<SerdeSeamError>::new(
             self.variant,
         ))?;
         Ok((
@@ -951,7 +1044,7 @@ struct JsVariantDe<'a> {
     vm: &'a Vm,
     payload: Value,
     depth: usize,
-    seen: &'a mut HashSet<u32>,
+    seen: &'a mut ActiveStack,
     budget: &'a mut DeserBudget,
 }
 
@@ -1084,5 +1177,144 @@ mod tests {
         let nz_val = vm.get_global("negZero");
         let nz: f64 = from_js(&vm, nz_val).unwrap();
         assert!(nz == 0.0 && nz.is_sign_negative(), "expected -0.0");
+    }
+
+    #[test]
+    fn wave4_zero_copy_bytes_borrowed_keys_packed_double_and_enums() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let ibc = compile_source(
+            r#"
+            const backing = new Uint8Array([10, 20, 30, 40, 50, 60]);
+            globalThis.sub = backing.subarray(2, 5);
+            globalThis.ab = backing.buffer;
+            const det = new Uint8Array([1, 2, 3]);
+            det.buffer.transfer();
+            globalThis.detached = det;
+            globalThis.pd = [1.5, -2.25, 0, 42.5];
+            globalThis.rec = { id: 7, tag: "ascii", uni: "café🚀" };
+            globalThis.unitEnum = "Beta";
+            globalThis.objEnum = { Payload: 99 };
+            "#,
+            &CompileOptions::default(),
+        )
+        .unwrap();
+        vm.run_module(ibc).unwrap();
+
+        // 1. Zero-copy visit_bytes on Uint8Array subarray & ArrayBuffer + detached rejection
+        struct BorrowedBytes(Vec<u8>);
+        impl<'de> de::Deserialize<'de> for BorrowedBytes {
+            fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> Visitor<'de> for V {
+                    type Value = BorrowedBytes;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("bytes")
+                    }
+                    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<BorrowedBytes, E> {
+                        Ok(BorrowedBytes(v.to_vec()))
+                    }
+                }
+                d.deserialize_bytes(V)
+            }
+        }
+        let sub_val = vm.get_global("sub");
+        assert_eq!(from_js::<BorrowedBytes>(&vm, sub_val).unwrap().0, vec![30, 40, 50]);
+        let ab_val = vm.get_global("ab");
+        assert_eq!(
+            from_js::<BorrowedBytes>(&vm, ab_val).unwrap().0,
+            vec![10, 20, 30, 40, 50, 60]
+        );
+        let det_val = vm.get_global("detached");
+        assert!(from_js::<BorrowedBytes>(&vm, det_val).unwrap().0.is_empty());
+
+        // 2. PackedDouble direct slice fast path + size_hint
+        let pd_val = vm.get_global("pd");
+        let pd: Vec<f64> = from_js(&vm, pd_val).unwrap();
+        assert_eq!(pd, vec![1.5, -2.25, 0.0, 42.5]);
+
+        // 3. Borrowed identifier keys & ASCII/UTF-16 string deserialization
+        let rec_val = vm.get_global("rec");
+        let rec: BTreeMap<String, String> = {
+            struct Rec(i64, String, String);
+            impl<'de> de::Deserialize<'de> for Rec {
+                fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                    struct V;
+                    impl<'de> Visitor<'de> for V {
+                        type Value = Rec;
+                        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                            f.write_str("rec")
+                        }
+                        fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Rec, A::Error> {
+                            assert_eq!(m.size_hint(), Some(3));
+                            let (mut id, mut tag, mut uni) = (0, String::new(), String::new());
+                            while let Some(k) = m.next_key::<String>()? {
+                                match k.as_str() {
+                                    "id" => id = m.next_value()?,
+                                    "tag" => tag = m.next_value()?,
+                                    "uni" => uni = m.next_value()?,
+                                    _ => {
+                                        let _: de::IgnoredAny = m.next_value()?;
+                                    }
+                                }
+                            }
+                            Ok(Rec(id, tag, uni))
+                        }
+                    }
+                    d.deserialize_map(V)
+                }
+            }
+            let r: Rec = from_js(&vm, rec_val).unwrap();
+            assert_eq!(r.0, 7);
+            assert_eq!(r.1, "ascii");
+            assert_eq!(r.2, "café🚀");
+            let mut m = BTreeMap::new();
+            m.insert("tag".into(), r.1);
+            m.insert("uni".into(), r.2);
+            m
+        };
+        let js_back = to_js(&mut vm, &rec).unwrap();
+        let back: BTreeMap<String, String> = from_js(&vm, js_back).unwrap();
+        assert_eq!(back, rec);
+
+        // 4. Unit & externally-tagged enum deserialization with StrDeserializer
+        #[derive(Debug, PartialEq)]
+        enum Kind {
+            Alpha,
+            Beta,
+            Payload(i64),
+        }
+        impl<'de> de::Deserialize<'de> for Kind {
+            fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct EV;
+                impl<'de> Visitor<'de> for EV {
+                    type Value = Kind;
+                    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                        f.write_str("Kind")
+                    }
+                    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<Kind, A::Error> {
+                        let (tag, variant): (String, _) = data.variant()?;
+                        match tag.as_str() {
+                            "Alpha" => {
+                                de::VariantAccess::unit_variant(variant)?;
+                                Ok(Kind::Alpha)
+                            }
+                            "Beta" => {
+                                de::VariantAccess::unit_variant(variant)?;
+                                Ok(Kind::Beta)
+                            }
+                            "Payload" => Ok(Kind::Payload(
+                                de::VariantAccess::newtype_variant(variant)?,
+                            )),
+                            _ => Err(de::Error::custom("unknown")),
+                        }
+                    }
+                }
+                d.deserialize_enum("Kind", &["Alpha", "Beta", "Payload"], EV)
+            }
+        }
+        let unit_val = vm.get_global("unitEnum");
+        let obj_val = vm.get_global("objEnum");
+        assert_eq!(from_js::<Kind>(&vm, unit_val).unwrap(), Kind::Beta);
+        assert_eq!(from_js::<Kind>(&vm, obj_val).unwrap(), Kind::Payload(99));
     }
 }
