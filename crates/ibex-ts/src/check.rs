@@ -11,11 +11,9 @@ use oxc_ast::ast::*;
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 
-use crate::check_refine::{
-    extract_int_literal_type, extract_str_literal_type, unwrap_value_struct_literal,
-};
+use crate::check_refine::unwrap_value_struct_literal;
 use crate::check_spec::scan_pragmas;
-use crate::diag::{DiagBag, Diagnostic, TextEdit};
+use crate::diag::{DiagBag, Diagnostic};
 use crate::ir::*;
 use crate::types::*;
 
@@ -211,6 +209,7 @@ impl FnCtx {
             param_mode,
             range: None,
             brand: None,
+            is_capture: false,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -254,8 +253,44 @@ pub(crate) struct Checker {
     pub kind_sym: SymId,
     pub synthetic_fns: Vec<crate::ir::Function>,
     pub outer_capture_syms: HashSet<SymId>,
+    /// Active downward capture environment while type-checking an inline arrow callback (`LLP 0020.009 M1.3`).
+    pub capture_env: Option<crate::check_v02::CaptureEnv>,
+    /// Current enclosing function name (used for deterministic content-hashed arrow callback naming).
+    pub cur_fn_name: String,
+    /// Per-enclosing-function arrow name disambiguator when identical arrow text appears twice.
+    pub cb_name_counts: HashMap<String, u32>,
+    /// `true` strictly while checking a direct call argument whose expected type is `Ty::Fn`.
+    pub in_fn_call_arg: bool,
     pub const_i32_globals: HashMap<SymId, i32>,
+    /// Single-semantics folded `const` scalar globals (`i32`/`u32`/`i53`) for `typeof CONST` & folding (`LLP 0020.009 M1.4`).
+    pub const_scalars: HashMap<SymId, crate::check_v011::ConstScalar>,
+    /// Erasable `as const` constant namespaces (`const Token = { Ident: 0, ... } as const`).
+    pub const_namespaces: HashMap<SymId, crate::check_v011::ConstNamespace>,
     pub global_slab_layouts: HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>,
+    /// Generic POD type alias parameter name tables (`LLP 0020.009 M1.1`).
+    pub generic_type_param_names: HashMap<SymId, Vec<SymId>>,
+    /// Lowered generic POD type alias templates.
+    pub generic_type_defs: HashMap<SymId, crate::check_v011::GenericTypeDef>,
+    /// Demand-driven concrete generic type instantiation cache keyed strictly on `NomTy`.
+    pub generic_type_cache: HashMap<(SymId, Vec<NomTy>), Ty>,
+    /// Reverse map from specialized generic POD `Ty` back to `(template_sym, nom_args)` for M2 inference.
+    pub generic_type_origin: HashMap<Ty, (SymId, Vec<NomTy>)>,
+    /// Active instantiation stack for generic POD cycle & depth detection (`IBX1047`).
+    pub generic_inst_stack: Vec<(SymId, Vec<NomTy>)>,
+    pub generic_inst_count: usize,
+    /// Structural intern cache for inline anonymous `Value<{ readonly ... }>` structs (`LLP 0020.009 M1.2`).
+    pub anon_struct_cache: HashMap<Vec<(String, QualTy)>, StructId>,
+    /// Active generic function type-parameter bindings (used by Skolemized & concrete M2 checking).
+    pub active_type_params: Vec<(SymId, NomTy)>,
+    /// Generic function templates (`LLP 0020.009 M2.1`).
+    pub generic_fns: HashMap<SymId, crate::check_v011_gen::GenericFnDef>,
+    pub generic_fn_order: Vec<SymId>,
+    pub generic_fn_cache: HashMap<(SymId, Vec<NomTy>), FnId>,
+    pub generic_fn_sigs: HashMap<FnId, FnSig>,
+    pub generic_fn_inst_stack: Vec<(SymId, Vec<NomTy>)>,
+    pub generic_fn_inst_count: usize,
+    pub generic_template_specs: Vec<crate::ir::TemplateSpecSurface>,
+    pub in_skolem_check: bool,
 }
 
 impl Checker {
@@ -286,8 +321,30 @@ impl Checker {
             kind_sym,
             synthetic_fns: Vec::new(),
             outer_capture_syms: HashSet::default(),
+            capture_env: None,
+            cur_fn_name: String::new(),
+            cb_name_counts: HashMap::default(),
+            in_fn_call_arg: false,
             const_i32_globals: HashMap::default(),
+            const_scalars: HashMap::default(),
+            const_namespaces: HashMap::default(),
             global_slab_layouts: HashMap::default(),
+            generic_type_param_names: HashMap::default(),
+            generic_type_defs: HashMap::default(),
+            generic_type_cache: HashMap::default(),
+            generic_type_origin: HashMap::default(),
+            generic_inst_stack: Vec::new(),
+            generic_inst_count: 0,
+            anon_struct_cache: HashMap::default(),
+            active_type_params: Vec::new(),
+            generic_fns: HashMap::default(),
+            generic_fn_order: Vec::new(),
+            generic_fn_cache: HashMap::default(),
+            generic_fn_sigs: HashMap::default(),
+            generic_fn_inst_stack: Vec::new(),
+            generic_fn_inst_count: 0,
+            generic_template_specs: Vec::new(),
+            in_skolem_check: false,
         }
     }
 
@@ -315,6 +372,7 @@ impl Checker {
         let mut pending_structs: Vec<(StructId, &'a [TSSignature<'a>])> = Vec::new();
         let mut pending_unions: Vec<(UnionId, &'a [TSType<'a>])> = Vec::new();
         let mut pending_aliases: Vec<(SymId, &'a TSType<'a>, u32)> = Vec::new();
+        let mut pending_generic_types: Vec<(SymId, &'a TSTypeAliasDeclaration<'a>)> = Vec::new();
         let mut top_fns: Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)> = Vec::new();
         let mut top_vars: Vec<(&'a VariableDeclaration<'a>, bool)> = Vec::new();
 
@@ -325,13 +383,28 @@ impl Checker {
                 &mut pending_structs,
                 &mut pending_unions,
                 &mut pending_aliases,
+                &mut pending_generic_types,
                 &mut top_fns,
                 &mut top_vars,
             );
         }
 
-        // Resolve type aliases order-independently (fixpoint over forward alias references).
-        self.resolve_pending_aliases(pending_aliases);
+        // Pre-collect `as const` constant namespaces and compile-time `const` scalars BEFORE Pass 1 aliases (`LLP 0020.009 M1.4`).
+        self.precollect_const_namespaces_and_scalars(&top_vars);
+
+        // Resolve non-generic type aliases first (e.g. `Brand`, `Ranged`, `In<T>`), then lower
+        // generic POD templates, then resolve aliases that instantiate generic templates (`type UserOpt = Option<UserId>`).
+        let gen_names: HashSet<String> = self
+            .generic_type_param_names
+            .keys()
+            .map(|s| self.interner.resolve(*s).to_owned())
+            .collect();
+        let (gen_dep_aliases, plain_aliases): (Vec<_>, Vec<_>) = pending_aliases
+            .into_iter()
+            .partition(|(_, ts_ty, _)| Checker::ts_type_mentions_unresolved_pub(ts_ty, &gen_names));
+        self.resolve_pending_aliases(plain_aliases);
+        self.lower_pending_generic_types(pending_generic_types);
+        self.resolve_pending_aliases(gen_dep_aliases);
 
         // Pass 1: Populate struct fields and union arms.
         for (sid, members) in pending_structs {
@@ -358,9 +431,18 @@ impl Checker {
             );
         }
 
-        // Pass 3: Collect function signatures.
-        for (f, exported, decl_span) in &top_fns {
-            self.collect_fn_sig(f, *exported, *decl_span);
+        // Pass 3: Collect concrete function signatures and register generic function templates (`M2.1`).
+        let mut concrete_fns: Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)> = Vec::new();
+        for (f, exported, decl_span) in top_fns {
+            if f.type_parameters
+                .as_ref()
+                .is_some_and(|tp| !tp.params.is_empty())
+            {
+                self.register_generic_fn(f, exported, decl_span);
+            } else {
+                self.collect_fn_sig(f, exported, decl_span);
+                concrete_fns.push((f, exported, decl_span));
+            }
         }
 
         // Pass 4: Check top-level globals (`const` / `let`).
@@ -368,9 +450,13 @@ impl Checker {
             self.check_top_var(vdecl);
         }
 
-        // Pass 5: Check and lower function bodies.
+        // Pass 3.5 (`LLP 0020.009 M2.1`): Skolemized single-checker parametric verification of
+        // every generic function template (runs even if uncalled, snapshots `--spec-lock` surface).
+        self.check_generic_fn_templates();
+
+        // Pass 5: Check and lower concrete function bodies (demanding generic specializations on call).
         let mut functions = Vec::with_capacity(self.fn_sigs.len());
-        for (idx, (f, _, _)) in top_fns.iter().enumerate() {
+        for (idx, (f, _, _)) in concrete_fns.iter().enumerate() {
             if idx < self.fn_sigs.len() {
                 let sig = self.fn_sigs[idx].clone();
                 let func = self.check_fn_body(sig, f);
@@ -385,8 +471,9 @@ impl Checker {
             types: std::mem::take(&mut self.types),
             globals: std::mem::take(&mut self.globals),
             functions,
+            template_specs: std::mem::take(&mut self.generic_template_specs),
         };
-        crate::monomorph::monomorphize_module(&mut module);
+        crate::monomorph::monomorphize_module(&mut module, &self.diags);
         self.validate_cross_target_names(&module);
         module
     }
@@ -399,6 +486,7 @@ impl Checker {
         pending_structs: &mut Vec<(StructId, &'a [TSSignature<'a>])>,
         pending_unions: &mut Vec<(UnionId, &'a [TSType<'a>])>,
         pending_aliases: &mut Vec<(SymId, &'a TSType<'a>, u32)>,
+        pending_generic_types: &mut Vec<(SymId, &'a TSTypeAliasDeclaration<'a>)>,
         top_fns: &mut Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)>,
         top_vars: &mut Vec<(&'a VariableDeclaration<'a>, bool)>,
     ) {
@@ -412,25 +500,35 @@ impl Checker {
                     pending_structs,
                     pending_unions,
                     pending_aliases,
+                    pending_generic_types,
                     top_fns,
                     top_vars,
                 );
             }
             Statement::ExportNamedDeclaration(_) => {}
             Statement::ImportDeclaration(imp) => {
-                // Allow `import type { ... }` for IDE prelude imports (zero runtime import in v0.1).
+                if crate::check_v011::validate_prelude_import(imp, &mut self.diags) {
+                    return;
+                }
+                // Allow `import type { ... }` for IDE prelude imports (zero runtime import).
                 if imp.import_kind != ImportOrExportKind::Type {
                     self.diags.error(
-                        "IBX1005",
+                        "IBX1015",
                         imp.span.start,
-                        "Value imports are not yet supported in v0.1 single-file Ibex TS kernels",
-                        "v0.1 compiles single-module kernels; only `import type` editor prelude imports are ignored.",
-                        "Change to `import type { ... }` for type markers, or inline helper functions in this `.ibx.ts` module.",
+                        "Non-prelude value imports are not supported in single-file Ibex TS kernels",
+                        "Single-module kernels admit `import { ... } from \"@ibex/prelude\"` (with `type` on pure types) and `import type` editor imports.",
+                        "Import runtime helpers from `\"@ibex/prelude\"`, use `import type`, or link multi-file modules via relative imports.",
                     );
                 }
             }
             Statement::TSTypeAliasDeclaration(alias) => {
-                self.register_type_alias(alias, pending_structs, pending_unions, pending_aliases);
+                self.register_type_alias(
+                    alias,
+                    pending_structs,
+                    pending_unions,
+                    pending_aliases,
+                    pending_generic_types,
+                );
             }
             Statement::TSInterfaceDeclaration(iface) => {
                 self.register_interface(iface, pending_structs);
@@ -440,6 +538,18 @@ impl Checker {
             }
             Statement::VariableDeclaration(v) => {
                 top_vars.push((v, exported));
+            }
+            Statement::TSEnumDeclaration(e) => {
+                self.diags.error(
+                    "IBX1005",
+                    e.span.start,
+                    format!("TypeScript `enum` `{}` is non-erasable and forbidden in Ibex TS (`LLP 0020.009`)", e.id.name),
+                    "`enum` and `const enum` break Node native type-stripping (`--erasableSyntaxOnly`) and generate runtime objects.",
+                    format!(
+                        "Replace with an erasable `const {} = {{ ... }} as const;` namespace and `type {} = (typeof {})[keyof typeof {}];`.",
+                        e.id.name, e.id.name, e.id.name, e.id.name
+                    ),
+                );
             }
             Statement::ClassDeclaration(c) => {
                 self.diags.error(
@@ -485,12 +595,19 @@ impl Checker {
         pending_structs: &mut Vec<(StructId, &'a [TSSignature<'a>])>,
         pending_unions: &mut Vec<(UnionId, &'a [TSType<'a>])>,
         pending_aliases: &mut Vec<(SymId, &'a TSType<'a>, u32)>,
+        pending_generic_types: &mut Vec<(SymId, &'a TSTypeAliasDeclaration<'a>)>,
         top_fns: &mut Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)>,
         top_vars: &mut Vec<(&'a VariableDeclaration<'a>, bool)>,
     ) {
         match decl {
             Declaration::TSTypeAliasDeclaration(alias) => {
-                self.register_type_alias(alias, pending_structs, pending_unions, pending_aliases);
+                self.register_type_alias(
+                    alias,
+                    pending_structs,
+                    pending_unions,
+                    pending_aliases,
+                    pending_generic_types,
+                );
             }
             Declaration::TSInterfaceDeclaration(iface) => {
                 self.register_interface(iface, pending_structs);
@@ -500,6 +617,18 @@ impl Checker {
             }
             Declaration::VariableDeclaration(v) => {
                 top_vars.push((v, exported));
+            }
+            Declaration::TSEnumDeclaration(e) => {
+                self.diags.error(
+                    "IBX1005",
+                    e.span.start,
+                    format!("TypeScript `enum` `{}` is non-erasable and forbidden in Ibex TS (`LLP 0020.009`)", e.id.name),
+                    "`enum` and `const enum` break Node native type-stripping (`--erasableSyntaxOnly`) and generate runtime objects.",
+                    format!(
+                        "Replace with an erasable `const {} = {{ ... }} as const;` namespace and `type {} = (typeof {})[keyof typeof {}];`.",
+                        e.id.name, e.id.name, e.id.name, e.id.name
+                    ),
+                );
             }
             other => {
                 self.diags.error(
@@ -539,6 +668,8 @@ impl Checker {
             c_size: 0,
             c_align: 1,
             slab_stride: None,
+            is_internal_only: false,
+            is_skolem: false,
             span_start: iface.span.start,
         });
         pending_structs.push((sid, &iface.body.body));
@@ -550,7 +681,12 @@ impl Checker {
         pending_structs: &mut Vec<(StructId, &'a [TSSignature<'a>])>,
         pending_unions: &mut Vec<(UnionId, &'a [TSType<'a>])>,
         pending_aliases: &mut Vec<(SymId, &'a TSType<'a>, u32)>,
+        pending_generic_types: &mut Vec<(SymId, &'a TSTypeAliasDeclaration<'a>)>,
     ) {
+        if let Some(gsym) = self.preregister_generic_type_alias(alias) {
+            pending_generic_types.push((gsym, alias));
+            return;
+        }
         let name = alias.id.name.to_string();
         let sym = self.interner.intern(&name);
         if let Some(members) = unwrap_value_struct_literal(&alias.type_annotation) {
@@ -564,6 +700,8 @@ impl Checker {
                 c_size: 0,
                 c_align: 1,
                 slab_stride: None,
+                is_internal_only: false,
+                is_skolem: false,
                 span_start: alias.span.start,
             });
             pending_structs.push((sid, members));
@@ -576,6 +714,7 @@ impl Checker {
                 arms: Vec::new(),
                 c_size: 0,
                 c_align: 4,
+                is_internal_only: false,
                 span_start: alias.span.start,
             });
             pending_unions.push((uid, &u.types));
@@ -584,501 +723,33 @@ impl Checker {
         }
     }
 
-    fn resolve_struct_members(
-        &mut self,
-        members: &[TSSignature<'_>],
-    ) -> (Vec<FieldDef>, Option<i32>, Option<String>) {
-        let mut fields = Vec::with_capacity(members.len());
-        let mut seen = HashSet::default();
-        let mut kind_tag = None;
-        let mut kind_str_tag = None;
-
-        for sig in members {
-            let TSSignature::TSPropertySignature(prop) = sig else {
-                self.diags.error(
-                    "IBX1005",
-                    sig.span().start,
-                    "Methods, call signatures, and index signatures are forbidden inside `Value<T>` structs",
-                    "`Value<T>` is a pure flat POD data layout (`#[repr(C)]`).",
-                    "Write standalone typed functions taking the `Value<T>` struct as a parameter.",
-                );
-                continue;
-            };
-            if prop.computed {
-                self.diags.error(
-                    "IBX1005",
-                    prop.span.start,
-                    "Computed property names are forbidden in `Value<T>` structs",
-                    "Field offsets must be statically known at compile time.",
-                    "Use a fixed identifier field name.",
-                );
-                continue;
-            }
-            if prop.optional {
-                self.diags.error(
-                    "IBX1005",
-                    prop.span.start,
-                    "Optional fields (`?`) are not supported in flat POD `Value<T>` structs in v0.1",
-                    "Flat POD fields have fixed presence and zero-overhead offsets.",
-                    "Use an explicit `boolean` flag field or a flat discriminated union (`kind: 0 | 1`).",
-                );
-                continue;
-            }
-            let fname = match &prop.key {
-                PropertyKey::StaticIdentifier(id) => id.name.to_string(),
-                _ => {
-                    self.diags.error(
-                        "IBX1005",
-                        prop.span.start,
-                        "Struct field keys must be plain identifiers",
-                        "C11 field identifiers require static ASCII names.",
-                        "Rename the field to a plain identifier.",
-                    );
-                    continue;
-                }
-            };
-            let fsym = self.interner.intern(&fname);
-            if !seen.insert(fsym) {
-                self.diags.error(
-                    "IBX1006",
-                    prop.span.start,
-                    format!("Duplicate field `{fname}` in struct"),
-                    "Struct fields must be unique.",
-                    "Remove the duplicate field.",
-                );
-                continue;
-            }
-            let Some(ann) = &prop.type_annotation else {
-                self.diags.error(
-                    "IBX1002",
-                    prop.span.start,
-                    format!("Field `{fname}` is missing an explicit type annotation"),
-                    "Every `Value<T>` field requires a concrete POD type.",
-                    format!("Annotate `{fname}: f64` (or `i32`, `u32`, `boolean`, or another `Value<T>`)."),
-                );
-                continue;
-            };
-            // Check for literal integer `kind: N` or string-literal `kind: "tag"` field on union arms.
-            if fsym == self.kind_sym {
-                if let Some(tag) = extract_int_literal_type(&ann.type_annotation) {
-                    kind_tag = Some(tag);
-                    fields.push(FieldDef {
-                        name: fname,
-                        sym: fsym,
-                        ty: Ty::I32,
-                        brand: None,
-                        range: None,
-                        c_offset: 0,
-                        slab_offset: 0,
-                    });
-                    continue;
-                }
-                if let Some(stag) = extract_str_literal_type(&ann.type_annotation) {
-                    kind_str_tag = Some(stag);
-                    fields.push(FieldDef {
-                        name: fname,
-                        sym: fsym,
-                        ty: Ty::I32,
-                        brand: None,
-                        range: None,
-                        c_offset: 0,
-                        slab_offset: 0,
-                    });
-                    continue;
-                }
-            }
-            let fty = self.resolve_type(&ann.type_annotation);
-            let fbrand = self.extract_type_brand(&ann.type_annotation);
-            let frange = self.extract_type_range(&ann.type_annotation);
-            if fty != Ty::Error
-                && !fty.is_pod()
-                && !matches!(fty, Ty::StrSlice | Ty::BytesView)
-            {
-                let tname = fty.display(&self.types);
-                self.diags.error(
-                    "IBX1006",
-                    prop.span.start,
-                    format!("Field `{fname}` has non-POD type `{tname}` inside `Value<T>`"),
-                    "`Value<T>` must contain only flat scalars, `StrSlice`, nested `Value<U>` structs, or flat tagged unions (no mutable heap/buffer references).",
-                    "Keep mutable buffers (`TypedArray`/`ValueArray`/`SlabView`) as function parameters or top-level buffers and store `i32` indices inside `Value<T>`.",
-                );
-            }
-            fields.push(FieldDef {
-                name: fname,
-                sym: fsym,
-                ty: fty,
-                brand: fbrand,
-                range: frange,
-                c_offset: 0,
-                slab_offset: 0,
-            });
-        }
-        (fields, kind_tag, kind_str_tag)
-    }
-
-    fn resolve_union_arms(&mut self, uid: UnionId, variants: &[TSType<'_>]) -> Vec<UnionArm> {
-        let uname = self.types.union_def(uid).name.clone();
-        let mut arms = Vec::with_capacity(variants.len());
-        let mut seen_tags = HashSet::default();
-        let mut seen_str_tags: HashSet<String> = HashSet::default();
-        let mut next_str_tag: i32 = 0;
-
-        for (idx, vty) in variants.iter().enumerate() {
-            let sid = if let Some(members) = unwrap_value_struct_literal(vty) {
-                let arm_name = format!("{uname}__Arm{idx}");
-                let sym = self.interner.intern(&arm_name);
-                let (fields, kind_tag, kind_str_tag) = self.resolve_struct_members(members);
-                self.types.add_struct(StructDef {
-                    id: StructId(0),
-                    name: arm_name,
-                    sym,
-                    fields,
-                    kind_tag,
-                    kind_str_tag,
-                    c_size: 0,
-                    c_align: 1,
-                    slab_stride: None,
-                    span_start: vty.span().start,
-                })
-            } else {
-                match self.resolve_type(vty) {
-                    Ty::Struct(sid) => sid,
-                    _ => {
-                        self.diags.error(
-                            "IBX1006",
-                            vty.span().start,
-                            format!("Union `{uname}` arm must be a `Value<T>` struct with a literal `kind` tag"),
-                            "Ibex TS only admits flat tagged discriminated unions of POD `Value<T>` arms.",
-                            "Define each arm as `Value<{ readonly kind: \"a\"; ... }>` or `Value<{ readonly kind: 0; ... }>`.",
-                        );
-                        continue;
-                    }
-                }
-            };
-
-            let (tag, tag_str) = if let Some(t) = self.types.struct_def(sid).kind_tag {
-                if !seen_str_tags.is_empty() {
-                    self.diags.error(
-                        "IBX1006",
-                        vty.span().start,
-                        format!("Union `{uname}` cannot mix integer and string-literal `kind` tags"),
-                        "All arms of one union must use either string-literal tags or integer tags consistently.",
-                        "Use all string-literal tags (`\"a\" | \"b\"`) or all integer tags (`0 | 1`).",
-                    );
-                    continue;
-                }
-                if !seen_tags.insert(t) {
-                    self.diags.error(
-                        "IBX1006",
-                        vty.span().start,
-                        format!("Duplicate discriminant tag `kind: {t}` in union `{uname}`"),
-                        "Every arm of a discriminated union must have a distinct `kind`.",
-                        "Assign a unique tag to each arm's `kind` field.",
-                    );
-                    continue;
-                }
-                (t, None)
-            } else if let Some(s) = self.types.struct_def(sid).kind_str_tag.clone() {
-                if !seen_tags.is_empty() && seen_str_tags.is_empty() {
-                    self.diags.error(
-                        "IBX1006",
-                        vty.span().start,
-                        format!("Union `{uname}` cannot mix integer and string-literal `kind` tags"),
-                        "All arms of one union must use either string-literal tags or integer tags consistently.",
-                        "Use all string-literal tags (`\"a\" | \"b\"`) or all integer tags (`0 | 1`).",
-                    );
-                    continue;
-                }
-                if !seen_str_tags.insert(s.clone()) {
-                    self.diags.error(
-                        "IBX1006",
-                        vty.span().start,
-                        format!("Duplicate discriminant tag `kind: \"{s}\"` in union `{uname}`"),
-                        "Every arm of a discriminated union must have a distinct `kind`.",
-                        "Assign a unique string literal to each arm's `kind` field.",
-                    );
-                    continue;
-                }
-                let t = next_str_tag;
-                next_str_tag += 1;
-                seen_tags.insert(t);
-                (t, Some(s))
-            } else {
-                self.diags.error(
-                    "IBX1006",
-                    vty.span().start,
-                    format!("Union `{uname}` arm `{}` is missing a literal `readonly kind` tag", self.types.struct_def(sid).name),
-                    "Discriminated unions compile to C tagged unions + dense `switch` tables.",
-                    "Add `readonly kind: \"arm\"` or `readonly kind: 0` as a field.",
-                );
-                continue;
-            };
-            arms.push(UnionArm { tag, tag_str, struct_id: sid });
-        }
-        arms
-    }
-
-    pub fn resolve_type(&mut self, ty: &TSType<'_>) -> Ty {
-        match ty {
-            TSType::TSParenthesizedType(p) => self.resolve_type(&p.type_annotation),
-            TSType::TSNumberKeyword(_) => Ty::F64,
-            TSType::TSBooleanKeyword(_) => Ty::Bool,
-            TSType::TSVoidKeyword(_) => Ty::Void,
-            TSType::TSAnyKeyword(k) => {
-                self.diags.error(
-                    "IBX1001",
-                    k.span.start,
-                    "`any` is forbidden in Ibex TS",
-                    "Dynamic `any` values require runtime tag checks and defeat static AOT specialization.",
-                    "Replace `any` with a concrete scalar (`i32`, `u32`, `f64`, `boolean`), `Value<T>`, or typed buffer.",
-                );
-                Ty::Error
-            }
-            TSType::TSUnknownKeyword(k) => {
-                self.diags.error(
-                    "IBX1001",
-                    k.span.start,
-                    "`unknown` is forbidden inside `.ibx.ts` kernels",
-                    "Validate untrusted data once at the outer `.ts` / `TypedSlab` boundary before calling `.ibx.ts`.",
-                    "Pass a concrete `SlabView<Row>`, `TypedArray`, or `Value<T>` instead of `unknown`.",
-                );
-                Ty::Error
-            }
-            TSType::TSObjectKeyword(k) => {
-                self.diags.error(
-                    "IBX1001",
-                    k.span.start,
-                    "Open `object` type is forbidden in Ibex TS",
-                    "Open objects have unknown layout and require dynamic property caches.",
-                    "Declare a closed `type MyRec = Value<{ readonly ... }>` struct.",
-                );
-                Ty::Error
-            }
-            TSType::TSStringKeyword(k) => {
-                self.diags.error_with_edit(
-                    "IBX1005",
-                    k.span.start,
-                    "`string` is outside the zero-runtime Ibex TS kernel core",
-                    "Ibex TS kernels avoid linking a UTF-16 string runtime/GC; UTF-8 text crosses via `StrSlice` / `BytesView`.",
-                    "Replace `string` with `StrSlice` (UTF-8 byte slice).",
-                    TextEdit {
-                        start: k.span.start,
-                        end: k.span.end,
-                        replacement: "StrSlice".into(),
-                    },
-                );
-                Ty::Error
-            }
-            TSType::TSTypeReference(r) => {
-                let TSTypeName::IdentifierReference(id) = &r.type_name else {
-                    self.diags.error(
-                        "IBX1009",
-                        r.span.start,
-                        "Qualified type names are not supported in v0.1",
-                        "Use flat top-level type identifiers.",
-                        "Use a direct type name such as `i32`, `f64`, `Float64Array`, or a declared `Value<T>` type.",
-                    );
-                    return Ty::Error;
-                };
-                let name = id.name.as_str();
-                match name {
-                    "i32" => Ty::I32,
-                    "u32" => Ty::U32,
-                    "i53" => Ty::I53,
-                    "f64" => Ty::F64,
-                    "Bytes" | "BytesView" => Ty::BytesView,
-                    "StrSlice" => Ty::StrSlice,
-                    "Function" => {
-                        self.diags.error(
-                            "IBX1001",
-                            r.span.start,
-                            "`Function` type is forbidden in Ibex TS",
-                            "Indirect untyped function values prevent static call resolution and inlining.",
-                            "Call named top-level functions directly.",
-                        );
-                        Ty::Error
-                    }
-                    "Readonly" | "In" | "Out" | "InOut" | "Value" => {
-                        if let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) {
-                            self.resolve_type(arg)
-                        } else {
-                            Ty::Error
-                        }
-                    }
-                    "Ranged" => self.resolve_ranged_type(r),
-                    "Brand" => self.resolve_brand_type(r),
-                    "ValueArray" | "SlabView" => {
-                        let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) else {
-                            self.diags.error(
-                                "IBX1010",
-                                r.span.start,
-                                format!("`{name}<T>` requires exactly one `Value<T>` struct type argument"),
-                                "Contiguous struct arrays and slab views require a statically known row layout.",
-                                format!("Write `{name}<MyRow>` where `MyRow` is a `Value<{{ ... }}>` type."),
-                            );
-                            return Ty::Error;
-                        };
-                        match self.resolve_type(arg) {
-                            Ty::Struct(sid) => {
-                                if name == "ValueArray" {
-                                    Ty::ValueArray(ValueElem::Struct(sid))
-                                } else {
-                                    Ty::SlabView(sid)
-                                }
-                            }
-                            Ty::Union(uid) if name == "ValueArray" => {
-                                Ty::ValueArray(ValueElem::Union(uid))
-                            }
-                            Ty::Error => Ty::Error,
-                            other => {
-                                self.diags.error(
-                                    "IBX1006",
-                                    r.span.start,
-                                    format!("`{name}<T>` element type must be a flat `Value<T>` struct{}, got `{}`", if name == "ValueArray" { " or discriminated union" } else { "" }, other.display(&self.types)),
-                                    "For scalar arrays use `Float64Array`/`Int32Array`/`Uint32Array`/`Uint8Array`.",
-                                    if name == "ValueArray" {
-                                        "Use a `TypedArray` for scalars, or a `Value<{ ... }>` struct or discriminated union for records."
-                                    } else {
-                                        "Use a flat `Value<{ ... }>` struct type with scalar columns for `SlabView<Row>`."
-                                    },
-                                );
-                                Ty::Error
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(ta) = TaKind::from_name(name) {
-                            return Ty::TypedArray(ta);
-                        }
-                        if let Some(sym) = self.interner.get(name) {
-                            if let Some(sid) = self.types.lookup_struct(sym) {
-                                return Ty::Struct(sid);
-                            }
-                            if let Some(uid) = self.types.lookup_union(sym) {
-                                return Ty::Union(uid);
-                            }
-                            if let Some(&aliased) = self.type_aliases.get(&sym) {
-                                return aliased;
-                            }
-                        }
-                        self.diags.error(
-                            "IBX1009",
-                            r.span.start,
-                            format!("Unknown type `{name}`"),
-                            "Every type used in `.ibx.ts` must be a primitive (`i32`, `u32`, `f64`, `boolean`), `TypedArray`, `ValueArray<T>`, `SlabView<T>`, `BytesView`, or declared `Value<T>` / tagged union.",
-                            format!("Declare `type {name} = Value<{{ ... }}>` or replace with a supported Ibex TS type."),
-                        );
-                        Ty::Error
-                    }
-                }
-            }
-            TSType::TSArrayType(arr) => {
-                let elem = self.resolve_type(&arr.element_type);
-                match elem {
-                    Ty::Struct(sid) => Ty::ValueArray(ValueElem::Struct(sid)),
-                    Ty::Union(uid) => Ty::ValueArray(ValueElem::Union(uid)),
-                    Ty::F64 => {
-                        self.diags.error_with_edit(
-                            "IBX1005",
-                            arr.span.start,
-                            "Use `Float64Array` instead of `number[]` for scalar arrays",
-                            "TypedArrays have exact packed memory layout, zero holes, and direct Rust FFI sharing.",
-                            "Replace `number[]` / `f64[]` with `Float64Array`.",
-                            TextEdit {
-                                start: arr.span.start,
-                                end: arr.span.end,
-                                replacement: "Float64Array".into(),
-                            },
-                        );
-                        Ty::Error
-                    }
-                    Ty::I32 => {
-                        self.diags.error_with_edit(
-                            "IBX1005",
-                            arr.span.start,
-                            "Use `Int32Array` instead of `i32[]` for packed integer arrays",
-                            "TypedArrays guarantee contiguous 32-bit storage and zero holes on Native and Web.",
-                            "Replace `i32[]` with `Int32Array`.",
-                            TextEdit {
-                                start: arr.span.start,
-                                end: arr.span.end,
-                                replacement: "Int32Array".into(),
-                            },
-                        );
-                        Ty::Error
-                    }
-                    Ty::U32 => {
-                        self.diags.error_with_edit(
-                            "IBX1005",
-                            arr.span.start,
-                            "Use `Uint32Array` instead of `u32[]` for packed unsigned arrays",
-                            "TypedArrays guarantee contiguous 32-bit storage and zero holes on Native and Web.",
-                            "Replace `u32[]` with `Uint32Array`.",
-                            TextEdit {
-                                start: arr.span.start,
-                                end: arr.span.end,
-                                replacement: "Uint32Array".into(),
-                            },
-                        );
-                        Ty::Error
-                    }
-                    Ty::Error => Ty::Error,
-                    other => {
-                        self.diags.error(
-                            "IBX1005",
-                            arr.span.start,
-                            format!("Array of `{}` is not supported in v0.1", other.display(&self.types)),
-                            "Use `TypedArray`s for scalars or `ValueArray<T>` for `Value<T>` structs.",
-                            "Change to `Float64Array`, `Int32Array`, `Uint8Array`, or `ValueArray<MyStruct>`.",
-                        );
-                        Ty::Error
-                    }
-                }
-            }
-            TSType::TSFunctionType(ft) => {
-                if ft.params.rest.is_some() {
-                    self.diags.error(
-                        "IBX1005",
-                        ft.span.start,
-                        "Rest parameters in function parameter types are forbidden",
-                        "Compile-time monomorphized callbacks require fixed arity.",
-                        "Declare explicit fixed parameter types.",
-                    );
-                }
-                let mut params = Vec::with_capacity(ft.params.items.len());
-                for p in &ft.params.items {
-                    let pty = match &p.type_annotation {
-                        Some(ann) => self.resolve_type(&ann.type_annotation),
-                        None => {
-                            self.diags.error(
-                                "IBX1002",
-                                p.span.start,
-                                "Callback parameter type is missing an explicit annotation",
-                                "Function types must declare concrete parameter types.",
-                                "Annotate each callback parameter, e.g. `(a: i32, b: i32) => i32`.",
-                            );
-                            Ty::Error
-                        }
-                    };
-                    params.push(pty);
-                }
-                let ret = self.resolve_type(&ft.return_type.type_annotation);
-                Ty::Fn(self.types.intern_fn_sig(params, ret))
-            }
-            other => {
-                self.diags.error(
-                    "IBX1005",
-                    other.span().start,
-                    "Unsupported TypeScript type construct in `.ibx.ts`",
-                    "Ibex TS v0.1 admits only concrete nominal POD types, flat tagged unions, and typed buffers.",
-                    "Replace with a concrete named `Value<T>` type, scalar, or `TypedArray`.",
-                );
-                Ty::Error
-            }
-        }
-    }
-
     fn collect_fn_sig(&mut self, f: &oxc_ast::ast::Function<'_>, exported: bool, decl_span: u32) {
+        let fn_id = FnId(self.fn_sigs.len() as u32);
+        let Some(sig) = self.build_fn_sig(f, exported, decl_span, fn_id, None) else {
+            return;
+        };
+        if self.fn_by_sym.contains_key(&sig.sym) || self.generic_fns.contains_key(&sig.sym) {
+            self.diags.error(
+                "IBX1009",
+                f.span.start,
+                format!("Duplicate function definition `{}`", sig.name),
+                "Every top-level function in a compiled `.ibx.ts` unit (including linked relative imports) must have a unique name.",
+                format!("Rename one of the `{}` definitions.", sig.name),
+            );
+            return;
+        }
+        self.fn_by_sym.insert(sig.sym, fn_id);
+        self.fn_sigs.push(sig);
+    }
+
+    pub(crate) fn build_fn_sig(
+        &mut self,
+        f: &oxc_ast::ast::Function<'_>,
+        exported: bool,
+        decl_span: u32,
+        fn_id: FnId,
+        name_override: Option<String>,
+    ) -> Option<FnSig> {
         if f.r#async || f.generator {
             self.diags.error(
                 "IBX1005",
@@ -1096,12 +767,13 @@ impl Checker {
                 "Every kernel function must have a static C symbol name.",
                 "Give the function an explicit name.",
             );
-            return;
+            return None;
         };
-        let name = id.name.to_string();
-        if crate::check_v010::is_reserved_intrinsic_name(&name) {
-            self.diags.error("IBX1006", f.span.start, format!("Function `{name}` shadows a reserved Ibex TS built-in intrinsic"), "Built-in intrinsics cannot be redefined by user functions without creating TS/AOT divergence.", format!("Rename `{name}` to a non-reserved identifier."));
+        let orig_name = id.name.to_string();
+        if name_override.is_none() && crate::check_v010::is_reserved_intrinsic_name(&orig_name) {
+            self.diags.error("IBX1006", f.span.start, format!("Function `{orig_name}` shadows a reserved Ibex TS built-in intrinsic"), "Built-in intrinsics cannot be redefined by user functions without creating TS/AOT divergence.", format!("Rename `{orig_name}` to a non-reserved identifier."));
         }
+        let name = name_override.unwrap_or(orig_name);
         let sym = self.interner.intern(&name);
         let mut params = Vec::with_capacity(f.params.items.len());
         let mut param_brands = Vec::with_capacity(f.params.items.len());
@@ -1147,7 +819,10 @@ impl Checker {
                     (Ty::Error, ParamMode::In, None, None)
                 }
             };
-            if exported && !pty.is_export_param() && !pty.is_flat_pod_struct(&self.types) {
+            let slab_internal = matches!(pty, Ty::SlabView(sid) if self.types.struct_def(sid).is_internal_only);
+            if exported
+                && (slab_internal || (!pty.is_export_param() && !pty.is_flat_pod_struct(&self.types)))
+            {
                 self.diags.error(
                     "IBX1014",
                     p.span.start,
@@ -1180,6 +855,15 @@ impl Checker {
                 (Ty::Error, None, None)
             }
         };
+        if matches!(ret_ty, Ty::Fn(_)) {
+            self.diags.error(
+                "IBX1005",
+                f.span.start,
+                format!("Function `{name}` cannot return a function type `{}`", ret_ty.display(&self.types)),
+                "Ibex TS callbacks are strictly downward-only and cannot escape via function returns (`LLP 0020.009 M1.3`).",
+                "Pass callbacks downward as direct call arguments instead of returning functions.",
+            );
+        }
         if exported && !ret_ty.is_export_return() && !ret_ty.is_flat_pod_struct(&self.types) {
             self.diags.error(
                 "IBX1014",
@@ -1193,19 +877,7 @@ impl Checker {
             );
         }
         let req = self.req_for_span(decl_span);
-        if self.fn_by_sym.contains_key(&sym) {
-            self.diags.error(
-                "IBX1009",
-                f.span.start,
-                format!("Duplicate function definition `{name}`"),
-                "Every top-level function in a compiled `.ibx.ts` unit (including linked relative imports) must have a unique name.",
-                format!("Rename one of the `{name}` definitions."),
-            );
-            return;
-        }
-        let fn_id = FnId(self.fn_sigs.len() as u32);
-        self.fn_by_sym.insert(sym, fn_id);
-        self.fn_sigs.push(FnSig {
+        Some(FnSig {
             id: fn_id,
             name,
             sym,
@@ -1218,7 +890,7 @@ impl Checker {
             ret_range,
             req,
             span: f.span.start,
-        });
+        })
     }
 
     fn check_top_var(&mut self, vdecl: &VariableDeclaration<'_>) {
@@ -1255,6 +927,12 @@ impl Checker {
                 continue;
             };
             if vdecl.kind == VariableDeclarationKind::Const
+                && self.const_namespaces.contains_key(&sym)
+            {
+                // Erasable `as const` constant namespace — folded statically with zero runtime object!
+                continue;
+            }
+            if vdecl.kind == VariableDeclarationKind::Const
                 && crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
                 && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
             {
@@ -1274,7 +952,44 @@ impl Checker {
                 .as_ref()
                 .and_then(|a| self.extract_type_brand(&a.type_annotation));
             let mut dummy = FnCtx::new(Ty::Void);
-            let init = self.check_expr(init_ast, declared_ty, &mut dummy);
+            let folded_const = if vdecl.kind == VariableDeclarationKind::Const
+                && declared_brand.is_none()
+                && !matches!(declared_ty, Some(Ty::F64 | Ty::Bool))
+            {
+                let before_errs = self.diags.len();
+                let res = self.eval_const_scalar_ast(init_ast, true);
+                if self.diags.len() > before_errs {
+                    continue;
+                }
+                res
+            } else {
+                None
+            };
+            let init = if let Some(cs) = folded_const {
+                if let Some(dt) = declared_ty {
+                    match (dt, cs) {
+                        (Ty::I32, crate::check_v011::ConstScalar::I32(v)) => {
+                            Expr::unbranded(Ty::I32, init_ast.span().start, ExprKind::LitI32(v))
+                        }
+                        (Ty::U32, crate::check_v011::ConstScalar::I32(v)) if v >= 0 => {
+                            Expr::unbranded(Ty::U32, init_ast.span().start, ExprKind::LitU32(v as u32))
+                        }
+                        (Ty::U32, crate::check_v011::ConstScalar::U32(v)) => {
+                            Expr::unbranded(Ty::U32, init_ast.span().start, ExprKind::LitU32(v))
+                        }
+                        (Ty::I53, c) => Expr::unbranded(
+                            Ty::I53,
+                            init_ast.span().start,
+                            ExprKind::LitI53(c.as_i128() as i64),
+                        ),
+                        _ => cs.to_expr(init_ast.span().start),
+                    }
+                } else {
+                    cs.to_expr(init_ast.span().start)
+                }
+            } else {
+                self.check_expr(init_ast, declared_ty, &mut dummy)
+            };
             let ty = declared_ty.unwrap_or(init.ty);
             if let Some(dt) = declared_ty {
                 self.expect_type(dt, init.ty, d.span.start, "top-level initializer");
@@ -1371,7 +1086,8 @@ impl Checker {
         }
     }
 
-    fn check_fn_body(&mut self, sig: FnSig, f: &oxc_ast::ast::Function<'_>) -> crate::ir::Function {
+    pub(crate) fn check_fn_body(&mut self, sig: FnSig, f: &oxc_ast::ast::Function<'_>) -> crate::ir::Function {
+        let prev_fn_name = std::mem::replace(&mut self.cur_fn_name, sig.name.clone());
         let mut ctx = FnCtx::new(sig.ret_ty);
         ctx.ret_brand = sig.ret_brand;
         ctx.fn_req = sig.req;
@@ -1408,6 +1124,7 @@ impl Checker {
             }
         }
         self.validate_contract_placement(&body, &ctx.locals);
+        self.cur_fn_name = prev_fn_name;
         crate::ir::Function {
             id: sig.id,
             name: sig.name,
@@ -1425,6 +1142,9 @@ impl Checker {
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             unchecked_depends_on_requires: false,
+            is_monomorph_clone: false,
+            is_synthetic_cb: false,
+            source_template_sym: None,
             span: sig.span,
         }
     }
@@ -1443,6 +1163,10 @@ impl Checker {
 
     pub fn expect_type(&mut self, expected: Ty, actual: Ty, span: u32, where_msg: &str) {
         if expected == Ty::Error || actual == Ty::Error || expected == actual {
+            return;
+        }
+        if let (Ty::Fn(exp_id), Ty::Fn(act_id)) = (expected, actual) {
+            self.expect_fn_sig(exp_id, act_id, span, where_msg);
             return;
         }
         if matches!(

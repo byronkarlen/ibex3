@@ -126,6 +126,13 @@ fn collect_targets_expr(
             collect_targets_expr(left, func, in_old, capture_vals, bufs, vals);
             collect_targets_expr(right, func, in_old, capture_vals, bufs, vals);
         }
+        ExprKind::BufFormatWrite {
+            buf, offset, value, ..
+        } => {
+            collect_targets_expr(buf, func, in_old, capture_vals, bufs, vals);
+            collect_targets_expr(offset, func, in_old, capture_vals, bufs, vals);
+            collect_targets_expr(value, func, in_old, capture_vals, bufs, vals);
+        }
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
@@ -908,7 +915,7 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::ConstTable(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
-        | ExprKind::FnRef(_)
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => {}
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
@@ -977,6 +984,12 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             base: cond,
             start: then_expr,
             end: else_expr,
+            ..
+        }
+        | ExprKind::BufFormatWrite {
+            buf: cond,
+            offset: then_expr,
+            value: else_expr,
             ..
         } => {
             collect_va_temps_expr(cond, false, out);

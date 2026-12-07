@@ -11,24 +11,20 @@ use crate::ir::*;
 use crate::repair_packet::{FnPacketMeta, LineFacts, RepairPacket, stable_obligation_id};
 use crate::trap::sha256_hex;
 use crate::types::{StructId, SymId, Ty};
-use crate::verify_dbm::{
-    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128,
-};
+use crate::verify_dbm::Dbm;
 use crate::verify_farkas::{
-    FarkasCert, LinFactStore, LinForm, LinIneq, eval_lin_form, prove_2d_mul_no_overflow,
-    prove_farkas, prove_farkas_or_2d_index,
+    FarkasCert, LinFactStore, LinForm, LinIneq, apply_buf_format_assign, eval_lin_form,
+    prove_farkas_or_2d_index,
 };
 use crate::verify_ranged::{
-    build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_in_contract,
-    check_ranged_local_with_rhs, check_ranged_struct_fields, fail_closed_ranged_on_vmap_overflow,
+    build_entry_dbm, check_ranged_expr, check_ranged_in_contract,
+    check_ranged_local_with_rhs, fail_closed_ranged_on_vmap_overflow,
     verify_globals_ranged,
 };
-use crate::verify_v010::{
-    check_checked_brand_expr, check_clamp_expr, run_no_requires_ranged_closure,
-};
+use crate::verify_v010::run_no_requires_ranged_closure;
 use crate::verify_summary::{
-    FnSummary, apply_call_return_summary, check_call_requires, extract_fn_summary,
-    prove_binary_access, prove_subarray_bounds, topo_order_functions,
+    FnSummary, apply_call_return_struct_summary, apply_call_return_summary, extract_fn_summary,
+    prove_binary_access, topo_order_functions,
 };
 use crate::verify_t1_eval::*;
 pub(crate) use crate::verify_t1_loops::{
@@ -157,6 +153,8 @@ pub(crate) struct FnVarMap {
     pub(crate) local_struct_id: BTreeMap<LocalId, StructId>,
     /// Synthetic `result()` DBM variable for compound `ensures(...)` checks.
     pub(crate) result_var: Option<usize>,
+    /// Per-field scalar `result().<field>` DBM variables for struct-returning functions (`LLP 0020.009 M1.2`).
+    pub(crate) result_field_vars: BTreeMap<usize, usize>,
     pub(crate) names: Vec<String>,
     pub(crate) thresholds: Vec<i128>,
 }
@@ -287,7 +285,10 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             module.functions[fi].locals.iter().map(|l| l.brand).collect();
         let mut req_allowed_idents: BTreeSet<String> = immut_globals.iter().cloned().collect();
         for &pid in &module.functions[fi].params {
-            req_allowed_idents.insert(module.functions[fi].locals[pid.0 as usize].name.clone());
+            let l = &module.functions[fi].locals[pid.0 as usize];
+            if !l.is_capture {
+                req_allowed_idents.insert(l.name.clone());
+            }
         }
         let entry = build_entry_dbm(module, &module.functions[fi], &vmap, &global_const_lens);
 
@@ -408,6 +409,8 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             req_allowed_idents: &req_allowed_idents,
             requires_exprs: &requires_exprs,
             fn_body_open_brace_end,
+            suppress_code_patches: module.functions[fi].is_monomorph_clone
+                || module.functions[fi].is_synthetic_cb,
         };
         let mut verifier = FnVerifier {
             fn_name: &fn_name,
@@ -680,15 +683,40 @@ impl<'a> FnVerifier<'a> {
                 let pre_state = state.clone();
                 let pre_facts = self.facts.clone();
                 let rhs_lin = eval_lin_form(init, &self.facts, &state, self.vmap);
-                if let ExprKind::Call { callee, args } = &init.kind
-                    && let Some(&dv) = self.vmap.local_var.get(local)
-                    && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                if let ExprKind::BufFormatWrite {
+                    kind,
+                    buf,
+                    offset,
+                    value,
+                    ..
+                } = &init.kind
                 {
-                    apply_call_return_summary(&mut state, dv, sum, args, self.vmap);
+                    apply_buf_format_assign(
+                        &mut state,
+                        &mut self.facts,
+                        *local,
+                        *kind,
+                        buf,
+                        offset,
+                        value,
+                        self.vmap,
+                    );
                 } else {
-                    apply_assign(&mut state, *local, init, self.vmap);
+                    if let ExprKind::Call { callee, args } = &init.kind
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        apply_call_return_summary(&mut state, dv, sum, args, self.vmap);
+                    } else if let ExprKind::Call { callee, args } = &init.kind
+                        && self.vmap.local_struct_id.contains_key(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        apply_call_return_struct_summary(&mut state, *local, sum, args, self.vmap);
+                    } else {
+                        apply_assign(&mut state, *local, init, self.vmap);
+                    }
+                    self.update_facts_assign(*local, rhs_lin);
                 }
-                self.update_facts_assign(*local, rhs_lin);
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
                     && !matches!(init.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
                 {
@@ -703,15 +731,40 @@ impl<'a> FnVerifier<'a> {
                 let pre_state = state.clone();
                 let pre_facts = self.facts.clone();
                 let rhs_lin = eval_lin_form(value, &self.facts, &state, self.vmap);
-                if let ExprKind::Call { callee, args } = &value.kind
-                    && let Some(&dv) = self.vmap.local_var.get(local)
-                    && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                if let ExprKind::BufFormatWrite {
+                    kind,
+                    buf,
+                    offset,
+                    value: fmt_val,
+                    ..
+                } = &value.kind
                 {
-                    apply_call_return_summary(&mut state, dv, sum, args, self.vmap);
+                    apply_buf_format_assign(
+                        &mut state,
+                        &mut self.facts,
+                        *local,
+                        *kind,
+                        buf,
+                        offset,
+                        fmt_val,
+                        self.vmap,
+                    );
                 } else {
-                    apply_assign(&mut state, *local, value, self.vmap);
+                    if let ExprKind::Call { callee, args } = &value.kind
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        apply_call_return_summary(&mut state, dv, sum, args, self.vmap);
+                    } else if let ExprKind::Call { callee, args } = &value.kind
+                        && self.vmap.local_struct_id.contains_key(local)
+                        && let Some(sum) = self.fn_summaries.get(callee.0 as usize)
+                    {
+                        apply_call_return_struct_summary(&mut state, *local, sum, args, self.vmap);
+                    } else {
+                        apply_assign(&mut state, *local, value, self.vmap);
+                    }
+                    self.update_facts_assign(*local, rhs_lin);
                 }
-                self.update_facts_assign(*local, rhs_lin);
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
                     && !matches!(value.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
                 {
@@ -828,6 +881,9 @@ impl<'a> FnVerifier<'a> {
                     if let Some(range) = self.ret_range {
                         check_ranged_expr(self, "ranged-return", "return value", v, range, *span, &state);
                     }
+                    if !self.vmap.result_field_vars.is_empty() {
+                        crate::verify_t1_vars::apply_struct_return_fields(&mut state, v, self.vmap);
+                    }
                     (
                         eval_lin_expr(v, &state, self.vmap),
                         eval_interval(v, &state, self.vmap),
@@ -913,8 +969,9 @@ impl<'a> FnVerifier<'a> {
                 scrutinee,
                 arms,
                 default_body,
+                exhaustive_proved,
                 ..
-            } => self.exec_switch_int(scrutinee, arms, default_body, state),
+            } => self.exec_switch_int(scrutinee, arms, default_body, exhaustive_proved, state),
             Stmt::ForCounted(cf) => self.exec_counted_for(cf, state),
             Stmt::While {
                 cond,
@@ -1015,467 +1072,4 @@ impl<'a> FnVerifier<'a> {
         flow
     }
 
-    /// Discharge obligations inside expressions with sequential left-to-right havoc & branch refinement!
-    pub(crate) fn check_expr(&mut self, e: &mut Expr, state: &mut Dbm) {
-        if state.is_bottom() {
-            return;
-        }
-        let span = e.span;
-        match &mut e.kind {
-            ExprKind::Bin {
-                op: BinOp::And,
-                left,
-                right,
-            } => {
-                self.check_expr(left, state);
-                let mut s_rhs = crate::verify_v010::refine_cond_after_havoc(state, left, true, self.vmap);
-                let base_facts = self.facts.clone();
-                self.facts.refine_cond(left, true, &s_rhs, self.vmap);
-                self.kill_pushed_facts(left);
-                self.check_expr(right, &mut s_rhs);
-                self.facts = base_facts.intersect(&self.facts);
-                *state = state.join(&s_rhs);
-            }
-            ExprKind::Bin {
-                op: BinOp::Or,
-                left,
-                right,
-            } => {
-                self.check_expr(left, state);
-                let mut s_rhs = crate::verify_v010::refine_cond_after_havoc(state, left, false, self.vmap);
-                let base_facts = self.facts.clone();
-                self.facts.refine_cond(left, false, &s_rhs, self.vmap);
-                self.kill_pushed_facts(left);
-                self.check_expr(right, &mut s_rhs);
-                self.facts = base_facts.intersect(&self.facts);
-                *state = state.join(&s_rhs);
-            }
-            ExprKind::Ternary {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                self.check_expr(cond, state);
-                let mut s_t = crate::verify_v010::refine_cond_after_havoc(state, cond, true, self.vmap);
-                let mut s_f = crate::verify_v010::refine_cond_after_havoc(state, cond, false, self.vmap);
-                let base_facts = self.facts.clone();
-                self.facts.refine_cond(cond, true, &s_t, self.vmap);
-                self.kill_pushed_facts(cond);
-                self.check_expr(then_expr, &mut s_t);
-                let then_facts = std::mem::replace(&mut self.facts, base_facts);
-                self.facts.refine_cond(cond, false, &s_f, self.vmap);
-                self.kill_pushed_facts(cond);
-                self.check_expr(else_expr, &mut s_f);
-                self.facts = then_facts.intersect(&self.facts);
-                *state = s_t.join(&s_f);
-            }
-            ExprKind::IndexGet {
-                buf,
-                index,
-                unchecked,
-            } => {
-                self.check_expr(buf, state);
-                self.check_expr(index, state);
-                if !*unchecked && self.discharge {
-                    let (line, col) = self.diags.line_col(span);
-                    if let Some(reason) = prove_buf_index(state, buf, index, self.vmap) {
-                        *unchecked = true;
-                        self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &reason);
-                    } else if let Some((reason, cert)) =
-                        prove_farkas_or_2d_index(&self.facts, state, buf, index, 1, self.vmap)
-                    {
-                        *unchecked = true;
-                        let seed = if let Some(c) = cert {
-                            let lean = c.to_lean_check_expr();
-                            self.farkas_certs.push(c);
-                            lean
-                        } else {
-                            reason
-                        };
-                        self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &seed);
-                    } else {
-                        self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index read", "");
-                        self.emit_buf_residual("bounds", "index read", line, col, buf, index, 1, state);
-                    }
-                }
-            }
-            ExprKind::SlabAtField {
-                slab,
-                index,
-                unchecked,
-                ..
-            }
-            | ExprKind::SlabRowRev {
-                slab,
-                index,
-                unchecked,
-            } => {
-                self.check_expr(slab, state);
-                self.check_expr(index, state);
-                if !*unchecked && self.discharge {
-                    let (line, col) = self.diags.line_col(span);
-                    if let Some(reason) = prove_buf_index(state, slab, index, self.vmap) {
-                        *unchecked = true;
-                        self.push_obligation("slab-bounds", line, col, ObligationStatus::Proved, "slab read", &reason);
-                    } else {
-                        self.push_obligation("slab-bounds", line, col, ObligationStatus::Residual, "slab read", "");
-                        self.emit_buf_residual("slab-bounds", "slab read", line, col, slab, index, 1, state);
-                    }
-                }
-            }
-            ExprKind::I53Bin {
-                op,
-                left,
-                right,
-                unchecked,
-                spec_exact,
-            } => {
-                self.check_expr(left, state);
-                self.check_expr(right, state);
-                if !*spec_exact && !*unchecked && self.discharge {
-                    let (tlo, thi) = match e.ty {
-                        Ty::I32 => (I32_MIN_128, I32_MAX_128),
-                        Ty::U32 => (0, U32_MAX_128),
-                        _ => (I53_MIN_128, I53_MAX_128),
-                    };
-                    let iv_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
-                        .filter(|&(lo, hi)| lo >= tlo && hi <= thi);
-                    let extra_ok = iv_ok.is_none()
-                        && ((*op == BinOp::Mul
-                            && e.ty == Ty::I32
-                            && prove_2d_mul_no_overflow(&self.facts, state, left, right, self.vmap))
-                            || (matches!(op, BinOp::Add | BinOp::Sub)
-                                && eval_lin_form(left, &self.facts, state, self.vmap)
-                                    .zip(eval_lin_form(right, &self.facts, state, self.vmap))
-                                    .is_some_and(|(lf, rf)| {
-                                        let comb = lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 });
-                                        let lo_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
-                                            .is_some_and(|(l, _)| l >= tlo)
-                                            || prove_farkas(
-                                                &self.facts,
-                                                state,
-                                                &LinIneq::from_terms(comb.scale(-1).coeffs, comb.constant - tlo),
-                                            )
-                                            .is_some();
-                                        let hi_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
-                                            .is_some_and(|(_, h)| h <= thi)
-                                            || prove_farkas(
-                                                &self.facts,
-                                                state,
-                                                &LinIneq::from_terms(comb.coeffs, thi - comb.constant),
-                                            )
-                                            .is_some();
-                                        lo_ok && hi_ok
-                                    })));
-                    let (line, col) = self.diags.line_col(span);
-                    let kind_s = if e.ty == Ty::I53 { "i53-overflow" } else { "int-overflow" };
-                    if let Some((lo, hi)) = iv_ok {
-                        *unchecked = true;
-                        self.push_obligation(kind_s, line, col, ObligationStatus::Proved, "exact integer arithmetic", &format!("int:[{lo},{hi}]"));
-                    } else if extra_ok {
-                        *unchecked = true;
-                        self.push_obligation(kind_s, line, col, ObligationStatus::Proved, "exact integer arithmetic", "farkas-2d-int");
-                    } else {
-                        self.push_obligation(kind_s, line, col, ObligationStatus::Residual, "exact integer arithmetic", "");
-                        self.emit_i53_residual(kind_s, *op, e.ty, left, right, line, col, state);
-                    }
-                }
-            }
-            ExprKind::Cast { to, arg, mode } => {
-                self.check_expr(arg, state);
-                if let CastMode::Checked { unchecked } = mode
-                    && !*unchecked
-                    && self.discharge
-                    && arg.ty.is_int()
-                {
-                    let (tlo, thi) = match to {
-                        Ty::I32 => (I32_MIN_128, I32_MAX_128),
-                        Ty::U32 => (0, U32_MAX_128),
-                        Ty::I53 => (I53_MIN_128, I53_MAX_128),
-                        _ => (I53_MIN_128, I53_MAX_128),
-                    };
-                    if let Some((lo, hi)) = eval_interval(arg, state, self.vmap)
-                        && lo >= tlo
-                        && hi <= thi
-                    {
-                        *unchecked = true;
-                    }
-                }
-            }
-            ExprKind::IntDiv {
-                op,
-                left,
-                right,
-                unchecked,
-            } => {
-                self.check_expr(left, state);
-                self.check_expr(right, state);
-                if !*unchecked && self.discharge {
-                    let l_iv = eval_interval(left, state, self.vmap);
-                    let r_iv = eval_interval(right, state, self.vmap);
-                    let nonzero = matches!(r_iv, Some((rl, rh)) if rl > 0 || rh < 0);
-                    let no_min_ovf = !matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod)
-                        || matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
-                        || matches!(l_iv, Some((ll, _)) if ll > I32_MIN_128);
-                    let (line, col) = self.diags.line_col(span);
-                    if nonzero && no_min_ovf {
-                        *unchecked = true;
-                        self.push_obligation("div-zero", line, col, ObligationStatus::Proved, "checked division", &format!("div:{l_iv:?}/{r_iv:?}"));
-                    } else {
-                        self.push_obligation("div-zero", line, col, ObligationStatus::Residual, "checked division", "");
-                        self.emit_div_residual(*op, left, right, line, col, state);
-                    }
-                }
-            }
-            ExprKind::BinaryRead {
-                kind,
-                buf,
-                offset,
-                unchecked,
-            } => {
-                self.check_expr(buf, state);
-                self.check_expr(offset, state);
-                if !*unchecked && self.discharge {
-                    let (line, col) = self.diags.line_col(span);
-                    if let Some(reason) =
-                        prove_binary_access(state, buf, offset, kind.byte_width(), self.vmap)
-                    {
-                        *unchecked = true;
-                        self.push_obligation(
-                            "binary-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Proved,
-                            "binary read",
-                            &reason,
-                        );
-                    } else if let Some((reason, cert)) = prove_farkas_or_2d_index(
-                        &self.facts,
-                        state,
-                        buf,
-                        offset,
-                        kind.byte_width(),
-                        self.vmap,
-                    ) {
-                        *unchecked = true;
-                        let seed = if let Some(c) = cert {
-                            let lean = c.to_lean_check_expr();
-                            self.farkas_certs.push(c);
-                            lean
-                        } else {
-                            reason
-                        };
-                        self.push_obligation(
-                            "binary-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Proved,
-                            "binary read",
-                            &seed,
-                        );
-                    } else {
-                        self.push_obligation("binary-bounds", line, col, ObligationStatus::Residual, "binary read", "");
-                        self.emit_buf_residual("binary-bounds", "binary read", line, col, buf, offset, kind.byte_width(), state);
-                    }
-                }
-            }
-            ExprKind::Bin { left, right, .. } => {
-                self.check_expr(left, state);
-                self.check_expr(right, state);
-            }
-            ExprKind::ValueArrayPush { arr, value } => {
-                self.check_expr(arr, state);
-                self.check_expr(value, state);
-                self.havoc_va_target(state, arr, false);
-            }
-            ExprKind::ValueArrayPop { arr } => {
-                self.check_expr(arr, state);
-                self.havoc_va_target(state, arr, false);
-            }
-            ExprKind::ValueArrayClear { arr } => {
-                self.check_expr(arr, state);
-                self.havoc_va_target(state, arr, true);
-            }
-            ExprKind::Un { arg, .. }
-            | ExprKind::FieldGet { base: arg, .. }
-            | ExprKind::UnionTag { base: arg, .. }
-            | ExprKind::UnionFieldGet { base: arg, .. }
-            | ExprKind::LengthGet { buf: arg }
-            | ExprKind::OpenSlab { bytes: arg, .. }
-            | ExprKind::NewTypedArray { len: arg, .. }
-            | ExprKind::NewValueArray {
-                initial_cap: arg, ..
-            }
-            | ExprKind::Old(arg) => self.check_expr(arg, state),
-            ExprKind::Call { callee, args } => {
-                for a in args.iter_mut() {
-                    self.check_expr(a, state);
-                }
-                if self.discharge {
-                    let ci = callee.0 as usize;
-                    if let Some(sum) = self.fn_summaries.get_mut(ci) {
-                        sum.call_count += 1;
-                        if !sum.requires_clauses.is_empty() {
-                            let checks = check_call_requires(state, sum, args, self.vmap);
-                            let (line, col) = self.diags.line_col(span);
-                            let mut all_ok = true;
-                            for (ok, lbl) in checks {
-                                all_ok &= ok;
-                                self.push_obligation(
-                                    "call-requires",
-                                    line,
-                                    col,
-                                    if ok {
-                                        ObligationStatus::Proved
-                                    } else {
-                                        ObligationStatus::Residual
-                                    },
-                                    &lbl,
-                                    if ok { "dbm-call-req" } else { "" },
-                                );
-                                if !ok {
-                                    self.push_repair_packet(
-                                        "call-requires",
-                                        line,
-                                        col,
-                                        &lbl,
-                                        &lbl,
-                                        state,
-                                        None,
-                                        None,
-                                        None,
-                                        false,
-                                        lbl.clone(),
-                                        true,
-                                    );
-                                }
-                            }
-                            if !all_ok || self.caller_depends_on_requires {
-                                self.fn_summaries[ci].all_callers_proved_requires = false;
-                            }
-                        }
-                    }
-                    check_ranged_call_args(self, ci, args, state);
-                }
-                for a in args.iter() {
-                    if matches!(a.ty, Ty::ValueArray(_)) {
-                        self.havoc_va_target(state, a, false);
-                    }
-                }
-                crate::verify_v010::havoc_all_global_va_lens(state, self.vmap);
-                crate::verify_v010::havoc_all_param_va_lens(state, self.vmap);
-                for &glv in &self.vmap.global_va_len_vars {
-                    self.facts.kill_var(glv);
-                }
-                for &plv in &self.vmap.param_va_len_vars {
-                    self.facts.kill_var(plv);
-                }
-            }
-            ExprKind::CallParam { args, .. } => {
-                for a in args.iter_mut() {
-                    self.check_expr(a, state);
-                }
-                for a in args.iter() {
-                    if matches!(a.ty, Ty::ValueArray(_)) {
-                        self.havoc_va_target(state, a, false);
-                    }
-                }
-                crate::verify_v010::havoc_all_global_va_lens(state, self.vmap);
-                crate::verify_v010::havoc_all_param_va_lens(state, self.vmap);
-                for &glv in &self.vmap.global_va_len_vars {
-                    self.facts.kill_var(glv);
-                }
-                for &plv in &self.vmap.param_va_len_vars {
-                    self.facts.kill_var(plv);
-                }
-            }
-            ExprKind::StructLit {
-                struct_id, fields, ..
-            }
-            | ExprKind::UnionLit {
-                struct_id, fields, ..
-            } => {
-                for a in fields.iter_mut() {
-                    self.check_expr(a, state);
-                }
-                check_ranged_struct_fields(self, *struct_id, fields, state);
-            }
-            ExprKind::Math { args, .. } | ExprKind::StrOp { args, .. } => {
-                for a in args {
-                    self.check_expr(a, state);
-                }
-            }
-            ExprKind::StrSlice { base, start, end } => {
-                self.check_expr(base, state);
-                self.check_expr(start, state);
-                self.check_expr(end, state);
-            }
-            ExprKind::Subarray {
-                base,
-                start,
-                end,
-                unchecked,
-            } => {
-                self.check_expr(base, state);
-                self.check_expr(start, state);
-                self.check_expr(end, state);
-                if !*unchecked && self.discharge {
-                    let (line, col) = self.diags.line_col(span);
-                    if let Some(reason) = prove_subarray_bounds(state, base, start, end, self.vmap) {
-                        *unchecked = true;
-                        self.push_obligation(
-                            "subarray-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Proved,
-                            "subarray slice",
-                            &reason,
-                        );
-                    } else {
-                        self.push_obligation(
-                            "subarray-bounds",
-                            line,
-                            col,
-                            ObligationStatus::Residual,
-                            "subarray slice",
-                            "",
-                        );
-                        self.emit_subarray_residual(base, start, end, line, col, state);
-                    }
-                }
-            }
-            ExprKind::Clamp {
-                val,
-                lo,
-                hi,
-                unchecked,
-            } => {
-                self.check_expr(val, state);
-                self.check_expr(lo, state);
-                self.check_expr(hi, state);
-                check_clamp_expr(self, lo, hi, unchecked, span, state);
-            }
-            ExprKind::RangedCheck {
-                expr,
-                lo,
-                hi,
-                runtime_checked,
-                unchecked,
-            } => {
-                self.check_expr(expr, state);
-                if *runtime_checked {
-                    check_checked_brand_expr(self, expr, (*lo, *hi), unchecked, span, state);
-                } else {
-                    check_ranged_expr(self, "ranged-brand", "branded value", expr, (*lo, *hi), span, state);
-                }
-            }
-            ExprKind::Quantifier { lo, hi, body, .. } => {
-                self.check_expr(lo, state);
-                self.check_expr(hi, state);
-                self.check_expr(body, state);
-            }
-            _ => {}
-        }
-    }
 }
-

@@ -1268,6 +1268,14 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(arr);
                 self.scan_expr(value);
             }
+            ExprKind::BufFormatWrite {
+                buf, offset, value, ..
+            } => {
+                self.check_write(buf, e.span);
+                self.scan_expr(buf);
+                self.scan_expr(offset);
+                self.scan_expr(value);
+            }
             ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
                 self.check_write(arr, e.span);
                 self.scan_expr(arr);

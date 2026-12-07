@@ -362,6 +362,18 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             unchecked,
             ..
         } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(offset),
+        ExprKind::BufFormatWrite {
+            buf,
+            offset,
+            value,
+            unchecked,
+            ..
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(buf)
+                || expr_has_direct_trap(offset)
+                || expr_has_direct_trap(value)
+        }
         ExprKind::SlabAtField {
             slab,
             index,
@@ -441,7 +453,7 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
-        | ExprKind::FnRef(_)
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => false,
     }
 }
@@ -460,7 +472,7 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
-        | ExprKind::FnRef(_)
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => false,
         ExprKind::Un { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
@@ -549,6 +561,25 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
             scan_expr_atomic(buf, ctx, written)
                 || scan_expr_atomic(offset, ctx, written)
                 || (!*unchecked && *written)
+        }
+        ExprKind::BufFormatWrite {
+            buf,
+            offset,
+            value,
+            unchecked,
+            ..
+        } => {
+            if scan_expr_atomic(buf, ctx, written)
+                || scan_expr_atomic(offset, ctx, written)
+                || scan_expr_atomic(value, ctx, written)
+                || (!*unchecked && *written)
+            {
+                return true;
+            }
+            if is_param_buf(buf, ctx.func, ctx.fn_roots) {
+                *written = true;
+            }
+            false
         }
         ExprKind::SlabAtField {
             slab,
@@ -796,7 +827,7 @@ fn scan_atomic_stmts(
                 any_w |= scan_atomic_stmts(default_body, ctx, written_so_far, violations);
                 written_so_far = any_w;
             }
-            Stmt::SwitchInt { scrutinee, arms, default_body, span } => {
+            Stmt::SwitchInt { scrutinee, arms, default_body, span, .. } => {
                 if scan_expr_atomic(scrutinee, ctx, &mut written_so_far) {
                     violations.push((*span, "trapping switch scrutinee after output write"));
                 }
@@ -880,6 +911,14 @@ fn expr_writes_buf(
         ExprKind::ValueArrayPush { arr, value } => {
             is_param_buf(arr, func, fn_roots)
                 || expr_writes_buf(arr, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+        }
+        ExprKind::BufFormatWrite {
+            buf, offset, value, ..
+        } => {
+            is_param_buf(buf, func, fn_roots)
+                || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
+                || expr_writes_buf(offset, func, fn_roots, fn_writes_any)
                 || expr_writes_buf(value, func, fn_roots, fn_writes_any)
         }
         ExprKind::Bin { left, right, .. }
@@ -1172,6 +1211,16 @@ fn scan_expr_effects(
         } => {
             scan_expr_effects(module, left, has_non_bit_exact, has_impure_io_or_global);
             scan_expr_effects(module, right, has_non_bit_exact, has_impure_io_or_global);
+        }
+        ExprKind::BufFormatWrite {
+            buf, offset, value, ..
+        } => {
+            if matches!(buf.kind, ExprKind::Global(_)) {
+                *has_impure_io_or_global = true;
+            }
+            scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, offset, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
         }
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }

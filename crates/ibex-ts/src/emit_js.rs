@@ -191,27 +191,27 @@ pub(crate) fn js_local_name(func: &Function, id: LocalId) -> String {
 }
 
 pub(crate) struct JsSlabHoist {
-    buf: BufRef,
-    vf64: String,
-    vi32: String,
-    vu32: String,
-    vdir: String,
-    vpool: String,
+    pub(crate) buf: BufRef,
+    pub(crate) vf64: String,
+    pub(crate) vi32: String,
+    pub(crate) vu32: String,
+    pub(crate) vdir: String,
+    pub(crate) vpool: String,
 }
 
 pub(crate) struct JsEmitter<'a> {
     pub(crate) module: &'a Module,
     pub(crate) func: &'a Function,
     pub(crate) opts: &'a JsEmitOptions,
-    recursive_fns: &'a [bool],
+    pub(crate) recursive_fns: &'a [bool],
     pub(crate) out: &'a mut String,
     pub(crate) indent: usize,
     pub(crate) used: &'a mut UsedHelpers,
     byte_lits: &'a mut Vec<Vec<u8>>,
-    slab_views: Vec<JsSlabHoist>,
+    pub(crate) slab_views: Vec<JsSlabHoist>,
     pub(crate) old_snapshots: Vec<(usize, String)>,
     pub(crate) old_buf_snaps: Vec<(LocalId, String)>,
-    in_old_eval: bool,
+    pub(crate) in_old_eval: bool,
     pub(crate) cur_result_var: Option<String>,
     pub(crate) while_measures: Vec<(String, String)>,
     pub(crate) tmp_id: u32,
@@ -228,438 +228,6 @@ impl<'a> JsEmitter<'a> {
     pub(crate) fn write_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("  ");
-        }
-    }
-
-    fn emit_stmts(&mut self, stmts: &[Stmt]) {
-        for s in stmts {
-            self.emit_stmt(s);
-        }
-    }
-
-    fn emit_stmt(&mut self, s: &Stmt) {
-        match s {
-            Stmt::Let { local, init, .. } => {
-                let l = &self.func.locals[local.0 as usize];
-                let kw = if l.is_const { "const" } else { "let" };
-                self.write_indent();
-                let _ = write!(self.out, "{kw} {} = ", js_local_name(self.func, *local));
-                self.emit_expr(init);
-                self.out.push_str(";\n");
-            }
-            Stmt::Assign { local, value, .. } => {
-                self.write_indent();
-                let _ = write!(self.out, "{} = ", js_local_name(self.func, *local));
-                self.emit_expr(value);
-                self.out.push_str(";\n");
-            }
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
-                if !(*unchecked && self.allow_unchecked()) {
-                    self.used.trap = true;
-                    self.write_indent();
-                    self.out.push_str("{ const __i = ");
-                    self.emit_expr(index);
-                    self.out.push_str("; if (!(__i >= 0 && __i < ");
-                    self.emit_expr(buf);
-                    self.out.push_str(".length)) __ibxTrap(\"index out of bounds\"); ");
-                    self.emit_expr(buf);
-                    self.out.push_str("[__i] = ");
-                    self.emit_expr(value);
-                    self.out.push_str("; }\n");
-                } else {
-                    self.write_indent();
-                    self.emit_expr(buf);
-                    self.out.push('[');
-                    self.emit_expr(index);
-                    self.out.push_str("] = ");
-                    self.emit_expr(value);
-                    self.out.push_str(";\n");
-                }
-            }
-            Stmt::BinaryWrite {
-                kind,
-                buf,
-                offset,
-                value,
-                ..
-            } => {
-                let helper = match kind {
-                    BinaryKind::U16 => {
-                        self.used.bin_write_u16 = true;
-                        "__ibxWrite16LE"
-                    }
-                    BinaryKind::I16 => {
-                        self.used.bin_write_i16 = true;
-                        "__ibxWrite16LE"
-                    }
-                    BinaryKind::I32 => {
-                        self.used.bin_write_i32 = true;
-                        "__ibxWrite32LE"
-                    }
-                    BinaryKind::U32 => {
-                        self.used.bin_write_u32 = true;
-                        "__ibxWrite32LE"
-                    }
-                    BinaryKind::F32 => {
-                        self.used.bin_write_f32 = true;
-                        "__ibxWriteF32LE"
-                    }
-                    BinaryKind::F64 => {
-                        self.used.bin_write_f64 = true;
-                        "__ibxWriteF64LE"
-                    }
-                    BinaryKind::U16BE => {
-                        self.used.bin_write_u16_be = true;
-                        "__ibxWrite16BE"
-                    }
-                    BinaryKind::I16BE => {
-                        self.used.bin_write_i16_be = true;
-                        "__ibxWrite16BE"
-                    }
-                    BinaryKind::I32BE => {
-                        self.used.bin_write_i32_be = true;
-                        "__ibxWrite32BE"
-                    }
-                    BinaryKind::U32BE => {
-                        self.used.bin_write_u32_be = true;
-                        "__ibxWrite32BE"
-                    }
-                    BinaryKind::F32BE => {
-                        self.used.bin_write_f32_be = true;
-                        "__ibxWriteF32BE"
-                    }
-                    BinaryKind::F64BE => {
-                        self.used.bin_write_f64_be = true;
-                        "__ibxWriteF64BE"
-                    }
-                };
-                self.write_indent();
-                let _ = write!(self.out, "{helper}(");
-                self.emit_expr(buf);
-                self.out.push_str(", ");
-                self.emit_expr(offset);
-                self.out.push_str(", ");
-                self.emit_expr(value);
-                self.out.push_str(");\n");
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                self.write_indent();
-                self.out.push_str("if (");
-                self.emit_expr(cond);
-                self.out.push_str(") {\n");
-                self.indent += 1;
-                self.emit_stmts(then_body);
-                self.indent -= 1;
-                if else_body.is_empty() {
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                } else {
-                    self.write_indent();
-                    self.out.push_str("} else {\n");
-                    self.indent += 1;
-                    self.emit_stmts(else_body);
-                    self.indent -= 1;
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                }
-            }
-            Stmt::While { cond, body, .. } => {
-                let track_dec = self.opts.contracts == ContractMode::Check
-                    && body
-                        .iter()
-                        .any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Decreases, .. }));
-                if track_dec {
-                    self.tmp_id += 1;
-                    let has = format!("__dhas_{}", self.tmp_id);
-                    let prev = format!("__dprev_{}", self.tmp_id);
-                    self.write_indent();
-                    let _ = writeln!(self.out, "let {has} = false, {prev} = 0n;");
-                    self.while_measures.push((has, prev));
-                }
-                self.write_indent();
-                self.out.push_str("while (");
-                self.emit_expr(cond);
-                self.out.push_str(") {\n");
-                self.indent += 1;
-                self.emit_stmts(body);
-                self.indent -= 1;
-                self.write_indent();
-                self.out.push_str("}\n");
-                if track_dec {
-                    self.while_measures.pop();
-                }
-            }
-            Stmt::ForCounted(cf) => {
-                let iv = js_local_name(self.func, cf.iv);
-                let init_v = format!("__init_{}", cf.iv.0);
-                let lim = format!("__lim_{}", cf.iv.0);
-                let cmp = if cf.step > 0 {
-                    if cf.inclusive { "<=" } else { "<" }
-                } else if cf.inclusive {
-                    ">="
-                } else {
-                    ">"
-                };
-                self.write_indent();
-                let _ = write!(self.out, "const {init_v} = ");
-                self.emit_expr(&cf.init);
-                self.out.push_str(";\n");
-                self.write_indent();
-                let _ = write!(self.out, "const {lim} = ");
-                self.emit_expr(&cf.limit);
-                self.out.push_str(";\n");
-                let saved_slabs = self.slab_views.len();
-                for (bidx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
-                    let max_off = cf.cert.hoisted_max_off.get(bidx).copied().unwrap_or(0);
-                    let bty = match bref {
-                        BufRef::Local(l) => self.func.locals[l.0 as usize].ty,
-                        BufRef::Global(g) => self.module.globals[g.0 as usize].ty,
-                    };
-                    let bname = match bref {
-                        BufRef::Local(l) => js_local_name(self.func, l),
-                        BufRef::Global(g) => self.module.globals[g.0 as usize].name.clone(),
-                    };
-                    let guard_proved = self.allow_unchecked()
-                        && cf
-                            .cert
-                            .hoisted_guard_proved
-                            .get(bidx)
-                            .copied()
-                            .unwrap_or(false);
-                    if !guard_proved {
-                        if cf.step > 0 {
-                            let need_guard =
-                                cf.limit_buf != Some(bref) || cf.inclusive || max_off > 0;
-                            if need_guard {
-                                self.used.trap = true;
-                                let extra = (max_off as u64) + u64::from(cf.inclusive);
-                                self.write_indent();
-                                let _ = writeln!(
-                                    self.out,
-                                    "if ({init_v} {cmp} {lim} && ({lim} < 0 || {lim} + {extra} > {bname}.length)) __ibxTrap(\"bounds\");"
-                                );
-                            }
-                        } else {
-                            self.used.trap = true;
-                            let extra = 1u64 + (max_off as u64);
-                            self.write_indent();
-                            let _ = writeln!(
-                                self.out,
-                                "if ({init_v} {cmp} {lim} && ({init_v} < 0 || {init_v} + {extra} > {bname}.length)) __ibxTrap(\"bounds\");"
-                            );
-                        }
-                    }
-                    if matches!(bty, Ty::SlabView(_)) && !self.slab_views.iter().any(|h| h.buf == bref) {
-                        self.tmp_id += 1;
-                        let id = self.tmp_id;
-                        let vf64 = format!("__sf64_{id}");
-                        let vi32 = format!("__si32_{id}");
-                        let vu32 = format!("__su32_{id}");
-                        let vdir = format!("__sdir_{id}");
-                        let vpool = format!("__spool_{id}");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "const {vf64} = {bname}._f64, {vi32} = {bname}._i32, {vu32} = {bname}._u32, {vdir} = {bname}._dir, {vpool} = {bname}._pool;"
-                        );
-                        self.slab_views.push(JsSlabHoist {
-                            buf: bref,
-                            vf64,
-                            vi32,
-                            vu32,
-                            vdir,
-                            vpool,
-                        });
-                    }
-                }
-                self.write_indent();
-                if cf.step == 1 {
-                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv}++) {{");
-                } else if cf.step == -1 {
-                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv}--) {{");
-                } else if cf.step > 0 {
-                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv} += {}) {{", cf.step);
-                } else {
-                    let _ = writeln!(self.out, "for (let {iv} = {init_v}; {iv} {cmp} {lim}; {iv} -= {}) {{", -cf.step);
-                }
-                self.indent += 1;
-                self.emit_stmts(&cf.body);
-                self.indent -= 1;
-                self.write_indent();
-                self.out.push_str("}\n");
-                self.slab_views.truncate(saved_slabs);
-            }
-            Stmt::SwitchUnion {
-                scrutinee,
-                union_id,
-                arms,
-                default_body,
-                ..
-            } => {
-                let udef = self.module.types.union_def(*union_id);
-                self.write_indent();
-                let _ = writeln!(self.out, "switch ({}.kind) {{", js_local_name(self.func, *scrutinee));
-                self.indent += 1;
-                for a in arms {
-                    self.write_indent();
-                    if let Some(s) = udef.arm_tag_str(a.tag) {
-                        let _ = writeln!(self.out, "case \"{s}\": {{");
-                    } else {
-                        let _ = writeln!(self.out, "case {}: {{", a.tag);
-                    }
-                    self.indent += 1;
-                    self.emit_stmts(&a.body);
-                    self.indent -= 1;
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                }
-                if !default_body.is_empty() {
-                    self.write_indent();
-                    self.out.push_str("default: {\n");
-                    self.indent += 1;
-                    self.emit_stmts(default_body);
-                    self.indent -= 1;
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                }
-                self.indent -= 1;
-                self.write_indent();
-                self.out.push_str("}\n");
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                self.write_indent();
-                self.out.push_str("switch (");
-                self.emit_expr(scrutinee);
-                self.out.push_str(") {\n");
-                self.indent += 1;
-                for (tag, body) in arms {
-                    self.write_indent();
-                    let _ = writeln!(self.out, "case {tag}: {{");
-                    self.indent += 1;
-                    self.emit_stmts(body);
-                    self.indent -= 1;
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                }
-                if !default_body.is_empty() {
-                    self.write_indent();
-                    self.out.push_str("default: {\n");
-                    self.indent += 1;
-                    self.emit_stmts(default_body);
-                    self.indent -= 1;
-                    self.write_indent();
-                    self.out.push_str("}\n");
-                }
-                self.indent -= 1;
-                self.write_indent();
-                self.out.push_str("}\n");
-            }
-            Stmt::Return { value, .. } => {
-                let has_ensures = self.contracts_boundary_or_check()
-                    && self
-                        .func
-                        .body
-                        .iter()
-                        .any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Ensures, .. }));
-                if has_ensures {
-                    if let Some(v) = value {
-                        self.tmp_id += 1;
-                        let rtmp = format!("__ret_{}", self.tmp_id);
-                        self.write_indent();
-                        let _ = write!(self.out, "const {rtmp} = ");
-                        self.emit_expr(v);
-                        self.out.push_str(";\n");
-                        self.emit_fn_contract_ensures(Some(&rtmp));
-                        self.write_indent();
-                        let _ = writeln!(self.out, "return {rtmp};");
-                    } else {
-                        self.emit_fn_contract_ensures(None);
-                        self.write_indent();
-                        self.out.push_str("return;\n");
-                    }
-                } else {
-                    self.write_indent();
-                    if let Some(v) = value {
-                        self.out.push_str("return ");
-                        self.emit_expr(v);
-                        self.out.push_str(";\n");
-                    } else {
-                        self.out.push_str("return;\n");
-                    }
-                }
-            }
-            Stmt::Contract {
-                kind, cond, label, ..
-            } => {
-                self.emit_contract_stmt(*kind, cond, label.as_deref());
-            }
-            Stmt::Fail { code, msg, .. } => {
-                self.used.trap = true;
-                let safe_msg: String = msg
-                    .as_deref()
-                    .unwrap_or("user fail")
-                    .chars()
-                    .map(|ch| match ch {
-                        '"' | '\\' | '\n' | '\r' => ' ',
-                        c if c.is_ascii_graphic() || c == ' ' => c,
-                        _ => ' ',
-                    })
-                    .collect();
-                self.write_indent();
-                self.out.push_str("__ibxTrap(\"user fail(\" + (");
-                self.emit_expr(code);
-                let _ = writeln!(self.out, ") + \"): {safe_msg}\");");
-            }
-            Stmt::Break { .. } => {
-                self.write_indent();
-                self.out.push_str("break;\n");
-            }
-            Stmt::Continue { .. } => {
-                self.write_indent();
-                self.out.push_str("continue;\n");
-            }
-            Stmt::ExprStmt { expr, .. } => {
-                self.write_indent();
-                self.emit_expr(expr);
-                self.out.push_str(";\n");
-            }
-            Stmt::Print { args, .. } => {
-                self.write_indent();
-                self.out.push_str(
-                    "(typeof globalThis.window === \"undefined\" && typeof print === \"function\" ? print : console.log)(",
-                );
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        self.out.push_str(", ");
-                    }
-                    if matches!(a.ty, Ty::BytesView | Ty::StrSlice) {
-                        self.out.push_str("(typeof TextDecoder === \"function\" ? new TextDecoder().decode(");
-                        self.emit_expr(a);
-                        self.out.push_str(") : String(");
-                        self.emit_expr(a);
-                        self.out.push_str("))");
-                    } else {
-                        self.emit_expr(a);
-                    }
-                }
-                self.out.push_str(");\n");
-            }
         }
     }
 
@@ -1021,15 +589,24 @@ impl<'a> JsEmitter<'a> {
                 }
                 self.out.push(')');
             }
-            ExprKind::StructLit { struct_id, fields } => {
+            ExprKind::StructLit {
+                struct_id,
+                fields,
+                eval_order,
+            } => {
                 let s = self.module.types.struct_def(*struct_id);
+                let order: Vec<usize> = if eval_order.len() == fields.len() {
+                    eval_order.clone()
+                } else {
+                    (0..fields.len()).collect()
+                };
                 self.out.push_str("({ ");
-                for (i, f) in fields.iter().enumerate() {
-                    if i > 0 {
+                for (pos, &i) in order.iter().enumerate() {
+                    if pos > 0 {
                         self.out.push_str(", ");
                     }
                     let _ = write!(self.out, "{}: ", s.fields[i].name);
-                    self.emit_expr(f);
+                    self.emit_expr(&fields[i]);
                 }
                 self.out.push_str(" })");
             }
@@ -1038,12 +615,18 @@ impl<'a> JsEmitter<'a> {
                 arm_tag,
                 struct_id,
                 fields,
+                eval_order,
             } => {
                 let s = self.module.types.struct_def(*struct_id);
                 let tag_str = self.module.types.union_def(*union_id).arm_tag_str(*arm_tag);
+                let order: Vec<usize> = if eval_order.len() == fields.len() {
+                    eval_order.clone()
+                } else {
+                    (0..fields.len()).collect()
+                };
                 self.out.push_str("({ ");
-                for (i, f) in fields.iter().enumerate() {
-                    if i > 0 {
+                for (pos, &i) in order.iter().enumerate() {
+                    if pos > 0 {
                         self.out.push_str(", ");
                     }
                     let _ = write!(self.out, "{}: ", s.fields[i].name);
@@ -1052,7 +635,7 @@ impl<'a> JsEmitter<'a> {
                     {
                         let _ = write!(self.out, "\"{ts}\"");
                     } else {
-                        self.emit_expr(f);
+                        self.emit_expr(&fields[i]);
                     }
                 }
                 self.out.push_str(" })");
@@ -1329,6 +912,38 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(offset);
                 self.out.push(')');
             }
+            ExprKind::BufFormatWrite {
+                kind,
+                buf,
+                offset,
+                value,
+                ..
+            } => {
+                let helper = match kind {
+                    BufFormatKind::Bytes => {
+                        self.used.trap = true;
+                        self.used.fmt_write_bytes = true;
+                        "__ibxWriteBytes"
+                    }
+                    BufFormatKind::I32Dec => {
+                        self.used.trap = true;
+                        self.used.fmt_write_i32_dec = true;
+                        "__ibxWriteI32Dec"
+                    }
+                    BufFormatKind::F64Dec => {
+                        self.used.trap = true;
+                        self.used.fmt_write_f64_dec = true;
+                        "__ibxWriteF64Dec"
+                    }
+                };
+                let _ = write!(self.out, "{helper}(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(offset);
+                self.out.push_str(", ");
+                self.emit_expr(value);
+                self.out.push(')');
+            }
             ExprKind::ConstTable(data) => emit_js_const_table(data, self.out),
             ExprKind::Old(inner) => {
                 let key = std::ptr::from_ref(e) as usize;
@@ -1368,7 +983,7 @@ impl<'a> JsEmitter<'a> {
                 *runtime_checked,
                 *unchecked && !self.opts.force_checked_bounds,
             ),
-            ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {
+            ExprKind::FnRef(_) | ExprKind::Closure { .. } | ExprKind::CallParam { .. } => {
                 self.out.push('0');
             }
         }
@@ -1458,7 +1073,7 @@ impl<'a> JsEmitter<'a> {
         self.out.push_str("), 0, __ibxT.length");
     }
 
-    fn contracts_boundary_or_check(&self) -> bool {
+    pub(crate) fn contracts_boundary_or_check(&self) -> bool {
         self.opts.contracts == ContractMode::Check
     }
 }

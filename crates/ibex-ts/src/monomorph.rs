@@ -1,31 +1,61 @@
-//! Compile-time monomorphization of non-capturing function parameters (`Ty::Fn`).
+//! Compile-time monomorphization of downward function parameters (`Ty::Fn`) and read-only
+//! capturing closures (`ExprKind::Closure`, `LLP 0020.009 M1.3`).
 //!
 //! Specializes every call to a helper function accepting `(T...) => R` parameters into a direct
-//! concrete `TypedIR` `Function` before certification and codegen. Guarantees zero indirect calls,
-//! zero runtime closures, and full Clang `-O3` inlining across C11, plain JS, and `.ibc`.
+//! concrete `TypedIR` `Function` with deterministic C++17-safe mangling, threading lifted capture
+//! parameters across multi-hop HOF chains and snapshotting pre-monomorph template theorem surfaces
+//! onto `Module::template_specs` before deleting polymorphic templates.
 //!
 //! @ref LLP 0020.001#23-invariant-defined-expressiveness-fence — monomorphized function parameters
+//! @ref LLP 0020.009#m13-downward-only-read-only-capturing-closures----spec-lock-template-preservation
 
 use rustc_hash::FxHashMap as HashMap;
 
+use crate::check_v011::{c_safe_mangle, nom_ty_mangle_part};
+use crate::diag::DiagBag;
 use crate::ir::*;
-use crate::types::{FnId, Ty};
+use crate::types::{FnId, Interner, NomTy, ParamMode, SymId, Ty, TypeArena};
 
-/// Specialize all calls to functions with `Ty::Fn` parameters and eliminate template functions.
-pub fn monomorphize_module(module: &mut Module) {
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct CaptureMeta {
+    ty: Ty,
+    brand: Option<SymId>,
+    range: Option<(i128, i128)>,
+}
+
+#[derive(Clone, Debug)]
+struct BoundCallback {
+    fn_id: FnId,
+    /// LocalIds in the CURRENT specialized function holding the lifted captures for `fn_id`.
+    capture_locals: Vec<LocalId>,
+}
+
+type SpecKey = (FnId, Vec<(FnId, Vec<CaptureMeta>)>);
+
+/// Specialize all calls to functions with `Ty::Fn` parameters and eliminate template functions
+/// plus pre-monomorph `ExprKind::Closure` nodes before `certify_module`.
+pub fn monomorphize_module(module: &mut Module, diags: &DiagBag) {
     let has_any_poly = module.functions.iter().any(is_poly_fn);
     if !has_any_poly {
         return;
     }
 
+    // Snapshot canonical pre-monomorph theorem surfaces for every HOF template BEFORE deletion (`LLP 0020.009 M1.3`).
+    let poly_snapshots: Vec<TemplateSpecSurface> = module
+        .functions
+        .iter()
+        .filter(|f| is_poly_fn(f) && f.source_template_sym.is_none())
+        .map(|f| crate::spec_guard::snapshot_template_spec(f, module, diags))
+        .collect();
+    module.template_specs.extend(poly_snapshots);
+
     let orig_count = module.functions.len();
     let templates: Vec<Function> = module.functions.clone();
-    let mut cache: HashMap<(FnId, Vec<FnId>), FnId> = HashMap::default();
+    let mut cache: HashMap<SpecKey, FnId> = HashMap::default();
     let mut new_fns: Vec<Function> = Vec::new();
-    let mut mono_counter: u32 = 0;
 
     // Rewrite every non-polymorphic function's body first, queuing specializations on demand.
-    let mut queue: Vec<(usize, HashMap<LocalId, FnId>)> = Vec::new();
+    let mut queue: Vec<(usize, HashMap<LocalId, BoundCallback>)> = Vec::new();
     for idx in 0..orig_count {
         if !is_poly_fn(&module.functions[idx]) {
             queue.push((idx, HashMap::default()));
@@ -37,20 +67,26 @@ pub fn monomorphize_module(module: &mut Module) {
         let (fn_idx, env) = queue[q_pos].clone();
         q_pos += 1;
 
-        let mut body = if fn_idx < orig_count {
-            std::mem::take(&mut module.functions[fn_idx].body)
+        let (mut body, cur_locals) = if fn_idx < orig_count {
+            let b = std::mem::take(&mut module.functions[fn_idx].body);
+            let l = module.functions[fn_idx].locals.clone();
+            (b, l)
         } else {
-            std::mem::take(&mut new_fns[fn_idx - orig_count].body)
+            let b = std::mem::take(&mut new_fns[fn_idx - orig_count].body);
+            let l = new_fns[fn_idx - orig_count].locals.clone();
+            (b, l)
         };
 
         let mut ctx = RewriteCtx {
             templates: &templates,
+            types: &module.types,
+            interner: &mut module.interner,
             orig_count,
             cache: &mut cache,
             new_fns: &mut new_fns,
             queue: &mut queue,
-            mono_counter: &mut mono_counter,
             env: &env,
+            cur_locals: &cur_locals,
         };
         ctx.rewrite_stmts(&mut body);
 
@@ -63,15 +99,18 @@ pub fn monomorphize_module(module: &mut Module) {
 
     // Rewrite global initializers too (in case a global calls a polymorphic helper).
     let empty_env = HashMap::default();
+    let empty_locals: Vec<LocalDecl> = Vec::new();
     for g in &mut module.globals {
         let mut ctx = RewriteCtx {
             templates: &templates,
+            types: &module.types,
+            interner: &mut module.interner,
             orig_count,
             cache: &mut cache,
             new_fns: &mut new_fns,
             queue: &mut queue,
-            mono_counter: &mut mono_counter,
             env: &empty_env,
+            cur_locals: &empty_locals,
         };
         ctx.rewrite_expr(&mut g.init);
     }
@@ -80,14 +119,17 @@ pub fn monomorphize_module(module: &mut Module) {
         let (fn_idx, env) = queue[q_pos].clone();
         q_pos += 1;
         let mut body = std::mem::take(&mut new_fns[fn_idx - orig_count].body);
+        let cur_locals = new_fns[fn_idx - orig_count].locals.clone();
         let mut ctx = RewriteCtx {
             templates: &templates,
+            types: &module.types,
+            interner: &mut module.interner,
             orig_count,
             cache: &mut cache,
             new_fns: &mut new_fns,
             queue: &mut queue,
-            mono_counter: &mut mono_counter,
             env: &env,
+            cur_locals: &cur_locals,
         };
         ctx.rewrite_stmts(&mut body);
         new_fns[fn_idx - orig_count].body = body;
@@ -124,46 +166,140 @@ fn is_poly_fn(f: &Function) -> bool {
 
 struct RewriteCtx<'a> {
     templates: &'a [Function],
+    types: &'a TypeArena,
+    interner: &'a mut Interner,
     orig_count: usize,
-    cache: &'a mut HashMap<(FnId, Vec<FnId>), FnId>,
+    cache: &'a mut HashMap<SpecKey, FnId>,
     new_fns: &'a mut Vec<Function>,
-    queue: &'a mut Vec<(usize, HashMap<LocalId, FnId>)>,
-    mono_counter: &'a mut u32,
-    env: &'a HashMap<LocalId, FnId>,
+    queue: &'a mut Vec<(usize, HashMap<LocalId, BoundCallback>)>,
+    env: &'a HashMap<LocalId, BoundCallback>,
+    cur_locals: &'a [LocalDecl],
 }
 
 impl<'a> RewriteCtx<'a> {
-    fn resolve_fn_arg(&self, e: &Expr) -> Option<FnId> {
+    /// Resolve a callback argument expression into `(callee_fn_id, capture_metas, capture_arg_exprs)`.
+    fn resolve_cb_arg(&self, e: &Expr) -> Option<(FnId, Vec<CaptureMeta>, Vec<Expr>)> {
         match &e.kind {
-            ExprKind::FnRef(fid) => Some(*fid),
-            ExprKind::Local(lid) => self.env.get(lid).copied(),
+            ExprKind::FnRef(fid) => Some((*fid, Vec::new(), Vec::new())),
+            ExprKind::Closure { fn_id, captures } => {
+                let metas = captures
+                    .iter()
+                    .map(|c| {
+                        let range = match c.kind {
+                            ExprKind::Local(l) => self
+                                .cur_locals
+                                .get(l.0 as usize)
+                                .and_then(|d| d.range),
+                            _ => None,
+                        };
+                        CaptureMeta {
+                            ty: c.ty,
+                            brand: c.brand,
+                            range,
+                        }
+                    })
+                    .collect();
+                Some((*fn_id, metas, captures.clone()))
+            }
+            ExprKind::Local(lid) => {
+                let bound = self.env.get(lid)?;
+                let mut metas = Vec::with_capacity(bound.capture_locals.len());
+                let mut exprs = Vec::with_capacity(bound.capture_locals.len());
+                for &cl in &bound.capture_locals {
+                    let decl = &self.cur_locals[cl.0 as usize];
+                    metas.push(CaptureMeta {
+                        ty: decl.ty,
+                        brand: decl.brand,
+                        range: decl.range,
+                    });
+                    exprs.push(Expr::branded(
+                        decl.ty,
+                        e.span,
+                        ExprKind::Local(cl),
+                        decl.brand,
+                    ));
+                }
+                Some((bound.fn_id, metas, exprs))
+            }
             _ => None,
         }
     }
 
-    fn specialize(&mut self, callee: FnId, fn_args: Vec<FnId>) -> FnId {
+    fn specialize(&mut self, callee: FnId, fn_args: Vec<(FnId, Vec<CaptureMeta>)>) -> FnId {
         let key = (callee, fn_args.clone());
         if let Some(&existing) = self.cache.get(&key) {
             return existing;
         }
         let tmpl = &self.templates[callee.0 as usize];
-        *self.mono_counter += 1;
         let new_idx = self.orig_count + self.new_fns.len();
         let new_id = FnId(new_idx as u32);
         self.cache.insert(key, new_id);
 
+        // Deterministic C++17-safe structural mangling independent of call-site order (`LLP 0020.009 M1.3`).
+        let mut parts = Vec::with_capacity(fn_args.len() * 2);
+        for (fid, caps) in &fn_args {
+            let cb_name = self
+                .templates
+                .get(fid.0 as usize)
+                .map_or_else(|| format!("f{}", fid.0), |f| f.name.clone());
+            parts.push(cb_name);
+            for cm in caps {
+                parts.push(nom_ty_mangle_part(
+                    NomTy::new(cm.ty, cm.brand),
+                    self.types,
+                    self.interner,
+                ));
+            }
+        }
+        let mangled = c_safe_mangle(&tmpl.name, &parts);
+        let mangled_sym = self.interner.intern(&mangled);
+
         let mut cloned = tmpl.clone();
         cloned.id = new_id;
         cloned.exported = false;
-        cloned.name = format!("{}__m{}", tmpl.name, *self.mono_counter);
+        cloned.name = mangled;
+        cloned.sym = mangled_sym;
+        cloned.is_monomorph_clone = true;
+        cloned.source_template_sym = Some(tmpl.source_template_sym.unwrap_or(tmpl.sym));
 
-        let mut sub_env = HashMap::default();
+        let mut sub_env: HashMap<LocalId, BoundCallback> = HashMap::default();
         let mut fn_arg_iter = fn_args.into_iter();
-        let mut concrete_params = Vec::with_capacity(cloned.params.len());
+        let mut concrete_params = Vec::with_capacity(cloned.params.len() + 4);
+        let mut cap_seq = 0usize;
+
         for &pid in &tmpl.params {
             if matches!(cloned.locals[pid.0 as usize].ty, Ty::Fn(_)) {
-                if let Some(target_fn) = fn_arg_iter.next() {
-                    sub_env.insert(pid, target_fn);
+                if let Some((target_fn, cap_metas)) = fn_arg_iter.next() {
+                    let mut cap_lids = Vec::with_capacity(cap_metas.len());
+                    for cm in cap_metas {
+                        let lid = LocalId(cloned.locals.len() as u32);
+                        let cname = format!("ibx_mcap_{cap_seq}");
+                        cap_seq += 1;
+                        let csym = self.interner.intern(&cname);
+                        let is_ro = cm.ty.is_buffer();
+                        cloned.locals.push(LocalDecl {
+                            id: lid,
+                            name: cname,
+                            sym: csym,
+                            ty: cm.ty,
+                            is_const: true,
+                            is_param: true,
+                            is_readonly: is_ro,
+                            param_mode: ParamMode::In,
+                            range: cm.range,
+                            brand: cm.brand,
+                            is_capture: true,
+                        });
+                        concrete_params.push(lid);
+                        cap_lids.push(lid);
+                    }
+                    sub_env.insert(
+                        pid,
+                        BoundCallback {
+                            fn_id: target_fn,
+                            capture_locals: cap_lids,
+                        },
+                    );
                 }
                 cloned.locals[pid.0 as usize].ty = Ty::Void;
                 cloned.locals[pid.0 as usize].is_param = false;
@@ -261,11 +397,22 @@ impl<'a> RewriteCtx<'a> {
                 for a in args.iter_mut() {
                     self.rewrite_expr(a);
                 }
-                if let Some(&target_fn) = self.env.get(param) {
+                if let Some(bound) = self.env.get(param) {
                     let moved = std::mem::take(args);
+                    let mut full_args = Vec::with_capacity(bound.capture_locals.len() + moved.len());
+                    for &cl in &bound.capture_locals {
+                        let decl = &self.cur_locals[cl.0 as usize];
+                        full_args.push(Expr::branded(
+                            decl.ty,
+                            e.span,
+                            ExprKind::Local(cl),
+                            decl.brand,
+                        ));
+                    }
+                    full_args.extend(moved);
                     e.kind = ExprKind::Call {
-                        callee: target_fn,
-                        args: moved,
+                        callee: bound.fn_id,
+                        args: full_args,
                     };
                 }
             }
@@ -283,8 +430,12 @@ impl<'a> RewriteCtx<'a> {
                             .get(idx)
                             .is_some_and(|p| matches!(tmpl.locals[p.0 as usize].ty, Ty::Fn(_)));
                         if is_fn_param {
-                            if let Some(fid) = self.resolve_fn_arg(&arg) {
-                                fn_args.push(fid);
+                            if let Some((fid, metas, mut cap_exprs)) = self.resolve_cb_arg(&arg) {
+                                fn_args.push((fid, metas));
+                                for ce in &mut cap_exprs {
+                                    self.rewrite_expr(ce);
+                                }
+                                val_args.extend(cap_exprs);
                             }
                         } else {
                             self.rewrite_expr(&mut arg);
@@ -298,6 +449,11 @@ impl<'a> RewriteCtx<'a> {
                     for a in args.iter_mut() {
                         self.rewrite_expr(a);
                     }
+                }
+            }
+            ExprKind::Closure { captures, .. } => {
+                for c in captures {
+                    self.rewrite_expr(c);
                 }
             }
             ExprKind::Bin { left, right, .. }
@@ -372,6 +528,13 @@ impl<'a> RewriteCtx<'a> {
             ExprKind::BinaryRead { buf, offset, .. } => {
                 self.rewrite_expr(buf);
                 self.rewrite_expr(offset);
+            }
+            ExprKind::BufFormatWrite {
+                buf, offset, value, ..
+            } => {
+                self.rewrite_expr(buf);
+                self.rewrite_expr(offset);
+                self.rewrite_expr(value);
             }
             ExprKind::LitF64(_)
             | ExprKind::LitI32(_)
@@ -473,6 +636,14 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
                 remap_expr(a, map);
             }
         }
+        ExprKind::Closure { fn_id, captures } => {
+            if let Some(new_id) = map.get(fn_id.0 as usize).and_then(|x| *x) {
+                *fn_id = new_id;
+            }
+            for c in captures {
+                remap_expr(c, map);
+            }
+        }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. } => {
@@ -482,9 +653,7 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::Old(arg)
-        | ExprKind::RangedCheck { expr: arg, .. } => {
-            remap_expr(arg, map)
-        }
+        | ExprKind::RangedCheck { expr: arg, .. } => remap_expr(arg, map),
         ExprKind::Quantifier { lo, hi, body, .. } => {
             remap_expr(lo, map);
             remap_expr(hi, map);
@@ -549,6 +718,13 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         ExprKind::BinaryRead { buf, offset, .. } => {
             remap_expr(buf, map);
             remap_expr(offset, map);
+        }
+        ExprKind::BufFormatWrite {
+            buf, offset, value, ..
+        } => {
+            remap_expr(buf, map);
+            remap_expr(offset, map);
+            remap_expr(value, map);
         }
         ExprKind::LitF64(_)
         | ExprKind::LitI32(_)

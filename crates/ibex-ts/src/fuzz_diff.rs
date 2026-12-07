@@ -282,7 +282,74 @@ fn run_four_arms_assert_identical(tag: &str, src: &str) -> String {
         "{tag}: shipping -O3 ({s_ship}) != ibex-vm .ibc ({s_ibc})!"
     );
 
+    // Arm 5 (`LLP 0020.009 M1.6`): Force-checked JS oracle (`force_checked_bounds: true`) —
+    // catches any unsound check removal across verifier/monomorph/bounds/switch/format passes!
+    let js_chk_src = emit_js(
+        &checked.module,
+        &JsEmitOptions {
+            esm_exports: false,
+            emit_runner: true,
+            force_checked_bounds: true,
+            ..Default::default()
+        },
+    );
+    let js_chk_path = tmp_base.with_extension("checked.mjs");
+    std::fs::write(&js_chk_path, &js_chk_src).expect("write checked js");
+    let out_chk = Command::new("node")
+        .arg(&js_chk_path)
+        .output()
+        .expect("run checked node");
+    let _ = std::fs::remove_file(&js_chk_path);
+    assert!(
+        out_chk.status.success(),
+        "{tag} force-checked JS oracle failed: {}",
+        String::from_utf8_lossy(&out_chk.stderr)
+    );
+    let s_chk = String::from_utf8_lossy(&out_chk.stdout).trim().to_owned();
+    assert_eq!(
+        s_ship, s_chk,
+        "{tag}: shipping -O3 ({s_ship}) != force-checked JS oracle ({s_chk})!"
+    );
+
     s_ship
+}
+
+/// Arm 6 (`LLP 0020.009 M1.6`): run the EXACT raw `.ibx.ts` source directly in stock Node via
+/// native type-stripping + a real `node_modules/@ibex/prelude` package (zero source rewriting!),
+/// alongside Arms 1–5 (`shipping -O3`, `UBSan/ASan`, `compiled JS`, `.ibc`, `force-checked JS`).
+pub(crate) fn run_six_arms_assert_identical(tag: &str, src: &str, arm6_runner_js: &str) -> String {
+    let s_five = run_four_arms_assert_identical(tag, src);
+    let tmp_dir = std::env::temp_dir().join(format!("ibx_arm6_{}_{}", std::process::id(), tag));
+    let pre_dir = tmp_dir.join("node_modules").join("@ibex").join("prelude");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&pre_dir).expect("mkdir arm6");
+    std::fs::write(tmp_dir.join("package.json"), r#"{"type":"module"}"#).expect("pkg json");
+    std::fs::write(
+        pre_dir.join("package.json"),
+        r#"{"name":"@ibex/prelude","type":"module","exports":"./index.mjs"}"#,
+    )
+    .expect("prelude pkg");
+    std::fs::write(pre_dir.join("index.mjs"), crate::IBEX_TS_PRELUDE_JS).expect("prelude js");
+    std::fs::write(tmp_dir.join("kernel.ibx.ts"), src).expect("write raw .ibx.ts");
+    std::fs::write(tmp_dir.join("run.mjs"), arm6_runner_js).expect("write runner");
+    let out_raw = Command::new("node")
+        .current_dir(&tmp_dir)
+        .arg("run.mjs")
+        .output()
+        .expect("run raw node");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out_raw.status.success(),
+        "{tag} Arm 6 stock Node raw `.ibx.ts` failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out_raw.stderr),
+        String::from_utf8_lossy(&out_raw.stdout)
+    );
+    let s_raw = String::from_utf8_lossy(&out_raw.stdout).trim().to_owned();
+    assert_eq!(
+        s_five, s_raw,
+        "{tag}: Arms 1-5 ({s_five}) != Arm 6 stock Node raw `.ibx.ts` ({s_raw})!"
+    );
+    s_five
 }
 
 #[test]
@@ -503,4 +570,117 @@ function benchMain(): f64 {
 
     let ans = run_four_arms_assert_identical("v02_fuzz", &src);
     assert!(ans.starts_with("OK "), "unexpected v02_fuzz output: {ans}");
+}
+
+#[test]
+fn six_arm_v011_ergonomics_differential_fuzzer() {
+    let mut rng = Rng(0x2026_0011_CAFE_BEEFu64);
+    let cases = 8usize;
+    let mut src = String::with_capacity(12 * 1024);
+    src.push_str(
+        r#"import {
+    i32, u32, f64, bytes, writeBytes, writeI32Dec, writeF64Dec, strHash32,
+    type Value, type In,
+} from "@ibex/prelude";
+
+const Op = { Add: 0, Sub: 1, Mix: 2 } as const;
+type Op = (typeof Op)[keyof typeof Op];
+type Opt<T> = Value<{ readonly kind: 0 }> | Value<{ readonly kind: 1; readonly value: T }>;
+const SHIFT_BASE: i32 = 1 << 3;
+const MASK_LOW: u32 = (-1 >>> 0) & u32(255);
+
+function foldWithCap(xs: In<Int32Array>, f: (x: i32, idx: i32) => i32): i32 {
+    let acc: i32 = 0;
+    for (let i = 0; i < xs.length; i++) {
+        acc = (acc + f(xs[i], i)) | 0;
+    }
+    return acc;
+}
+
+function splitPair(a: i32, b: i32): Value<{ readonly sum: i32; readonly diff: i32 }> {
+    return { diff: (a - b) | 0, sum: (a + b) | 0 };
+}
+
+function maybePos(x: i32): Opt<i32> {
+    if (x >= 0) {
+        return { kind: 1, value: x };
+    }
+    return { kind: 0 };
+}
+
+function evalOp(op: Op, a: i32, b: i32): i32 {
+    switch (op) {
+        case Op.Add: return (a + b) | 0;
+        case Op.Sub: return (a - b) | 0;
+        case Op.Mix: return (a ^ b) | 0;
+    }
+}
+
+"#,
+    );
+
+    for k in 0..cases {
+        let bias = rng.i32_const() % 97;
+        let fval = rng.f64_const();
+        let op_v = k % 3;
+        let _ = write!(
+            src,
+            r#"function v011_k{k}(xs: In<Int32Array>, scratch: Uint8Array, seed: i32): i32 {{
+    let kBias: i32 = (seed + i32({bias})) | 0;
+    const folded: i32 = foldWithCap(xs, (x: i32, idx: i32): i32 => ((x + kBias + idx) | 0));
+    kBias = (kBias + SHIFT_BASE) | 0;
+    const {{ sum, diff }} = splitPair(folded, kBias);
+    const opt: Opt<i32> = maybePos(sum);
+    let chosen: i32 = diff;
+    switch (opt.kind) {{
+        case 0: chosen = (chosen ^ i32(MASK_LOW)) | 0; break;
+        case 1: chosen = (chosen + opt.value) | 0; break;
+    }}
+    const opTag: Op = i32({op_v});
+    const combined: i32 = evalOp(opTag, chosen, seed);
+    let pos: i32 = 0;
+    if (scratch.length >= 64) {{
+        pos = writeBytes(scratch, pos, bytes("k{k}:"));
+        pos = writeI32Dec(scratch, pos, combined);
+        pos = writeBytes(scratch, pos, bytes(","));
+        pos = writeF64Dec(scratch, pos, f64({fval}));
+    }}
+    const h: u32 = strHash32(scratch.subarray(0, pos));
+    return (combined ^ i32(h & u32(0x7fffffff))) | 0;
+}}
+"#
+        );
+    }
+
+    src.push_str(
+        r#"export function v011Entry(xs: In<Int32Array>, scratch: Uint8Array): f64 {
+    let acc: i32 = 0;
+"#,
+    );
+    for k in 0..cases {
+        let _ = writeln!(src, "    acc = (acc ^ v011_k{k}(xs, scratch, i32({k} * 7))) | 0;");
+    }
+    src.push_str(
+        r#"    return f64(acc);
+}
+
+function benchMain(): f64 {
+    const xs = new Int32Array(8);
+    for (let i = 0; i < 8; i++) {
+        xs[i] = ((i * 13) - 21) | 0;
+    }
+    const scratch = new Uint8Array(128);
+    return v011Entry(xs, scratch);
+}
+"#,
+    );
+
+    let arm6_runner = r#"import { v011Entry } from './kernel.ibx.ts';
+const xs = new Int32Array(8);
+for (let i = 0; i < 8; i++) xs[i] = ((i * 13) - 21) | 0;
+const scratch = new Uint8Array(128);
+console.log('OK ' + String(v011Entry(xs, scratch)));
+"#;
+    let ans = run_six_arms_assert_identical("v011_6arm", &src, arm6_runner);
+    assert!(ans.starts_with("OK "), "unexpected v011_6arm output: {ans}");
 }

@@ -270,8 +270,12 @@ fn expr_has_ranged_obligations(
                 || include_runtime_checked
                 || expr_has_ranged_obligations(module, expr, summaries, include_runtime_checked)
         }
-        ExprKind::StructLit { struct_id, fields }
-        | ExprKind::UnionLit { struct_id, fields, .. } => {
+        ExprKind::StructLit {
+            struct_id, fields, ..
+        }
+        | ExprKind::UnionLit {
+            struct_id, fields, ..
+        } => {
             struct_has_ranged_field(module, *struct_id)
                 || fields
                     .iter()
@@ -322,7 +326,8 @@ fn expr_has_ranged_obligations(
                 || expr_has_ranged_obligations(module, else_expr, summaries, include_runtime_checked)
         }
         ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray { base, start, end, .. } => {
+        | ExprKind::Subarray { base, start, end, .. }
+        | ExprKind::BufFormatWrite { buf: base, offset: start, value: end, .. } => {
             expr_has_ranged_obligations(module, base, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, start, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, end, summaries, include_runtime_checked)
@@ -373,6 +378,7 @@ pub(crate) fn verify_globals_ranged(
         param_va_len_vars: Vec::new(),
         local_struct_id: Default::default(),
         result_var: None,
+        result_field_vars: Default::default(),
         names: vec!["0".to_owned()],
         thresholds: Vec::new(),
     };
@@ -451,8 +457,12 @@ fn verify_global_expr_ranged(
                 *unchecked = true;
             }
         }
-        ExprKind::StructLit { struct_id, fields }
-        | ExprKind::UnionLit { struct_id, fields, .. } => {
+        ExprKind::StructLit {
+            struct_id, fields, ..
+        }
+        | ExprKind::UnionLit {
+            struct_id, fields, ..
+        } => {
             let sdef = types.struct_def(*struct_id);
             for (fi, fe) in fields.iter_mut().enumerate() {
                 verify_global_expr_ranged(types, gname, fe, state, facts, vmap, fn_summaries, diags);
@@ -498,6 +508,7 @@ fn verify_global_expr_ranged(
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             verify_global_expr_ranged(types, gname, cond, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(types, gname, then_expr, state, facts, vmap, fn_summaries, diags);
@@ -545,7 +556,7 @@ fn verify_global_expr_ranged(
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) => {}
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
 }
 
@@ -597,7 +608,8 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
-        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. } => {
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
             check_ranged_in_contract(v, cond, state);
             check_ranged_in_contract(v, then_expr, state);
             check_ranged_in_contract(v, else_expr, state);
@@ -617,8 +629,12 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
                 s.all_callers_proved_requires = false;
             }
         }
-        ExprKind::StructLit { struct_id, fields }
-        | ExprKind::UnionLit { struct_id, fields, .. } => {
+        ExprKind::StructLit {
+            struct_id, fields, ..
+        }
+        | ExprKind::UnionLit {
+            struct_id, fields, ..
+        } => {
             for a in fields {
                 check_ranged_in_contract(v, a, state);
             }
@@ -641,7 +657,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) => {}
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
 }
 
@@ -759,6 +775,9 @@ pub(crate) fn verify_ranged_without_requires(
             s.ret_range = None;
             s.ret_rel_params.clear();
             s.ret_rel_lens.clear();
+            s.ret_field_bounds.clear();
+            s.ret_field_rel_params.clear();
+            s.ret_field_rel_lens.clear();
         }
     }
     let entry_no_req = build_entry_dbm(module, func, vmap, global_const_lens);

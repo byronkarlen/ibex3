@@ -1,7 +1,7 @@
 //! Bottom-up acyclic modular call summaries, `BinaryRead`/`BinaryWrite` DBM discharge,
 //! program-constant widening thresholds, and `@ibx:require(trap-atomic)` verification (v0.5.2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diag::DiagBag;
 use crate::ir::*;
@@ -31,6 +31,12 @@ pub struct FnSummary {
     /// Proved relational return bounds against buffer parameter lengths:
     /// `param_buf.length + lo_off <= result <= param_buf.length + hi_off`.
     pub ret_rel_lens: Vec<(usize, i128, i128)>,
+    /// Per-field proved scalar return intervals for struct-returning functions (`LLP 0020.009 M1.2`).
+    pub ret_field_bounds: BTreeMap<usize, (i128, i128)>,
+    /// Per-field proved relational return bounds against integer parameters (`field_idx -> [(param_idx, lo_off, hi_off)]`).
+    pub ret_field_rel_params: BTreeMap<usize, Vec<(usize, i128, i128)>>,
+    /// Per-field proved relational return bounds against buffer parameter lengths (`field_idx -> [(param_idx, lo_off, hi_off)]`).
+    pub ret_field_rel_lens: BTreeMap<usize, Vec<(usize, i128, i128)>>,
     /// Inferred range-precise write footprint summaries (e.g. `writes(out, 0..n)`).
     pub written_ranges: Vec<String>,
     /// Number of call sites observed for this callee.
@@ -199,6 +205,12 @@ pub(crate) fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::BufFormatWrite {
+            buf: cond,
+            offset: then_expr,
+            value: else_expr,
+            ..
         } => {
             collect_direct_callees_expr(cond, out);
             collect_direct_callees_expr(then_expr, out);
@@ -254,11 +266,75 @@ pub(crate) fn extract_fn_summary(
         ret_bounds: None,
         ret_rel_params: Vec::new(),
         ret_rel_lens: Vec::new(),
+        ret_field_bounds: BTreeMap::new(),
+        ret_field_rel_params: BTreeMap::new(),
+        ret_field_rel_lens: BTreeMap::new(),
         written_ranges,
         call_count: 0,
         all_callers_proved_requires: true,
     };
-    if !func.ret_ty.is_int() || exits.is_empty() {
+    if exits.is_empty() {
+        return sum;
+    }
+    if matches!(func.ret_ty, Ty::Struct(_)) {
+        if !vmap.result_field_vars.is_empty() {
+            let mut assigned = BTreeSet::new();
+            crate::verify_t1_eval::collect_assigned_locals(&func.body, &mut assigned);
+            for (&fi, &rv) in &vmap.result_field_vars {
+                // 1. Scalar interval join across all non-bottom return paths.
+                let mut acc_lo: Option<i128> = None;
+                let mut acc_hi: Option<i128> = None;
+                let mut all_ok = true;
+                for (dbm, _, _) in exits {
+                    if dbm.is_bottom() {
+                        continue;
+                    }
+                    if let (Some(l), Some(h)) = dbm.bounds(rv) {
+                        acc_lo = Some(acc_lo.map_or(l, |c| c.min(l)));
+                        acc_hi = Some(acc_hi.map_or(h, |c| c.max(h)));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok && let (Some(lo), Some(hi)) = (acc_lo, acc_hi) {
+                    sum.ret_field_bounds.insert(fi, (lo, hi));
+                }
+                // 2. Relational bounds against integer params and buffer lengths.
+                let mut f_rel_params = Vec::new();
+                let mut f_rel_lens = Vec::new();
+                for (pi, &pid) in func.params.iter().enumerate() {
+                    let decl = &func.locals[pid.0 as usize];
+                    if decl.ty.is_int() {
+                        let pv = if assigned.contains(&pid) {
+                            vmap.old_local_var.get(&pid).copied()
+                        } else {
+                            vmap.local_var.get(&pid).copied()
+                        };
+                        if let Some(pvar) = pv
+                            && let Some((lo_off, hi_off)) = join_var_minus_var(exits, rv, pvar)
+                        {
+                            f_rel_params.push((pi, lo_off, hi_off));
+                        }
+                    } else if decl.ty.is_buffer()
+                        && !assigned.contains(&pid)
+                        && let Some(&lvar) = vmap.len_var.get(&BufRef::Local(pid))
+                        && let Some((lo_off, hi_off)) = join_var_minus_var(exits, rv, lvar)
+                    {
+                        f_rel_lens.push((pi, lo_off, hi_off));
+                    }
+                }
+                if !f_rel_params.is_empty() {
+                    sum.ret_field_rel_params.insert(fi, f_rel_params);
+                }
+                if !f_rel_lens.is_empty() {
+                    sum.ret_field_rel_lens.insert(fi, f_rel_lens);
+                }
+            }
+        }
+        return sum;
+    }
+    if !func.ret_ty.is_int() {
         return sum;
     }
 
@@ -323,6 +399,35 @@ pub(crate) fn extract_fn_summary(
     }
 
     sum
+}
+
+/// Join `lo_off <= (var_a - target_var) <= hi_off` across all non-bottom return paths.
+fn join_var_minus_var(
+    exits: &[ExitReturnState],
+    var_a: usize,
+    target_var: usize,
+) -> Option<(i128, i128)> {
+    let mut min_lo: Option<i128> = None;
+    let mut max_hi: Option<i128> = None;
+    let mut seen = false;
+    for (dbm, _, _) in exits {
+        if dbm.is_bottom() {
+            continue;
+        }
+        let hi = dbm.diff_upper(var_a, target_var)?;
+        let lo = dbm
+            .diff_upper(target_var, var_a)
+            .and_then(|c| c.checked_neg())
+            .unwrap_or(I53_MIN_128);
+        min_lo = Some(min_lo.map_or(lo, |cur| cur.min(lo)));
+        max_hi = Some(max_hi.map_or(hi, |cur| cur.max(hi)));
+        seen = true;
+    }
+    if seen {
+        Some((min_lo.unwrap_or(I53_MIN_128), max_hi.unwrap_or(I53_MAX_128)))
+    } else {
+        None
+    }
 }
 
 /// Join `lo_off <= (ret - target_var) <= hi_off` across all non-bottom return paths.
@@ -450,6 +555,109 @@ pub(crate) fn apply_call_return_summary(
         if lo_off > I53_MIN_128 / 2 {
             // `var - dv <= -lo_off`
             state.add_diff(var, dv, -lo_off);
+        }
+    }
+}
+
+/// Instantiate a struct-returning callee's proved per-field summary into `state` for
+/// `dst_local = callee(args...)` (`LLP 0020.009 M1.2`).
+pub(crate) fn apply_call_return_struct_summary(
+    state: &mut Dbm,
+    dst_local: LocalId,
+    summary: &FnSummary,
+    args: &[Expr],
+    vmap: &FnVarMap,
+) {
+    if state.is_bottom() {
+        return;
+    }
+    let dst_fields: Vec<(usize, usize)> = vmap
+        .struct_field_var
+        .iter()
+        .filter_map(|(&(l, fi), &fv)| (l == dst_local).then_some((fi, fv)))
+        .collect();
+    if dst_fields.is_empty() {
+        return;
+    }
+    let sid = vmap.local_struct_id.get(&dst_local).copied();
+    let dst_fv_set: BTreeSet<usize> = dst_fields.iter().map(|&(_, fv)| fv).collect();
+
+    if !summary.requires_clauses.is_empty()
+        && !check_call_requires(state, summary, args, vmap)
+            .iter()
+            .all(|(ok, _)| *ok)
+    {
+        for (fi, fv) in dst_fields {
+            state.forget(fv);
+            if let Some(s) = sid
+                && let Some(&(rlo, rhi)) = vmap.struct_field_ranges.get(&(s, fi))
+            {
+                state.add_range(fv, rlo, rhi);
+            }
+        }
+        return;
+    }
+
+    let skip_va_rel = args.iter().any(|a| {
+        matches!(a.ty, Ty::ValueArray(_)) || crate::verify_v010::expr_has_va_havoc(a)
+    });
+    // Pre-compute all relational links BEFORE forgetting any destination field var (in case `dst_local` appears in `args`).
+    let mut pending_rels: Vec<(usize, usize, i128, i128)> = Vec::new();
+    for &(fi, fv) in &dst_fields {
+        if let Some(rels) = summary.ret_field_rel_params.get(&fi) {
+            for &(pi, lo_off, hi_off) in rels {
+                if !skip_va_rel
+                    && let Some(arg) = args.get(pi)
+                    && let Some(lv) = eval_lin_expr(arg, state, vmap)
+                    && !dst_fv_set.contains(&lv.var)
+                    && !vmap.global_va_len_vars.contains(&lv.var)
+                    && !vmap.param_va_len_vars.contains(&lv.var)
+                {
+                    pending_rels.push((fv, lv.var, lo_off + lv.off, hi_off + lv.off));
+                }
+            }
+        }
+        if let Some(lrels) = summary.ret_field_rel_lens.get(&fi) {
+            for &(pi, lo_off, hi_off) in lrels {
+                if !skip_va_rel
+                    && let Some(arg) = args.get(pi)
+                    && !matches!(arg.ty, Ty::ValueArray(_))
+                {
+                    let bref = match arg.kind {
+                        ExprKind::Local(l) => Some(BufRef::Local(l)),
+                        ExprKind::Global(g) => Some(BufRef::Global(g)),
+                        _ => None,
+                    };
+                    if let Some(br) = bref
+                        && let Some(&lvar) = vmap.len_var.get(&br)
+                        && !dst_fv_set.contains(&lvar)
+                        && !vmap.global_va_len_vars.contains(&lvar)
+                        && !vmap.param_va_len_vars.contains(&lvar)
+                    {
+                        pending_rels.push((fv, lvar, lo_off, hi_off));
+                    }
+                }
+            }
+        }
+    }
+
+    for &(fi, fv) in &dst_fields {
+        state.forget(fv);
+        if let Some(&(lo, hi)) = summary.ret_field_bounds.get(&fi) {
+            state.add_range(fv, lo, hi);
+        }
+        if let Some(s) = sid
+            && let Some(&(rlo, rhi)) = vmap.struct_field_ranges.get(&(s, fi))
+        {
+            state.add_range(fv, rlo, rhi);
+        }
+    }
+    for (fv, var, lo_off, hi_off) in pending_rels {
+        if hi_off < I53_MAX_128 / 2 {
+            state.add_diff(fv, var, hi_off);
+        }
+        if lo_off > I53_MIN_128 / 2 {
+            state.add_diff(var, fv, -lo_off);
         }
     }
 }
@@ -839,6 +1047,7 @@ fn prove_diff_measure_decreases(
         param_va_len_vars: vmap.param_va_len_vars.clone(),
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
+        result_field_vars: vmap.result_field_vars.clone(),
         names: ext_names,
         thresholds: vmap.thresholds.clone(),
     };

@@ -62,8 +62,15 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     }
     let uses_print = module_uses_print(module);
     let uses_print_f64 = module_uses_print_f64(module);
+    let (uses_fmt_basic, uses_fmt_f64) = crate::emit_c_f64::module_uses_buf_format(module);
     if opts.emit_main || uses_print {
         out.push_str("#include <stdio.h>\n#include <stdlib.h>\n");
+    }
+    if uses_fmt_basic {
+        out.push_str(crate::emit_c_f64::IBX_BUF_FORMAT_BASIC_H);
+    }
+    if uses_print_f64 || uses_fmt_f64 {
+        out.push_str(crate::emit_c_f64::ibx_fmt_f64_h());
     }
     if uses_print_f64 {
         out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
@@ -302,6 +309,9 @@ fn emit_fn_prototypes(
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             unchecked_depends_on_requires: false,
+            is_monomorph_clone: false,
+            is_synthetic_cb: false,
+            source_template_sym: None,
             span: 0,
         };
         let mut fe = FnCEmitter {
@@ -928,6 +938,7 @@ impl<'a> FnCEmitter<'a> {
                 scrutinee,
                 arms,
                 default_body,
+                exhaustive_proved,
                 ..
             } => {
                 let s_val = self.eval_expr(scrutinee);
@@ -951,6 +962,11 @@ impl<'a> FnCEmitter<'a> {
                     self.indent -= 1;
                     self.write_indent();
                     self.out.push_str("}\n");
+                } else if *exhaustive_proved {
+                    self.write_indent();
+                    self.out.push_str(
+                        "default: IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"non-exhaustive switch\");\n",
+                    );
                 }
                 self.indent -= 1;
                 self.write_indent();

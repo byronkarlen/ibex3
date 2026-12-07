@@ -897,6 +897,17 @@ impl Checker {
         )
     }
 
+    /// Public-crate helper to detect whether `ty` mentions any name in `names`.
+    pub(crate) fn ts_type_mentions_unresolved_pub(
+        ty: &TSType<'_>,
+        names: &rustc_hash::FxHashSet<String>,
+    ) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        ts_type_mentions_unresolved(ty, names)
+    }
+
     /// Resolve type aliases order-independently (fixpoint over forward alias references).
     pub(crate) fn resolve_pending_aliases<'a>(&mut self, pending_aliases: Vec<(SymId, &'a TSType<'a>, u32)>) {
         let mut remaining = pending_aliases;

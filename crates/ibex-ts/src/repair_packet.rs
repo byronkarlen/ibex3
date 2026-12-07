@@ -108,6 +108,7 @@ pub(crate) struct FnPacketMeta<'a> {
     pub req_allowed_idents: &'a BTreeSet<String>,
     pub requires_exprs: &'a [Expr],
     pub fn_body_open_brace_end: u32,
+    pub suppress_code_patches: bool,
 }
 
 /// Context for pretty-printing `TypedIR` expressions into valid `.ibx.ts` syntax.
@@ -298,6 +299,25 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 "{helper}({}, {})",
                 pretty_ir_expr(buf, ctx, false),
                 pretty_ir_expr(offset, ctx, true)
+            )
+        }
+        ExprKind::BufFormatWrite {
+            kind,
+            buf,
+            offset,
+            value,
+            ..
+        } => {
+            let helper = match kind {
+                BufFormatKind::Bytes => "writeBytes",
+                BufFormatKind::I32Dec => "writeI32Dec",
+                BufFormatKind::F64Dec => "writeF64Dec",
+            };
+            format!(
+                "{helper}({}, {}, {})",
+                pretty_ir_expr(buf, ctx, false),
+                pretty_ir_expr(offset, ctx, true),
+                pretty_ir_expr(value, ctx, true)
             )
         }
         ExprKind::LengthGet { buf } => format!("{}.length", pretty_ir_expr(buf, ctx, false)),
@@ -797,15 +817,24 @@ impl<'a> FnVerifier<'a> {
         missing_bridge: String,
         allow_code_patches: bool,
     ) {
-        let guard_anchor = if self.cur_stmt_in_block {
+        let suppress = self.packet_meta.is_some_and(|m| m.suppress_code_patches);
+        let guard_anchor = if !suppress && self.cur_stmt_in_block {
             Some(self.make_anchor(self.cur_stmt_span))
         } else {
             None
         };
-        let req_anchor = self
-            .packet_meta
-            .map(|m| self.make_anchor(m.fn_body_open_brace_end));
-        let inv_anchor = self.loop_body_open_brace_end.map(|off| self.make_anchor(off));
+        let req_anchor = if suppress {
+            None
+        } else {
+            self.packet_meta
+                .map(|m| self.make_anchor(m.fn_body_open_brace_end))
+        };
+        let inv_anchor = if suppress {
+            None
+        } else {
+            self.loop_body_open_brace_end.map(|off| self.make_anchor(off))
+        };
+        let allow_code_patches = allow_code_patches && !suppress;
         let (override_obligation_id, is_refuted) = self
             .obligations
             .last()

@@ -130,15 +130,15 @@ impl Checker {
             return Ty::Error;
         };
         let (Some(lo), Some(hi)) = (
-            extract_i128_literal_type(lo_ast),
-            extract_i128_literal_type(hi_ast),
+            self.extract_ranged_bound_i128(lo_ast),
+            self.extract_ranged_bound_i128(hi_ast),
         ) else {
             self.diags.error(
                 "IBX1006",
                 span,
-                "`Ranged` bounds `Lo` and `Hi` must be integer literal types",
+                "`Ranged` bounds `Lo` and `Hi` must be integer literal types or `typeof CONST`",
                 "Refinement bounds are checked statically by Tier 1 DBM.",
-                "Use integer literal bounds such as `Ranged<0, 100>`.",
+                "Use integer literal bounds such as `Ranged<0, 100>` or `Ranged<0, typeof MAX>`.",
             );
             return Ty::Error;
         };
@@ -315,19 +315,30 @@ impl Checker {
                             3 => (&args.params[1], &args.params[2]),
                             _ => return None,
                         };
-                        let lo = extract_i128_literal_type(lo_ast)?;
-                        let hi = extract_i128_literal_type(hi_ast)?;
+                        let lo = self.extract_ranged_bound_i128(lo_ast)?;
+                        let hi = self.extract_ranged_bound_i128(hi_ast)?;
                         (lo <= hi).then_some((lo, hi))
                     }
                     "Brand" | "Readonly" | "In" | "Out" | "InOut" | "Value" => {
                         let first = r.type_arguments.as_ref()?.params.first()?;
                         self.extract_type_range(first)
                     }
-                    other => self
-                        .interner
-                        .get(other)
-                        .and_then(|s| self.type_alias_ranges.get(&s).copied()),
+                    other => self.interner.get(other).and_then(|s| {
+                        if let Some((_, nom)) = self.active_type_params.iter().rev().find(|(ps, _)| *ps == s) {
+                            return nom
+                                .brand
+                                .and_then(|b| self.types.brand_def(b))
+                                .and_then(|bd| bd.range);
+                        }
+                        self.type_alias_ranges.get(&s).copied()
+                    }),
                 }
+            }
+            TSType::TSIndexedAccessType(_) => {
+                let ns_sym = self.match_const_ns_indexed_access(ty)?;
+                self.const_namespaces
+                    .get(&ns_sym)
+                    .and_then(|ns| ns.contiguous_range)
             }
             _ => None,
         }
@@ -351,10 +362,12 @@ impl Checker {
                         let first = r.type_arguments.as_ref()?.params.first()?;
                         self.extract_type_brand(first)
                     }
-                    other => self
-                        .interner
-                        .get(other)
-                        .and_then(|s| self.type_alias_brands.get(&s).copied()),
+                    other => self.interner.get(other).and_then(|s| {
+                        if let Some((_, nom)) = self.active_type_params.iter().rev().find(|(ps, _)| *ps == s) {
+                            return nom.brand;
+                        }
+                        self.type_alias_brands.get(&s).copied()
+                    }),
                 }
             }
             _ => None,
@@ -554,6 +567,10 @@ pub(crate) fn unwrap_value_struct_literal<'a>(ty: &'a TSType<'a>) -> Option<&'a 
 
 pub(crate) fn extract_str_literal_type(ty: &TSType<'_>) -> Option<String> {
     extract_str_lit(ty)
+}
+
+pub(crate) fn extract_i128_literal_type_pub(ty: &TSType<'_>) -> Option<i128> {
+    extract_i128_literal_type(ty)
 }
 
 pub(crate) fn extract_int_literal_type(ty: &TSType<'_>) -> Option<i32> {

@@ -4,7 +4,7 @@
 //! Vitest / browsers with semantics matching Option A exact-or-trap Ibex TS C11 and JS codegen.
 
 /// Runnable ESM runtime shim matching `IBEX_TS_PRELUDE_DTS`.
-pub const IBEX_TS_PRELUDE_JS: &str = r#"// Ibex TS v0.10.0 runnable JavaScript runtime shim (`@ibex/prelude`)
+pub const IBEX_TS_PRELUDE_JS: &str = r#"// Ibex TS v0.11.0 runnable JavaScript runtime shim (`@ibex/prelude`)
 const _enc = new TextEncoder();
 const _convBuf = new ArrayBuffer(8);
 const _convU8 = new Uint8Array(_convBuf);
@@ -515,6 +515,30 @@ export class ValueArray {
     return this._items.pop();
   }
   clear() { this._items.length = 0; }
+}
+export function writeBytes(buf, off, src) {
+  const n = src.length;
+  if (!Number.isInteger(off) || off < 0 || off + n > buf.length) _trap("buffer write out of bounds");
+  if (buf.buffer === src.buffer && buf.byteOffset + off > src.byteOffset) {
+    for (let i = n - 1; i >= 0; i--) buf[off + i] = src[i];
+  } else {
+    for (let i = 0; i < n; i++) buf[off + i] = src[i];
+  }
+  return (off + n) | 0;
+}
+export function writeI32Dec(buf, off, v) {
+  const s = String(v | 0);
+  const n = s.length;
+  if (!Number.isInteger(off) || off < 0 || off + n > buf.length) _trap("buffer write out of bounds");
+  for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
+  return (off + n) | 0;
+}
+export function writeF64Dec(buf, off, v) {
+  const s = String(v);
+  const n = s.length;
+  if (!Number.isInteger(off) || off < 0 || off + n > buf.length) _trap("buffer write out of bounds");
+  for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
+  return (off + n) | 0;
 }
 export function print(...args) {
   const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;

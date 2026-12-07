@@ -74,8 +74,11 @@ pub fn emit_kt(module: &Module, stem: &str, jvm_package: &str) -> String {
         let name = code.c_const_suffix().strip_prefix("IBX_").unwrap_or("TRAP");
         let _ = writeln!(out, "    const val {name}: Int = {}", code as u32);
     }
+    let exp_slabs = crate::trap::exported_slab_structs(module);
     for s in &module.types.structs {
-        if let Some(stride) = s.slab_stride {
+        if exp_slabs.contains(&s.id)
+            && let Some(stride) = s.slab_stride
+        {
             let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
             let _ = writeln!(out, "    const val {su}_SLAB_STRIDE: Int = {stride}");
         }

@@ -9,23 +9,34 @@
 
 pub mod certify;
 mod certify_alias;
+mod certify_out;
 mod certify_scan;
 pub mod check;
+mod check_assign;
 mod check_call;
+mod check_const;
 mod check_expr;
+mod check_member;
 mod check_refine;
 mod check_spec;
 mod check_stmt;
+mod check_types;
 mod check_v010;
+mod check_v011;
+mod check_v011_gen;
 mod check_v02;
 pub mod diag;
 pub mod emit_bundle;
 pub mod emit_c;
 mod emit_c_contracts;
 mod emit_c_expr;
+mod emit_c_f64;
+mod emit_c_header;
 mod emit_c_old;
+mod emit_c_ops;
 pub mod emit_c_rt;
 pub mod emit_js;
+mod emit_js_stmt;
 mod emit_js_rt;
 pub mod emit_kt;
 mod emit_kt_pod;
@@ -50,9 +61,11 @@ pub mod verify_farkas;
 mod verify_ranged;
 pub mod verify_summary;
 pub mod verify_t1;
+mod verify_t1_expr;
 pub mod verify_t15;
 mod verify_t1_eval;
 mod verify_t1_loops;
+mod verify_t1_vars;
 mod verify_trap;
 mod verify_v010;
 
@@ -242,3 +255,5 @@ mod v0105_tests;
 mod v0107_tests;
 #[cfg(test)]
 mod v01010_tests;
+#[cfg(test)]
+mod v011_tests;

@@ -62,15 +62,17 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
         ExprKind::ResultVal => vmap.result_var.map(|v| LinVal { var: v, off: 0 }),
         ExprKind::FieldGet {
             base, field_idx, ..
-        } => {
-            if let ExprKind::Local(l) = base.kind {
-                vmap.struct_field_var
-                    .get(&(l, *field_idx))
-                    .map(|&v| LinVal { var: v, off: 0 })
-            } else {
-                None
-            }
-        }
+        } => match base.kind {
+            ExprKind::Local(l) => vmap
+                .struct_field_var
+                .get(&(l, *field_idx))
+                .map(|&v| LinVal { var: v, off: 0 }),
+            ExprKind::ResultVal => vmap
+                .result_field_vars
+                .get(field_idx)
+                .map(|&v| LinVal { var: v, off: 0 }),
+            _ => None,
+        },
         ExprKind::UnionTag { base, .. } => {
             if let ExprKind::Local(l) = base.kind {
                 vmap.union_tag_var.get(&l).map(|&v| LinVal { var: v, off: 0 })
@@ -280,9 +282,12 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         }
         ExprKind::FieldGet { base, struct_id, field_idx } => {
             let mut iv = type_bounds(e.ty);
-            if let ExprKind::Local(l) = base.kind
-                && let Some(&v) = vmap.struct_field_var.get(&(l, *field_idx))
-            {
+            let dbm_v = match base.kind {
+                ExprKind::Local(l) => vmap.struct_field_var.get(&(l, *field_idx)).copied(),
+                ExprKind::ResultVal => vmap.result_field_vars.get(field_idx).copied(),
+                _ => None,
+            };
+            if let Some(v) = dbm_v {
                 let (lo, hi) = state.bounds(v);
                 if let Some((tlo, thi)) = iv { iv = Some(clamp_bounds(lo, hi, tlo, thi)); }
             }
@@ -715,13 +720,23 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             .filter_map(|(&(l, fi), &v)| (l == dst).then_some((fi, v)))
             .collect();
         match &rhs.kind {
-            ExprKind::StructLit { fields, .. } => {
-                // Evaluate fields left-to-right with rolling havoc; if ANY field has VA havoc,
+            ExprKind::StructLit {
+                fields,
+                eval_order,
+                ..
+            } => {
+                // Evaluate fields in source order with rolling havoc; if ANY field has VA havoc,
                 // never bind stale relational `LinVal` edges across field effects and persist post-havoc state.
                 let any_havoc = fields.iter().any(crate::verify_v010::expr_has_va_havoc);
                 let mut cur_s = state.clone();
                 let mut updates = Vec::with_capacity(field_vars.len());
-                for (fi, fe) in fields.iter().enumerate() {
+                let order: Vec<usize> = if eval_order.len() == fields.len() {
+                    eval_order.clone()
+                } else {
+                    (0..fields.len()).collect()
+                };
+                for fi in order {
+                    let fe = &fields[fi];
                     if let Some(&(_, fv)) = field_vars.iter().find(|&&(f, _)| f == fi) {
                         let lin = if any_havoc { None } else { eval_lin_expr(fe, &cur_s, vmap) };
                         let iv = eval_interval(fe, &cur_s, vmap);
@@ -887,6 +902,42 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             state.forget(dv);
             state.add_diff(src_v, dv, -delta_lo);
             state.add_diff(dv, src_v, delta_hi);
+        }
+        return;
+    }
+
+    // Non-negative integer division/modulo relational bounds:
+    //   `a >= 0 && b >= 1 => 0 <= idiv(a, b) <= a` and `0 <= imod(a, b) <= min(a, b - 1)`.
+    if let ExprKind::IntDiv { op, left, right, .. } = &rhs.kind
+        && let (Some((al, ah)), Some((bl, bh))) = (
+            eval_interval(left, state, vmap),
+            eval_interval(right, state, vmap),
+        )
+        && al >= 0
+        && bl >= 1
+    {
+        let a_lin = eval_lin_expr(left, state, vmap);
+        let b_lin = eval_lin_expr(right, state, vmap);
+        let is_mod = matches!(
+            op,
+            IntDivOp::CheckedImod | IntDivOp::CheckedUmod | IntDivOp::CheckedI53Mod
+        );
+        let hi_bound = if is_mod {
+            ah.min(bh.saturating_sub(1))
+        } else {
+            ah
+        };
+        let a_diff = a_lin.filter(|l| l.var != dv);
+        let b_diff = b_lin.filter(|l| l.var != dv);
+        state.forget(dv);
+        state.add_range(dv, 0, hi_bound);
+        if let Some(al) = a_diff {
+            state.add_diff(dv, al.var, al.off);
+        }
+        if is_mod
+            && let Some(bl) = b_diff
+        {
+            state.add_diff(dv, bl.var, bl.off - 1);
         }
         return;
     }
@@ -1283,9 +1334,13 @@ pub(crate) fn e_cond_mentions_result(e: &Expr) -> bool {
         | ExprKind::IntDiv { left, right, .. } => {
             e_cond_mentions_result(left) || e_cond_mentions_result(right)
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } | ExprKind::Old(arg) | ExprKind::RangedCheck { expr: arg, .. } => {
-            e_cond_mentions_result(arg)
-        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. } => e_cond_mentions_result(arg),
         ExprKind::Ternary {
             cond,
             then_expr,

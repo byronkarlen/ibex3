@@ -58,7 +58,10 @@ pub(crate) fn run_no_requires_ranged_closure(
                 .map(|b| b.alias_name.as_str());
             let mut req_idents: BTreeSet<String> = immut_globals.iter().cloned().collect();
             for &pid in &f.params {
-                req_idents.insert(f.locals[pid.0 as usize].name.clone());
+                let l = &f.locals[pid.0 as usize];
+                if !l.is_capture {
+                    req_idents.insert(l.name.clone());
+                }
             }
             let pm = FnPacketMeta {
                 local_brands: &local_brands,
@@ -73,6 +76,7 @@ pub(crate) fn run_no_requires_ranged_closure(
                 req_allowed_idents: &req_idents,
                 requires_exprs: &[],
                 fn_body_open_brace_end: f.body_open_brace_end,
+                suppress_code_patches: f.is_monomorph_clone || f.is_synthetic_cb,
             };
             let mut tmp_pkts = Vec::new();
             let synced_body = verify_ranged_without_requires(
@@ -252,6 +256,10 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
         | (
             ExprKind::Subarray { base: fa, start: fb, end: fc, .. },
             ExprKind::Subarray { base: ta, start: tb, end: tc, .. },
+        )
+        | (
+            ExprKind::BufFormatWrite { buf: fa, offset: fb, value: fc, .. },
+            ExprKind::BufFormatWrite { buf: ta, offset: tb, value: tc, .. },
         ) => {
             sync_checked_brand_expr(fa, ta);
             sync_checked_brand_expr(fb, tb);
@@ -514,6 +522,7 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
         }
@@ -569,6 +578,7 @@ pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_touches_global_va(cond)
                 || expr_touches_global_va(then_expr)
@@ -661,7 +671,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
             havoc_push_effects(state, cond, vmap);
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
@@ -784,7 +795,8 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
             collect_pushed_locals_expr(cond, out);
             collect_pushed_locals_expr(then_expr, out);
             collect_pushed_locals_expr(else_expr, out);
@@ -848,7 +860,14 @@ pub(crate) fn reset_runtime_unchecked_stmts(stmts: &mut [Stmt]) {
                 }
                 reset_runtime_unchecked_stmts(default_body);
             }
-            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            Stmt::SwitchInt {
+                scrutinee,
+                arms,
+                default_body,
+                exhaustive_proved,
+                ..
+            } => {
+                *exhaustive_proved = false;
                 reset_runtime_unchecked_expr(scrutinee);
                 for (_, b) in arms {
                     reset_runtime_unchecked_stmts(b);
@@ -878,6 +897,18 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
             reset_runtime_unchecked_expr(val);
             reset_runtime_unchecked_expr(lo);
             reset_runtime_unchecked_expr(hi);
+        }
+        ExprKind::BufFormatWrite {
+            buf,
+            offset,
+            value,
+            unchecked,
+            ..
+        } => {
+            *unchecked = false;
+            reset_runtime_unchecked_expr(buf);
+            reset_runtime_unchecked_expr(offset);
+            reset_runtime_unchecked_expr(value);
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
@@ -930,7 +961,7 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) => {}
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
 }
 
@@ -1027,6 +1058,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             taint_callees_in_expr(cond, summaries);
             taint_callees_in_expr(then_expr, summaries);
@@ -1051,7 +1083,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) => {}
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
 }
 
@@ -1085,7 +1117,7 @@ fn subst_expr_checked_inner(
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) => e.kind.clone(),
+        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => e.kind.clone(),
         ExprKind::Bin { op, left, right } => ExprKind::Bin {
             op: *op,
             left: Box::new(subst_expr_checked_inner(left, map)?),
@@ -1160,6 +1192,19 @@ fn subst_expr_checked_inner(
             offset: Box::new(subst_expr_checked_inner(offset, map)?),
             unchecked: *unchecked,
         },
+        ExprKind::BufFormatWrite {
+            kind,
+            buf,
+            offset,
+            value,
+            unchecked,
+        } => ExprKind::BufFormatWrite {
+            kind: *kind,
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            offset: Box::new(subst_expr_checked_inner(offset, map)?),
+            value: Box::new(subst_expr_checked_inner(value, map)?),
+            unchecked: *unchecked,
+        },
         ExprKind::OpenSlab { struct_id, bytes } => ExprKind::OpenSlab {
             struct_id: *struct_id,
             bytes: Box::new(subst_expr_checked_inner(bytes, map)?),
@@ -1226,15 +1271,33 @@ fn subst_expr_checked_inner(
             op: *op,
             args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
         },
-        ExprKind::StructLit { struct_id, fields } => ExprKind::StructLit {
+        ExprKind::StructLit {
+            struct_id,
+            fields,
+            eval_order,
+        } => ExprKind::StructLit {
             struct_id: *struct_id,
-            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+            fields: fields
+                .iter()
+                .map(|a| subst_expr_checked_inner(a, map))
+                .collect::<Option<Vec<_>>>()?,
+            eval_order: eval_order.clone(),
         },
-        ExprKind::UnionLit { union_id, arm_tag, struct_id, fields } => ExprKind::UnionLit {
+        ExprKind::UnionLit {
+            union_id,
+            arm_tag,
+            struct_id,
+            fields,
+            eval_order,
+        } => ExprKind::UnionLit {
             union_id: *union_id,
             arm_tag: *arm_tag,
             struct_id: *struct_id,
-            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+            fields: fields
+                .iter()
+                .map(|a| subst_expr_checked_inner(a, map))
+                .collect::<Option<Vec<_>>>()?,
+            eval_order: eval_order.clone(),
         },
         ExprKind::CallParam { .. } | ExprKind::Quantifier { .. } => return None,
     };

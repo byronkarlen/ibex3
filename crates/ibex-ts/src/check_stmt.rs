@@ -91,6 +91,15 @@ impl Checker {
                             }
                             let init = self.check_expr(init_ast, declared, ctx);
                             let ty = declared.unwrap_or(init.ty);
+                            if matches!(ty, Ty::Fn(_)) {
+                                self.diags.error(
+                                    "IBX1005",
+                                    d.span.start,
+                                    format!("Local variable `{name}` cannot hold a function value"),
+                                    "Ibex TS callbacks are strictly downward-only and cannot be stored in locals (`LLP 0020.009 M1.3`).",
+                                    "Pass the arrow or named function directly as a call argument.",
+                                );
+                            }
                             if matches!(ty, Ty::ValueArray(_))
                                 && !crate::check_v010::va_expr_is_fresh_owned(&init)
                             {
@@ -675,15 +684,13 @@ impl Checker {
                         "End this `case` with `break;`, `return`, or `continue;`.",
                     );
                 }
-                let const_val = extract_const_i32_expr(test).or_else(|| {
-                    if let Expression::Identifier(id) = test
-                        && let Some(sym) = self.interner.get(id.name.as_str())
-                    {
-                        self.const_i32_globals.get(&sym).copied()
-                    } else {
-                        None
+                let const_val = match self.eval_const_scalar_ast(test, true) {
+                    Some(crate::check_v011::ConstScalar::I32(v)) => Some(v),
+                    Some(crate::check_v011::ConstScalar::U32(v)) if v <= i32::MAX as u32 => {
+                        Some(v as i32)
                     }
-                });
+                    _ => extract_const_i32_expr(test),
+                };
                 if let Some(v) = const_val {
                     if disc.ty == Ty::U32 && v < 0 {
                         self.diags.error(
@@ -730,6 +737,7 @@ impl Checker {
             scrutinee: disc,
             arms,
             default_body,
+            exhaustive_proved: false,
             span: sw.span.start,
         });
     }

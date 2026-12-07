@@ -617,7 +617,8 @@ impl Checker {
             | ExprKind::NewValueArray { .. }
             | ExprKind::ValueArrayPush { .. }
             | ExprKind::ValueArrayPop { .. }
-            | ExprKind::ValueArrayClear { .. } => {
+            | ExprKind::ValueArrayClear { .. }
+            | ExprKind::BufFormatWrite { .. } => {
                 self.diags.error(
                     "IBX1042",
                     e.span,

@@ -65,11 +65,84 @@ pub struct LockCheckReport {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Snapshot the canonical pre-monomorph theorem surface of a HOF or generic template function
+/// (`LLP 0020.009 M1.3/M2.1`) before monomorphization erases the polymorphic template.
+pub(crate) fn snapshot_template_spec(
+    f: &Function,
+    module: &Module,
+    diags: &crate::diag::DiagBag,
+) -> crate::ir::TemplateSpecSurface {
+    let (line, col) = diags.line_col(f.span);
+    let mut sig = String::new();
+    for (pi, &pid) in f.params.iter().enumerate() {
+        if pi > 0 {
+            sig.push(',');
+        }
+        let l = &f.locals[pid.0 as usize];
+        let mode = match l.param_mode {
+            ParamMode::In => "In",
+            ParamMode::Out => "Out",
+            ParamMode::InOut => "InOut",
+        };
+        let _ = write!(sig, "{mode}:{}", ty_lock_sig(l.ty, module));
+        if let Some((lo, hi)) = l.range {
+            let _ = write!(sig, "[{lo}..{hi}]");
+        }
+        if let Some(b) = l.brand {
+            let _ = write!(sig, "@{}", module.interner.resolve(b));
+        }
+    }
+    let _ = write!(sig, "->{}", ty_lock_sig(f.ret_ty, module));
+    if let Some((lo, hi)) = f.ret_range {
+        let _ = write!(sig, "[{lo}..{hi}]");
+    }
+    if let Some(b) = f.ret_brand {
+        let _ = write!(sig, "@{}", module.interner.resolve(b));
+    }
+    let facets = req_facets_list(f.req);
+    let mut requires = Vec::new();
+    let mut ensures = Vec::new();
+    for s in &f.body {
+        match s {
+            Stmt::Contract {
+                kind: ContractKind::Requires,
+                cond,
+                ..
+            } => requires.push(canonical_expr(cond, f, module)),
+            Stmt::Contract {
+                kind: ContractKind::Ensures,
+                cond,
+                ..
+            } => ensures.push(canonical_expr(cond, f, module)),
+            _ => break,
+        }
+    }
+    let mut hints = Vec::new();
+    collect_proof_hints(&f.body, f, module, &mut hints);
+    crate::ir::TemplateSpecSurface {
+        name: f.name.clone(),
+        sym: f.sym,
+        exported: f.exported,
+        signature: sig,
+        facets,
+        requires,
+        ensures,
+        hints,
+        line,
+        col,
+    }
+}
+
 impl ModuleTheoremLock {
     /// Extract the span-free theorem lock directly from a certified module.
     pub fn from_checked(checked: &CheckedModule) -> Self {
-        let mut functions = Vec::with_capacity(checked.module.functions.len());
+        let mut functions = Vec::with_capacity(
+            checked.module.functions.len() + checked.module.template_specs.len(),
+        );
         for (i, f) in checked.module.functions.iter().enumerate() {
+            if f.is_monomorph_clone || f.is_synthetic_cb {
+                continue;
+            }
             let entry = checked.report.functions.get(i);
             let tier = entry.map_or("T1", |e| e.tier).to_owned();
             let fn_file = entry.map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
@@ -145,6 +218,55 @@ impl ModuleTheoremLock {
                 facets,
                 requires,
                 ensures,
+                theorem_hash: sha256_hex(th_raw.as_bytes()),
+                proof_hint_hash: sha256_hex(hint_raw.as_bytes()),
+            });
+        }
+        // Lock canonical pre-monomorph HOF & generic templates with worst-tier aggregation (`LLP 0020.009 M1.3`).
+        let rank = |t: &str| match t {
+            "T0" => 0u8,
+            "T1" => 1u8,
+            "T2" => 2u8,
+            _ => 3u8,
+        };
+        for tmpl in &checked.module.template_specs {
+            let mut worst_tier: Option<&str> = None;
+            for (i, f) in checked.module.functions.iter().enumerate() {
+                if f.source_template_sym == Some(tmpl.sym) {
+                    let t = checked
+                        .report
+                        .functions
+                        .get(i)
+                        .map_or("T1", |e| e.tier);
+                    worst_tier = Some(match worst_tier {
+                        Some(cur) if rank(t) <= rank(cur) => cur,
+                        _ => t,
+                    });
+                }
+            }
+            let tier = worst_tier.unwrap_or("UNINSTANTIATED").to_owned();
+            let th_raw = format!(
+                "{}|{}|{}|{}|{}|{}|{}",
+                tmpl.name,
+                tmpl.exported,
+                tmpl.signature,
+                tier,
+                tmpl.facets.join(","),
+                tmpl.requires.join(";"),
+                tmpl.ensures.join(";")
+            );
+            let hint_raw = tmpl.hints.join(";");
+            functions.push(FnTheoremSurface {
+                fn_name: tmpl.name.clone(),
+                file: checked.module.filename.clone(),
+                line: tmpl.line,
+                col: tmpl.col,
+                exported: tmpl.exported,
+                signature: tmpl.signature.clone(),
+                tier,
+                facets: tmpl.facets.clone(),
+                requires: tmpl.requires.clone(),
+                ensures: tmpl.ensures.clone(),
                 theorem_hash: sha256_hex(th_raw.as_bytes()),
                 proof_hint_hash: sha256_hex(hint_raw.as_bytes()),
             });
@@ -259,7 +381,20 @@ pub fn check_theorem_lock(
                 &mut diagnostics,
             );
         }
-        if tier_rank(&cf.tier) > tier_rank(&bf.tier) {
+        if bf.tier != "UNINSTANTIATED" && cf.tier == "UNINSTANTIATED" {
+            push_lock_viol(
+                &cf.file,
+                (cf.line, cf.col),
+                &bf.fn_name,
+                "template-uninstantiated",
+                format!(
+                    "Locked template `{}` lost all live call sites (was `{}`)",
+                    bf.fn_name, bf.tier
+                ),
+                &mut violations,
+                &mut diagnostics,
+            );
+        } else if tier_rank(&cf.tier) > tier_rank(&bf.tier) {
             push_lock_viol(
                 &cf.file,
                 (cf.line, cf.col),
@@ -583,7 +718,7 @@ fn canonical_expr_rec(
             let mut_tag = if gd.is_const { "const" } else { "let" };
             format!("g:{mut_tag}:{}#{}", gd.name, &h[..12])
         }
-        ExprKind::FnRef(fid) => format!("fn:{}", module.functions[fid.0 as usize].name),
+        ExprKind::FnRef(fid) | ExprKind::Closure { fn_id: fid, .. } => format!("fn:{}", module.functions[fid.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
         ExprKind::Old(inner) => format!("old({})", canonical_expr_rec(inner, func, module, visited)),
         ExprKind::RangedCheck {
@@ -671,6 +806,18 @@ fn canonical_expr_rec(
             "read_{kind:?}({},{})",
             canonical_expr_rec(buf, func, module, visited),
             canonical_expr_rec(offset, func, module, visited)
+        ),
+        ExprKind::BufFormatWrite {
+            kind,
+            buf,
+            offset,
+            value,
+            ..
+        } => format!(
+            "fmt_write_{kind:?}({},{},{})",
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(offset, func, module, visited),
+            canonical_expr_rec(value, func, module, visited)
         ),
         ExprKind::OpenSlab { bytes, struct_id } => format!(
             "openSlab<{}>({})",
@@ -765,7 +912,9 @@ fn canonical_expr_rec(
             let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
             format!("{}.{fname}", canonical_expr_rec(base, func, module, visited))
         }
-        ExprKind::StructLit { struct_id, fields } => {
+        ExprKind::StructLit {
+            struct_id, fields, ..
+        } => {
             let s = module.types.struct_def(*struct_id);
             let f: Vec<String> = fields
                 .iter()

@@ -74,9 +74,12 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
 "#,
     );
 
-    // Emit slab stride constants for IBSL v1 row schemas.
+    // Emit slab stride constants only for exported IBSL v1 row schemas (LLP 0020.009 M1.1).
+    let exp_slabs = crate::trap::exported_slab_structs(module);
     for s in &module.types.structs {
-        if let Some(stride) = s.slab_stride {
+        if exp_slabs.contains(&s.id)
+            && let Some(stride) = s.slab_stride
+        {
             let mut cname = to_pascal_case(&s.name);
             if let Some(first) = cname.get_mut(0..1) {
                 first.make_ascii_lowercase();

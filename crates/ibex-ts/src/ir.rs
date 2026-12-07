@@ -98,6 +98,8 @@ pub struct LocalDecl {
     pub range: Option<(i128, i128)>,
     /// Optional nominal brand tag (`Brand<T, "Tag">`).
     pub brand: Option<SymId>,
+    /// `true` when this parameter was lambda-lifted from an outer lexical scope (`LLP 0020.009 M1.3`).
+    pub is_capture: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +144,29 @@ pub struct Function {
     /// `true` when Tier 1 assumed unverified `requires(...)` preconditions on this function.
     /// Under `ContractMode::Erase`, emitters MUST NOT trust `unchecked` flags when this is set!
     pub unchecked_depends_on_requires: bool,
+    /// `true` for monomorphized HOF / generic function specializations (`LLP 0020.009 M1.3/M2.1`).
+    pub is_monomorph_clone: bool,
+    /// `true` for synthetic arrow callback functions lowered from inline arrows (`LLP 0020.009 M1.3`).
+    pub is_synthetic_cb: bool,
+    /// Source template symbol for monomorphized clones (used by `--spec-lock` and `RepairPacket`).
+    pub source_template_sym: Option<SymId>,
     pub span: u32,
+}
+
+/// Canonical pre-monomorph theorem surface of a higher-order or generic function template
+/// (`LLP 0020.009 M1.3/M2.1`), locked by `--spec-lock` with worst-tier aggregation across live clones.
+#[derive(Clone, Debug)]
+pub struct TemplateSpecSurface {
+    pub name: String,
+    pub sym: SymId,
+    pub exported: bool,
+    pub signature: String,
+    pub facets: Vec<String>,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub hints: Vec<String>,
+    pub line: u32,
+    pub col: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +176,8 @@ pub struct Module {
     pub types: TypeArena,
     pub globals: Vec<GlobalDecl>,
     pub functions: Vec<Function>,
+    /// Canonical pre-monomorph theorem surfaces for HOF and generic function templates.
+    pub template_specs: Vec<TemplateSpecSurface>,
 }
 
 impl Module {
@@ -363,6 +389,24 @@ impl MathOp {
     }
 }
 
+/// Stateless buffer-formatting builtin kind (`LLP 0020.009 M1.5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum BufFormatKind {
+    Bytes,
+    I32Dec,
+    F64Dec,
+}
+
+impl BufFormatKind {
+    pub const fn max_bytes(self) -> Option<u32> {
+        match self {
+            Self::Bytes => None,
+            Self::I32Dec => Some(11),
+            Self::F64Dec => Some(25),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub ty: Ty,
@@ -450,6 +494,8 @@ pub enum ExprKind {
         struct_id: StructId,
         /// Field values in struct declaration order.
         fields: Vec<Expr>,
+        /// Optional source evaluation order of field indices when source order differs from layout order (`LLP 0020.009 M1.2`).
+        eval_order: Vec<usize>,
     },
     UnionLit {
         union_id: UnionId,
@@ -457,6 +503,8 @@ pub enum ExprKind {
         struct_id: StructId,
         /// Payload fields in arm struct declaration order.
         fields: Vec<Expr>,
+        /// Optional source evaluation order of field indices when source order differs from layout order (`LLP 0020.009 M1.2`).
+        eval_order: Vec<usize>,
     },
     FieldGet {
         base: Box<Expr>,
@@ -559,10 +607,25 @@ pub enum ExprKind {
         offset: Box<Expr>,
         unchecked: bool,
     },
+    /// Stateless atomic buffer formatting builtin returning new byte cursor `(offset + written) as i32`
+    /// (`writeBytes`, `writeI32Dec`, `writeF64Dec` — `LLP 0020.009 M1.5`).
+    BufFormatWrite {
+        kind: BufFormatKind,
+        buf: Box<Expr>,
+        offset: Box<Expr>,
+        value: Box<Expr>,
+        unchecked: bool,
+    },
     /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
     ConstTable(ConstTableData),
     /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).
     FnRef(FnId),
+    /// Pre-monomorph read-only capturing callback passed directly to a `Ty::Fn` parameter
+    /// (guaranteed erased by `monomorphize_module` before `certify_module` — `LLP 0020.009 M1.3`).
+    Closure {
+        fn_id: FnId,
+        captures: Vec<Expr>,
+    },
     /// Call to a compile-time function parameter `cmp(a, b)` (monomorphized into `Call` before certify).
     CallParam {
         param: LocalId,
@@ -701,6 +764,9 @@ pub enum Stmt {
         scrutinee: Expr,
         arms: Vec<(i32, Vec<Stmt>)>,
         default_body: Vec<Stmt>,
+        /// Set by Tier 1 DBM when `default_body` is empty and all values in the scrutinee's
+        /// bounded interval `[lo, hi]` are covered by explicit `case` arms (`LLP 0020.009 M1.4`).
+        exhaustive_proved: bool,
         span: u32,
     },
     Return {

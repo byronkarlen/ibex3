@@ -63,6 +63,9 @@ pub(crate) struct UsedHelpers {
     pub bin_read_i32_be: bool,
     pub bin_read_u32_be: bool,
     pub bin_read_f32_be: bool,
+    pub fmt_write_bytes: bool,
+    pub fmt_write_i32_dec: bool,
+    pub fmt_write_f64_dec: bool,
     pub bin_read_f64_be: bool,
     pub bin_write_u16_be: bool,
     pub bin_write_i16_be: bool,
@@ -382,6 +385,15 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.bin_write_f64_be {
         out.push_str("function __ibxWriteF64BE(b, o, v) { if (o < 0 || o + 8 > b.length) __ibxTrap(\"binary write out of bounds\"); if (Number.isNaN(v)) { b[o] = 127; b[o + 1] = 248; b[o + 2] = 0; b[o + 3] = 0; b[o + 4] = 0; b[o + 5] = 0; b[o + 6] = 0; b[o + 7] = 0; return; } __ibxConvDv.setFloat64(0, v, false); for (let i = 0; i < 8; i++) b[o + i] = __ibxConvU8[i]; }\n");
     }
+    if u.fmt_write_bytes {
+        out.push_str("function __ibxWriteBytes(b, o, s) { const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); if (b.buffer === s.buffer && b.byteOffset + o > s.byteOffset) { for (let i = n - 1; i >= 0; i--) b[o + i] = s[i]; } else { for (let i = 0; i < n; i++) b[o + i] = s[i]; } return (o + n) | 0; }\n");
+    }
+    if u.fmt_write_i32_dec {
+        out.push_str("function __ibxWriteI32Dec(b, o, v) { const s = String(v | 0); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
+    }
+    if u.fmt_write_f64_dec {
+        out.push_str("function __ibxWriteF64Dec(b, o, v) { const s = String(v); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
+    }
     for (idx, bytes) in byte_lits.iter().enumerate() {
         let _ = write!(out, "const __ibxB{idx} = new Uint8Array([");
         for (i, &b) in bytes.iter().enumerate() {
@@ -489,6 +501,12 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::BufFormatWrite {
+            buf: cond,
+            offset: then_expr,
+            value: else_expr,
+            ..
         }
         | ExprKind::Clamp {
             val: cond,
@@ -693,6 +711,12 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
             then_expr,
             else_expr,
         }
+        | ExprKind::BufFormatWrite {
+            buf: cond,
+            offset: then_expr,
+            value: else_expr,
+            ..
+        }
         | ExprKind::Clamp {
             val: cond,
             lo: then_expr,
@@ -736,6 +760,9 @@ pub(crate) fn empty_js_fn() -> Function {
         guaranteed_disjoint_pairs: Vec::new(),
         written_params: Vec::new(),
         unchecked_depends_on_requires: false,
+        is_monomorph_clone: false,
+        is_synthetic_cb: false,
+        source_template_sym: None,
         span: 0,
     }
 }

@@ -245,9 +245,9 @@ impl LinkedSource {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 enum ExportKind {
-    Type,
+    Type(Vec<String>),
     Value,
     Function,
 }
@@ -412,8 +412,12 @@ impl LinkState {
                 Statement::ImportDeclaration(imp) => {
                     let spec = imp.source.value.as_str().unwrap_or("");
                     let span = imp.span();
+                    if crate::check_v011::validate_prelude_import(imp, &mut bag) {
+                        edits.push((span.start as usize, span.end as usize, String::new()));
+                        continue;
+                    }
                     if !(spec.starts_with("./") || spec.starts_with("../")) {
-                        // Allow `import type { ... } from "ibex-ts"` prelude imports silently.
+                        // Allow `import type { ... }` external type-only imports silently.
                         if imp.import_kind == oxc_ast::ast::ImportOrExportKind::Type {
                             edits.push((span.start as usize, span.end as usize, String::new()));
                             continue;
@@ -481,7 +485,17 @@ impl LinkState {
                             }
                         }
                         Declaration::TSTypeAliasDeclaration(t) => {
-                            exports.insert(t.id.name.as_str().to_owned(), ExportKind::Type);
+                            let tparams = t
+                                .type_parameters
+                                .as_ref()
+                                .map(|tp| {
+                                    tp.params
+                                        .iter()
+                                        .map(|p| p.name.name.as_str().to_owned())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            exports.insert(t.id.name.as_str().to_owned(), ExportKind::Type(tparams));
                         }
                         Declaration::VariableDeclaration(v) => {
                             for d in &v.declarations {
@@ -524,8 +538,15 @@ impl LinkState {
                                 format!("Add `export` to `{imported}` in `{}` or fix the name.", target.display()),
                             );
                         }
-                        Some(&kind) if imported != local => match kind {
-                            ExportKind::Type => aliases.push(format!("type {local} = {imported};")),
+                        Some(kind) if imported != local => match kind {
+                            ExportKind::Type(tparams) => {
+                                if tparams.is_empty() {
+                                    aliases.push(format!("type {local} = {imported};"));
+                                } else {
+                                    let ps = tparams.join(", ");
+                                    aliases.push(format!("type {local}<{ps}> = {imported}<{ps}>;"));
+                                }
+                            }
                             ExportKind::Value => aliases.push(format!("const {local} = {imported};")),
                             ExportKind::Function => {
                                 bag.error(

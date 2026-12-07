@@ -21,8 +21,8 @@ use crate::emit_rs_types::{
 };
 use crate::ir::Module;
 use crate::trap::{
-    IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, module_needs_init_globals,
-    sha256_bytes,
+    IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, IbxTrapCode, exported_slab_structs,
+    module_needs_init_globals, sha256_bytes,
 };
 use crate::types::{TaKind, Ty};
 
@@ -334,8 +334,11 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                 .any(|&p| matches!(f.locals[p.0 as usize].ty, Ty::SlabView(_)))
         });
     if needs_slab {
+        let exp_slabs = exported_slab_structs(module);
         for s in &module.types.structs {
-            if let Some(stride) = s.slab_stride {
+            if exp_slabs.contains(&s.id)
+                && let Some(stride) = s.slab_stride
+            {
                 let raw_snake = to_snake_case(&s.name);
                 let const_name = raw_snake.trim_start_matches("r#").to_ascii_uppercase();
                 let _ = writeln!(out, "pub const {const_name}_SLAB_STRIDE: u32 = {stride};");

@@ -280,17 +280,28 @@ function benchMain(): f64 {
     // Total = 123
     run_4arm_parity("monomorph_sort", src, "OK 123");
 
-    // Verify capturing arrow is cleanly rejected with IBX1019!
-    let bad_capture = r#"
+    // v0.11 (`LLP 0020.009 M1.3`): read-only downward capture succeeds, while mutating capture is rejected with IBX1019!
+    let ro_capture = r#"
 function apply(x: i32, f: (v: i32) => i32): i32 { return f(x); }
 export function test(bias: i32): i32 {
     return apply(10, (v: i32): i32 => (v + bias) | 0);
 }
 "#;
+    assert!(
+        check_and_certify("ro_capture.ibx.ts", ro_capture, false).is_ok(),
+        "v0.11 read-only capture should compile cleanly"
+    );
+    let bad_capture = r#"
+function apply(x: i32, f: (v: i32) => i32): i32 { return f(x); }
+export function test(bias: i32): i32 {
+    let acc: i32 = bias;
+    return apply(10, (v: i32): i32 => { acc = (acc + v) | 0; return acc; });
+}
+"#;
     let err = check_and_certify("bad_capture.ibx.ts", bad_capture, false).unwrap_err();
     assert!(
         err.iter().any(|d| d.code == "IBX1019"),
-        "expected IBX1019 capture error, got {err:?}"
+        "expected IBX1019 mutating-capture error, got {err:?}"
     );
 }
 

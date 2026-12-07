@@ -170,7 +170,16 @@ fn count_discharged_in_stmts(stmts: &[Stmt]) -> usize {
                 }
                 n += count_discharged_in_stmts(default_body);
             }
-            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            Stmt::SwitchInt {
+                scrutinee,
+                arms,
+                default_body,
+                exhaustive_proved,
+                ..
+            } => {
+                if *exhaustive_proved {
+                    n += 1;
+                }
                 n += count_discharged_in_expr(scrutinee);
                 for (_, b) in arms {
                     n += count_discharged_in_stmts(b);
@@ -206,6 +215,18 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
             count_discharged_in_expr(left) + count_discharged_in_expr(right)
+        }
+        ExprKind::BufFormatWrite {
+            buf,
+            offset,
+            value,
+            unchecked,
+            ..
+        } => {
+            usize::from(*unchecked)
+                + count_discharged_in_expr(buf)
+                + count_discharged_in_expr(offset)
+                + count_discharged_in_expr(value)
         }
         ExprKind::Un { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
@@ -494,6 +515,22 @@ function __makeArgs(params, round, outFill) {
   }
   return args;
 }
+function __deepEq(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    if (a.constructor !== b.constructor || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+    return true;
+  }
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    const k = ka[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !__deepEq(a[k], b[k])) return false;
+  }
+  return true;
+}
 function __run(fn, args, params) {
   try {
     const c = __clone(args, params);
@@ -523,6 +560,8 @@ for (const t of __auditTargets) {
       const isSafetyOrProved =
         rc.msg.indexOf("index out of bounds") !== -1 ||
         rc.msg.indexOf("ibex-ts trap: bounds") !== -1 ||
+        rc.msg.indexOf("buffer write out of bounds") !== -1 ||
+        rc.msg.indexOf("unreachable switch") !== -1 ||
         rc.msg.indexOf("binary read") !== -1 ||
         rc.msg.indexOf("binary write") !== -1 ||
         rc.msg.indexOf("division by zero") !== -1 ||
@@ -543,8 +582,8 @@ for (const t of __auditTargets) {
       }
     }
     // Violation 2: both succeeded, check return parity!
-    if (rc.ok && ro.ok && !Object.is(rc.ret, ro.ret)) {
-      __origLog("VIOLATION " + t.name + "\topt_checked_divergence\tchecked=" + rc.ret + " opt=" + ro.ret);
+    if (rc.ok && ro.ok && !__deepEq(rc.ret, ro.ret)) {
+      __origLog("VIOLATION " + t.name + "\topt_checked_divergence\tchecked=" + JSON.stringify(rc.ret) + " opt=" + JSON.stringify(ro.ret));
       break;
     }
     // Violation 3: Out<T> poison determinism check (if Out param exists and succeeded).
@@ -554,8 +593,8 @@ for (const t of __auditTargets) {
         if (t.params[i].isOut) args2[i].fill(77);
       }
       const rc2 = __run(cfn, args2, t.params);
-      if (!rc2.ok || !Object.is(rc.ret, rc2.ret)) {
-        __origLog("VIOLATION " + t.name + "\tuninit_out_read\treturn depends on initial Out<T> memory (" + rc.ret + " vs " + (rc2.ok ? rc2.ret : rc2.msg) + ")");
+      if (!rc2.ok || !__deepEq(rc.ret, rc2.ret)) {
+        __origLog("VIOLATION " + t.name + "\tuninit_out_read\treturn depends on initial Out<T> memory (" + JSON.stringify(rc.ret) + " vs " + (rc2.ok ? JSON.stringify(rc2.ret) : rc2.msg) + ")");
         break;
       }
     }

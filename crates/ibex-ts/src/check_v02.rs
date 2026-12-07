@@ -110,6 +110,110 @@ impl Checker {
     ) -> Option<Expr> {
         let span = c.span.start;
 
+        // 0. Stateless buffer-formatting builtins: `writeBytes`, `writeI32Dec`, `writeF64Dec` (`LLP 0020.009 M1.5`).
+        if let Some(fmt_kind) = match cname {
+            "writeBytes" => Some(BufFormatKind::Bytes),
+            "writeI32Dec" => Some(BufFormatKind::I32Dec),
+            "writeF64Dec" => Some(BufFormatKind::F64Dec),
+            _ => None,
+        } {
+            if c.arguments.len() != 3 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    format!("`{cname}(buf, offset, value)` expects 3 arguments"),
+                    "Stateless formatting builtins take a mutable `Uint8Array`, byte offset, and value, returning the new byte cursor `i32`.",
+                    format!("Call `{cname}(buf, pos, val)`."),
+                );
+                return Some(err_expr(span));
+            }
+            let buf = self.check_arg_v02(&c.arguments[0], None, ctx);
+            if matches!(&buf.kind, ExprKind::Local(l) if ctx.locals[l.0 as usize].is_capture) {
+                self.diags.error(
+                    "IBX1019",
+                    buf.span,
+                    format!("`{cname}` cannot mutate captured outer buffer"),
+                    "Captured outer buffers are lifted as read-only `In<T>` views (`LLP 0020.009 M1.3`).",
+                    "Pass writable output buffers as explicit parameters.",
+                );
+                return Some(err_expr(span));
+            }
+            if self.is_readonly_buf(&buf, ctx) {
+                self.diags.error(
+                    "IBX1040",
+                    buf.span,
+                    format!("`{cname}` cannot write into read-only (`Readonly<T>` / `In<T>` / `ConstTable`) buffer"),
+                    "FDAVS forbids mutating read-only buffers (LLP 0020.005 G5).",
+                    "Pass a mutable `Out<Uint8Array>` or `InOut<Uint8Array>` parameter.",
+                );
+                return Some(err_expr(span));
+            }
+            if buf.ty != Ty::TypedArray(TaKind::U8) && buf.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1008",
+                    buf.span,
+                    format!(
+                        "`{cname}` requires a mutable `Uint8Array`, found `{}`",
+                        buf.ty.display(&self.types)
+                    ),
+                    "`writeBytes`/`writeI32Dec`/`writeF64Dec` write UTF-8/ASCII bytes into a mutable `Uint8Array`.",
+                    "Pass a mutable `Uint8Array` buffer.",
+                );
+            }
+            let offset = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
+            if !offset.ty.is_int() && offset.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1003",
+                    offset.span,
+                    format!(
+                        "`{cname}` byte offset must be `i32` or `u32`, found `{}`",
+                        offset.ty.display(&self.types)
+                    ),
+                    "Formatting byte offsets must be integers.",
+                    "Pass an `i32` or `u32` byte offset.",
+                );
+            }
+            let value = match fmt_kind {
+                BufFormatKind::Bytes => {
+                    let v = self.check_arg_v02(&c.arguments[2], Some(Ty::StrSlice), ctx);
+                    if !v.ty.is_byte_source() && v.ty != Ty::Error {
+                        self.diags.error(
+                            "IBX1003",
+                            v.span,
+                            format!(
+                                "`writeBytes` source must be `StrSlice`, `BytesView`, or `Uint8Array`, found `{}`",
+                                v.ty.display(&self.types)
+                            ),
+                            "`writeBytes` copies raw UTF-8 bytes directly with zero allocation.",
+                            "Pass `bytes(\"...\")`, a `StrSlice`, `BytesView`, or `Uint8Array`.",
+                        );
+                    }
+                    v
+                }
+                BufFormatKind::I32Dec => {
+                    let v = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
+                    self.expect_type(Ty::I32, v.ty, v.span, cname);
+                    v
+                }
+                BufFormatKind::F64Dec => {
+                    let v = self.check_arg_v02(&c.arguments[2], Some(Ty::F64), ctx);
+                    self.expect_type(Ty::F64, v.ty, v.span, cname);
+                    v
+                }
+            };
+            return Some(Expr::unbranded(
+                Ty::I32,
+                span,
+                ExprKind::BufFormatWrite {
+                    kind: fmt_kind,
+                    buf: Box::new(buf),
+                    offset: Box::new(offset),
+                    value: Box::new(value),
+                    unchecked: false,
+                },
+            ));
+        }
+
         // 1. Compile-time UTF-8 byte literal: `bytes("...")`
         if cname == "bytes" {
             if c.arguments.len() != 1 {
@@ -463,9 +567,142 @@ impl Checker {
         };
         Expr::unbranded(Ty::TypedArray(kind), span, ExprKind::ConstTable(data))
     }
+}
 
-    /// Lower a non-capturing arrow function passed to a `Ty::Fn(sig_id)` parameter into a private
-    /// top-level `Function` so `monomorph.rs` specializes all call sites to direct C/JS calls.
+/// Outer lexical binding eligible for downward read-only capture by an inline arrow (`LLP 0020.009 M1.3`).
+#[derive(Clone, Debug)]
+pub(crate) struct OuterCaptureInfo {
+    pub outer_lid: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub brand: Option<SymId>,
+    pub range: Option<(i128, i128)>,
+}
+
+/// Active capture environment while type-checking a downward inline arrow callback.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CaptureEnv {
+    pub outer_locals: rustc_hash::FxHashMap<SymId, OuterCaptureInfo>,
+    /// Ordered `(outer_lid, inner_capture_lid)` pairs captured by this arrow.
+    pub captured: Vec<(LocalId, LocalId)>,
+    pub captured_by_sym: rustc_hash::FxHashMap<SymId, LocalId>,
+}
+
+/// True if `ty` is a POD struct/union that transitively contains a `BytesView`, `StrSlice`, or buffer
+/// (`LLP 0020.009 M1.3`: disallowed as a POD capture because `expr_buf_roots` tracks direct buffers only).
+pub(crate) fn ty_contains_view(ty: Ty, types: &TypeArena) -> bool {
+    match ty {
+        Ty::BytesView | Ty::StrSlice | Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::SlabView(_) => {
+            true
+        }
+        Ty::Struct(sid) => types
+            .struct_def(sid)
+            .fields
+            .iter()
+            .any(|f| ty_contains_view(f.ty, types)),
+        Ty::Union(uid) => types
+            .union_def(uid)
+            .arms
+            .iter()
+            .any(|a| ty_contains_view(Ty::Struct(a.struct_id), types)),
+        _ => false,
+    }
+}
+
+impl Checker {
+    /// Attempt to capture an outer lexical local binding read-only inside an inline arrow (`LLP 0020.009 M1.3`).
+    pub(crate) fn try_capture_outer_local(
+        &mut self,
+        sym: SymId,
+        name: &str,
+        span: u32,
+        ctx: &mut FnCtx,
+    ) -> Option<Expr> {
+        let info = {
+            let env = self.capture_env.as_ref()?;
+            if let Some(&inner_lid) = env.captured_by_sym.get(&sym) {
+                let decl = &ctx.locals[inner_lid.0 as usize];
+                return Some(Expr::branded(
+                    decl.ty,
+                    span,
+                    ExprKind::Local(inner_lid),
+                    decl.brand,
+                ));
+            }
+            env.outer_locals.get(&sym)?.clone()
+        };
+        // Reject forbidden capture types cleanly with IBX1019.
+        match info.ty {
+            Ty::ValueArray(_) => {
+                self.diags.error(
+                    "IBX1019",
+                    span,
+                    format!("Callback cannot capture `ValueArray<T>` binding `{name}`"),
+                    "`ValueArray<T>` has growable heap ownership and cannot be captured implicitly (`LLP 0020.009 M1.3`).",
+                    format!("Pass `{name}` as an explicit parameter to the higher-order helper."),
+                );
+                return Some(err_expr(span));
+            }
+            Ty::Fn(_) => {
+                self.diags.error(
+                    "IBX1019",
+                    span,
+                    format!("Callback cannot capture function parameter `{name}`"),
+                    "Capturing higher-order function values is forbidden in v0.11.",
+                    "Call the function directly or pass it as an explicit parameter.",
+                );
+                return Some(err_expr(span));
+            }
+            Ty::Struct(_) | Ty::Union(_) if ty_contains_view(info.ty, &self.types) => {
+                self.diags.error(
+                    "IBX1019",
+                    span,
+                    format!(
+                        "Callback cannot capture POD `{name}` of type `{}` containing `BytesView`/`StrSlice`",
+                        info.ty.display(&self.types)
+                    ),
+                    "Read-only POD captures must be transitively view-free so `certify_alias` sees every backing buffer root (`LLP 0020.009 M1.3`).",
+                    "Capture the `BytesView`/`StrSlice` field directly in a local variable, or pass the POD as an explicit parameter.",
+                );
+                return Some(err_expr(span));
+            }
+            _ => {}
+        }
+        let cap_idx = self.capture_env.as_ref().map_or(0, |e| e.captured.len());
+        let cap_name = format!("ibx_cap_{cap_idx}_{}", info.name);
+        let cap_sym = self.interner.intern(&cap_name);
+        let is_ro = info.ty.is_buffer();
+        let inner_lid = ctx.add_local_with_mode(
+            cap_name,
+            cap_sym,
+            info.ty,
+            true,
+            true,
+            ParamMode::In,
+            is_ro,
+        );
+        ctx.locals[inner_lid.0 as usize].range = info.range;
+        ctx.locals[inner_lid.0 as usize].brand = info.brand;
+        ctx.locals[inner_lid.0 as usize].is_capture = true;
+        if let Some(b) = info.brand {
+            ctx.local_brands.insert(inner_lid, b);
+        }
+        if let Some(env) = self.capture_env.as_mut() {
+            env.captured.push((info.outer_lid, inner_lid));
+            env.captured_by_sym.insert(sym, inner_lid);
+        }
+        Some(Expr::branded(
+            info.ty,
+            span,
+            ExprKind::Local(inner_lid),
+            info.brand,
+        ))
+    }
+}
+
+impl Checker {
+    /// Lower a downward arrow function (non-capturing or read-only capturing) passed directly to a
+    /// `Ty::Fn(sig_id)` parameter into a private top-level `Function` (`LLP 0020.009 M1.3`).
     pub(crate) fn check_non_capturing_arrow(
         &mut self,
         arrow: &ArrowFunctionExpression<'_>,
@@ -473,16 +710,20 @@ impl Checker {
         outer_ctx: &FnCtx,
     ) -> Expr {
         let span = arrow.span.start;
-        let expected_sig = match expected {
-            Some(Ty::Fn(sig_id)) => Some(self.types.fn_sig(sig_id).clone()),
-            _ => None,
+        let expected_sig = if self.in_fn_call_arg {
+            match expected {
+                Some(Ty::Fn(sig_id)) => Some(self.types.fn_sig(sig_id).clone()),
+                _ => None,
+            }
+        } else {
+            None
         };
         if expected_sig.is_none() {
             self.diags.error(
                 "IBX1005",
                 span,
-                "Arrow functions may only be passed to compile-time function parameters (`(a: T) => R`)",
-                "Ibex TS monomorphizes non-capturing callbacks at compile time with zero runtime closures.",
+                "Arrow functions may only be passed directly as arguments to compile-time function parameters (`(a: T) => R`)",
+                "Ibex TS callbacks are strictly downward-only and monomorphize at compile time with zero runtime closures (`LLP 0020.009 M1.3`).",
                 "Pass this arrow directly as an argument to a helper declaring a function parameter type, or declare a named top-level `function`.",
             );
             return err_expr(span);
@@ -499,13 +740,16 @@ impl Checker {
         }
 
         let exp = expected_sig.unwrap();
-        let ret_ty = match &arrow.return_type {
-            Some(rt) => self.resolve_type(&rt.type_annotation),
+        let mut ret_q = match &arrow.return_type {
+            Some(rt) => self.resolve_qual_type(&rt.type_annotation),
             None => exp.ret,
         };
+        let infer_ret = arrow.return_type.is_none() && ret_q.nom.ty == Ty::Error;
+        let mut ret_ty = ret_q.nom.ty;
         let mut fn_ctx = FnCtx::new(ret_ty);
-        let mut params = Vec::with_capacity(arrow.params.items.len());
-        let mut param_tys = Vec::with_capacity(arrow.params.items.len());
+        fn_ctx.ret_brand = ret_q.nom.brand;
+        let mut explicit_params = Vec::with_capacity(arrow.params.items.len());
+        let mut param_qs = Vec::with_capacity(arrow.params.items.len());
         for (idx, p) in arrow.params.items.iter().enumerate() {
             let BindingPattern::BindingIdentifier(pid) = &p.pattern else {
                 self.diags.error(
@@ -517,22 +761,61 @@ impl Checker {
                 );
                 continue;
             };
-            let pty = match &p.type_annotation {
-                Some(ann) => self.resolve_type(&ann.type_annotation),
-                None => exp.params.get(idx).copied().unwrap_or(Ty::Error),
+            let (pq, pmode, is_ro) = match &p.type_annotation {
+                Some(ann) => {
+                    let q = self.resolve_qual_type(&ann.type_annotation);
+                    let m = self.resolve_param_mode(&ann.type_annotation, q.nom.ty);
+                    let ro = m == ParamMode::In && q.nom.ty.is_buffer();
+                    (q, m, ro)
+                }
+                None => {
+                    let q = exp.params.get(idx).copied().unwrap_or(QualTy::plain(Ty::Error));
+                    let ro = matches!(q.nom.ty, Ty::BytesView | Ty::StrSlice | Ty::SlabView(_));
+                    let m = if ro { ParamMode::In } else { ParamMode::InOut };
+                    (q, m, ro)
+                }
             };
             let pname = pid.name.to_string();
             let psym = self.interner.intern(&pname);
-            let lid = fn_ctx.add_local(pname, psym, pty, false, true);
-            params.push(lid);
-            param_tys.push(pty);
+            let lid = fn_ctx.add_local_with_mode(
+                pname,
+                psym,
+                pq.nom.ty,
+                false,
+                true,
+                pmode,
+                is_ro,
+            );
+            fn_ctx.locals[lid.0 as usize].range = pq.range;
+            fn_ctx.locals[lid.0 as usize].brand = pq.nom.brand;
+            if let Some(b) = pq.nom.brand {
+                fn_ctx.local_brands.insert(lid, b);
+            }
+            explicit_params.push(lid);
+            param_qs.push(pq);
         }
 
-        // Track outer local names so if the arrow references one we report a crystal-clear IBX1019!
-        let prev_outer = std::mem::take(&mut self.outer_capture_syms);
-        for l in &outer_ctx.locals {
-            self.outer_capture_syms.insert(l.sym);
+        // Build downward read-only capture environment from the enclosing function's currently-visible scopes.
+        let mut new_cap_env = CaptureEnv::default();
+        for scope in &outer_ctx.scopes {
+            for (&osym, &olid) in scope {
+                let ol = &outer_ctx.locals[olid.0 as usize];
+                new_cap_env.outer_locals.insert(
+                    osym,
+                    OuterCaptureInfo {
+                        outer_lid: olid,
+                        name: ol.name.clone(),
+                        ty: ol.ty,
+                        brand: ol.brand,
+                        range: ol.range,
+                    },
+                );
+            }
         }
+        let prev_outer = std::mem::take(&mut self.outer_capture_syms);
+        let prev_cap_env = self.capture_env.replace(new_cap_env);
+        let prev_in_call_arg = self.in_fn_call_arg;
+        self.in_fn_call_arg = false;
 
         let mut body = Vec::new();
         match &arrow.body {
@@ -540,12 +823,29 @@ impl Checker {
                 for s in &fb.statements {
                     self.check_stmt(s, &mut fn_ctx, &mut body);
                 }
+                if infer_ret {
+                    ret_q = first_return_qual(&body).unwrap_or(QualTy::plain(Ty::Void));
+                    ret_ty = ret_q.nom.ty;
+                }
             }
             expr_body => {
-                let val = self.check_expr(expr_body.to_expression(), Some(ret_ty), &mut fn_ctx);
+                let exp_for_body = if infer_ret { None } else { Some(ret_ty) };
+                let val = self.check_expr(expr_body.to_expression(), exp_for_body, &mut fn_ctx);
                 let vspan = val.span;
+                if infer_ret {
+                    let b = self.infer_expr_brand(&val, &fn_ctx);
+                    ret_q = QualTy::new(val.ty, b, None);
+                    ret_ty = val.ty;
+                }
                 if ret_ty != Ty::Void {
                     self.expect_type(ret_ty, val.ty, vspan, "arrow return value");
+                    self.expect_brand(
+                        ret_q.nom.brand,
+                        self.infer_expr_brand(&val, &fn_ctx),
+                        ret_ty,
+                        vspan,
+                        "arrow return value",
+                    );
                     body.push(Stmt::Return {
                         value: Some(val),
                         span: vspan,
@@ -558,11 +858,58 @@ impl Checker {
                 }
             }
         }
-        self.outer_capture_syms = prev_outer;
 
-        let actual_sig_id = self.types.intern_fn_sig(param_tys, ret_ty);
+        let finished_env = self.capture_env.take().unwrap_or_default();
+        self.capture_env = prev_cap_env;
+        self.outer_capture_syms = prev_outer;
+        self.in_fn_call_arg = prev_in_call_arg;
+
+        // Prepend lifted capture parameters ahead of explicit arrow parameters.
+        let mut params = Vec::with_capacity(finished_env.captured.len() + explicit_params.len());
+        let mut capture_exprs = Vec::with_capacity(finished_env.captured.len());
+        for (outer_lid, inner_lid) in &finished_env.captured {
+            params.push(*inner_lid);
+            let ol = &outer_ctx.locals[outer_lid.0 as usize];
+            capture_exprs.push(Expr::branded(
+                ol.ty,
+                span,
+                ExprKind::Local(*outer_lid),
+                ol.brand,
+            ));
+        }
+        params.extend(explicit_params);
+
+        // Deterministic content-hashed C++17-safe name independent of module call order (`LLP 0020.009 M1.3`).
+        let src_slice = self
+            .src
+            .get(arrow.span.start as usize..arrow.span.end as usize)
+            .unwrap_or("");
+        let sig_tag = format!(
+            "{}|{}|{}|{}",
+            self.cur_fn_name,
+            src_slice,
+            finished_env.captured.len(),
+            ret_ty.display(&self.types)
+        );
+        let digest = crate::trap::sha256_hex(sig_tag.as_bytes());
+        let base_name = crate::check_v011::c_safe_mangle(
+            "ibx_cb",
+            &[self.cur_fn_name.clone(), digest[..8].to_owned()],
+        );
+        let dup_idx = {
+            let entry = self.cb_name_counts.entry(base_name.clone()).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+        let name = if dup_idx == 0 {
+            base_name
+        } else {
+            format!("{base_name}_d{dup_idx}")
+        };
+
+        let actual_sig_id = self.types.intern_fn_sig_qual(param_qs, ret_q);
         let fn_id = FnId((self.fn_sigs.len() + self.synthetic_fns.len()) as u32);
-        let name = format!("__ibx_cb_{}", self.synthetic_fns.len());
         let sym = self.interner.intern(&name);
         self.synthetic_fns.push(crate::ir::Function {
             id: fn_id,
@@ -571,8 +918,8 @@ impl Checker {
             exported: false,
             params,
             ret_ty,
-            ret_range: None,
-            ret_brand: None,
+            ret_range: ret_q.range,
+            ret_brand: ret_q.nom.brand,
             body_open_brace_end: span,
             locals: fn_ctx.locals,
             body,
@@ -581,9 +928,23 @@ impl Checker {
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             unchecked_depends_on_requires: false,
+            is_monomorph_clone: false,
+            is_synthetic_cb: true,
+            source_template_sym: None,
             span,
         });
-        Expr::unbranded(Ty::Fn(actual_sig_id), span, ExprKind::FnRef(fn_id))
+        if capture_exprs.is_empty() {
+            Expr::unbranded(Ty::Fn(actual_sig_id), span, ExprKind::FnRef(fn_id))
+        } else {
+            Expr::unbranded(
+                Ty::Fn(actual_sig_id),
+                span,
+                ExprKind::Closure {
+                    fn_id,
+                    captures: capture_exprs,
+                },
+            )
+        }
     }
 
     fn check_arg_v02(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {
@@ -606,6 +967,8 @@ impl Checker {
 pub(crate) fn extract_const_f64_expr(e: &Expression<'_>) -> Option<f64> {
     match e {
         Expression::NumericLiteral(n) => Some(n.value),
+        Expression::Identifier(id) if id.name == "NaN" => Some(f64::NAN),
+        Expression::Identifier(id) if id.name == "Infinity" => Some(f64::INFINITY),
         Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
             extract_const_f64_expr(&u.argument).map(|v| -v)
         }
@@ -615,4 +978,50 @@ pub(crate) fn extract_const_f64_expr(e: &Expression<'_>) -> Option<f64> {
         Expression::ParenthesizedExpression(p) => extract_const_f64_expr(&p.expression),
         _ => extract_const_i32_expr(e).map(|v| v as f64),
     }
+}
+
+fn first_return_qual(stmts: &[Stmt]) -> Option<QualTy> {
+    for s in stmts {
+        match s {
+            Stmt::Return { value: Some(v), .. } => return Some(QualTy::new(v.ty, v.brand, None)),
+            Stmt::Return { value: None, .. } => return Some(QualTy::plain(Ty::Void)),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(q) =
+                    first_return_qual(then_body).or_else(|| first_return_qual(else_body))
+                {
+                    return Some(q);
+                }
+            }
+            Stmt::SwitchUnion {
+                arms, default_body, ..
+            } => {
+                for a in arms {
+                    if let Some(q) = first_return_qual(&a.body) {
+                        return Some(q);
+                    }
+                }
+                if let Some(q) = first_return_qual(default_body) {
+                    return Some(q);
+                }
+            }
+            Stmt::SwitchInt {
+                arms, default_body, ..
+            } => {
+                for (_, b) in arms {
+                    if let Some(q) = first_return_qual(b) {
+                        return Some(q);
+                    }
+                }
+                if let Some(q) = first_return_qual(default_body) {
+                    return Some(q);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

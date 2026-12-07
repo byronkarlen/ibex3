@@ -305,7 +305,10 @@ impl Ty {
             return false;
         };
         let s = arena.struct_def(sid);
-        !s.fields.is_empty() && s.fields.iter().all(|f| f.ty.is_scalar())
+        !s.is_internal_only
+            && !s.is_skolem
+            && !s.fields.is_empty()
+            && s.fields.iter().all(|f| f.ty.is_scalar())
     }
 
     pub fn display(self, arena: &TypeArena) -> String {
@@ -325,8 +328,8 @@ impl Ty {
             Self::StrSlice => "StrSlice".into(),
             Self::Fn(id) => {
                 let sig = arena.fn_sig(id);
-                let ps: Vec<String> = sig.params.iter().map(|t| t.display(arena)).collect();
-                format!("({}) => {}", ps.join(", "), sig.ret.display(arena))
+                let ps: Vec<String> = sig.params.iter().map(|t| t.nom.ty.display(arena)).collect();
+                format!("({}) => {}", ps.join(", "), sig.ret.nom.ty.display(arena))
             }
             Self::Error => "<error>".into(),
         }
@@ -363,6 +366,10 @@ pub struct StructDef {
     pub c_align: u32,
     /// `IBSL` v1 row stride (multiple of 8) if every field is a flat scalar (`f64`, `i32`, `u32`, `boolean`).
     pub slab_stride: Option<u32>,
+    /// `true` for generic POD instantiations and inline anonymous `Value<{...}>` structs (non-exportable).
+    pub is_internal_only: bool,
+    /// `true` for temporary opaque Skolem placeholder structs during M2 generic body validation.
+    pub is_skolem: bool,
     pub span_start: u32,
 }
 
@@ -389,6 +396,8 @@ pub struct UnionDef {
     pub arms: Vec<UnionArm>,
     pub c_size: u32,
     pub c_align: u32,
+    /// `true` for generic tagged union instantiations (non-exportable).
+    pub is_internal_only: bool,
     pub span_start: u32,
 }
 
@@ -406,10 +415,64 @@ impl UnionDef {
     }
 }
 
+/// Nominal type identity separating erased machine `Ty` + nominal `Brand` from `Ranged` refinement (`LLP 0020.009`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct NomTy {
+    pub ty: Ty,
+    pub brand: Option<SymId>,
+}
+
+impl NomTy {
+    #[inline]
+    pub const fn plain(ty: Ty) -> Self {
+        Self { ty, brand: None }
+    }
+
+    #[inline]
+    pub const fn new(ty: Ty, brand: Option<SymId>) -> Self {
+        Self { ty, brand }
+    }
+}
+
+/// Qualified checker type combining nominal identity (`NomTy`) with optional integer refinement bounds (`LLP 0020.009`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct QualTy {
+    pub nom: NomTy,
+    pub range: Option<(i128, i128)>,
+}
+
+impl QualTy {
+    #[inline]
+    pub const fn plain(ty: Ty) -> Self {
+        Self {
+            nom: NomTy::plain(ty),
+            range: None,
+        }
+    }
+
+    #[inline]
+    pub const fn new(ty: Ty, brand: Option<SymId>, range: Option<(i128, i128)>) -> Self {
+        Self {
+            nom: NomTy::new(ty, brand),
+            range,
+        }
+    }
+
+    #[inline]
+    pub const fn ty(self) -> Ty {
+        self.nom.ty
+    }
+
+    #[inline]
+    pub const fn brand(self) -> Option<SymId> {
+        self.nom.brand
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct FnSigDef {
-    pub params: Vec<Ty>,
-    pub ret: Ty,
+    pub params: Vec<QualTy>,
+    pub ret: QualTy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -447,6 +510,13 @@ impl TypeArena {
     }
 
     pub fn intern_fn_sig(&mut self, params: Vec<Ty>, ret: Ty) -> FnSigId {
+        self.intern_fn_sig_qual(
+            params.into_iter().map(QualTy::plain).collect(),
+            QualTy::plain(ret),
+        )
+    }
+
+    pub fn intern_fn_sig_qual(&mut self, params: Vec<QualTy>, ret: QualTy) -> FnSigId {
         let def = FnSigDef { params, ret };
         if let Some(pos) = self.fn_sigs.iter().position(|s| s == &def) {
             return FnSigId(pos as u32);
@@ -475,6 +545,29 @@ impl TypeArena {
         self.union_by_sym.insert(def.sym, id);
         self.unions.push(def);
         id
+    }
+
+    /// Snapshot current `TypeArena` lengths for reversible Skolemized checking (`LLP 0020.009 M2.1`).
+    pub fn snapshot(&self) -> (usize, usize, usize, usize) {
+        (
+            self.structs.len(),
+            self.unions.len(),
+            self.fn_sigs.len(),
+            self.brand_defs.len(),
+        )
+    }
+
+    /// Restore `TypeArena` to a previous `snapshot()` cleanly without leaving dangling Skolem entries.
+    pub fn restore_snapshot(&mut self, snap: (usize, usize, usize, usize)) {
+        let (ns, nu, nf, nb) = snap;
+        for s in self.structs.drain(ns..) {
+            self.struct_by_sym.remove(&s.sym);
+        }
+        for u in self.unions.drain(nu..) {
+            self.union_by_sym.remove(&u.sym);
+        }
+        self.fn_sigs.truncate(nf);
+        self.brand_defs.truncate(nb);
     }
 
     #[inline]
@@ -887,6 +980,23 @@ declare function writeI32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex,
 declare function writeU32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u32): void;
 declare function writeF32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
 declare function writeF64LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+
+/** Stateless atomic buffer-formatting intrinsics returning updated byte cursor `i32` (LLP 0020.009 M1.5). */
+declare function writeBytes(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+  src: StrSlice | BytesView | Uint8Array,
+): i32;
+declare function writeI32Dec(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+  value: i32,
+): i32;
+declare function writeF64Dec(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+  value: f64,
+): i32;
 
 /** Compile-time read-only constant lookup tables (zero runtime allocation). */
 declare function f64Table(values: readonly number[]): Float64Array;

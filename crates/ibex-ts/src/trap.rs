@@ -118,7 +118,7 @@ impl IbxTrapCode {
 pub const IBX_SEAM_ABI_VERSION: u32 = 2;
 
 /// Emitter version string folded into cryptographic bundle hashes (`LLP 0020.004`, `LLP 0020.005`, `LLP 0020.006`).
-pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.10.11";
+pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.11.0";
 
 /// Logical recursion depth cap enforced identically in C11 and JS/`.ibc` (`IBX_TRAP_STACK`).
 pub const IBX_MAX_RECURSION_DEPTH: u32 = 256;
@@ -303,6 +303,12 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
             val: cond,
             lo: then_expr,
             hi: else_expr,
+            ..
+        }
+        | ExprKind::BufFormatWrite {
+            buf: cond,
+            offset: then_expr,
+            value: else_expr,
             ..
         } => {
             collect_callees_expr(cond, out);
@@ -688,6 +694,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for b in digest {
         let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Collect named, non-internal struct IDs referenced by exported `SlabView<Row>` parameters (`LLP 0020.009 M1.1`).
+///
+/// Prevents internal generic POD instantiations and inline anonymous `Value<{...}>` structs from
+/// leaking `*_SLAB_STRIDE` constants into C11, Rust, Swift, or Kotlin FFI bindings.
+pub(crate) fn exported_slab_structs(module: &Module) -> std::collections::BTreeSet<crate::types::StructId> {
+    let mut out = std::collections::BTreeSet::new();
+    for f in &module.functions {
+        if !f.exported {
+            continue;
+        }
+        for &pid in &f.params {
+            if let Ty::SlabView(sid) = f.locals[pid.0 as usize].ty {
+                let s = module.types.struct_def(sid);
+                if !s.is_internal_only && !s.is_skolem {
+                    out.insert(sid);
+                }
+            }
+        }
     }
     out
 }
