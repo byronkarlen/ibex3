@@ -197,7 +197,7 @@ pub(crate) fn fast_get_by_val_obj_num(
     hdr: CellHeader,
     idx: u32,
 ) -> Option<u64> {
-    if idx >= 0x7FFF_FFF0 {
+    if idx >= 0x7FFF_0000 {
         return None;
     }
     let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
@@ -253,7 +253,7 @@ pub(crate) fn fast_put_by_val_obj_num(
     idx: u32,
     val: Value,
 ) -> Option<Result<(), Value>> {
-    if idx >= 0x7FFF_FFF0 {
+    if idx >= 0x7FFF_0000 {
         return None;
     }
     let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
@@ -374,7 +374,7 @@ fn fmt_u32_stack(mut v: u32, buf: &mut [u8; 16]) -> &str {
 #[inline]
 pub(crate) fn value_as_u32_idx(v: Value) -> Option<u32> {
     let n = v.as_f64()?;
-    if n >= 0.0 && n < (0x7FFF_FFF0u32 as f64) {
+    if n >= 0.0 && n < (0x7FFF_0000u32 as f64) {
         let i = n as u32;
         if (i as f64) == n {
             return Some(i);

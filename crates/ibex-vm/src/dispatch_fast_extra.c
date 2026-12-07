@@ -1228,7 +1228,7 @@ int ibex_try_get_by_val_int_fast(
     const uint8_t *obj = cage + (uint32_t)ov;
     uint64_t hdr; memcpy(&hdr, obj, 8);
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
-    uint32_t raw_key = 0x80000000u | (uint32_t)(uint16_t)(int16_t)si;
+    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
     if (kind == CELL_ARRAY) {
         if (si >= 0) return 0;
         uint32_t props; memcpy(&props, obj + 16, 4);
@@ -1280,17 +1280,31 @@ int ibex_try_put_by_val_int_fast(
     } else if (kind != CELL_OBJECT) {
         return 0;
     }
+    if (__builtin_expect((meta & FLAG_FROZEN) != 0u, 0)) return 0;
     uint32_t sh = (uint32_t)(hdr >> 32);
-    uint32_t raw_key = 0x80000000u | (uint32_t)(uint16_t)(int16_t)si;
+    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
     const ByValEntry *be = by_val_lookup_raw_2way(vm->by_val_put, sh, raw_key);
     if (__builtin_expect(be == NULL, 0)) return 0;
-    uint32_t sk = be->slot_kind, slot = sk & 0x00ffffffu, bkind = sk >> 24, icap = meta >> 16;
+    uint32_t sk = be->slot_kind, slot = sk & 0x007fffffu, bkind = sk >> 24, icap = meta >> 16;
     uint32_t sv;
     if (__builtin_expect(!try_pack_sv_fast(vm, cage, vv, &sv), 0)) return 0;
-    if (__builtin_expect(bkind == PIC_OWN_INLINE && slot < icap, 1)) {
-        memcpy(to + 16 + (size_t)slot * 4u, &sv, 4);
-        check_write_barrier(vm, cage, to_off, sv);
-        return 1;
+    if (__builtin_expect(bkind == PIC_OWN_INLINE, 1)) {
+        if (__builtin_expect(slot < icap, 1)) {
+            memcpy(to + 16 + (size_t)slot * 4u, &sv, 4);
+            check_write_barrier(vm, cage, to_off, sv);
+            return 1;
+        }
+        uint32_t ov_off; memcpy(&ov_off, to + 8, 4);
+        if (ov_off != 0u) {
+            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+            uint32_t ov_idx = slot - icap;
+            if (ov_idx < ov_len) {
+                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
+                check_write_barrier(vm, cage, ov_off, sv);
+                return 1;
+            }
+        }
+        return 0;
     }
     if (allow_add && bkind == PIC_ADD_INLINE && slot < icap) {
         uint32_t nsh = be->new_shape_id;
@@ -1298,17 +1312,6 @@ int ibex_try_put_by_val_int_fast(
         memcpy(to + 4, &nsh, 4);
         check_write_barrier(vm, cage, to_off, sv);
         return 1;
-    }
-    if (bkind == PIC_OWN_OVERFLOW) {
-        uint32_t ov_off; memcpy(&ov_off, to + 8, 4);
-        if (ov_off != 0u) {
-            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (slot < ov_len) {
-                memcpy(cage + ov_off + 16 + (size_t)slot * 4u, &sv, 4);
-                check_write_barrier(vm, cage, ov_off, sv);
-                return 1;
-            }
-        }
     }
     return 0;
 }
@@ -1363,7 +1366,8 @@ int ibex_try_construct_coll_fast(
     uint32_t argc,
     uint64_t *out_res
 ) {
-    if (__builtin_expect(vm->gc_stress || vm->nursery_end - vm->nursery_ptr < 80u, 0)) return 0;
+    if (__builtin_expect(vm->gc_stress != 0u || vm->nursery_end < vm->nursery_ptr
+                         || vm->nursery_end - vm->nursery_ptr < 80u, 0)) return 0;
     if (argc > 1u || (argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL)) return 0;
     uint32_t kind, proto, eflags = 0u;
     if (nbid == 230u) { kind = CELL_WEAKMAP; proto = vm->weakmap_proto; eflags = 0x8000u; }
@@ -1377,9 +1381,10 @@ int ibex_try_construct_coll_fast(
     uint8_t *ea = cage + ea_off;
     uint64_t ew0 = (uint64_t)(CELL_SV_ARRAY | eflags) | ((uint64_t)8u << 32);
     uint64_t z = 0ull;
+    uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
     memcpy(ea, &ew0, 8); memcpy(ea + 8, &z, 8);
-    memcpy(ea + 16, &z, 8); memcpy(ea + 24, &z, 8);
-    memcpy(ea + 32, &z, 8); memcpy(ea + 40, &z, 8);
+    memcpy(ea + 16, &emp2, 8); memcpy(ea + 24, &emp2, 8);
+    memcpy(ea + 32, &emp2, 8); memcpy(ea + 40, &emp2, 8);
     uint8_t *co = cage + co_off;
     uint64_t cw0 = (uint64_t)kind;
     uint64_t cw1 = (uint64_t)proto | ((uint64_t)ea_off << 32);

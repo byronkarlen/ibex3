@@ -144,6 +144,28 @@ function postDec(x) { return x--; }
 const postOk = Object.is(postInc(-0), -0) && Object.is(postInc("-0"), -0)
   && Object.is(postDec(-0), -0) && Object.is(postDec("-0"), -0);
 
+// 8. Disjoint negative i16 vs 65535 by_val keys + frozen by_val_put + cross-icap negative overflow
+const negObj = { [-1]: "neg", [65535]: "big" };
+function getVal(o, k) { return o[k]; }
+const negGetOk = getVal(negObj, -1) === "neg" && getVal(negObj, 65535) === "big"
+  && getVal(negObj, -1) === "neg" && getVal(negObj, 65535) === "big";
+putVal(negObj, -1, "neg2");
+putVal(negObj, 65535, "big2");
+putVal(negObj, -1, "neg3");
+putVal(negObj, 65535, "big3");
+const negPutOk = negObj[-1] === "neg3" && negObj[65535] === "big3";
+const frz = Object.freeze({ [-1]: 10, 5: 20 });
+const warm = { [-1]: 10, 5: 20 };
+putVal(warm, -1, 11);
+putVal(warm, 5, 21);
+let threw = 0;
+try { putVal(frz, -1, 99); } catch (e) { if (e instanceof TypeError) threw++; }
+try { putVal(frz, 5, 99); } catch (e) { if (e instanceof TypeError) threw++; }
+function strictPut(o, k, v) { "use strict"; o[k] = v; }
+try { strictPut(frz, -1, 88); } catch (e) { if (e instanceof TypeError) threw++; }
+try { strictPut(frz, 5, 88); } catch (e) { if (e instanceof TypeError) threw++; }
+const frzOk = frz[-1] === 10 && frz[5] === 20 && threw === 4;
+
 console.log([
   s1.length === 3 && s2.length === 0,
   f1.join(",") === "9,9,9" && f2.join(",") === "1,2,3",
@@ -152,6 +174,7 @@ console.log([
   gSum === 3 && count === 2 && voSum === 12,
   dst.a.v === 101 && dst.b.v === 202 && arr[0].v === 303 && arr[1].v === 404,
   powOk && postOk,
+  negGetOk && negPutOk && frzOk,
 ].join(","));
 "#;
     let ibc = compile_source(
@@ -162,7 +185,7 @@ console.log([
         },
     )
     .expect("compile_source failed");
-    let expected = "true,true,true,true,true,true,true";
+    let expected = "true,true,true,true,true,true,true,true";
     assert_eq!(run_interpreted(&ibc), expected);
 
     let bin = dir.path().join("pass8_aot");

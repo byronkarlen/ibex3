@@ -1162,7 +1162,7 @@ pub(crate) fn fast_get_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(Value::UNDEFINED.raw());
     }
-    let raw_key = 0x8000_0000u32 | (i as u16 as u32);
+    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
     if kind == CellKind::Object {
         let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
         let mut tmp = crate::abi::Pic4::default();
@@ -1236,7 +1236,8 @@ fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new
 }
 
 /// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
-/// (negative `i16`), populating `vm.by_val_put` with sentinel raw key `0x8000_0000 | (i as u16)`.
+/// (negative `i16`), populating `vm.by_val_put` with disjoint sentinel raw keys
+/// (`0x8000_0000 | i` for `i >= 0`, `0xFFFF_0000 | (i as u16)` for `i < 0`).
 pub(crate) fn fast_put_by_val_i16(
     vm: &mut Vm,
     obj: Value,
@@ -1255,38 +1256,48 @@ pub(crate) fn fast_put_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(1);
     }
-    let raw_key = 0x8000_0000u32 | (i as u16 as u32);
+    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
     let epoch_before = vm.shapes.proto_epoch;
     if kind == CellKind::Object {
-        let (sh, icap) = (hdr.extra, hdr.aux() as u32);
+        let sh = hdr.extra;
         let mut tmp = crate::abi::Pic4::default();
         return Some(match crate::object::put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
             Ok(()) => {
                 if vm.shapes.proto_epoch == epoch_before {
                     if vm.shapes.is_dict(sh) {
                         if !vm.shapes.is_frozen(sh)
+                            && !vm.shapes.is_proto(sh)
                             && let Some(d) = vm.shapes.lookup(sh, atom)
                             && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
                             && (d.attrs & crate::shape::PROP_WRITABLE) != 0
+                            && d.slot <= 0x007f_ffff
                         {
-                            let sk = if d.slot < icap {
-                                (crate::abi::PIC_OWN_INLINE << 24) | d.slot
-                            } else {
-                                (crate::abi::PIC_OWN_OVERFLOW << 24) | (d.slot - icap)
-                            };
-                            record_by_val_put_raw(vm, sh, raw_key, sk, 0);
+                            record_by_val_put_raw(
+                                vm, sh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | d.slot, 0,
+                            );
                         }
                     } else {
                         let e = tmp.entries[0];
                         let k = e.kind_epoch & 0xff;
-                        if e.shape_id == sh
-                            && (k == crate::abi::PIC_OWN_INLINE
-                                || k == crate::abi::PIC_ADD_INLINE
-                                || k == crate::abi::PIC_OWN_OVERFLOW)
-                        {
-                            record_by_val_put_raw(
-                                vm, sh, raw_key, (k << 24) | (e.slot & 0x00ff_ffff), e.aux_u32,
-                            );
+                        if e.shape_id == sh {
+                            if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
+                                let real_slot = if k == crate::abi::PIC_OWN_INLINE {
+                                    e.slot
+                                } else {
+                                    e.aux_u32.wrapping_add(e.slot)
+                                };
+                                if real_slot <= 0x007f_ffff {
+                                    record_by_val_put_raw(
+                                        vm, sh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | real_slot, 0,
+                                    );
+                                }
+                            } else if (k == crate::abi::PIC_ADD_INLINE || k == crate::abi::PIC_ADD_OVERFLOW)
+                                && e.slot <= 0x007f_ffff
+                            {
+                                record_by_val_put_raw(
+                                    vm, sh, raw_key, (k << 24) | e.slot, e.aux_u32,
+                                );
+                            }
                         }
                     }
                 }
@@ -1316,18 +1327,18 @@ pub(crate) fn fast_put_by_val_i16(
                 let props = unsafe { (*(vm.heap.ptr_to_raw(ap) as *const ibex_heap::ArrayCell)).props };
                 if !ah.is_frozen_cell() && !props.is_null() {
                     let ph = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header };
-                    let (psh, picap) = (ph.extra, ph.aux() as u32);
-                    if !vm.shapes.is_frozen(psh)
+                    let psh = ph.extra;
+                    if !ph.is_frozen_cell()
+                        && !vm.shapes.is_frozen(psh)
+                        && !vm.shapes.is_proto(psh)
                         && let Some(d) = vm.shapes.lookup(psh, atom)
                         && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
                         && (d.attrs & crate::shape::PROP_WRITABLE) != 0
+                        && d.slot <= 0x007f_ffff
                     {
-                        let sk = if d.slot < picap {
-                            (crate::abi::PIC_OWN_INLINE << 24) | d.slot
-                        } else {
-                            (crate::abi::PIC_OWN_OVERFLOW << 24) | (d.slot - picap)
-                        };
-                        record_by_val_put_raw(vm, psh, raw_key, sk, 0);
+                        record_by_val_put_raw(
+                            vm, psh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | d.slot, 0,
+                        );
                     }
                 }
             }

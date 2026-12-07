@@ -309,7 +309,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                }} else if (k == CELL_OBJECT && (m & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {{");
     let _ = writeln!(out, "                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {{ if (vm->args_shapes[_ak] == len) {{ if (idx < (m >> 16)) {{ uint32_t sv; memcpy(&sv, o + 16 + (size_t)idx * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} break; }} }}");
     let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "                if (k == CELL_OBJECT && idx < 0x7ffffff0u) {{ const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx); if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val); }}");
+    let _ = writeln!(out, "                if (k == CELL_OBJECT && idx < 0x7fff0000u) {{ const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx); if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val); }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        if (ibex_try_get_by_val_int_fast(vm, cage, ov, kv, out_val)) return 1;");
@@ -354,7 +354,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    if (ibex_try_put_arr_append(vm, cage, (uint32_t)ov, o, m, len, vv)) return 1;");
     let _ = writeln!(out, "                }} else if (k == CELL_TYPED_ARRAY && idx < len) {{");
     let _ = writeln!(out, "                    if (inline_ta_put(vm, cage, o, m, idx, vv)) return 1;");
-    let _ = writeln!(out, "                }} else if (k == CELL_OBJECT && idx < 0x7ffffff0u) {{");
+    let _ = writeln!(out, "                }} else if (k == CELL_OBJECT && idx < 0x7fff0000u) {{");
     let _ = writeln!(out, "                    const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_put, len, 0x80000000u | idx); if (be != NULL && inline_by_val_put_apply(vm, cage, (uint32_t)ov, o, m, be, vv)) return 1;");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");

@@ -509,3 +509,52 @@ int ibex_try_new_set_from_array_fast(
     *out_res = PTAG_OBJECT | (uint64_t)col_off;
     return 1;
 }
+
+/* Shared C fast path for TypedArray.prototype.fill(0[, start]) on fixed-length numeric TypedArrays. */
+int ibex_try_ta_fill_zero_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t this_v,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *out_res
+) {
+    if ((this_v & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *ta = cage + (uint32_t)this_v;
+    uint64_t hdr; memcpy(&hdr, ta, 8);
+    uint32_t meta = (uint32_t)hdr, len = (uint32_t)(hdr >> 32);
+    uint16_t tk = (uint16_t)(meta >> 16);
+    if ((meta & 0xffu) != CELL_TYPED_ARRAY || (meta & FLAG_TA_AUTO_LEN) != 0u || tk > 8u) return 0;
+    uint32_t start = 0u;
+    if (argc == 2u) {
+        uint64_t sv = args[1];
+        if (sv >= FIRST_TAG_BITS) return 0;
+        double sd = u64_to_f64(sv);
+        if (sd != sd) start = 0u;
+        else {
+            double t = isfinite(sd) ? trunc(sd) : sd;
+            if (t < 0.0) {
+                double k = (double)len + t;
+                start = (k <= 0.0) ? 0u : (uint32_t)k;
+            } else {
+                start = (t >= (double)len) ? len : (uint32_t)t;
+            }
+        }
+    }
+    uint32_t ab_off; memcpy(&ab_off, ta + 8, 4);
+    if (ab_off == 0u) return 0;
+    uint32_t abm; memcpy(&abm, cage + ab_off, 4);
+    if ((abm & 0xffu) != CELL_ARRAY_BUFFER || (abm & FLAG_AB_RESIZABLE) != 0u) return 0;
+    uint8_t *dp; uint32_t avail;
+    if (!ept_resolve_typed_array_rw(vm, ta, &dp, &avail)) return 0;
+    static const uint8_t bpe_tbl[9] = { 1, 1, 1, 2, 2, 4, 4, 4, 8 };
+    uint32_t bpe = (uint32_t)bpe_tbl[tk];
+    uint64_t total_bytes = (uint64_t)len * (uint64_t)bpe;
+    if (total_bytes > (uint64_t)avail) return 0;
+    uint64_t off_bytes = (uint64_t)start * (uint64_t)bpe;
+    uint64_t fill_bytes = total_bytes - off_bytes;
+    if (vm->fuel_remaining_u64 != UINT64_MAX && fill_bytes > 256u) return 0;
+    if (fill_bytes > 0u) memset(dp + off_bytes, 0, (size_t)fill_bytes);
+    *out_res = this_v;
+    return 1;
+}

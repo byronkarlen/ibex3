@@ -329,7 +329,7 @@
                     NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                 }
             }
-            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7ffffff0u) {
+            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
                 const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx);
                 if (be != NULL) {
                     uint64_t val;
@@ -478,7 +478,7 @@
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                 }
             }
-            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7ffffff0u) {
+            if ((meta & 0xffu) == CELL_OBJECT && idx < 0x7fff0000u) {
                 const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_put, len, 0x80000000u | idx);
                 if (be != NULL && inline_by_val_put_apply(vm, cage, (uint32_t)ov, obj, meta, be, vv)) {
                     NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
