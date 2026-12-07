@@ -24,6 +24,7 @@ extern int ibex_try_array_hof_fast(
     uint32_t *io_budget, uint64_t *out_res
 );
 extern void ibex_slow_throw_proxy_set_falsy(VmState *vm) IBEX_COLD;
+extern int32_t ibex_slow_check_proxy_set_invariants(VmState *vm, uint64_t target, uint64_t key, uint64_t val) IBEX_COLD;
 extern double ibex_slow_to_number_raw(VmState *vm, uint64_t val_raw) IBEX_COLD;
 
 static inline int w21_is_truthy(const uint8_t *cage, uint64_t v) {
@@ -113,7 +114,8 @@ int ibex_try_proxy_set_fast(
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *cfm = &vm->funcs[fn_id];
-    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL, 0)) return 0;
+    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL
+        || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     uint64_t norm_key = key_v;
     if ((key_v & PTAG_MASK) != PTAG_STRING && (key_v & ETAG_MASK) != ETAG_SYMBOL) {
@@ -128,7 +130,7 @@ int ibex_try_proxy_set_fast(
                 char nb[12]; uint32_t p = 12u, n = (uint32_t)ki;
                 do { nb[--p] = (char)('0' + (n % 10u)); n /= 10u; } while (n != 0u);
                 uint32_t nl = 12u - p, sz = (16u + nl + 7u) & ~7u;
-                if (vm->nursery_ptr + sz > vm->nursery_end) return 0;
+                if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz) return 0;
                 uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
                 uint8_t *d = cage + off;
                 uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nl << 32), h1 = (uint64_t)nl << 32;
@@ -140,23 +142,40 @@ int ibex_try_proxy_set_fast(
         }
     }
 
-    CallFrame *cfp = fp + 1;
-    uint64_t *cregs = fp->regs + fp->num_regs;
+    CallFrame *hfp = fp + 1;
+    CallFrame *cfp = hfp + 1;
+    uint64_t *hregs = fp->regs + fp->num_regs;
     uint16_t cnregs = cfm->num_regs < 4u ? 4u : cfm->num_regs;
-    if (__builtin_expect(cfp >= vm->frames_end || (size_t)(vm->reg_stack_end - cregs) < (size_t)cnregs, 0)) return 0;
+    if (__builtin_expect(cfp >= vm->frames_end || (size_t)(vm->reg_stack_end - hregs) < (size_t)(3u + cnregs), 0)) return 0;
 
     CallFrame *prev_entry_fp = vm->entry_fp;
     const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
 
-    cregs[0] = PTAG_OBJECT | (uint64_t)target;
-    cregs[1] = norm_key;
-    cregs[2] = val_v;
+    /* Root (target, norm_key, val) across the trap for post-trap ES2024 §10.5.9 invariant check. */
+    hregs[0] = PTAG_OBJECT | (uint64_t)target;
+    hregs[1] = norm_key;
+    hregs[2] = val_v;
+    hfp->saved_ip = ret_ip;
+    hfp->saved_regs = fp->regs;
+    hfp->saved_ics = NULL;
+    hfp->regs = hregs;
+    hfp->closure = fp->closure;
+    hfp->this_val = fp->this_val;
+    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)3u << 32);
+    memcpy(&hfp->fn_id, &hfmeta, 8);
+    hfp->argc = 0u;
+    hfp->mod_id = fp->mod_id;
+
+    uint64_t *cregs = hregs + 3;
+    cregs[0] = hregs[0];
+    cregs[1] = hregs[1];
+    cregs[2] = hregs[2];
     cregs[3] = proxy_v;
     if (cnregs > 4u) fill_undef_regs(cregs, 4u, cnregs);
     cfp->saved_ip = ret_ip;
-    cfp->saved_regs = fp->regs;
-    cfp->saved_ics = vm->funcs[fp->fn_id].ics;
+    cfp->saved_regs = hregs;
+    cfp->saved_ics = NULL;
     cfp->regs = cregs;
     cfp->closure = trap_v;
     cfp->this_val = PTAG_OBJECT | (uint64_t)handler;
@@ -189,8 +208,35 @@ int ibex_try_proxy_set_fast(
 
     if (__builtin_expect(!w21_is_truthy(cage, trap_res), 0)) {
         vm->cur_ip = ret_ip;
+        vm->fuel_budget_left = budget;
         ibex_slow_throw_proxy_set_falsy(vm);
+        *io_budget = vm->fuel_budget_left;
         return 2;
+    }
+
+    /* Post-trap ES2024 §10.5.9 invariant check if the trap froze/restricted `target`. */
+    const uint8_t *to2 = cage + (uint32_t)hregs[0];
+    uint32_t tmeta2; memcpy(&tmeta2, to2, 4);
+    uint32_t tkind2 = tmeta2 & 0xffu;
+    int need_inv = 0;
+    if (tkind2 == CELL_OBJECT) {
+        need_inv = (tmeta2 & (FLAG_FROZEN | FLAG_OBJ_NON_CONFIG)) != 0u;
+    } else if (tkind2 == CELL_ARRAY) {
+        uint32_t tprops2; memcpy(&tprops2, to2 + 16, 4);
+        need_inv = tprops2 != 0u || (tmeta2 & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u;
+    } else {
+        need_inv = 1;
+    }
+    if (__builtin_expect(need_inv, 0)) {
+        vm->fp = hfp;
+        vm->cur_ip = ret_ip;
+        vm->fuel_budget_left = budget;
+        int32_t ok = ibex_slow_check_proxy_set_invariants(vm, hregs[0], hregs[1], hregs[2]);
+        budget = vm->fuel_budget_left;
+        vm->fp = fp;
+        *io_budget = budget;
+        if (!ok) return 2;
+        vm->cur_ip = prev_cur_ip;
     }
     return 1;
 }
@@ -264,7 +310,7 @@ static inline int sort_call_cmp(
 static inline uint32_t alloc_nursery_sv_arr(VmState *vm, uint8_t *cage, uint32_t len, uint32_t *out_st_off) {
     uint32_t sv_sz = (16u + len * 4u + 7u) & ~7u;
     uint32_t tot = sv_sz + 24u;
-    if (vm->nursery_ptr + tot > vm->nursery_end) return 0u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < tot) return 0u;
     uint32_t st_off = vm->nursery_ptr;
     uint32_t arr_off = st_off + sv_sz;
     vm->nursery_ptr = arr_off + 24u;
@@ -287,7 +333,7 @@ static inline uint32_t alloc_nursery_sv_arr(VmState *vm, uint8_t *cage, uint32_t
 static inline uint32_t alloc_nursery_dbl_arr(VmState *vm, uint8_t *cage, uint32_t len, uint32_t *out_st_off) {
     uint32_t da_sz = (16u + len * 8u + 7u) & ~7u;
     uint32_t tot = da_sz + 24u;
-    if (vm->nursery_ptr + tot > vm->nursery_end) return 0u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < tot) return 0u;
     uint32_t st_off = vm->nursery_ptr;
     uint32_t arr_off = st_off + da_sz;
     vm->nursery_ptr = arr_off + 24u;
@@ -451,7 +497,8 @@ int ibex_try_array_sort_fast(
     uint32_t fn_id = (uint32_t)(cl_hdr >> 32);
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *cfm = &vm->funcs[fn_id];
-    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL, 0)) return 0;
+    if (__builtin_expect((cfm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || cfm->code == NULL
+        || (cfm->aot_fn != NULL && vm->aot_depth >= IBEX_AOT_MAX_DEPTH), 0)) return 0;
 
     if (alen <= 1u) {
         *out_res = arr_v;

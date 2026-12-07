@@ -1375,7 +1375,7 @@ pub(crate) fn cache_ctor_proto_shape_impl(
 /// Record `PIC_OWN_GETTER` or `PIC_PROTO_GETTER` when an accessor's getter is a JS `ClosureCell`.
 #[inline]
 pub(crate) fn try_record_getter_pic(
-    vm: &Vm,
+    vm: &mut Vm,
     receiver_shape: u32,
     holder_opt: Option<ibex_value::HeapPtr32>,
     slot: u32,
@@ -1404,9 +1404,13 @@ pub(crate) fn try_record_getter_pic(
         return;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
-        Some(h) => (crate::abi::PIC_PROTO_GETTER, h.raw(), vm.shapes.proto_epoch),
+        Some(h) => {
+            if vm.heap.is_nursery(h) { vm.ephemeral_pic_dirty = true; }
+            (crate::abi::PIC_PROTO_GETTER, h.raw(), vm.shapes.proto_epoch)
+        }
         None => (crate::abi::PIC_OWN_GETTER, 0, 0),
     };
+    if (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) { vm.ephemeral_pic_dirty = true; }
     crate::object::insert_pic(
         p,
         crate::abi::PicEntry {

@@ -82,7 +82,13 @@ int ibex_try_call_native_fast(
             uint64_t a0 = slow_args[0];
             if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
                 double d = u64_to_f64(a0);
-                idx = js_to_i32(d);
+                if (d != d || d == 0.0) {
+                    idx = 0;
+                } else if (d > -1.0 && d < 2147483648.0) {
+                    idx = (int32_t)d;
+                } else {
+                    idx = -1;
+                }
             } else if (a0 != ETAG_UNDEFINED) {
                 ok = 0;
             }
@@ -678,7 +684,7 @@ int ibex_try_call_native_fast(
                                 uint8_t nb[12];
                                 uint32_t nl = inline_fmt_i32_ascii((int32_t)sv0 >> 3, nb);
                                 uint32_t sz = (16u + nl + 7u) & ~7u;
-                                if (vm->nursery_end - vm->nursery_ptr >= sz) {
+                                if (vm->nursery_end >= vm->nursery_ptr && vm->nursery_end - vm->nursery_ptr >= sz) {
                                     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
                                     uint8_t *dst = cage + off;
                                     uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nl << 32), h1 = (uint64_t)nl << 32, z = 0ull;

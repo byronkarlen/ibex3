@@ -1188,7 +1188,7 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);
             memcpy(&props, obj + 16, 4);
-            if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
+            if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000001u | proto) : 0u);
         } else if (kind == CELL_REGEXP) {
             uint32_t proto, props;
             memcpy(&proto, obj + 8, 4);

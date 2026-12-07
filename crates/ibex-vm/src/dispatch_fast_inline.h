@@ -1200,4 +1200,36 @@ static inline int inline_prim_to_f64(uint64_t v, double *out) {
     return 0;
 }
 
+/* Pure-C dense-array own-index fast check for OP_IN (returns 1 if definitely present, 0 to fall back). */
+static inline int inline_in_dense_array(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t kv,
+    uint64_t ov
+) {
+    if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT && kv < UINT64_C(0x41e0000000000000), 1)) {
+        double kd = u64_to_f64(kv);
+        if (__builtin_expect(kd >= 0.0, 1)) {
+            uint32_t ki = (uint32_t)kd;
+            if (__builtin_expect((double)ki == kd, 1)) {
+                const uint8_t *ao = cage + (uint32_t)ov;
+                uint64_t ahdr; memcpy(&ahdr, ao, 8);
+                uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32), aek = ameta >> 16;
+                uint32_t aproto, ast_off, aprops;
+                memcpy(&aproto, ao + 8, 4); memcpy(&ast_off, ao + 12, 4); memcpy(&aprops, ao + 16, 4);
+                if (__builtin_expect((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY
+                    && aek <= 1u && aprops == 0u && aproto == vm->array_proto && ast_off != 0u && ki < alen, 1)) {
+                    uint32_t st_len; memcpy(&st_len, cage + ast_off + 8, 4);
+                    if (__builtin_expect(ki < st_len, 1)) {
+                        if (aek == 0u) return 1;
+                        uint32_t sv; memcpy(&sv, cage + ast_off + 16 + (size_t)ki * 4u, 4);
+                        if (__builtin_expect(sv != SV_EMPTY, 1)) return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

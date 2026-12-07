@@ -764,6 +764,10 @@ int ibex_try_object_rest_fast(
     if (n_excl == 3u && ((args[3] & PTAG_MASK) != PTAG_STRING || (uint32_t)args[3] != re->excl[2])) return 0;
     uint32_t out_icap = re->out_icap;
     uint32_t copy_cnt = re->copy_cnt;
+    uint32_t src_icap = (uint32_t)shdr >> 16;
+    for (uint32_t i = 0u; i < copy_cnt; i++) {
+        if (__builtin_expect((uint32_t)re->src_slots[i] >= src_icap, 0)) return 0;
+    }
     uint32_t sz = (16u + out_icap * 4u + 7u) & ~7u;
     if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < sz, 0)) return 0;
     uint32_t off = vm->nursery_ptr;
@@ -1033,14 +1037,20 @@ int ibex_try_array_hof_fast(
         }
         if (__builtin_expect(!got_fast, 0)) {
             uint64_t idx_v = f64_to_u64((double)i);
-            vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
-            uint32_t has = ibex_slow_in(vm, idx_v, hregs[0]);
-            budget = vm->fuel_budget_left;
-            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
-            if (!has) {
-                if (nbid != 45u) { out_all_filled = 0; continue; }
-                elem = ETAG_UNDEFINED;
+            if (nbid == 45u) {
+                vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
+                elem = ibex_slow_get_by_val(vm, hregs[0], idx_v);
+                budget = vm->fuel_budget_left;
+                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
             } else {
+                vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
+                uint32_t has = ibex_slow_in(vm, idx_v, hregs[0]);
+                budget = vm->fuel_budget_left;
+                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) goto L_hof_err;
+                if (!has) {
+                    out_all_filled = 0;
+                    continue;
+                }
                 vm->fp = hfp; vm->cur_ip = ret_ip; vm->fuel_budget_left = budget;
                 elem = ibex_slow_get_by_val(vm, hregs[0], idx_v);
                 budget = vm->fuel_budget_left;

@@ -456,16 +456,18 @@
         });
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_STRING) & (a0 < FIRST_TAG_BITS) & ((callee_v & PTAG_MASK) == PTAG_OBJECT), 0)) {
             uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-            if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == 64u, 1)) {
+            if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == 73u, 1)) {
                 const uint8_t *sc = cage + (uint32_t)ov;
                 uint64_t shdr; memcpy(&shdr, sc, 8);
                 if (__builtin_expect(((uint32_t)shdr & (0xffu | FLAG_TWO_BYTE)) == CELL_STRING_INLINE, 1)) {
                     uint32_t slen = (uint32_t)(shdr >> 32);
                     double di = u64_to_f64(a0);
-                    int32_t ii = (int32_t)di;
-                    if (__builtin_expect((double)ii == di && ii >= 0 && (uint32_t)ii < slen, 1)) {
-                        regs[dst] = f64_to_u64((double)sc[16 + (uint32_t)ii]);
-                        NEXT_AT(ip + OP_LEN_CALL_PROP1);
+                    if (__builtin_expect(di >= 0.0 && di < (double)slen, 1)) {
+                        uint32_t ii = (uint32_t)di;
+                        if (__builtin_expect((double)ii == di, 1)) {
+                            regs[dst] = f64_to_u64((double)sc[16 + ii]);
+                            NEXT_AT(ip + OP_LEN_CALL_PROP1);
+                        }
                     }
                 }
             }
@@ -522,8 +524,13 @@
         NEXT_AT(ip + OP_LEN_INSTANCE_OF);
     }
     OP_LABEL(OP_IN, in_op) {
+        uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
+        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 1)) {
+            regs[ip[1]] = ETAG_TRUE;
+            NEXT_AT(ip + OP_LEN_IN);
+        }
         PREP_SLOW();
-        uint32_t r = ibex_slow_in(vm, regs[ip[2]], regs[ip[3]]);
+        uint32_t r = ibex_slow_in(vm, kv, ov);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_IN);

@@ -179,7 +179,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
         if (props == 0u && proto != 0u) synth = (proto == vm->map_proto) ? SYNTH_SHAPE_MAP : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
     } else if (ck == CELL_SET) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
-        if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
+        if (props == 0u && proto != 0u) synth = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000001u | proto) : 0u);
     } else if (ck == CELL_REGEXP) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 24, 4);
         if (props == 0u && proto == vm->regexp_proto) synth = SYNTH_SHAPE_REGEXP;
@@ -945,7 +945,7 @@ static __attribute__((noinline, cold)) int ibex_try_get_by_val_sym(
     } else if (kind == CELL_SET) {
         uint32_t proto, props; memcpy(&proto, o + 8, 4); memcpy(&props, o + 16, 4);
         if (props == 0u && proto != 0u) {
-            uint32_t s = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000000u | proto) : 0u);
+            uint32_t s = (proto == vm->set_proto) ? SYNTH_SHAPE_SET : (proto < 0x3fffff00u ? (0xc0000001u | proto) : 0u);
             if (s != 0u) return ibex_try_mega_get_key(vm, cage, NULL, 0u, s, mkey, out_val) == 1;
         }
     }

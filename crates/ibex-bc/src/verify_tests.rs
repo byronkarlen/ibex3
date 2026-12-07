@@ -857,3 +857,178 @@ fn pass7_cfg_join_blocks_cell_and_upval_escape_while_allowing_valid_merges() {
             .expect("dead merged Cell/Upval temp register must verify");
     }
 }
+
+#[test]
+fn pass10_pc0_backedge_loop_and_recursive_closure_upval_fixpoint() {
+    // 1. Valid function whose only jump targets PC 0 (e.g. `do { ... } while (cond)` starting
+    //    at pc 0) must NOT panic in `join_into` when `num_leaders == 1`.
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("pc0_loop_valid");
+        let mut e = Emitter::new();
+        let loop_pc = e.pos(); // pc 0
+        e.emit_u8_u8(Opcode::NewCell, 1, 0);
+        e.emit_u8_u8(Opcode::LoadCell, 0, 1);
+        let j = e.emit_jcond1(Opcode::JTrue, 0);
+        e.patch_i16(j.0, j.1, loop_pc);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        verify_function(&view, 0).expect("valid pc-0 backedge loop must verify without panic");
+    }
+
+    // 2. Exploit: single-leader function with backward jump to PC 0 smuggling an `UpvalCell`
+    //    across the backedge into `Ret` on iteration 2 MUST be rejected (`inst.cell_escape`).
+    {
+        let mut mb = ModuleBuilder::new();
+        let name = mb.intern_string("pc0_loop_cell_escape");
+        let mut e = Emitter::new();
+        let loop_pc = e.pos(); // pc 0
+        // On iter 1: r0 is Any (param 0), r1 is Any. Jump not taken? Wait: if we copy r1 -> r0
+        // at pc 0, set r1 = NewCell(r0), then conditionally jump back to pc 0, then Ret r0:
+        // iter 1: r0 = Any, r1 = Cell; backedge to pc 0 joins r1 = Cell|Any into pc 0;
+        // iter 2: Mov r0, r1 makes r0 = Cell|Any -> Ret r0 MUST fail with `inst.cell_escape`!
+        e.emit_u8_u8(Opcode::Mov, 0, 1);
+        e.emit_u8_u8(Opcode::NewCell, 1, 0);
+        let j = e.emit_jcond1(Opcode::JTrue, 2);
+        e.patch_i16(j.0, j.1, loop_pc);
+        e.emit_u8(Opcode::Ret, 0);
+        let fid = mb.add_function(FuncBuild {
+            name_str: name,
+            num_regs: 3,
+            num_params: 3,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        mb.set_entry(fid as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert_eq!(verify_function(&view, 0).unwrap_err().kind, "inst.cell_escape");
+        let mut cache = VerifyCache::new(1);
+        assert_eq!(
+            verify_function_cached(&view, 0, &mut cache).unwrap_err().kind,
+            "inst.cell_escape"
+        );
+    }
+
+    // 3. Exploit: self-recursive closure (`func_id` captures itself passing `42` into upvalue 0,
+    //    while also loading upvalue 0 as a Cell via `LoadCell`) MUST be rejected because
+    //    `dependents` must propagate root `func_id`'s own demands back to itself.
+    {
+        let mut mb = ModuleBuilder::new();
+        let s_entry = mb.intern_string("entry");
+        let s_self = mb.intern_string("self_rec");
+        let mut e0 = Emitter::new();
+        e0.emit0(Opcode::RetUndef);
+        let entry_id = mb.add_function(FuncBuild {
+            name_str: s_entry,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+        // fn 1 (self-recursive, 1 upval): builds NewClosure1(fn 1, r0=42), then LoadCell(upval 0)
+        let mut es = Emitter::new();
+        es.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        es.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1, 0);
+        es.emit_u8_u8(Opcode::GetUpval, 2, 0);
+        es.emit_u8_u8(Opcode::LoadCell, 3, 2);
+        es.emit_u8(Opcode::Ret, 1);
+        let self_id = mb.add_function(FuncBuild {
+            name_str: s_self,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: es.finish(),
+            handlers: vec![],
+        });
+        assert_eq!(self_id, 1);
+        mb.set_entry(entry_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert!(
+            verify_function(&view, self_id as u32).is_err(),
+            "self-recursive closure passing raw integer into cell-demanding upvalue must be rejected"
+        );
+    }
+
+    // 4. Exploit: mutually-recursive closures (`A -> B -> A`) where A passes `42` to B's upval 0,
+    //    B passes upval 0 to A's upval 0, and A uses upval 0 with `LoadCell` MUST be rejected!
+    {
+        let mut mb = ModuleBuilder::new();
+        let s_entry = mb.intern_string("entry");
+        let s_a = mb.intern_string("mut_a");
+        let s_b = mb.intern_string("mut_b");
+        let mut e0 = Emitter::new();
+        e0.emit0(Opcode::RetUndef);
+        let entry_id = mb.add_function(FuncBuild {
+            name_str: s_entry,
+            num_regs: 1,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e0.finish(),
+            handlers: vec![],
+        });
+        // fn 1 (A): LoadI8 r0, 42; NewClosure1 r1, fn 2 (B), r0; GetUpval r2, 0; LoadCell r3, r2; Ret r1
+        let mut ea = Emitter::new();
+        ea.emit_u8_i8(Opcode::LoadI8, 0, 42);
+        ea.emit_u8_u16_u8(Opcode::NewClosure1, 1, 2, 0);
+        ea.emit_u8_u8(Opcode::GetUpval, 2, 0);
+        ea.emit_u8_u8(Opcode::LoadCell, 3, 2);
+        ea.emit_u8(Opcode::Ret, 1);
+        let a_id = mb.add_function(FuncBuild {
+            name_str: s_a,
+            num_regs: 4,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: ea.finish(),
+            handlers: vec![],
+        });
+        // fn 2 (B): GetUpval r0, 0; NewClosure1 r1, fn 1 (A), r0; Ret r1
+        let mut eb = Emitter::new();
+        eb.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        eb.emit_u8_u16_u8(Opcode::NewClosure1, 1, 1, 0);
+        eb.emit_u8(Opcode::Ret, 1);
+        let b_id = mb.add_function(FuncBuild {
+            name_str: s_b,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 1,
+            flags: 0,
+            code: eb.finish(),
+            handlers: vec![],
+        });
+        assert_eq!((a_id, b_id), (1, 2));
+        mb.set_entry(entry_id as u32);
+        let bytes = mb.finish();
+        let view = verify_module_header(&bytes).unwrap();
+        assert!(
+            verify_function(&view, a_id as u32).is_err(),
+            "mutually-recursive closure passing raw integer into cell-demanding upvalue must be rejected"
+        );
+    }
+}

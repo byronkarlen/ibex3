@@ -16,7 +16,7 @@ use crate::vm::{BoundCallback, Vm};
 /// @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — setter PIC recording
 #[inline]
 pub(crate) fn try_record_setter_pic(
-    vm: &Vm,
+    vm: &mut Vm,
     receiver_shape: u32,
     holder_opt: Option<HeapPtr32>,
     slot: u32,
@@ -42,9 +42,13 @@ pub(crate) fn try_record_setter_pic(
         return;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
-        Some(h) => (PIC_PROTO_SETTER, h.raw(), vm.shapes.proto_epoch),
+        Some(h) => {
+            if vm.heap.is_nursery(h) { vm.ephemeral_pic_dirty = true; }
+            (PIC_PROTO_SETTER, h.raw(), vm.shapes.proto_epoch)
+        }
         None => (PIC_OWN_SETTER, 0, 0),
     };
+    if (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) { vm.ephemeral_pic_dirty = true; }
     crate::object::insert_pic(
         p,
         PicEntry {

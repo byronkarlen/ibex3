@@ -248,6 +248,8 @@ pub struct Vm {
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
     pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
+    /// True if any module IC recorded a nursery holder or dynamic synthetic-proto shape since reset.
+    pub(crate) ephemeral_pic_dirty: bool,
 }
 
 impl Vm {
@@ -504,6 +506,7 @@ impl Vm {
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
+            ephemeral_pic_dirty: false,
         })
     }
 

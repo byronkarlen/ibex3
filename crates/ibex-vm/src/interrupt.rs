@@ -184,7 +184,10 @@ impl crate::vm::Vm {
                 // Only pause at top-level pausable frames: inside nested callbacks (e.g. sort
                 // comparators) or non-pausable `call_value`, leave `Pause` pending rather than
                 // escalating into `NestedOverdraw` or misreporting `out_of_fuel`.
-                if self.allow_pause_active && self.nested_rust_depth == 0 {
+                if self.allow_pause_active
+                    && self.nested_rust_depth == 0
+                    && self.state.entry_fp == self.state.frames_base
+                {
                     self.last_pause_reason = Some(PauseReason::Interrupt);
                     self.state.fuel_slice_granted = 0;
                     self.state.status = crate::abi::DISPATCH_BUDGET;

@@ -284,22 +284,35 @@ pub fn proxy_set(
     if !ok {
         return Ok(false);
     }
-    let (tv, vv_chk) = (scope.get(h_t), scope.get(h_v));
-    if crate::object_fast::check_proxy_set_fast(scope.vm(), tv, atom, vv_chk)? {
-        return Ok(true);
+    let (tv, kv, vv_chk) = (scope.get(h_t), scope.get(h_key), scope.get(h_v));
+    verify_proxy_set_invariants(scope.vm(), tv, atom, kv, vv_chk)?;
+    Ok(true)
+}
+
+/// ES2024 §10.5.9 steps 11–12 post-trap invariant check for `Proxy [[Set]]`.
+pub(crate) fn verify_proxy_set_invariants(
+    vm: &mut Vm,
+    target: Value,
+    atom: u32,
+    key: Value,
+    val: Value,
+) -> Result<(), Value> {
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let h_k = scope.root(key);
+    let h_v = scope.root(val);
+    if crate::object_fast::check_proxy_set_fast(scope.vm(), target, atom, val)? {
+        return Ok(());
     }
-    let kv = scope.get(h_key);
+    let (tv, kv) = (scope.get(h_t), scope.get(h_k));
     let td = target_get_own_desc(scope.vm(), tv, kv)?;
     if td.is_object() {
         let h_td = scope.root(td);
-        let configurable = desc_prop_bool(scope.vm(), td, "configurable");
-        if !configurable {
+        if !desc_prop_bool(scope.vm(), td, "configurable") {
             let td = scope.get(h_td);
-            let is_acc =
-                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
+            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
             if !is_acc {
-                let writable = desc_prop_bool(scope.vm(), td, "writable");
-                if !writable {
+                if !desc_prop_bool(scope.vm(), td, "writable") {
                     let a_val = scope.vm().roots.atoms.intern("value");
                     let tval = get_prop_by_atom(scope.vm(), td, a_val);
                     let vv = scope.get(h_v);
@@ -311,8 +324,7 @@ pub fn proxy_set(
                 }
             } else {
                 let a_set = scope.vm().roots.atoms.intern("set");
-                let tset = get_prop_by_atom(scope.vm(), td, a_set);
-                if tset.is_undefined() {
+                if get_prop_by_atom(scope.vm(), td, a_set).is_undefined() {
                     return Err(scope.vm().make_type_error(
                         "'set' on proxy: trap returned truish for non-configurable accessor with undefined setter",
                     ));
@@ -320,7 +332,7 @@ pub fn proxy_set(
             }
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// ES2024 §10.5.7 `[[HasProperty]](P)`

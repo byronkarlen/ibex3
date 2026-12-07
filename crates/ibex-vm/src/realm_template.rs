@@ -907,8 +907,11 @@ impl Vm {
                 self.roots.mod_strings.truncate(tmpl.modules.len());
                 self.roots.obj_tmpl_slots.truncate(tmpl.modules.len());
             }
-            let keep_ics = shapes_unchanged && dst_old_start == tmpl.old_start;
-            let prune_ics = !keep_ics && shapes_rewound && dst_old_start == tmpl.old_start;
+            let keep_ics =
+                shapes_unchanged && !self.ephemeral_pic_dirty && dst_old_start == tmpl.old_start;
+            let prune_ics = !keep_ics
+                && (shapes_unchanged || shapes_rewound)
+                && dst_old_start == tmpl.old_start;
             let base_shapes = tmpl.shapes.len() as u32;
             let tmpl_end = tmpl.template_bytes.len() as u32;
             let old_start = tmpl.old_start;
@@ -1225,6 +1228,7 @@ impl Vm {
                 console_state,
                 kernel_aux_charged_bytes,
                 bound_fn_fast: _bound_fn_fast_invalidated,
+                ephemeral_pic_dirty,
             } = self;
 
             let crate::vm::VmRoots {
@@ -1279,6 +1283,7 @@ impl Vm {
             console_state.clear();
             *interrupted_abort = false;
             *allow_pause_active = false;
+            *ephemeral_pic_dirty = false;
             *last_pause_reason = None;
             last_throw_frames.clear();
             *last_throw_exc = Value::UNDEFINED;

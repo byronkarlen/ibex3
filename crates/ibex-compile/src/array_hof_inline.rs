@@ -45,6 +45,9 @@ fn extract_block_expr<'b, 'a>(
     body: &'b FunctionBody<'a>,
     kind: HofKind,
 ) -> Option<&'b Expression<'a>> {
+    if !body.directives.is_empty() {
+        return None;
+    }
     match body.statements.as_slice() {
         [Statement::ReturnStatement(r)] if kind != HofKind::ForEach => r.argument.as_ref(),
         [Statement::ExpressionStatement(es)] if kind == HofKind::ForEach => Some(&es.expression),
@@ -162,7 +165,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         arguments: &[Argument<'a>],
         dst: u8,
     ) -> Result<bool> {
-        if self.boundary.is_some() || self.next_reg > 224 {
+        if self.boundary.is_some() || self.active_enum.is_some() || self.next_reg > 216 {
             return Ok(false);
         }
         let Some(kind) = HofKind::from_name(member.property.name.as_str()) else {
@@ -285,12 +288,29 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             HofKind::ForEach => self.emit(Opcode::LoadUndef, &[dst]),
             HofKind::Reduce => self.expr_into(arguments[1].to_expression(), dst)?,
         }
+        let skipped_reg = if kind == HofKind::Map {
+            let r = self.alloc()?;
+            self.emit(Opcode::LoadFalse, &[r]);
+            Some(r)
+        } else {
+            None
+        };
         let body_lbl = self.ir.label();
         let next_lbl = self.ir.label();
+        let map_skip_lbl = self.ir.label();
         self.ir.branch(Opcode::JLessN, &[idx_reg, len_reg], body_lbl);
         self.ir.jump(end_lbl);
 
         self.ir.bind(body_lbl);
+        // ES2024: verify `idx in arr` before reading element / invoking callback so mid-loop
+        // mutations via aliases, getters, or `valueOf` skip deleted/shrunken holes faithfully.
+        let has_reg = self.alloc()?;
+        self.emit(Opcode::In, &[has_reg, idx_reg, arr_reg]);
+        self.ir.branch(
+            Opcode::JFalse,
+            &[has_reg],
+            if kind == HofKind::Map { map_skip_lbl } else { next_lbl },
+        );
         let elem_reg = self.alloc()?;
         self.emit(Opcode::GetByVal, &[elem_reg, arr_reg, idx_reg]);
         let saved_numbers = self.numbers.clone();
@@ -327,7 +347,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
         match kind {
             HofKind::Map => {
+                let sreg = skipped_reg.unwrap();
+                let sparse_lbl = self.ir.label();
+                self.ir.branch(Opcode::JTrue, &[sreg], sparse_lbl);
                 self.emit(Opcode::ArrayPush, &[dst, val_reg]);
+                self.ir.jump(next_lbl);
+                self.ir.bind(sparse_lbl);
+                let ign = self.alloc()?;
+                self.call_builtin(ign, 571, &[dst, idx_reg, val_reg])?;
             }
             HofKind::Filter => {
                 self.ir.branch(Opcode::JFalse, &[val_reg], next_lbl);
@@ -346,8 +373,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             HofKind::ForEach => {}
             HofKind::Reduce => self.mov(dst, val_reg),
         }
+        if let Some(sreg) = skipped_reg {
+            self.ir.jump(next_lbl);
+            self.ir.bind(map_skip_lbl);
+            self.emit(Opcode::LoadTrue, &[sreg]);
+        }
         self.ir.bind(next_lbl);
         self.ir.branch(Opcode::IncAndJLessN, &[idx_reg, len_reg], body_lbl);
+        if let Some(sreg) = skipped_reg {
+            self.ir.branch(Opcode::JFalse, &[sreg], end_lbl);
+            self.put_id(dst, "length", len_reg)?;
+        }
         self.ir.jump(end_lbl);
 
         // Cold fallback: standard `arr.<method>(cb[, init])` call (allocates closure ONLY on fallback).

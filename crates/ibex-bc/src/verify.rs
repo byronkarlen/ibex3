@@ -334,6 +334,7 @@ struct DecodedFunction {
     num_regs: usize,
     num_upvalues: u16,
     needs_type_analysis: bool,
+    has_jumps: bool,
     num_leaders: usize,
     inst_pcs: Vec<u32>,
     pc_to_idx: Vec<u32>,
@@ -585,6 +586,7 @@ fn verify_function_structure(
     }
 
     // Pass 2: verify every jump target lands on an instruction boundary.
+    let has_jumps = !jumps.is_empty();
     for (src, rel) in jumps {
         let Some(tgt) = check_jump_target_in_bounds(src, rel, code.len()) else {
             return Err(VerifyError::new(
@@ -643,6 +645,7 @@ fn verify_function_structure(
         num_regs: nr,
         num_upvalues: meta.num_upvalues,
         needs_type_analysis,
+        has_jumps,
         num_leaders,
         inst_pcs,
         pc_to_idx,
@@ -738,10 +741,16 @@ fn verify_heap_operands(
         for &tid in &decoded.closure_targets {
             if tid == func_id {
                 reaches_root = true;
+                if decoded.num_upvalues > 0 {
+                    dependents.entry(func_id).or_default().push(func_id);
+                }
                 continue;
             }
             if !module.function_meta(tid).is_some_and(|m| m.num_upvalues > 0) {
                 continue;
+            }
+            if decoded.num_upvalues > 0 {
+                dependents.entry(tid).or_default().push(func_id);
             }
             if let Some(d) = cache.as_deref().and_then(|c| c.get(tid)) {
                 child_demands.insert(tid, d);
@@ -894,7 +903,7 @@ fn analyze_fn_types(
     let n_insts = decoded.inst_pcs.len();
     let nr = decoded.num_regs;
     let nl = decoded.num_leaders;
-    let single_block = nl <= 1 && decoded.handlers.is_empty();
+    let single_block = !decoded.has_jumps && decoded.handlers.is_empty();
     let leader_states = &mut scratch.leader_states;
     let leader_non_any = &mut scratch.leader_non_any;
     let leader_visited = &mut scratch.leader_visited;
@@ -924,6 +933,7 @@ fn analyze_fn_types(
                      leader_visited: &mut [bool],
                      in_worklist: &mut [bool],
                      worklist: &mut VecDeque<usize>| {
+        debug_assert!(!single_block, "join_into called on single_block function");
         let lid = decoded.leader_id[target_idx] as usize;
         let base = lid * nr;
         let dst = &mut leader_states[base..base + nr];

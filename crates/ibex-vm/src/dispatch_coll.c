@@ -468,7 +468,10 @@ int ibex_try_call_coll_fast(
                                 if (idx < st_len) {
                                     if ((ameta >> 16) == 0u) {
                                         double dv; memcpy(&dv, st + 16 + (size_t)idx * 8u, 8);
-                                        if (try_pack_sv_fast(vm, cage, f64_to_u64(dv), &res_val_sv)) {
+                                        uint64_t dv_u64 = f64_to_u64(dv);
+                                        if (pack_sv_noalloc(dv_u64, &res_val_sv)
+                                            || (vm->nursery_ptr + 40u <= vm->nursery_end
+                                                && try_pack_sv_fast(vm, cage, dv_u64, &res_val_sv))) {
                                             res_done_sv = SV_FALSE; isl[1] = ((idx + 1u) << 3) | STAG_SMI; handled = 1;
                                         }
                                     } else {
