@@ -401,4 +401,90 @@ mod tests {
         let out1 = vm1.format_value(val1);
         assert_eq!(out0, out1, "gc_stress=true must match gc_stress=false");
     }
+
+    #[test]
+    fn wave24_copy_data_props_assign_overflow_synth_pics_and_fp_index() {
+        let src = r#"
+            // 1. CopyDataProperties(574) + Object.assign overflow caching & non-writable guard
+            const eight = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+            const srcOv = {};
+            for (const k of ["p1", "p2", "p3", "p4", "p5", "p6"]) srcOv[k] = k.length;
+            let assignSum = 0;
+            for (let i = 0; i < 30; i++) {
+                const c1 = Object.assign({}, eight, { h: i });
+                const c2 = { ...eight, ...(i % 2 === 0 && { extra: 9 }), ...false, ...42, ...null, ...undefined };
+                const c3 = { ...srcOv, z: 1 };
+                assignSum += c1.a + c1.h + c2.e + (c2.extra || 0) + c3.p6 + c3.z;
+            }
+            const strSpread = { ..."hi" };
+            // Non-writable own property: CopyDataProperties overwrites configurable non-writable,
+            // but MUST NOT poison assign_cache so Object.assign still throws TypeError!
+            const roSrc = { x: 10 };
+            let roThrew = 0;
+            for (let i = 0; i < 4; i++) {
+                const roDst = {};
+                Object.defineProperty(roDst, "x", { value: 1, writable: false, enumerable: true, configurable: true });
+                const roCopy = { ...roDst, ...roSrc };
+                assignSum += roCopy.x;
+                const roDst2 = {};
+                Object.defineProperty(roDst2, "x", { value: 1, writable: false, enumerable: true, configurable: true });
+                try { Object.assign(roDst2, roSrc); } catch (_) { roThrew++; }
+            }
+
+            // 2. Boolean / Symbol / polymorphic Closure PIC + mega_get + prototype invalidation
+            const symA = Symbol.for("w24.a");
+            const symB = Symbol("w24.desc");
+            const fns = [
+                function f0() {}, function f1() {}, function f2() {},
+                function f3() {}, function f4() {}, function f5() {},
+            ];
+            fns[0].p0 = 1; fns[1].p1 = 2; fns[2].p2 = 3; fns[3].p3 = 4; fns[4].p4 = 5; fns[5].p5 = 6;
+            fns[5].defaultProps = 77;
+            let picSum = 0;
+            for (let i = 0; i < 20; i++) {
+                const bv = (i & 1) === 0;
+                if (bv.then === undefined) picSum += 1;
+                if (symA.defaultProps === undefined) picSum += 1;
+                if (symB.description === "w24.desc") picSum += 1;
+                const fn = fns[i % fns.length];
+                picSum += fn.defaultProps || 0;
+            }
+            Boolean.prototype.__w24 = 33;
+            Symbol.prototype.__w24 = 44;
+            const protoMut = (true).__w24 + symA.__w24;
+            delete Boolean.prototype.__w24;
+            delete Symbol.prototype.__w24;
+
+            // 3. Hardware FP-to-u32 index decode edge cases (+0, -0, 0.5, -1, NaN, Infinity, 2^31-1)
+            const arr = [10, 20, 30];
+            const ta = new Float64Array([1.5, 2.5, 3.5]);
+            const str = "xyz";
+            const negZero = -0.0;
+            arr[negZero] = 11;
+            ta[negZero] = 1.25;
+            const idxChecks = [
+                arr[0], arr[negZero], arr[0.5], arr[-1], arr[NaN], arr[Infinity], arr[2147483647],
+                ta[0], ta[negZero], ta[0.5], ta[-1], ta[NaN],
+                str[0], str[negZero], str[0.5], str[-1], str[NaN],
+            ].map((v) => String(v)).join(",");
+
+            // 4. Zero-Mov for..of Map.entries() + destructuring + pure numeric CallProp1/2
+            const mp = new Map([["k1", 10], ["k2", 20], ["k3", 30]]);
+            let iterSum = 0;
+            for (let r = 0; r < 10; r++) {
+                for (const [k, v] of mp.entries()) {
+                    iterSum += k.length + Math.abs(v - r) + Math.min(r + 1, v - 1);
+                }
+            }
+
+            globalThis.__out = JSON.stringify({
+                assignSum, strSpread, roThrew, picSum, protoMut, idxChecks, iterSum,
+            });
+        "#;
+        let expected = r#"{"assignSum":880,"strSpread":{"0":"h","1":"i"},"roThrew":4,"picSum":291,"protoMut":77,"idxChecks":"11,11,undefined,undefined,undefined,undefined,undefined,1.25,1.25,undefined,undefined,undefined,x,x,undefined,undefined,undefined","iterSum":689}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w24 gc_stress={gc_stress}");
+        }
+    }
 }

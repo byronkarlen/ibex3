@@ -1158,6 +1158,8 @@ fn create_data_property_by_atom(
 /// with empty `excludedItems`, used for object-literal spread (`{ ...src }`).
 /// Defines own writable/enumerable/configurable data properties via `CreateDataPropertyOrThrow`
 /// without invoking existing own or inherited setters on `target`.
+///
+/// @ref LLP 0007.025#21-shared-assign_cache-for-copydataproperties574-and-overflow-objectassign14 — shared assign_cache population
 fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
     let source = args.get(1).copied().unwrap_or(Value::UNDEFINED);
@@ -1238,6 +1240,14 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         };
         if !has_boxed_prim {
             let total_keys = n_str.saturating_add(n_sym);
+            let prop_count = scope.vm_ref().shapes.get(src_sh).prop_count as usize;
+            let assign_pre = if total_keys == prop_count && total_keys > 0 && total_keys <= 8 {
+                let tgt_v = scope.get(h_tgt);
+                let src_p = scope.get_ptr(h_src);
+                crate::pic_cache::assign_cache_precheck(scope.vm(), tgt_v, src_p, src_sh, true)
+            } else {
+                None
+            };
             if total_keys > 32 {
                 scope
                     .vm()
@@ -1263,6 +1273,12 @@ fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                 let val = crate::object::read_own_slot(scope.vm_ref(), src_live, slot);
                 let tgt_live = scope.get(h_tgt);
                 create_data_property_by_atom(scope.vm(), tgt_live, None, atom, val)?;
+            }
+            if assign_pre.is_some() {
+                let tgt_now = scope.get_ptr(h_tgt);
+                crate::pic_cache::assign_cache_postrecord(
+                    scope.vm(), assign_pre, tgt_now, src_sh, n_str, n_sym,
+                );
             }
             return Ok(scope.get(h_tgt));
         }

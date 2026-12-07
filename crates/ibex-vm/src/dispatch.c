@@ -207,15 +207,25 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
         if (props != 0u) {
             if (inline_pic_get_own_props(cage, props, pic, out_val)) return 1;
-            if (proto == vm->function_proto) {
-                uint32_t ph_sh; memcpy(&ph_sh, cage + props + 4, 4);
-                return inline_pic_get_proto_synth(vm, cage, ph_sh | 0x40000000u, pic, out_val);
+            const uint8_t *po = cage + props;
+            uint32_t pmeta, ph_sh; memcpy(&pmeta, po, 4); memcpy(&ph_sh, po + 4, 4);
+            if (proto == vm->function_proto && inline_pic_get_proto_synth(vm, cage, ph_sh | 0x40000000u, pic, out_val)) return 1;
+            if (pic->entries[3].shape_id != 0u) {
+                if (ibex_try_mega_get(vm, cage, po, pmeta, ph_sh, mod_str_id, out_val) == 1) return 1;
+                if (proto == vm->function_proto
+                    && ibex_try_mega_get(vm, cage, NULL, 0u, ph_sh | 0x40000000u, mod_str_id, out_val) == 1) return 1;
             }
             return 0;
         }
         if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
     }
-    return synth ? inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, pic, out_val) : 0;
+    if (synth != 0u) {
+        if (inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, pic, out_val)) return 1;
+        if (synth == SYNTH_SHAPE_FUNCTION && pic->entries[3].shape_id != 0u) {
+            return ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_FUNCTION, mod_str_id, out_val) == 1;
+        }
+    }
+    return 0;
 }
 
 static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(

@@ -43,6 +43,12 @@ impl<'a> Lower<'_, '_, 'a> {
         let [lo, hi] = bid.to_le_bytes();
         if args.is_empty() {
             self.emit(Opcode::CallBuiltin, &[dst, lo, hi, 0, 0]);
+        } else if args
+            .iter()
+            .enumerate()
+            .all(|(i, &a)| u8::try_from(i).ok().and_then(|o| args[0].checked_add(o)) == Some(a))
+        {
+            self.emit(Opcode::CallBuiltin, &[dst, lo, hi, args[0], args.len() as u8]);
         } else {
             let mark = self.mark();
             let base = self.alloc_n(args.len())?;

@@ -98,6 +98,10 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
                     | crate::abi::SYNTH_SHAPE_ARRAY
                     | crate::abi::SYNTH_SHAPE_MAP
                     | crate::abi::SYNTH_SHAPE_SET
+                    | crate::abi::SYNTH_SHAPE_FUNCTION
+                    | crate::abi::SYNTH_SHAPE_NUMBER
+                    | crate::abi::SYNTH_SHAPE_BOOLEAN
+                    | crate::abi::SYNTH_SHAPE_SYMBOL
             ))
     {
         let base = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 4094)
@@ -270,9 +274,8 @@ pub(crate) fn assign_cache_precheck(
     }
     let tgt_ptr = tgt_val.as_ptr().unwrap();
     let tgt_hdr = unsafe { *(vm.heap.ptr_to_raw(tgt_ptr) as *const ibex_heap::CellHeader) };
-    let src_ov_null = unsafe { (*(vm.heap.ptr_to_raw(src_ptr) as *const ObjectCell)).overflow.is_null() };
-    if !src_ov_null
-        || tgt_hdr.kind() != Some(ibex_heap::CellKind::Object)
+    let _ = src_ptr;
+    if tgt_hdr.kind() != Some(ibex_heap::CellKind::Object)
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
@@ -318,6 +321,12 @@ pub(crate) fn assign_cache_postrecord(
             if k < n_str { c.str_keys[k] } else { c.sym_keys[k - n_str] }
         };
         if (slot as usize) >= prop_count {
+            return;
+        }
+        if let Some(prev) = vm.shapes.lookup(dst_sh_before, atom)
+            && ((prev.attrs & crate::shape::PROP_WRITABLE) == 0
+                || (prev.attrs & crate::shape::PROP_ACCESSOR) != 0)
+        {
             return;
         }
         let Some(d) = vm.shapes.lookup(out_sh, atom) else {

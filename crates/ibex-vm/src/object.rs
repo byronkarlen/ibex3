@@ -511,7 +511,7 @@ pub fn get_prop_result(
         return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.number_proto, atom, pic, crate::abi::SYNTH_SHAPE_NUMBER);
     }
     if receiver.is_bool() {
-        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.boolean_proto, atom, None, 0);
+        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.boolean_proto, atom, pic, crate::abi::SYNTH_SHAPE_BOOLEAN);
     }
     if receiver.is_bigint() {
         return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.bigint_proto, atom, None, 0);
@@ -523,7 +523,7 @@ pub fn get_prop_result(
                 None => Value::UNDEFINED,
             });
         }
-        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.symbol_proto, atom, None, 0);
+        return lookup_proto_chain(vm, receiver, vm.roots.intrinsics.symbol_proto, atom, pic, crate::abi::SYNTH_SHAPE_SYMBOL);
     }
     if !receiver.is_object() {
         return Ok(Value::UNDEFINED);

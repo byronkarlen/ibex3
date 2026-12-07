@@ -416,6 +416,21 @@ function benchMain() {
   }
   acc += pCount; // synchronous check; microtasks drain cleanly on module completion
 
+  // 8. Wave 24: CopyDataProperties(574) + Object.assign overflow + Boolean/Symbol/Closure PICs + Map.entries()
+  const w24Eight = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+  const w24Sym = Symbol.for("pgo.w24");
+  const w24Map = new Map([["a", 1], ["b", 2], ["c", 3]]);
+  for (let i = 0; i < 300; i++) {
+    const o1 = Object.assign({}, w24Eight, { h: i & 7 });
+    const o2 = { ...w24Eight, ...(i % 2 === 0 && { z: 1 }), ...false };
+    acc += o1.a + o1.h + o2.e + (o2.z || 0);
+    if ((i % 2 === 0).then === undefined) acc += 1;
+    if (w24Sym.defaultProps === undefined) acc += 1;
+  }
+  for (let i = 0; i < 100; i++) {
+    for (const [k, v] of w24Map.entries()) acc += k.length + Math.abs(v + 1);
+  }
+
   return acc;
 }
 `;
@@ -423,7 +438,7 @@ function benchMain() {
     id: 'wave22-hot-paths',
     kind: 'exec',
     src,
-    expected: '77896',
+    expected: '82688',
   };
 }
 

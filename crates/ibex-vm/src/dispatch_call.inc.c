@@ -324,7 +324,7 @@
                 regs[dst] = awr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 411u || bid == 250u) {
+        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 411u || bid == 250u || bid == 574u) {
             uint64_t br;
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;

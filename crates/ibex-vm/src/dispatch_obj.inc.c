@@ -145,7 +145,18 @@
             }
         } else if (ov < FIRST_TAG_BITS) {
             uint64_t sv_val;
-            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ip[5]], &sv_val)) {
+            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ip[5]], &sv_val)
+                || (ics[ip[5]].entries[3].shape_id != 0u
+                    && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_NUMBER, rd_u16(ip + 3), &sv_val) == 1)) {
+                regs[dst] = sv_val;
+                NEXT_AT(ip + OP_LEN_GET_BY_ID);
+            }
+        } else if (ov == ETAG_TRUE || ov == ETAG_FALSE || (ov & ETAG_MASK) == ETAG_SYMBOL) {
+            uint32_t synth = ((ov & ETAG_MASK) == ETAG_SYMBOL) ? SYNTH_SHAPE_SYMBOL : SYNTH_SHAPE_BOOLEAN;
+            uint64_t sv_val;
+            if (inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)
+                || (ics[ip[5]].entries[3].shape_id != 0u
+                    && ibex_try_mega_get(vm, cage, NULL, 0u, synth, rd_u16(ip + 3), &sv_val) == 1)) {
                 regs[dst] = sv_val;
                 NEXT_AT(ip + OP_LEN_GET_BY_ID);
             }
@@ -275,19 +286,12 @@
     OP_LABEL(OP_GET_BY_VAL, get_by_val) {
         uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r];
-        /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags). */
+        /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
+         * @ref LLP 0007.025#23-hardware-fp-to-u32-index-decode-in-op_get_by_val--op_put_by_val — hardware FP-to-u32 index decode */
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
-            uint32_t idx;
-            if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
-                uint32_t fexp = (uint32_t)(kv >> 52);
-                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_get_by_val_slow;
-                uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
-                idx = (uint32_t)(mant >> (1075u - fexp));
-            } else if (__builtin_expect(kv == 0u, 1)) {
-                idx = 0u;
-            } else {
-                goto L_get_by_val_slow;
-            }
+            double kd = u64_to_f64(kv);
+            uint32_t idx = (uint32_t)kd;
+            if (__builtin_expect((double)idx != kd, 0)) goto L_get_by_val_slow;
             uint8_t *obj = cage + (uint32_t)ov;
             uint64_t hdr; memcpy(&hdr, obj, 8);
             uint32_t meta = (uint32_t)hdr;
@@ -351,17 +355,9 @@
                 goto L_call_proxy_get_slow;
             }
         } else if (((ov & PTAG_MASK) == PTAG_STRING) & (kv < UINT64_C(0x41e0000000000000))) {
-            uint32_t idx;
-            if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
-                uint32_t fexp = (uint32_t)(kv >> 52);
-                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_get_by_val_slow;
-                uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
-                idx = (uint32_t)(mant >> (1075u - fexp));
-            } else if (__builtin_expect(kv == 0u, 1)) {
-                idx = 0u;
-            } else {
-                goto L_get_by_val_slow;
-            }
+            double kd = u64_to_f64(kv);
+            uint32_t idx = (uint32_t)kd;
+            if (__builtin_expect((double)idx != kd, 0)) goto L_get_by_val_slow;
             const uint8_t *sc = cage + (uint32_t)ov;
             uint32_t smeta; memcpy(&smeta, sc, 4);
             const uint8_t *sdata;
@@ -442,17 +438,9 @@
         uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
-            uint32_t idx;
-            if (__builtin_expect(kv >= UINT64_C(0x3ff0000000000000), 1)) {
-                uint32_t fexp = (uint32_t)(kv >> 52);
-                if (__builtin_expect((kv << (fexp - 1011u)) != 0u, 0)) goto L_put_by_val_slow;
-                uint64_t mant = (kv & UINT64_C(0x000fffffffffffff)) | UINT64_C(0x0010000000000000);
-                idx = (uint32_t)(mant >> (1075u - fexp));
-            } else if (__builtin_expect(kv == 0u, 1)) {
-                idx = 0u;
-            } else {
-                goto L_put_by_val_slow;
-            }
+            double kd = u64_to_f64(kv);
+            uint32_t idx = (uint32_t)kd;
+            if (__builtin_expect((double)idx != kd, 0)) goto L_put_by_val_slow;
             uint8_t *obj = cage + (uint32_t)ov;
             uint64_t hdr; memcpy(&hdr, obj, 8);
             uint32_t meta = (uint32_t)hdr;

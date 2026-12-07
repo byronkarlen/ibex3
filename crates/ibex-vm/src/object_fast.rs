@@ -871,9 +871,7 @@ pub(crate) fn fast_object_assign_object(
                         vm.heap.write_barrier_sv(ov_ptr, sv);
                     }
                 }
-                if prop_count <= 8 && ov_ptr.is_null() && prop_count <= tgt_icap
-                    && unsafe { (*(vm.heap.ptr_to_raw(src_live) as *const ObjectCell)).overflow.is_null() }
-                {
+                if prop_count <= 8 {
                     crate::pic_cache::record_object_assign_cache(
                         vm, vm.state.empty_shape_id, src_sh, target_sh, prop_count as u32, [0, 1, 2, 3, 4, 5, 6, 7],
                     );

@@ -865,8 +865,8 @@ impl<'a> Lower<'_, '_, 'a> {
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
             let one = self.alloc()?;
-            let iterator = self.alloc()?;
             let next = self.alloc()?;
+            let iterator = self.alloc()?;
             let done = self.alloc()?;
             let init_slow = self.ir.label();
             let init_done = self.ir.label();
@@ -955,9 +955,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::AddN, &[idx, idx, one]);
             self.ir.jump(bind_body);
             self.ir.bind(slow_step);
-            let t_flag = self.alloc()?;
-            self.emit(Opcode::LoadTrue, &[t_flag]);
-            self.mov(done, t_flag);
+            self.emit(Opcode::LoadTrue, &[done]);
             let result = self.alloc()?;
             self.call_registers(result, next, Some(iterator), &[])?;
             self.require_object(result, "Iterator result is not an object")?;
@@ -965,9 +963,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.get_id(is_done, result, "done")?;
             self.ir.branch(Opcode::JTrue, &[is_done], normal);
             self.get_id(value, result, "value")?;
-            let f_flag = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_flag]);
-            self.mov(done, f_flag);
+            self.emit(Opcode::LoadFalse, &[done]);
             self.ir.bind(bind_body);
         } else {
             // Mark done = true while calling next() and reading .done / .value;

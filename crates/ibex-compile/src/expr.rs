@@ -1364,18 +1364,38 @@ impl<'a> Lower<'_, '_, 'a> {
     /// without violating ES2024 evaluation order.
     ///
     /// @ref LLP 0007.021#21-op_call_prop1-0x63--op_call_prop2-0x64--c-non-zero-typedarrayfill-ibex-bc-ibex-compile-ibex-vm-ibex-aot-formal — pure arg guard for CallProp1/CallProp2
+    /// @ref LLP 0007.025#24-zero-mov-contiguous-calls--numeric-callprop-args-ibex-compile — pure numeric binary/unary CallProp args
     pub(crate) fn is_pure_call_prop_arg(&self, expr: &Expression<'a>) -> bool {
+        self.is_pure_call_prop_arg_depth(expr, 0)
+    }
+
+    fn is_pure_call_prop_arg_depth(&self, expr: &Expression<'a>, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
         match expr.without_parentheses() {
             Expression::NumericLiteral(_)
             | Expression::StringLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::NullLiteral(_) => true,
             Expression::UnaryExpression(u)
-                if matches!(u.operator.as_str(), "-" | "+")
-                    && matches!(
+                if matches!(u.operator.as_str(), "-" | "+" | "~")
+                    && (matches!(
                         u.argument.without_parentheses(),
                         Expression::NumericLiteral(_)
-                    ) =>
+                    ) || (self.is_pure_call_prop_arg_depth(&u.argument, depth + 1)
+                        && opt::is_number(&u.argument, self.analysis, &self.numbers))) =>
+            {
+                true
+            }
+            Expression::BinaryExpression(b)
+                if matches!(
+                    b.operator.as_str(),
+                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" | ">>>"
+                ) && self.is_pure_call_prop_arg_depth(&b.left, depth + 1)
+                    && self.is_pure_call_prop_arg_depth(&b.right, depth + 1)
+                    && opt::is_number(&b.left, self.analysis, &self.numbers)
+                    && opt::is_number(&b.right, self.analysis, &self.numbers) =>
             {
                 true
             }

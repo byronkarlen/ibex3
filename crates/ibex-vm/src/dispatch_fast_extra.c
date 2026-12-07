@@ -306,11 +306,15 @@ static int ibex_try_object_assign_fast(
     uint32_t ep24 = vm->proto_epoch & 0x00ffffffu;
     const ObjectAssignEntry *aes[8];
     const uint8_t *srcs[8];
+    const uint32_t *sovs[8];
+    uint32_t sicaps[8];
     uint32_t cnts[8];
     uint32_t n_apply = 0u, max_dst_slot = 0u;
     for (uint32_t a = 1u; a < slow_argc; a++) {
         uint64_t sv_arg = slow_args[a];
-        if (sv_arg == ETAG_UNDEFINED || sv_arg == ETAG_NULL) continue;
+        if (sv_arg == ETAG_UNDEFINED || sv_arg == ETAG_NULL
+            || sv_arg == ETAG_FALSE || sv_arg == ETAG_TRUE
+            || sv_arg < FIRST_TAG_BITS) continue;
         if (__builtin_expect((sv_arg & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
         uint32_t src_off = (uint32_t)sv_arg;
         if (src_off == dst_off) { if (cur_dsh == vm->empty_shape_id) continue; return 0; }
@@ -321,19 +325,25 @@ static int ibex_try_object_assign_fast(
         uint32_t ssh = (uint32_t)(shdr >> 32);
         if (ssh == vm->empty_shape_id) continue;
         uint32_t sov; memcpy(&sov, src + 8, 4);
-        if (__builtin_expect(sov != 0u, 0)) return 0;
+        uint32_t sicap = smeta >> 16, sov_len = 0u;
+        const uint32_t *sov_s = NULL;
+        if (sov != 0u) {
+            memcpy(&sov_len, cage + sov + 8, 4);
+            sov_s = (const uint32_t *)(cage + sov + 16);
+        }
         const ObjectAssignEntry *ae = &vm->assign_cache[((cur_dsh * 2654435761u) ^ (ssh * 40503u)) & 63u];
         if (__builtin_expect(ae->dst_shape != cur_dsh || ae->src_shape != ssh
                              || (ae->epoch_count >> 8) != ep24, 0)) return 0;
         uint32_t cnt = ae->epoch_count & 0xffu;
-        uint32_t sicap = smeta >> 16;
-        if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap, 0)) return 0;
+        if (__builtin_expect(cnt == 0u || cnt > 8u || cnt > sicap + sov_len, 0)) return 0;
         for (uint32_t i = 0u; i < cnt; i++) {
             uint32_t ds = ae->dst_slots[i];
             if (ds > max_dst_slot) max_dst_slot = ds;
         }
         aes[n_apply] = ae;
         srcs[n_apply] = src;
+        sovs[n_apply] = sov_s;
+        sicaps[n_apply] = sicap;
         cnts[n_apply] = cnt;
         n_apply++;
         cur_dsh = ae->out_shape;
@@ -378,9 +388,11 @@ static int ibex_try_object_assign_fast(
         for (uint32_t k = 0u; k < n_apply; k++) {
             const ObjectAssignEntry *ae = aes[k];
             const uint32_t *ss = (const uint32_t *)(srcs[k] + 16);
+            const uint32_t *sov_s = sovs[k];
+            uint32_t sicap = sicaps[k];
             uint32_t cnt = cnts[k];
             for (uint32_t i = 0u; i < cnt; i++) {
-                uint32_t sv = ss[i];
+                uint32_t sv = (i < sicap) ? ss[i] : sov_s[i - sicap];
                 uint32_t sl = ae->dst_slots[i];
                 if (sl < dicap) {
                     ds[sl] = sv;
@@ -892,6 +904,9 @@ int ibex_try_call_builtin_extra2(
     uint32_t argc,
     uint64_t *out_val
 ) {
+    if (bid == 574u && argc == 2u) {
+        return ibex_try_object_assign_fast(vm, cage, args, argc, out_val);
+    }
     if (bid == 412u && argc == 2u && args[1] == ETAG_UNDEFINED) {
         uint64_t base = args[0];
         if (__builtin_expect((base & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;

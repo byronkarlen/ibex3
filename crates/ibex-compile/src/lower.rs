@@ -1314,6 +1314,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             return Ok(());
         }
+        if let Some(this) = receiver
+            && callee.checked_add(1) == Some(this)
+            && args
+                .iter()
+                .enumerate()
+                .all(|(i, &a)| u8::try_from(i + 2).ok().and_then(|o| callee.checked_add(o)) == Some(a))
+        {
+            self.emit(Opcode::Call, &[dst, callee, args.len() as u8]);
+            return Ok(());
+        }
         let mark = self.mark();
         let base = self.alloc_n(args.len() + 2)?;
         self.mov(base, callee);

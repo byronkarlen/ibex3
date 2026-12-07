@@ -117,6 +117,8 @@
 #define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
 #define SYNTH_SHAPE_WEAKMAP 0xffffff0au
 #define SYNTH_SHAPE_NUMBER  0xffffff0bu
+#define SYNTH_SHAPE_BOOLEAN 0xffffff0cu
+#define SYNTH_SHAPE_SYMBOL  0xffffff0du
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0

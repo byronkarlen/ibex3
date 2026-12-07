@@ -321,8 +321,8 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub(crate) fn open_iterator(&mut self, value: u8) -> Result<(u8, u8, u8)> {
-        let iterator = self.alloc()?;
         let next = self.alloc()?;
+        let iterator = self.alloc()?;
         let done = self.alloc()?;
         let mark = self.mark();
         let symbol = self.alloc()?;

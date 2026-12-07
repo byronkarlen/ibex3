@@ -40,6 +40,8 @@ pub const SYNTH_SHAPE_TYPED_ARRAY: u32 = 0xFFFF_FF08;
 pub const SYNTH_SHAPE_ARRAY_BUFFER: u32 = 0xFFFF_FF09;
 pub const SYNTH_SHAPE_WEAKMAP: u32 = 0xFFFF_FF0A;
 pub const SYNTH_SHAPE_NUMBER: u32 = 0xFFFF_FF0B;
+pub const SYNTH_SHAPE_BOOLEAN: u32 = 0xFFFF_FF0C;
+pub const SYNTH_SHAPE_SYMBOL: u32 = 0xFFFF_FF0D;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
