@@ -230,11 +230,23 @@ export function init(host) {
         length = undefined;
       }
       const off = offset === undefined ? 0 : offset;
-      const bytes = Buffer.from(str, encoding);
+      const enc = normEnc(encoding);
+      const bytes = Buffer.from(str, enc);
       const maxLen = length === undefined ? this.length - off : length;
-      const n = Math.min(bytes.length, maxLen, this.length - off);
+      let n = Math.min(bytes.length, maxLen, this.length - off);
+      if (n <= 0) return 0;
+      if (enc === "utf16le") {
+        n &= ~1;
+      } else if (enc === "utf8" && n < bytes.length) {
+        // Walk back past any trailing incomplete multi-byte UTF-8 sequence.
+        let i = n - 1;
+        while (i > 0 && (bytes[i] & 0xc0) === 0x80) i--;
+        const lead = bytes[i];
+        const seqLen = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
+        if (i + seqLen > n) n = i;
+      }
       if (n > 0) this.set(bytes.subarray(0, n), off);
-      return Math.max(0, n);
+      return n;
     }
     slice(start, end) {
       const sub = super.subarray(start, end);

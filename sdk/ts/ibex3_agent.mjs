@@ -112,9 +112,10 @@ function resolveBinary(binary) {
     if (isWin && dir.startsWith('"') && dir.endsWith('"')) {
       dir = dir.slice(1, -1);
     }
+    if (isWin && dir === "") continue;
     const base = join(dir === "" ? "." : dir, binary);
     const hasExt = isWin && exts.some((ext) => binary.toLowerCase().endsWith(ext.toLowerCase()));
-    const candidates = !isWin || hasExt ? [base] : [base, ...exts.map((ext) => `${base}${ext}`)];
+    const candidates = !isWin || hasExt ? [base] : exts.map((ext) => `${base}${ext}`);
     for (const candidate of candidates) {
       try {
         const st = statSync(candidate);
@@ -905,26 +906,50 @@ export class IbexAgentClient {
   }
 
   async close() {
-    if (this._closed || !this._proc) return;
-    this._proc.stdin?.end();
+    if (!this._proc) {
+      this._rl?.close();
+      this._rl = null;
+      return;
+    }
+    const proc = this._proc;
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      this._closed = true;
+      this._rl?.close();
+      this._rl = null;
+      return;
+    }
+    if (this._closed) {
+      try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+    } else {
+      try { proc.stdin?.end(); } catch { /* ignore */ }
+    }
     await new Promise((resolve) => {
       let settled = false;
+      let killTimer = null;
       const finish = () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        this._proc.off("exit", finish);
-        this._proc.off("error", finish);
+        clearTimeout(termTimer);
+        if (killTimer) clearTimeout(killTimer);
+        proc.off("exit", finish);
+        proc.off("error", finish);
+        this._closed = true;
+        this._rl?.close();
+        this._rl = null;
         resolve();
       };
-      const timer = setTimeout(() => {
-        if (!this._closed) this._proc.kill();
-        finish();
-      }, 2000);
-      timer.unref?.();
-      this._proc.once("exit", finish);
-      this._proc.once("error", finish);
-      if (this._proc.exitCode !== null || this._proc.signalCode !== null) {
+      const termTimer = setTimeout(() => {
+        try { proc.kill("SIGTERM"); } catch { /* ignore */ }
+        killTimer = setTimeout(() => {
+          try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+          finish();
+        }, 1000);
+        killTimer.unref?.();
+      }, this._closed ? 0 : 2000);
+      termTimer.unref?.();
+      proc.once("exit", finish);
+      proc.once("error", finish);
+      if (proc.exitCode !== null || proc.signalCode !== null) {
         finish();
       }
     });

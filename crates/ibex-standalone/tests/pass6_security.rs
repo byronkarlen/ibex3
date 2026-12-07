@@ -229,6 +229,25 @@ fn vfs_decode_rejects_malicious_duplicate_and_conflicting_entries() {
     trailing.push(0x99);
     let err = EmbeddedVfs::decode_bundle(&trailing).unwrap_err();
     assert!(err.contains("trailing"), "unexpected err: {err}");
+
+    // 7. Pass 11: reject deep paths (>64 segments) that previously caused O(L^2) memory amplification
+    let deep = "/a".repeat(65);
+    let deep_bundle = encode_raw_bundle(&[], &[&deep]);
+    let err = EmbeddedVfs::decode_bundle(&deep_bundle).unwrap_err();
+    assert!(err.contains("depth"), "expected depth rejection, got: {err}");
+
+    // 8. Pass 11: VFS lookup must ignore relative/empty/NUL paths and never hijack host root `/`
+    let mut vfs = EmbeddedVfs::new();
+    vfs.insert_dir("/$ibex/assets");
+    assert!(vfs.exists("/$ibex/assets"));
+    assert!(vfs.exists("/$ibex"));
+    assert!(!vfs.exists("/"), "embedding /$ibex must not hijack host root `/`");
+    assert!(!vfs.exists(""), "empty path must not match VFS");
+    assert!(!vfs.exists("."), "relative `.` must not match VFS");
+    assert!(!vfs.exists(".."), "relative `..` must not match VFS");
+    assert!(!vfs.exists("$ibex/assets"), "relative `$ibex/assets` must not match VFS");
+    assert!(vfs.readdir(".", false).is_none());
+    assert!(vfs.readdir("/", false).is_none());
 }
 
 #[cfg(feature = "builder")]

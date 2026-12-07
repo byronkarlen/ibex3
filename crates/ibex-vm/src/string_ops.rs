@@ -1259,8 +1259,7 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
                     }
                 }
                 let cell_sz = (core::mem::size_of::<StringExternalCell>() + 7) & !7;
-                let ptr = if vm.state.gc_stress == 0
-                    && !vm.heap.is_poisoned()
+                let ptr = if vm.can_nursery_bump()
                     && vm.state.nursery_ptr.saturating_add(cell_sz as u32) <= vm.state.nursery_end
                 {
                     let off = vm.state.nursery_ptr;

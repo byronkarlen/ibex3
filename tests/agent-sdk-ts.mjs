@@ -510,6 +510,18 @@ async function testPathResolutionPreparedSchemaAndFastClose() {
     `parent Node process took ${elapsedMs.toFixed(1)}ms after close(); forced-shutdown timer likely still referenced`,
   );
   console.log(`  PASS  ts-sdk-path-prepared-schema-and-fast-close (${elapsedMs.toFixed(0)}ms exit)`);
+
+  // 5. Pass 11: close() after stdin error must terminate worker (not leak live PID)
+  const cErr = new IbexAgentClient({ binary: BIN, sandboxOs: SANDBOX_OS, abortOnStdinEof: false });
+  await cErr.describe();
+  const errPid = cErr._proc.pid;
+  cErr._proc.stdin.emit('error', new Error('EPIPE'));
+  await cErr.close();
+  assert.ok(
+    cErr._proc.exitCode !== null || cErr._proc.signalCode !== null,
+    `worker pid ${errPid} leaked after stdin_error + close()`,
+  );
+  console.log('  PASS  ts-sdk-close-terminates-worker-after-stdin-error');
 }
 
 await testTsSdkE2e();

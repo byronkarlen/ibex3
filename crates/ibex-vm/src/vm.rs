@@ -138,6 +138,7 @@ pub struct VmRoots {
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
+    pub template_cache_bytes: usize,
 }
 
 include!("vm_config.rs");
@@ -418,6 +419,7 @@ impl Vm {
                 abort_signal_atom: 0,
                 unhandled_rejections: Vec::new(),
                 template_cache: std::collections::HashMap::new(),
+                template_cache_bytes: 0,
             },
             shapes: ShapeTable::empty_for_init(),
             wk,
@@ -882,6 +884,13 @@ impl Vm {
         Ok(ptr)
     }
 
+    /// Whether inline nursery bump allocation is currently permitted (no gc_stress, OOM poison, or
+    /// remembered-set overflow awaiting major GC escalation).
+    #[inline(always)]
+    pub(crate) fn can_nursery_bump(&self) -> bool {
+        !self.heap.gc_stress && !self.heap.is_poisoned() && !self.heap.remembered_overflow
+    }
+
     /// Pack a 64-bit `Value` into a 32-bit `SmallValue`, allocating a `BoxedDouble` if needed.
     #[inline]
     pub fn pack_small_value(&mut self, v: Value) -> Result<SmallValue, OutOfMemory> {
@@ -890,7 +899,7 @@ impl Vm {
             Err(n) => {
                 // @ref LLP 0007.004#3-serde-seam-hot-path-optimizations-vmrs-viewsrs-serde_bridgers — inline nursery bump-alloc for BoxedDoubleCell
                 let sz = core::mem::size_of::<BoxedDoubleCell>();
-                let ptr = if !self.heap.gc_stress && !self.heap.is_poisoned()
+                let ptr = if self.can_nursery_bump()
                     && self.state.nursery_ptr.checked_add(sz as u32).is_some_and(|nx| nx <= self.state.nursery_end)
                 {
                     let off = self.state.nursery_ptr;
@@ -952,8 +961,7 @@ impl Vm {
     #[inline]
     pub fn alloc_ascii_fast(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         let len = bytes.len();
-        if !self.heap.gc_stress
-            && !self.heap.is_poisoned()
+        if self.can_nursery_bump()
             && len <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
         {
             let sz = ibex_heap::string_inline_size(len) as u32;

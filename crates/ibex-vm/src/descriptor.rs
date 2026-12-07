@@ -505,7 +505,18 @@ pub fn builtin_define_property(
         crate::typed_array_es2024::regexp_define_own_prop(vm, ptr, atom, k, d).inspect_err(|_| vm.pop_roots(saved))?;
         let out = vm.root_at(saved); vm.pop_roots(saved); return Ok(out);
     }
-    if matches!(hdr.kind(), Some(CellKind::Promise | CellKind::ArrayBuffer)) {
+    if matches!(
+        hdr.kind(),
+        Some(
+            CellKind::Promise
+                | CellKind::ArrayBuffer
+                | CellKind::Map
+                | CellKind::Set
+                | CellKind::WeakMap
+                | CellKind::WeakSet
+                | CellKind::WeakRef
+        )
+    ) {
         let props = ensure_aux_props(vm, ptr).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("Out of memory") })?;
         if props.is_null() { vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property on frozen object")); }
         let k = vm.root_at(saved + 1);
@@ -1031,13 +1042,16 @@ pub fn builtin_get_own_property_descriptor(
             }
             return Ok(Value::UNDEFINED);
         }
-        Some(CellKind::Promise) => {
-            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::PromiseCell)).props };
-            if p.is_null() { return Ok(Value::UNDEFINED); }
-            p
-        }
-        Some(CellKind::ArrayBuffer) => {
-            let p = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayBufferCell)).props };
+        Some(
+            CellKind::Promise
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
+        ) => {
+            let p = crate::object_es2024::aux_props_of(scope.vm_ref(), ptr);
             if p.is_null() { return Ok(Value::UNDEFINED); }
             p
         }
@@ -1272,7 +1286,15 @@ pub fn has_own_property(vm: &mut Vm, target: Value, key: Value) -> bool {
             fn_implicit_is_present(vm, ptr, atom) || aux_has(vm, ptr)
         }
         Some(CellKind::RegExp) => vm.roots.atoms.get_str(atom) == "lastIndex" || aux_has(vm, ptr),
-        Some(CellKind::Promise | CellKind::ArrayBuffer) => aux_has(vm, ptr),
+        Some(
+            CellKind::Promise
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
+        ) => aux_has(vm, ptr),
         _ => false,
     }
 }

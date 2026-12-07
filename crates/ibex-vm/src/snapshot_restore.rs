@@ -321,11 +321,27 @@ pub fn restore_snapshot_with_caps(
     }
 
     let tc_len = r.u32()? as usize;
+    let tc_entry_overhead = core::mem::size_of::<((u32, String), Value)>().max(1);
+    if tc_len > config.max_heap_bytes / tc_entry_overhead {
+        return Err(VmError::OutOfMemory);
+    }
     let mut template_cache = HashMap::with_capacity(tc_len.min(1024));
+    let mut tc_total_bytes = 0usize;
+    let mut tc_str_bytes = 0usize;
     for _ in 0..tc_len {
         let mid = r.u32()?;
-        let site = r.str()?;
+        let site_len = r.u32()? as usize;
+        let entry_bytes = tc_entry_overhead.saturating_add(site_len);
+        tc_total_bytes = tc_total_bytes.saturating_add(entry_bytes);
+        if tc_total_bytes > config.max_heap_bytes {
+            return Err(VmError::OutOfMemory);
+        }
+        let site_bytes = r.take(site_len)?;
+        let site = std::str::from_utf8(site_bytes)
+            .map_err(|_| VmError::Verify("invalid UTF-8 in IBS0 template_cache key".into()))?
+            .to_owned();
         let val = Value(r.u64()?);
+        tc_str_bytes = tc_str_bytes.saturating_add(site.capacity());
         if template_cache.insert((mid, site), val).is_some() {
             return Err(VmError::Verify("duplicate IBS0 template_cache key".into()));
         }
@@ -406,6 +422,7 @@ pub fn restore_snapshot_with_caps(
     vm.roots.web_slots = web_slots;
     vm.roots.abort_signal_atom = abort_signal_atom;
     vm.roots.template_cache = template_cache;
+    vm.roots.template_cache_bytes = tc_str_bytes;
     vm.sync_kernel_aux_bytes()
         .map_err(|_| VmError::OutOfMemory)?;
     crate::host::rebind_snapshot_ext_natives(&mut vm, &ext_natives)?;
@@ -1026,9 +1043,7 @@ fn validate_snapshot_roots(
         return Err(verr("invalid IBS0 abort_signal_atom"));
     }
     for ((mid, _site), &val) in template_cache {
-        if (!saved_modules.is_empty() && (*mid as usize) >= saved_modules.len())
-            || (saved_modules.is_empty() && *mid != 0)
-        {
+        if (*mid as usize) >= saved_modules.len() {
             return Err(verr("IBS0 template_cache module_id out of bounds"));
         }
         validate_value(cells, symbols, host_slots, val)?;

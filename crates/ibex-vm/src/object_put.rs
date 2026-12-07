@@ -454,7 +454,15 @@ pub fn put_prop_with_ic(
             res
         }
         Some(CellKind::TypedArray) => crate::typed_array_es2024::ta_put_prop(vm, ptr, atom, val),
-        Some(CellKind::Promise | CellKind::ArrayBuffer) => crate::typed_array_es2024::promise_put_prop(vm, ptr, atom, val),
+        Some(
+            CellKind::Promise
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
+        ) => crate::typed_array_es2024::promise_put_prop(vm, ptr, atom, val),
         Some(CellKind::Proxy) => {
             if !crate::collections::proxy_set(vm, ptr, atom, val, receiver)? {
                 return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));

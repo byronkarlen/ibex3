@@ -718,14 +718,7 @@ pub(crate) fn dispatch_intl(
             let ms = match args.first().copied() {
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
-                Some(v) if v.is_object() => {
-                    if let Some(d) = crate::date::read_own_date_ms(vm, v) {
-                        d
-                    } else {
-                        value_to_number(vm, v)
-                    }
-                }
-                Some(v) => value_to_number(vm, v),
+                Some(v) => crate::coerce::to_number(vm, v)?,
             };
             let s = match vm.intl_state.get_or_rebuild_dtf(&key) {
                 Ok(f) => f.format(ms),

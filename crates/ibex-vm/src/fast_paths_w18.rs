@@ -70,8 +70,7 @@ pub(crate) fn alloc_promise_with_resolvers(
     let nf_sz = ibex_heap::align8(core::mem::size_of::<NativeFnCell>()) as u32;
     let total = p_sz + nf_sz * 2;
     let empty_str = vm.roots.empty_str;
-    if !vm.heap.gc_stress
-        && !vm.heap.is_poisoned()
+    if vm.can_nursery_bump()
         && !empty_str.is_null()
         && vm.state.nursery_ptr.checked_add(total).is_some_and(|n| n <= vm.state.nursery_end)
     {
@@ -281,7 +280,11 @@ pub(crate) fn record_gen_proto_cache(
     }
     let iter_hdr = unsafe { *(vm.heap.ptr_to_raw(iter_ptr) as *const CellHeader) };
     let new_iter_shape = iter_hdr.extra;
-    if iter_hdr.kind() != Some(CellKind::Object) || new_iter_shape == old_iter_shape {
+    if iter_hdr.kind() != Some(CellKind::Object)
+        || new_iter_shape == old_iter_shape
+        || vm.shapes.is_dict(old_iter_shape)
+        || vm.shapes.is_dict(new_iter_shape)
+    {
         return;
     }
     let callee_ptr = callee.as_ptr().unwrap();
@@ -298,6 +301,9 @@ pub(crate) fn record_gen_proto_cache(
         return;
     }
     let props_shape = phdr.extra;
+    if vm.shapes.is_dict(props_shape) {
+        return;
+    }
     let Some(desc) = vm.shapes.lookup(props_shape, vm.wk.prototype) else {
         return;
     };
@@ -336,9 +342,9 @@ pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
             | crate::abi::PIC_PROTO_GETTER
             | PIC_PROTO_SETTER
     ) && is_n(e.aux_u32);
-    let shape_n = e.shape_id >= 0xC000_0000
-        && e.shape_id < 0xFFFF_FF00
-        && is_n(e.shape_id & 0x3FFF_FFFF);
+    // Clear bit 0 (CELL_SET discriminator in `0xC000_0001 | proto`) before nursery check.
+    let shape_n = (0x8000_0000..0xFFFF_FF00).contains(&e.shape_id)
+        && is_n(e.shape_id & 0x3FFF_FFFE);
     if holder_n || shape_n {
         vm.has_nursery_pic_holders.set(true);
     }
@@ -379,9 +385,8 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
             if e.shape_id == 0 {
                 continue;
             }
-            let shape_n = e.shape_id >= 0x8000_0000
-                && e.shape_id < 0xFFFF_FF00
-                && is_n(e.shape_id & 0x3FFF_FFFF);
+            let shape_n = (0x8000_0000..0xFFFF_FF00).contains(&e.shape_id)
+                && is_n(e.shape_id & 0x3FFF_FFFE);
             let k = e.kind_epoch & 0xff;
             let holder_n = matches!(
                 k,
@@ -394,14 +399,14 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
             }
         }
     }
-    if (dirty & 8) != 0 {
+    if (dirty & 16) != 0 {
         for e in vm.mega_put.iter_mut() {
             if e.shape_id != 0 && (e.kind_epoch & 0xff) == PIC_PROTO_SETTER && is_n(e.aux_u32) {
                 *e = crate::abi::MegaGetEntry::default();
             }
         }
     }
-    if (dirty & 16) != 0 {
+    if (dirty & 32) != 0 {
         for e in vm.regexp_ctor_cache.iter_mut() {
             if e.pat_str != 0 && (is_n(e.pat_str) || is_n(e.flags_str) || is_n(e.src_str)) {
                 *e = crate::abi::RegExpCtorEntry::default();

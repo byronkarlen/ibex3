@@ -1261,7 +1261,7 @@ pub(crate) fn try_build_match_array_nursery(
     let total = sva_sz + arr_sz + props_sz + str_bytes;
     let base_off = vm.state.nursery_ptr;
     let next = base_off.checked_add(u32::try_from(total).ok()?)?;
-    if next > vm.state.nursery_end {
+    if !vm.can_nursery_bump() || next > vm.state.nursery_end {
         return None;
     }
     vm.heap.nursery_ptr = next;

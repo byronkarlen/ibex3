@@ -40,7 +40,7 @@ pub const PROMISE_REJECTED: u16 = 2;
 #[inline]
 pub fn alloc_promise(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory> {
     let sz = core::mem::size_of::<PromiseCell>() as u32;
-    let ptr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() && vm.state.nursery_ptr + sz <= vm.state.nursery_end {
+    let ptr = if vm.can_nursery_bump() && vm.state.nursery_ptr + sz <= vm.state.nursery_end {
         let off = vm.state.nursery_ptr;
         vm.state.nursery_ptr = off + sz;
         vm.heap.nursery_ptr = off + sz;
@@ -327,7 +327,7 @@ pub fn perform_promise_then(
         let new_cap = (old_cap * 2).max(6).max(need);
         let sz = sv_array_size(new_cap);
         let vm = scope.vm();
-        let new_arr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() && new_cap <= 256
+        let new_arr = if vm.can_nursery_bump() && new_cap <= 256
             && vm.state.nursery_ptr.checked_add(sz as u32).is_some_and(|n| n <= vm.state.nursery_end)
         {
             let off = vm.state.nursery_ptr;

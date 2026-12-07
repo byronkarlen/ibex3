@@ -753,6 +753,26 @@ checkEq("dvSliceSame", dv1, dvSlice, true);
 checkEq("bufVsU8", Buffer.from([1, 2]), new Uint8Array([1, 2]), false);
 checkEq("bufDiff", Buffer.from([1, 2]), Buffer.from([1, 3]), false);
 checkEq("bufSame", Buffer.from([1, 2]), Buffer.from([1, 2]), true);
+// Pass 11: non-enumerable shadow, TypedArray/Map/Set extra own props, forged prototypes, Buffer.write clamping
+const neA = {{ x: 1 }}, neB = {{ y: 2 }};
+Object.defineProperty(neB, "x", {{ value: 1, enumerable: false }});
+checkEq("nonEnumShadow", neA, neB, false);
+const taP1 = new Uint8Array([1, 2]); taP1.tag = "a";
+const taP2 = new Uint8Array([1, 2]); taP2.tag = "b";
+checkEq("taExtraProp", taP1, taP2, false);
+const mapP1 = new Map([["a", 1]]); mapP1.tag = "a";
+const mapP2 = new Map([["a", 1]]); mapP2.tag = "b";
+checkEq("mapExtraProp", mapP1, mapP2, false);
+const setP1 = new Set([1]); setP1.tag = "a";
+const setP2 = new Set([1]); setP2.tag = "b";
+checkEq("setExtraProp", setP1, setP2, false);
+checkEq("forgedRegExp", Object.create(RegExp.prototype), /a/, false);
+checkEq("forgedMap", Object.create(Map.prototype), new Map(), false);
+checkEq("forgedSet", Object.create(Set.prototype), new Set(), false);
+const wUtf8 = Buffer.alloc(4);
+expectEq("writeUtf8Clamp", [wUtf8.write("\u20ac\u20ac", 0, 4, "utf8"), Array.from(wUtf8)], [3, [226, 130, 172, 0]]);
+const wUtf16 = Buffer.alloc(3);
+expectEq("writeUtf16Clamp", [wUtf16.write("ab", 0, 3, "utf16le"), Array.from(wUtf16)], [2, [97, 0, 0]]);
 
 // 3. pathToFileURL & fileURLToPath (#, ?, %, spaces, backslashes, control chars, unicode, trailing slash)
 const urlPairs = [

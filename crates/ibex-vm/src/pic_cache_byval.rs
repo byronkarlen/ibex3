@@ -114,7 +114,15 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<OwnPropKey
                 }
             }
         }
-        Some(CellKind::Promise | CellKind::ArrayBuffer) => {
+        Some(
+            CellKind::Promise
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
+        ) => {
             let props = crate::object_es2024::aux_props_of(vm, ptr);
             if !props.is_null() {
                 let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };

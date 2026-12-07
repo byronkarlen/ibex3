@@ -330,6 +330,10 @@ pub fn aux_props_of(vm: &Vm, ptr: HeapPtr32) -> HeapPtr32 {
             (*(raw as *const ibex_heap::ArrayBufferCell)).props
         },
         Some(CellKind::TypedArray) => unsafe { (*(raw as *const TypedArrayCell)).props },
+        Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => unsafe {
+            (*(raw as *const ibex_heap::CollectionCell)).props
+        },
+        Some(CellKind::WeakRef) => unsafe { (*(raw as *const ibex_heap::WeakRefCell)).props },
         _ => HeapPtr32::NULL,
     }
 }
@@ -825,7 +829,15 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             }
         }
         Some(
-            CellKind::RegExp | CellKind::Promise | CellKind::TypedArray | CellKind::ArrayBuffer,
+            CellKind::RegExp
+            | CellKind::Promise
+            | CellKind::TypedArray
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
         ) => {
             let props = ensure_aux_props(scope.vm(), ptr)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1315,8 +1327,15 @@ pub fn builtin_cache_template_object(
     };
     let key = (mod_id, site_s);
     if let Some(sv) = store_val {
-        let entry = vm.roots.template_cache.entry(key).or_insert(sv);
-        return Ok(*entry);
+        if let Some(&existing) = vm.roots.template_cache.get(&key) {
+            return Ok(existing);
+        }
+        let key_cap = key.1.capacity();
+        vm.roots.template_cache.insert(key, sv);
+        vm.roots.template_cache_bytes = vm.roots.template_cache_bytes.saturating_add(key_cap);
+        vm.sync_kernel_aux_bytes()
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        return Ok(sv);
     }
     Ok(vm.roots.template_cache.get(&key).copied().unwrap_or(Value::UNDEFINED))
 }
@@ -1360,4 +1379,8 @@ pub fn construct_native_builtin(
 }
 
 pub use crate::pic_cache::collect_own_property_names_impl;
+
+#[path = "object_assign.rs"]
+mod object_assign;
+pub(crate) use object_assign::assign_non_proxy_source;
 

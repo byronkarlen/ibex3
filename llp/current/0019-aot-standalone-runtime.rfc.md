@@ -1,1 +1,0 @@
-../0019-aot-standalone-runtime.rfc.md

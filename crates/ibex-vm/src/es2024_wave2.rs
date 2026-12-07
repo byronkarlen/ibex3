@@ -2,7 +2,7 @@
 //! generic `Date.prototype.toJSON`, full ES2024 `Object.assign` (including primitives, strings,
 //! Symbol keys, and Proxy traps), and `to_property_key_atom`.
 
-use crate::array::{array_get, array_has, array_len};
+use crate::array::{array_get, array_len};
 use crate::coerce::{PrimHint, to_number, to_primitive, to_string_val};
 use crate::es2024_ops::{to_object, unbox_primitive};
 use crate::object::{get_prop_result, put_prop_with_ic};
@@ -327,78 +327,12 @@ pub(crate) fn builtin_object_assign(vm: &mut Vm, args: &[Value]) -> Result<Value
                     put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
                 }
             }
-            Some(CellKind::Object) => {
-                let (tv, sv) = (scope.get(h_tgt), scope.slice_get(h_srcs, si));
-                let r_t = scope.vm().push_root(tv);
-                let r_s = scope.vm().push_root(sv);
-                let handled = crate::object_fast::fast_object_assign_object(scope.vm(), r_t, r_s)
-                    .inspect_err(|_| scope.vm().pop_roots(r_t))?;
-                scope.vm().pop_roots(r_t);
-                if handled { continue; }
-                assign_from_props_cell(&mut scope, h_tgt, h_srcs, si)?;
+            other => {
+                crate::object_es2024::assign_non_proxy_source(&mut scope, h_tgt, h_srcs, si, other)?;
             }
-            Some(CellKind::Array) => {
-                for i in 0..array_len(scope.vm_ref(), sp) {
-                    let src_live = scope.slice_get(h_srcs, si).as_ptr().unwrap();
-                    if !array_has(scope.vm_ref(), src_live, i) { continue; }
-                    let v = array_get(scope.vm_ref(), src_live, i);
-                    let atom = scope.vm().roots.atoms.intern(&i.to_string());
-                    let tgt_live = scope.get(h_tgt);
-                    put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
-                }
-                assign_from_props_cell(&mut scope, h_tgt, h_srcs, si)?;
-            }
-            Some(CellKind::TypedArray) => {
-                let len = unsafe {
-                    crate::typed_array::typed_array_effective_len(
-                        scope.vm_ref(),
-                        &*(scope.vm_ref().heap.ptr_to_raw(sp) as *const ibex_heap::TypedArrayCell),
-                    )
-                };
-                for i in 0..len {
-                    let src_live = scope.slice_get(h_srcs, si).as_ptr().unwrap();
-                    let v = crate::typed_array::typed_array_get_val(scope.vm(), src_live, i)?;
-                    let atom = scope.vm().roots.atoms.intern(&i.to_string());
-                    let tgt_live = scope.get(h_tgt);
-                    put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
-                }
-                assign_from_props_cell(&mut scope, h_tgt, h_srcs, si)?;
-            }
-            _ => assign_from_props_cell(&mut scope, h_tgt, h_srcs, si)?,
         }
     }
     Ok(scope.get(h_tgt))
-}
-
-fn assign_from_props_cell<'s>(
-    scope: &mut crate::root::RootScope<'_>,
-    h_tgt: crate::root::Handle<'s>,
-    h_srcs: crate::root::HandleSlice<'s>,
-    si: usize,
-) -> Result<(), Value> {
-    let sp_now = scope.slice_get(h_srcs, si).as_ptr().unwrap();
-    let props_init = crate::object_es2024::aux_props_of(scope.vm_ref(), sp_now);
-    if props_init.is_null() { return Ok(()); }
-    let sh_now = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props_init) as *const ibex_heap::ObjectCell)).header.extra };
-    let raw_keys = crate::descriptor::order_own_prop_keys(&scope.vm_ref().roots.atoms, scope.vm_ref().shapes.own_keys_in_order(sh_now));
-    let (mut str_keys, mut sym_keys) = (Vec::with_capacity(raw_keys.len()), Vec::new());
-    for (atom, _) in raw_keys {
-        if scope.vm_ref().roots.atoms.is_internal_atom(atom) { continue; }
-        if scope.vm_ref().roots.atoms.symbol_for_atom(atom).is_some() { sym_keys.push(atom); } else { str_keys.push(atom); }
-    }
-    str_keys.extend(sym_keys);
-    for atom in str_keys {
-        let src_v = scope.slice_get(h_srcs, si);
-        let props_live = crate::object_es2024::aux_props_of(scope.vm_ref(), src_v.as_ptr().unwrap());
-        if props_live.is_null() { break; }
-        let cur_shape = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props_live) as *const ibex_heap::ObjectCell)).header.extra };
-        let Some(desc) = scope.vm_ref().shapes.lookup(cur_shape, atom) else { continue; };
-        if (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 { continue; }
-        let v = crate::descriptor::read_own_prop_value(scope.vm(), src_v, props_live, desc)?;
-        let tgt_live = scope.get(h_tgt);
-        put_prop_with_ic(scope.vm(), tgt_live, atom, v, None)?;
-    }
-    Ok(())
 }
 
 /// ES2024 §7.2.2 `IsArray(argument)` — unwraps `Proxy` chain and throws `TypeError` if revoked.

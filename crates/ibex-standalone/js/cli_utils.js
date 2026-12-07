@@ -8,6 +8,10 @@ export function init(host, handle) {
   const _sabByteLength = typeof SharedArrayBuffer === "function"
     ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
     : null;
+  const _reSource = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+  const _reFlags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags")?.get;
+  const _mapSize = Object.getOwnPropertyDescriptor(Map.prototype, "size")?.get;
+  const _setSize = Object.getOwnPropertyDescriptor(Set.prototype, "size")?.get;
 
   function isArrayBufferInstance(x) {
     if (!_abByteLength) return x instanceof ArrayBuffer;
@@ -17,6 +21,27 @@ export function init(host, handle) {
   function isSharedArrayBufferInstance(x) {
     if (!_sabByteLength) return false;
     try { _sabByteLength.call(x); return true; } catch { return false; }
+  }
+
+  function isRegExpInstance(x) {
+    if (!_reSource || !_reFlags) return x instanceof RegExp;
+    try { _reSource.call(x); _reFlags.call(x); return true; } catch { return false; }
+  }
+
+  function isMapInstance(x) {
+    if (!_mapSize) return x instanceof Map;
+    try { _mapSize.call(x); return true; } catch { return false; }
+  }
+
+  function isSetInstance(x) {
+    if (!_setSize) return x instanceof Set;
+    try { _setSize.call(x); return true; } catch { return false; }
+  }
+
+  function isArrayIndexKey(k, len) {
+    if (typeof k !== "string" || k.length === 0) return false;
+    const n = Number(k);
+    return Number.isInteger(n) && n >= 0 && n < len && String(n) === k;
   }
 
   function bytesEqual(ua, ub) {
@@ -55,10 +80,10 @@ export function init(host, handle) {
       if (ta !== undefined && !Object.is(ta, tb)) return false;
     }
 
-    const aIsRe = a instanceof RegExp;
-    const bIsRe = b instanceof RegExp;
+    const aIsRe = isRegExpInstance(a);
+    const bIsRe = isRegExpInstance(b);
     if (aIsRe || bIsRe) {
-      if (!aIsRe || !bIsRe || a.source !== b.source || a.flags !== b.flags) return false;
+      if (!aIsRe || !bIsRe || _reSource.call(a) !== _reSource.call(b) || _reFlags.call(a) !== _reFlags.call(b)) return false;
     }
 
     const aIsAb = isArrayBufferInstance(a);
@@ -79,6 +104,7 @@ export function init(host, handle) {
 
     const aIsView = ArrayBuffer.isView(a);
     const bIsView = ArrayBuffer.isView(b);
+    const isTypedArrayView = aIsView && !(a instanceof DataView);
     if (aIsView || bIsView) {
       if (!aIsView || !bIsView) return false;
       if (a.byteLength !== b.byteLength) return false;
@@ -86,7 +112,6 @@ export function init(host, handle) {
         new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
         new Uint8Array(b.buffer, b.byteOffset, b.byteLength),
       )) return false;
-      if (!(a instanceof DataView)) return true;
     }
 
     const aIsArr = Array.isArray(a);
@@ -99,22 +124,32 @@ export function init(host, handle) {
     if (seen.get(a) === b) return true;
     seen.set(a, b);
 
-    if (a instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [k, v] of a) if (!b.has(k) || !isDeepStrictEqual(v, b.get(k), seen)) return false;
-      return true;
+    const aIsMap = isMapInstance(a);
+    const bIsMap = isMapInstance(b);
+    if (aIsMap || bIsMap) {
+      if (!aIsMap || !bIsMap || _mapSize.call(a) !== _mapSize.call(b)) return false;
+      for (const [k, v] of Map.prototype.entries.call(a)) {
+        if (!Map.prototype.has.call(b, k) || !isDeepStrictEqual(v, Map.prototype.get.call(b, k), seen)) return false;
+      }
     }
-    if (a instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const v of a) if (!b.has(v)) return false;
-      return true;
+    const aIsSet = isSetInstance(a);
+    const bIsSet = isSetInstance(b);
+    if (aIsSet || bIsSet) {
+      if (!aIsSet || !bIsSet || _setSize.call(a) !== _setSize.call(b)) return false;
+      for (const v of Set.prototype.values.call(a)) {
+        if (!Set.prototype.has.call(b, v)) return false;
+      }
     }
-    const ka = ownEnumerableKeys(a);
-    const kb = ownEnumerableKeys(b);
+    const ka = isTypedArrayView
+      ? ownEnumerableKeys(a).filter((k) => !isArrayIndexKey(k, a.length))
+      : ownEnumerableKeys(a);
+    const kb = isTypedArrayView
+      ? ownEnumerableKeys(b).filter((k) => !isArrayIndexKey(k, b.length))
+      : ownEnumerableKeys(b);
     if (ka.length !== kb.length) return false;
     for (let i = 0; i < ka.length; i++) {
       const k = ka[i];
-      if (!Object.hasOwn(b, k) || !isDeepStrictEqual(a[k], b[k], seen)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(b, k) || !isDeepStrictEqual(a[k], b[k], seen)) return false;
     }
     return true;
   }
@@ -514,7 +549,7 @@ export function init(host, handle) {
 
   function createRequire(baseUrl) {
     const basePath = baseUrl
-      ? (baseUrl instanceof URL || String(baseUrl).startsWith("file:") ? fileURLToPath(baseUrl) : String(baseUrl))
+      ? (baseUrl instanceof URL || /^file:/i.test(String(baseUrl)) ? fileURLToPath(baseUrl) : String(baseUrl))
       : null;
     const baseDir = basePath ? pathDirname(basePath) : host.cwd();
     function req(spec) {

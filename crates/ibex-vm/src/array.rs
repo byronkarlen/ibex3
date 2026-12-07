@@ -70,7 +70,7 @@ pub fn alloc_array(
     kind: ElementsKind,
 ) -> Result<HeapPtr32, OutOfMemory> {
     let cap = initial_cap.max(4) as u32;
-    if !vm.heap.gc_stress && !vm.heap.is_poisoned() && cap <= 1024 {
+    if vm.can_nursery_bump() && cap <= 1024 {
         let storage_sz = match kind {
             ElementsKind::PackedDouble => double_array_size(cap),
             _ => sv_array_size(cap),
@@ -206,6 +206,43 @@ pub fn array_has(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> bool {
         return sparse_lookup(vm, arr.props, idx).is_some();
     }
     false
+}
+
+/// Read an own dense array element at `idx` (ignoring `arr.props` sparse/accessor slots).
+#[inline]
+pub(crate) fn array_get_dense(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Option<Value> {
+    let arr = unsafe { &*(vm.heap.ptr_to_raw(arr_ptr) as *const ArrayCell) };
+    if arr.header.kind() != Some(CellKind::Array)
+        || idx >= arr.header.extra as usize
+        || arr.storage.is_null()
+    {
+        return None;
+    }
+    let st_raw = vm.heap.ptr_to_raw(arr.storage);
+    match arr.header.aux() {
+        0 => {
+            let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+            if idx < da.len as usize {
+                let d = unsafe {
+                    *(st_raw.add(core::mem::size_of::<DoubleArrayCell>()) as *const f64).add(idx)
+                };
+                return Some(Value::from_f64(d));
+            }
+        }
+        _ => {
+            let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
+            if idx < sva.len as usize {
+                let sv = unsafe {
+                    *(st_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                        .add(idx)
+                };
+                if sv != SmallValue::EMPTY {
+                    return Some(vm.unpack_small_value(sv));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Delete an array element at `idx`, creating a hole (`SmallValue::EMPTY`) without shrinking `length`.

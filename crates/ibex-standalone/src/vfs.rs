@@ -47,8 +47,19 @@ impl EmbeddedVfs {
         format!("/{}", parts.join("/"))
     }
 
+    /// Normalize a host-supplied lookup path strictly for VFS queries.
+    /// Returns `None` for empty, relative, or NUL-containing paths so host OS paths
+    /// (`""`, `"."`, `".."`, relative names) are never hijacked by the embedded VFS.
+    pub fn normalize_lookup_path(raw: &str) -> Option<String> {
+        if !raw.starts_with('/') || raw.contains('\0') {
+            return None;
+        }
+        Some(Self::normalize_path(raw))
+    }
+
     fn validate_bundle_path(raw: &str, allow_root: bool) -> Result<(), String> {
         const MAX_VFS_PATH_LEN: usize = 4096;
+        const MAX_VFS_PATH_DEPTH: usize = 64;
         if raw.is_empty() || raw.len() > MAX_VFS_PATH_LEN {
             return Err("corrupt VFS bundle: invalid path length".to_string());
         }
@@ -57,6 +68,11 @@ impl EmbeddedVfs {
         }
         if !allow_root && raw == "/" {
             return Err("corrupt VFS bundle: file cannot be mounted at root `/`".to_string());
+        }
+        if raw.split('/').filter(|s| !s.is_empty()).count() > MAX_VFS_PATH_DEPTH {
+            return Err(format!(
+                "corrupt VFS bundle: path depth exceeds limit ({MAX_VFS_PATH_DEPTH})"
+            ));
         }
         if raw != Self::normalize_path(raw) {
             return Err(format!("corrupt VFS bundle: non-canonical path {raw:?}"));
@@ -94,10 +110,15 @@ impl EmbeddedVfs {
         Ok(())
     }
 
-    /// Insert a directory at `mount_path` and register all ancestor directories.
+    /// Insert a directory at `mount_path` and register non-root ancestor directories.
+    /// Root `"/"` is only registered when explicitly mounted so embedding under `/$ibex/...`
+    /// never shadows host OS `"/"`.
     pub fn insert_dir(&mut self, mount_path: &str) {
         let norm = Self::normalize_path(mount_path);
-        self.dirs.insert("/".to_string());
+        if norm == "/" {
+            self.dirs.insert("/".to_string());
+            return;
+        }
         let mut cur = String::new();
         for seg in norm.split('/').filter(|s| !s.is_empty()) {
             cur.push('/');
@@ -106,13 +127,12 @@ impl EmbeddedVfs {
         }
     }
 
-    /// Insert a single file at `mount_path` and register all ancestor directories.
+    /// Insert a single file at `mount_path` and register non-root ancestor directories.
     pub fn insert_file(&mut self, mount_path: &str, data: Vec<u8>) {
         let norm = Self::normalize_path(mount_path);
         if norm == "/" {
             return;
         }
-        self.dirs.insert("/".to_string());
         let mut cur = String::new();
         let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
         for seg in &segs[..segs.len().saturating_sub(1)] {
@@ -121,6 +141,34 @@ impl EmbeddedVfs {
             self.dirs.insert(cur.clone());
         }
         self.files.insert(norm, data);
+    }
+
+    fn register_dir_bounded(
+        &mut self,
+        dir: &str,
+        max_dirs: usize,
+        total_path_bytes: &mut usize,
+        max_path_bytes: usize,
+    ) -> Result<(), String> {
+        if self.dirs.contains(dir) {
+            return Ok(());
+        }
+        if self.dirs.len() >= max_dirs {
+            return Err(format!(
+                "corrupt VFS bundle: expanded directory count exceeds limit ({max_dirs})"
+            ));
+        }
+        let next_bytes = total_path_bytes
+            .checked_add(dir.len())
+            .ok_or_else(|| "corrupt VFS bundle: path byte budget overflow".to_string())?;
+        if next_bytes > max_path_bytes {
+            return Err(format!(
+                "corrupt VFS bundle: total VFS path bytes exceed limit ({max_path_bytes})"
+            ));
+        }
+        *total_path_bytes = next_bytes;
+        self.dirs.insert(dir.to_string());
+        Ok(())
     }
 
     /// Recursively pack a host file or directory into the VFS at `mount_prefix`.
@@ -192,7 +240,7 @@ impl EmbeddedVfs {
         if self.files.is_empty() {
             return None;
         }
-        let norm = Self::normalize_path(path);
+        let norm = Self::normalize_lookup_path(path)?;
         self.files.get(&norm).map(|v| v.as_slice())
     }
 
@@ -200,7 +248,9 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return false;
         }
-        let norm = Self::normalize_path(path);
+        let Some(norm) = Self::normalize_lookup_path(path) else {
+            return false;
+        };
         self.files.contains_key(&norm) || self.dirs.contains(&norm)
     }
 
@@ -209,7 +259,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_path(path);
+        let norm = Self::normalize_lookup_path(path)?;
         if let Some(bytes) = self.files.get(&norm) {
             return Some((bytes.len() as u64, false));
         }
@@ -228,7 +278,7 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return None;
         }
-        let norm = Self::normalize_path(path);
+        let norm = Self::normalize_lookup_path(path)?;
         if !self.dirs.contains(&norm) {
             return None;
         }
@@ -324,6 +374,8 @@ impl EmbeddedVfs {
     pub fn decode_bundle(buf: &[u8]) -> Result<(Vec<u8>, Self), String> {
         const MAX_VFS_FILES: usize = 65_536;
         const MAX_VFS_DIRS: usize = 65_536;
+        const MAX_VFS_TOTAL_PATH_BYTES: usize = 16 * 1024 * 1024;
+        let mut total_path_bytes = 0usize;
         let mut pos = 0usize;
         let read_u32 = |pos: &mut usize| -> Result<u32, String> {
             let end = pos
@@ -387,7 +439,23 @@ impl EmbeddedVfs {
             }
             vfs.check_no_file_dir_conflict(&path, false)
                 .map_err(|e| format!("corrupt VFS bundle: {e}"))?;
-            vfs.insert_file(&path, data);
+            let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let mut cur = String::new();
+            for seg in &segs[..segs.len().saturating_sub(1)] {
+                cur.push('/');
+                cur.push_str(seg);
+                vfs.register_dir_bounded(&cur, MAX_VFS_DIRS, &mut total_path_bytes, MAX_VFS_TOTAL_PATH_BYTES)?;
+            }
+            let next_bytes = total_path_bytes
+                .checked_add(path.len())
+                .ok_or_else(|| "corrupt VFS bundle: path byte budget overflow".to_string())?;
+            if next_bytes > MAX_VFS_TOTAL_PATH_BYTES {
+                return Err(format!(
+                    "corrupt VFS bundle: total VFS path bytes exceed limit ({MAX_VFS_TOTAL_PATH_BYTES})"
+                ));
+            }
+            total_path_bytes = next_bytes;
+            vfs.files.insert(path, data);
         }
 
         let dir_count = read_u32(&mut pos)? as usize;
@@ -407,7 +475,16 @@ impl EmbeddedVfs {
             }
             vfs.check_no_file_dir_conflict(&path, true)
                 .map_err(|e| format!("corrupt VFS bundle: {e}"))?;
-            vfs.insert_dir(&path);
+            if path == "/" {
+                vfs.register_dir_bounded("/", MAX_VFS_DIRS, &mut total_path_bytes, MAX_VFS_TOTAL_PATH_BYTES)?;
+            } else {
+                let mut cur = String::new();
+                for seg in path.split('/').filter(|s| !s.is_empty()) {
+                    cur.push('/');
+                    cur.push_str(seg);
+                    vfs.register_dir_bounded(&cur, MAX_VFS_DIRS, &mut total_path_bytes, MAX_VFS_TOTAL_PATH_BYTES)?;
+                }
+            }
         }
 
         if pos != buf.len() {

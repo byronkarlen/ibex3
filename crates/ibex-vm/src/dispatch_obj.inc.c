@@ -377,9 +377,6 @@
                             NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                         }
                     }
-                } else {
-                    regs[dst] = ETAG_UNDEFINED;
-                    NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                 }
             }
         } else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {

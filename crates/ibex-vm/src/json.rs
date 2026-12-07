@@ -984,7 +984,7 @@ fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<HeapPtr32, ibex
             }
         }
     }
-    if !vm.heap.gc_stress && !vm.heap.is_poisoned() && len <= 1024 {
+    if vm.can_nursery_bump() && len <= 1024 {
         let sz = ibex_heap::string_inline_size(len) as u32;
         let off = vm.state.nursery_ptr;
         let next = off.wrapping_add(sz);
@@ -1041,7 +1041,7 @@ fn alloc_object_nursery_json(
     proto: HeapPtr32,
     inline_cap: u16,
 ) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
-    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
+    if vm.can_nursery_bump() {
         let sz = ibex_heap::object_size(inline_cap) as u32;
         let off = vm.state.nursery_ptr;
         let next = off.wrapping_add(sz);

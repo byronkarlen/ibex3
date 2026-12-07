@@ -324,8 +324,14 @@ pub(crate) fn assign_cache_postrecord(
             return;
         }
         if let Some(prev) = vm.shapes.lookup(dst_sh_before, atom)
-            && ((prev.attrs & crate::shape::PROP_WRITABLE) == 0
-                || (prev.attrs & crate::shape::PROP_ACCESSOR) != 0)
+            && ((prev.attrs & crate::shape::PROP_ACCESSOR) != 0
+                || (prev.attrs
+                    & (crate::shape::PROP_WRITABLE
+                        | crate::shape::PROP_ENUMERABLE
+                        | crate::shape::PROP_CONFIGURABLE))
+                    != (crate::shape::PROP_WRITABLE
+                        | crate::shape::PROP_ENUMERABLE
+                        | crate::shape::PROP_CONFIGURABLE))
         {
             return;
         }
@@ -954,7 +960,7 @@ pub fn alloc_native_fn(
     } else {
         vm.alloc_str(name)?
     };
-    if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
+    if vm.can_nursery_bump() {
         let sz = ibex_heap::align8(core::mem::size_of::<ibex_heap::NativeFnCell>()) as u32;
         let off = vm.state.nursery_ptr;
         if let Some(next) = off.checked_add(sz)

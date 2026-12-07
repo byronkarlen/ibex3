@@ -253,6 +253,12 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
         Some(CellKind::ArrayBuffer) => unsafe { (*(vm.heap.ptr_to_raw(fn_ptr) as *const ibex_heap::ArrayBufferCell)).props },
         Some(CellKind::Promise) => unsafe { (*(vm.heap.ptr_to_raw(fn_ptr) as *const ibex_heap::PromiseCell)).props },
         Some(CellKind::RegExp) => unsafe { (*(vm.heap.ptr_to_raw(fn_ptr) as *const ibex_heap::RegExpCell)).props },
+        Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => unsafe {
+            (*(vm.heap.ptr_to_raw(fn_ptr) as *const ibex_heap::CollectionCell)).props
+        },
+        Some(CellKind::WeakRef) => unsafe {
+            (*(vm.heap.ptr_to_raw(fn_ptr) as *const ibex_heap::WeakRefCell)).props
+        },
         _ => return Ok(HeapPtr32::NULL),
     };
     if !existing.is_null() {
@@ -278,6 +284,10 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
             Some(CellKind::ArrayBuffer) => (*(raw as *mut ibex_heap::ArrayBufferCell)).props = props_live,
             Some(CellKind::Promise) => (*(raw as *mut ibex_heap::PromiseCell)).props = props_live,
             Some(CellKind::RegExp) => (*(raw as *mut ibex_heap::RegExpCell)).props = props_live,
+            Some(CellKind::Map | CellKind::Set | CellKind::WeakMap | CellKind::WeakSet) => {
+                (*(raw as *mut ibex_heap::CollectionCell)).props = props_live
+            }
+            Some(CellKind::WeakRef) => (*(raw as *mut ibex_heap::WeakRefCell)).props = props_live,
             _ => {}
         }
     }
@@ -729,11 +739,23 @@ pub fn get_prop_result(
         }
         Some(CellKind::WeakMap | CellKind::WeakSet) => {
             let (proto, props) = unsafe { let c = &*(raw as *const ibex_heap::CollectionCell); (c.proto, c.props) };
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
+                }
+            }
             let synth = if props.is_null() && hdr.kind() == Some(CellKind::WeakMap) && proto == vm.roots.intrinsics.weakmap_proto { crate::abi::SYNTH_SHAPE_WEAKMAP } else { 0 };
             lookup_proto_chain(vm, receiver, proto, atom, if synth != 0 { pic } else { None }, synth)
         }
         Some(CellKind::WeakRef) => {
-            let proto = unsafe { (*(raw as *const ibex_heap::WeakRefCell)).proto };
+            let (proto, props) = unsafe { let w = &*(raw as *const ibex_heap::WeakRefCell); (w.proto, w.props) };
+            if !props.is_null() {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                if let Some(desc) = vm.shapes.lookup(ps, atom) {
+                    return crate::descriptor::read_own_prop_value(vm, receiver, props, desc);
+                }
+            }
             lookup_proto_chain(vm, receiver, proto, atom, None, 0)
         }
         Some(CellKind::Proxy) => crate::collections::proxy_get(vm, ptr, atom, receiver),
@@ -983,6 +1005,19 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         Some(CellKind::RegExp) => {
             if vm.roots.atoms.get_str(atom) == "lastIndex" { return false; }
             let props = unsafe { (*(raw as *const ibex_heap::RegExpCell)).props };
+            if props.is_null() { return true; }
+            props
+        }
+        Some(
+            CellKind::Promise
+            | CellKind::ArrayBuffer
+            | CellKind::Map
+            | CellKind::Set
+            | CellKind::WeakMap
+            | CellKind::WeakSet
+            | CellKind::WeakRef,
+        ) => {
+            let props = crate::object_es2024::aux_props_of(vm, ptr);
             if props.is_null() { return true; }
             props
         }

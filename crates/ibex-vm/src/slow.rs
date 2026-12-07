@@ -42,6 +42,9 @@ fn set_throw(vm: &mut Vm, exc: Value) {
 }
 
 fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
+    if vm.heap.remembered_overflow {
+        vm.state.nursery_end = vm.state.nursery_ptr;
+    }
     match res {
         Ok(_) if vm.end_turn_if_spent() => Value::UNDEFINED.raw(),
         Ok(v) => v.raw(),
@@ -700,14 +703,14 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
     if obj.is_string()
         && let Some(idx) = value_to_array_index(vm, key)
     {
-        return match crate::string_ops::string_get_index(vm, obj.as_ptr().unwrap(), idx) {
-            Ok(Some(v)) => v.raw(),
-            Ok(None) => Value::UNDEFINED.raw(),
+        match crate::string_ops::string_get_index(vm, obj.as_ptr().unwrap(), idx) {
+            Ok(Some(v)) => return v.raw(),
+            Ok(None) => {}
             Err(_) => {
                 vm.state.status = DISPATCH_OOM;
-                Value::UNDEFINED.raw()
+                return Value::UNDEFINED.raw();
             }
-        };
+        }
     }
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();

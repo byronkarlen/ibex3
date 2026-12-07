@@ -371,8 +371,10 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         }
         OP_FS_REALPATH => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if EMBEDDED_VFS.with(|v| v.borrow().exists(&path)) {
-                return alloc_str_val(vm, &crate::vfs::EmbeddedVfs::normalize_path(&path));
+            if let Some(norm) = crate::vfs::EmbeddedVfs::normalize_lookup_path(&path)
+                && EMBEDDED_VFS.with(|v| v.borrow().exists(&norm))
+            {
+                return alloc_str_val(vm, &norm);
             }
             let canon = fs::canonicalize(&path)
                 .map_err(|e| throw_errno(vm, &e, "realpath", Some(&path)))?;

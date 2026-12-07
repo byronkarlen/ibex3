@@ -324,7 +324,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                if (idx < sl) {{");
     let _ = writeln!(out, "                    uint16_t cu; if ((sm & FLAG_TWO_BYTE) == 0u) cu = sd[idx]; else memcpy(&cu, sd + (size_t)idx * 2u, 2);");
     let _ = writeln!(out, "                    if (cu < 128u) {{ uint32_t cp = vm->ascii_chars[cu]; if (cp != 0u) {{ *out_val = PTAG_STRING | (uint64_t)cp; return 1; }} }}");
-    let _ = writeln!(out, "                }} else {{ *out_val = ETAG_UNDEFINED; return 1; }}");
+    let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {{");
@@ -342,7 +342,7 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "            if (k == CELL_OBJECT) {{ uint32_t sh = (uint32_t)(hdr >> 32); if (__builtin_expect(sh == vm->iter_obj_shape && sh != 0u, 0)) {{ uint32_t ipr; memcpy(&ipr, o + 12, 4); return (ipr != 0u && ipr < 0x40000000u) && {prefix}_try_mega_get_key(vm, cage, NULL, 0x80000000u | ipr, 0u, mk, out_val) == 1; }} return {prefix}_try_mega_get_key(vm, cage, o, sh, m >> 16, mk, out_val) == 1; }}");
     let _ = writeln!(out, "            else if (k == CELL_ARRAY) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr == vm->array_proto) return {prefix}_try_mega_get_key(vm, cage, NULL, SYNTH_SHAPE_ARRAY, 0u, mk, out_val) == 1; }}");
     let _ = writeln!(out, "            else if (k == CELL_MAP) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr != 0u) {{ uint32_t s = (pr == vm->map_proto) ? SYNTH_SHAPE_MAP : (pr < 0x3fffff00u ? (0xc0000000u | pr) : 0u); if (s != 0u) return {prefix}_try_mega_get_key(vm, cage, NULL, s, 0u, mk, out_val) == 1; }} }}");
-    let _ = writeln!(out, "            else if (k == CELL_SET) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr != 0u) {{ uint32_t s = (pr == vm->set_proto) ? SYNTH_SHAPE_SET : (pr < 0x3fffff00u ? (0xc0000000u | pr) : 0u); if (s != 0u) return {prefix}_try_mega_get_key(vm, cage, NULL, s, 0u, mk, out_val) == 1; }} }}");
+    let _ = writeln!(out, "            else if (k == CELL_SET) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr != 0u) {{ uint32_t s = (pr == vm->set_proto) ? SYNTH_SHAPE_SET : (pr < 0x3fffff00u ? (0xc0000001u | pr) : 0u); if (s != 0u) return {prefix}_try_mega_get_key(vm, cage, NULL, s, 0u, mk, out_val) == 1; }} }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");

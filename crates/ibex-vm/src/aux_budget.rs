@@ -72,6 +72,13 @@ impl Vm {
         total = total.saturating_add(self.roots.combinator_remaining.capacity().saturating_mul(4));
         total = total.saturating_add(self.regexps.approx_bytes());
         total = total.saturating_add(self.heap.ept.capacity_bytes());
+        total = total.saturating_add(
+            self.roots
+                .template_cache
+                .capacity()
+                .saturating_mul(core::mem::size_of::<((u32, String), Value)>())
+                .saturating_add(self.roots.template_cache_bytes),
+        );
         total
     }
 
