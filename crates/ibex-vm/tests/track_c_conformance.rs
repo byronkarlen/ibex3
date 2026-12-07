@@ -502,3 +502,232 @@ fn es2024_async_ticks_promise_all_and_global_decl() {
     .unwrap();
     vm2.run_module(ibc2).unwrap();
 }
+
+#[test]
+fn object_proto_method_spread_copy_data_props_and_tagged_templates() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ibc = compile_source(
+        r#"
+        "use strict";
+        // 1. Object literal __proto__ method vs colon/shorthand/computed/accessor + resumable paths.
+        const protoObj = { inherited: 42 };
+        const m1 = { __proto__() { return 12; } };
+        if (!Object.hasOwn(m1, "__proto__") || Object.getPrototypeOf(m1) !== Object.prototype || m1.__proto__() !== 12 || m1.__proto__.name !== "__proto__") {
+            throw new Error("m1 failed");
+        }
+        const __proto__ = protoObj;
+        const sh1 = { __proto__ };
+        if (!Object.hasOwn(sh1, "__proto__") || Object.getPrototypeOf(sh1) !== Object.prototype || sh1.__proto__ !== protoObj) {
+            throw new Error("sh1 failed");
+        }
+        const comp1 = { ["__proto__"]: protoObj };
+        if (!Object.hasOwn(comp1, "__proto__") || Object.getPrototypeOf(comp1) !== Object.prototype) {
+            throw new Error("comp1 failed");
+        }
+        const acc1 = { get __proto__() { return 77; } };
+        if (!Object.hasOwn(acc1, "__proto__") || Object.getPrototypeOf(acc1) !== Object.prototype || acc1.__proto__ !== 77) {
+            throw new Error("acc1 failed");
+        }
+        const col1 = { __proto__: protoObj };
+        const col2 = { "__proto__": protoObj };
+        const colNull = { __proto__: null };
+        const colPrim = { __proto__: 123 };
+        if (Object.hasOwn(col1, "__proto__") || Object.getPrototypeOf(col1) !== protoObj) throw new Error("col1 failed");
+        if (Object.hasOwn(col2, "__proto__") || Object.getPrototypeOf(col2) !== protoObj) throw new Error("col2 failed");
+        if (Object.hasOwn(colNull, "__proto__") || Object.getPrototypeOf(colNull) !== null) throw new Error("colNull failed");
+        if (Object.hasOwn(colPrim, "__proto__") || Object.getPrototypeOf(colPrim) !== Object.prototype) throw new Error("colPrim failed");
+        const combo = { __proto__: protoObj, __proto__() { return 99; } };
+        if (!Object.hasOwn(combo, "__proto__") || Object.getPrototypeOf(combo) !== protoObj || combo.__proto__() !== 99 || combo.inherited !== 42) {
+            throw new Error("combo failed");
+        }
+
+        // 2. Object spread CopyDataProperties (own setter, getter-only, inherited setter/non-writable,
+        // non-enumerables, symbols, primitives, string, array + extra props, Proxy, __proto__ key, shadowed Object).
+        let setCalls = 0;
+        const sp1 = { set total(v) { setCalls++; }, ...{ total: 12 } };
+        const sp1d = Object.getOwnPropertyDescriptor(sp1, "total");
+        if (setCalls !== 0 || sp1.total !== 12 || !sp1d.writable || !sp1d.enumerable || !sp1d.configurable || sp1d.set !== undefined) {
+            throw new Error("sp1 failed: " + setCalls + "," + sp1.total);
+        }
+        const spGet = { get x() { return 1; }, ...{ x: 2 } };
+        const spGetD = Object.getOwnPropertyDescriptor(spGet, "x");
+        if (spGet.x !== 2 || !spGetD.writable) throw new Error("spGet failed");
+
+        let protoSetCalls = 0;
+        const pWithSetter = { set x(v) { protoSetCalls++; } };
+        const spInh = { __proto__: pWithSetter, ...{ x: 9 } };
+        if (protoSetCalls !== 0 || spInh.x !== 9 || !Object.hasOwn(spInh, "x")) throw new Error("spInh failed");
+
+        const pFrozen = Object.freeze({ x: 1 });
+        const spFrz = { __proto__: pFrozen, ...{ x: 5 } };
+        if (spFrz.x !== 5 || !Object.hasOwn(spFrz, "x")) throw new Error("spFrz failed");
+
+        const symEnum = Symbol("e");
+        const symHidden = Symbol("h");
+        const srcMixed = { a: 1, [symEnum]: 2 };
+        Object.defineProperty(srcMixed, "hidden", { value: 3, enumerable: false });
+        Object.defineProperty(srcMixed, symHidden, { value: 4, enumerable: false });
+        const spMixed = { set a(v) { setCalls++; }, set [symEnum](v) { setCalls++; }, ...srcMixed };
+        if (setCalls !== 0 || spMixed.a !== 1 || spMixed[symEnum] !== 2 || Object.hasOwn(spMixed, "hidden") || Object.hasOwn(spMixed, symHidden)) {
+            throw new Error("spMixed failed");
+        }
+
+        const spPrim = { set 0(v) { setCalls++; }, ...null, ...undefined, ...42, ...true, ...Symbol("s"), ..."ab" };
+        if (setCalls !== 0 || spPrim[0] !== "a" || spPrim[1] !== "b" || Object.keys(spPrim).join(",") !== "0,1") {
+            throw new Error("spPrim failed");
+        }
+
+        const spProtoKey = { ...JSON.parse('{"__proto__":{"p":1}}') };
+        if (!Object.hasOwn(spProtoKey, "__proto__") || Object.getPrototypeOf(spProtoKey) !== Object.prototype || spProtoKey.__proto__.p !== 1) {
+            throw new Error("spProtoKey failed");
+        }
+
+        const arrSrc = [10, 20];
+        arrSrc.extra = 30;
+        arrSrc[symEnum] = 40;
+        const spArr = { set 0(v) { setCalls++; }, set extra(v) { setCalls++; }, ...arrSrc };
+        if (setCalls !== 0 || spArr[0] !== 10 || spArr[1] !== 20 || spArr.extra !== 30 || spArr[symEnum] !== 40) {
+            throw new Error("spArr failed");
+        }
+
+        const proxyLog = [];
+        const proxySrc = new Proxy({ k1: 1, k2: 2 }, {
+            ownKeys() { proxyLog.push("ownKeys"); return ["k1", "skip", "k2"]; },
+            getOwnPropertyDescriptor(t, k) {
+                proxyLog.push("gopd:" + String(k));
+                if (k === "skip") return { value: 0, enumerable: false, configurable: true };
+                return { value: t[k], enumerable: true, configurable: true };
+            },
+            get(t, k) { proxyLog.push("get:" + String(k)); return t[k] * 10; },
+        });
+        const spProxy = { set k1(v) { setCalls++; }, ...proxySrc };
+        if (setCalls !== 0 || spProxy.k1 !== 10 || spProxy.k2 !== 20 || Object.hasOwn(spProxy, "skip")) {
+            throw new Error("spProxy failed");
+        }
+        if (proxyLog.join(",") !== "ownKeys,gopd:k1,get:k1,gopd:skip,gopd:k2,get:k2") {
+            throw new Error("proxyLog: " + proxyLog.join(","));
+        }
+
+        // Source getter mutating later property before it is visited.
+        const mutSrc = {
+            get a() { delete this.b; Object.defineProperty(this, "c", { enumerable: false }); return 7; },
+            b: 8,
+            c: 9,
+            d: 10,
+        };
+        const spMut = { ...mutSrc };
+        if (spMut.a !== 7 || Object.hasOwn(spMut, "b") || Object.hasOwn(spMut, "c") || spMut.d !== 10) {
+            throw new Error("spMut failed");
+        }
+
+        // Shadowing `Object` must not affect object spread.
+        (() => {
+            const Object = { assign() { throw new Error("Object.assign should not be called"); } };
+            const r = { set k(v) { setCalls++; }, ...{ k: 55 } };
+            if (setCalls !== 0 || r.k !== 55) throw new Error("shadow Object failed");
+        })();
+
+        // 3 & 4. Tagged template receiver preservation + suspending substitutions (async, generator, async generator).
+        const o = {
+            base: 10,
+            tag(s, ...vals) {
+                const b = this ? this.base : 0;
+                return [this === o, s.join("|"), vals.reduce((a, x) => a + x, b)];
+            },
+        };
+        if (!o.tag`x`[0] || !(o.tag)`x`[0] || !((o.tag))`x`[0] || !(o["tag"])`x`[0] || !(o?.tag)`x`[0] || (0, o.tag)`x`[0]) {
+            throw new Error("sync tagged template receiver failed");
+        }
+        class BaseTag {
+            tag(s, v) { return [this instanceof DerivedTag, s[0], v]; }
+        }
+        class DerivedTag extends BaseTag {
+            #priv(s, v) { return [this === this, s[0], v * 2]; }
+            run() {
+                const a = (super.tag)`a${3}`;
+                const b = (super["tag"])`b${4}`;
+                const c = (this.#priv)`c${5}`;
+                return a[0] && a[1] === "a" && a[2] === 3 && b[0] && b[2] === 4 && c[0] && c[2] === 10;
+            }
+        }
+        if (!new DerivedTag().run()) throw new Error("super/private parenthesized tag failed");
+
+        const add1 = (s, v) => v + 1;
+        let asyncResult = null;
+        let asyncErr = null;
+        (async () => {
+            const a1 = add1`${await 4}`;
+            const a2 = o.tag`a${await 4}b${await 5}c`;
+            const a3 = (o.tag)`a${await 1}b${await 2}c`;
+            const a4 = (o[await Promise.resolve("tag")])`k${await 6}`;
+            const a5 = ((await Promise.resolve(o))?.tag)`q${await 7}`;
+            const outer = (s, x, y) => `${x}:${y}`;
+            const a6 = outer`${add1`${await 4}`}-${await 9}`;
+            const rObj1 = { a: await 1, __proto__() { return 12; } };
+            const rObj2 = { set total(v) { setCalls++; }, ...(await Promise.resolve({ total: 88 })) };
+            const rObj3 = { __proto__: protoObj, a: await 1, __proto__() { return super.inherited + this.a; } };
+            asyncResult = { a1, a2, a3, a4, a5, a6, rObj1, rObj2, rObj3 };
+        })().catch((e) => { asyncErr = e; });
+
+        // Generator & async generator tests
+        function* genAll() {
+            const g1 = add1`${yield "s1"}`;
+            const g2 = (o.tag)`p${yield "s2"}q${yield "s3"}r`;
+            const g3 = { a: yield "s4", __proto__() { return 21; } };
+            const g4 = { set total(v) { setCalls++; }, ...(yield "s5") };
+            return { g1, g2, g3, g4 };
+        }
+        const git = genAll();
+        if (git.next().value !== "s1") throw new Error("g s1");
+        if (git.next(4).value !== "s2") throw new Error("g s2");
+        if (git.next(3).value !== "s3") throw new Error("g s3");
+        if (git.next(5).value !== "s4") throw new Error("g s4");
+        if (git.next(99).value !== "s5") throw new Error("g s5");
+        const gDone = git.next({ total: 77 }).value;
+        if (gDone.g1 !== 5) throw new Error("g1");
+        if (!gDone.g2[0] || gDone.g2[1] !== "p|q|r" || gDone.g2[2] !== 18) throw new Error("g2");
+        if (!Object.hasOwn(gDone.g3, "__proto__") || Object.getPrototypeOf(gDone.g3) !== Object.prototype || gDone.g3.__proto__() !== 21) throw new Error("g3");
+        if (setCalls !== 0 || gDone.g4.total !== 77 || !Object.getOwnPropertyDescriptor(gDone.g4, "total").writable) throw new Error("g4");
+
+        let agRes = null;
+        async function* agen() {
+            const v = (o.tag)`x${await 2}y${yield 10}z`;
+            yield v;
+        }
+        (async () => {
+            const it = agen();
+            const first = await it.next();
+            const second = await it.next(3);
+            agRes = [first.value, second.value];
+        })().catch((e) => { asyncErr = e; });
+
+        globalThis.__verifyAll = () => {
+            if (asyncErr) throw asyncErr;
+            if (!asyncResult) throw new Error("async did not settle");
+            if (asyncResult.a1 !== 5) throw new Error("a1: " + asyncResult.a1);
+            if (!asyncResult.a2[0] || asyncResult.a2[1] !== "a|b|c" || asyncResult.a2[2] !== 19) throw new Error("a2");
+            if (!asyncResult.a3[0] || asyncResult.a3[2] !== 13) throw new Error("a3");
+            if (!asyncResult.a4[0] || asyncResult.a4[2] !== 16) throw new Error("a4");
+            if (!asyncResult.a5[0] || asyncResult.a5[2] !== 17) throw new Error("a5");
+            if (asyncResult.a6 !== "5:9") throw new Error("a6");
+            if (!Object.hasOwn(asyncResult.rObj1, "__proto__") || Object.getPrototypeOf(asyncResult.rObj1) !== Object.prototype || asyncResult.rObj1.__proto__() !== 12) {
+                throw new Error("rObj1");
+            }
+            if (setCalls !== 0 || asyncResult.rObj2.total !== 88 || !Object.getOwnPropertyDescriptor(asyncResult.rObj2, "total").writable) {
+                throw new Error("rObj2");
+            }
+            if (!Object.hasOwn(asyncResult.rObj3, "__proto__") || Object.getPrototypeOf(asyncResult.rObj3) !== protoObj || asyncResult.rObj3.__proto__() !== 43) {
+                throw new Error("rObj3");
+            }
+            if (!agRes || agRes[0] !== 10 || !agRes[1][0] || agRes[1][1] !== "x|y|z" || agRes[1][2] !== 15) {
+                throw new Error("agRes");
+            }
+        };
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    vm.run_module(ibc).unwrap();
+    vm.drain_microtasks().unwrap();
+    vm.call_global("__verifyAll", &[]).unwrap();
+}

@@ -124,13 +124,37 @@ export function init(host, handle) {
   };
 
   // --- node:url ---
+  function encodeFilePathSegment(seg) {
+    return encodeURI(seg)
+      .replace(/#/g, "%23")
+      .replace(/\?/g, "%3F")
+      .replace(/~/g, "%7E");
+  }
   function fileURLToPath(u) {
-    const s = u instanceof URL ? u.href : String(u);
-    if (!s.startsWith("file://")) return s;
-    return decodeURIComponent(new URL(s).pathname);
+    const url = u instanceof URL ? u : new URL(String(u));
+    if (url.protocol !== "file:") {
+      const e = new TypeError("The URL must be of scheme file");
+      e.code = "ERR_INVALID_URL_SCHEME";
+      throw e;
+    }
+    if (url.hostname && url.hostname !== "localhost") {
+      const e = new TypeError('File URL host must be "localhost" or empty');
+      e.code = "ERR_INVALID_FILE_URL_HOST";
+      throw e;
+    }
+    if (/%2f/i.test(url.pathname)) {
+      const e = new TypeError("File URL path must not include encoded / characters");
+      e.code = "ERR_INVALID_FILE_URL_PATH";
+      throw e;
+    }
+    return decodeURIComponent(url.pathname);
   }
   function pathToFileURL(p) {
-    return new URL("file://" + encodeURI(pathResolve(String(p))));
+    const raw = String(p);
+    let resolved = pathResolve(raw);
+    if (raw.endsWith("/") && resolved !== "/") resolved += "/";
+    const encoded = resolved.split("/").map(encodeFilePathSegment).join("/");
+    return new URL("file://" + encoded);
   }
   const urlMod = { URL: globalThis.URL, URLSearchParams: globalThis.URLSearchParams, fileURLToPath, pathToFileURL };
 
@@ -423,5 +447,9 @@ export function init(host, handle) {
   handle._ctx.pathDirname = pathDirname;
   handle._ctx.pathResolve = pathResolve;
   handle._ctx.fileURLToPath = fileURLToPath;
+  handle._ctx.pathToFileURL = pathToFileURL;
   handle._ctx.readFileSync = readFileSync;
+  if (handle._ctx.proc.argv[1]) {
+    globalThis.__ibex_main_url = pathToFileURL(handle._ctx.proc.argv[1]).href;
+  }
 }

@@ -11,8 +11,8 @@ use ibex_heap::{
     TypedArrayKind, UpvalCell,
 };
 use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
-use ibex_vm::snapshot::snapshot_checksum;
 use ibex_vm::builtins::BuiltinId;
+use ibex_vm::snapshot::snapshot_checksum;
 use ibex_vm::vm::{BoundCallback, IterKind};
 use ibex_vm::{
     RunOutcome, Vm, VmConfig, bigint, builtins, collections, object, promise, regexp_js,
@@ -78,7 +78,8 @@ fn from_snapshot_preserves_lockdown_module_closures_shapes_regexps_and_externals
 
     let big_str = "x".repeat(24 * 1024);
     let big_ptr = vm.alloc_str(&big_str).unwrap();
-    vm.set_global("bigStr", Value::from_string(big_ptr)).unwrap();
+    vm.set_global("bigStr", Value::from_string(big_ptr))
+        .unwrap();
 
     let ta = object::alloc_typed_array(&mut vm, TypedArrayKind::Uint8, 8).unwrap();
     object::typed_array_set(&vm, ta, 5, Value::from_f64(123.0));
@@ -155,7 +156,10 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
             *(p.add(core::mem::size_of::<ClosureCell>()) as *mut SmallValue) = cap_sv;
         }
         vm.set_global("leak", Value::from_object(cl)).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in Closure");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in Closure"
+        );
     }
 
     // 2. UpvalCell
@@ -184,7 +188,10 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
                 SmallValue::from_cell(uv_live);
         }
         vm.set_global("leak", Value::from_object(cl)).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in UpvalCell");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in UpvalCell"
+        );
     }
 
     // 3. Promise result
@@ -194,7 +201,10 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
         promise::resolve_promise(&mut vm, pr, cap).unwrap();
         vm.drain_microtasks().unwrap();
         vm.set_global("leak", Value::from_object(pr)).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in Promise");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in Promise"
+        );
     }
 
     // 4. RegExp last_index
@@ -206,7 +216,10 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
             (*c).last_index = cap_sv;
         }
         vm.set_global("leak", re).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in RegExp");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in RegExp"
+        );
     }
 
     // 5. BoundCallback preset_args
@@ -217,8 +230,8 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
             this_arg: Value::UNDEFINED,
             preset_args: vec![cap],
         });
-        let nf = object::alloc_native_fn(&mut vm, BuiltinId::BoundCallback as u32, "b", cb_id)
-            .unwrap();
+        let nf =
+            object::alloc_native_fn(&mut vm, BuiltinId::BoundCallback as u32, "b", cb_id).unwrap();
         vm.set_global("leak", Value::from_object(nf)).unwrap();
         assert!(
             save_snapshot(&mut vm).is_err(),
@@ -230,20 +243,29 @@ fn snapshot_rejects_host_cap_in_every_value_bearing_cell_family() {
     {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         vm.set_global("leak", cap).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in Object");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in Object"
+        );
     }
     {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let arr = object::alloc_array(&mut vm, 2, ElementsKind::PackedValues).unwrap();
         object::array_push(&mut vm, arr, cap).unwrap();
         vm.set_global("leak", Value::from_object(arr)).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap in SmallValueArray");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap in SmallValueArray"
+        );
     }
     {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let hf = ibex_vm::make_host_cap_fn(&mut vm, "cap", HostCap(1)).unwrap();
         vm.set_global("leak", hf).unwrap();
-        assert!(save_snapshot(&mut vm).is_err(), "must reject HostCap NativeFn");
+        assert!(
+            save_snapshot(&mut vm).is_err(),
+            "must reject HostCap NativeFn"
+        );
     }
 }
 
@@ -345,7 +367,10 @@ fn snapshot_preserves_bound_functions_and_partial_iterators() {
     )
     .unwrap();
     vm.set_global("savedBound", bound).unwrap();
-    assert_eq!(vm.call_global("savedBound", &[]).unwrap().as_f64(), Some(8.0));
+    assert_eq!(
+        vm.call_global("savedBound", &[]).unwrap().as_f64(),
+        Some(8.0)
+    );
 
     // Partially consume an array iterator [10, 20, 30] -> advance once past 10
     let arr = object::alloc_array(&mut vm, 3, ElementsKind::PackedValues).unwrap();
@@ -508,7 +533,9 @@ fn snapshot_refuses_live_host_roots_and_succeeds_after_unpin() {
 fn snapshot_checksum_sensitivity_and_v11_header() {
     // Determinism & single-bit flip sensitivity across every tail length class (0..=257)
     for len in [0usize, 1, 3, 4, 7, 8, 15, 31, 32, 33, 47, 64, 137, 257] {
-        let mut buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8).collect();
+        let mut buf: Vec<u8> = (0..len)
+            .map(|i| (i.wrapping_mul(37) ^ 0x5a) as u8)
+            .collect();
         let h0 = snapshot_checksum(&buf);
         assert_eq!(h0, snapshot_checksum(&buf));
         for pos in [0, len / 2, len.saturating_sub(1)] {
@@ -527,12 +554,80 @@ fn snapshot_checksum_sensitivity_and_v11_header() {
         assert_ne!(snapshot_checksum(&buf), h0);
     }
 
-    // IBS0 v11 header rejects v10 version even with recomputed checksum
+    // IBS0 header rejects previous snapshot version even with recomputed checksum
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let mut snap = vm.save_snapshot().unwrap();
-    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 11);
-    snap[4..8].copy_from_slice(&10u32.to_le_bytes());
+    let cur_ver = ibex_vm::snapshot::SNAPSHOT_VERSION;
+    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), cur_ver);
+    snap[4..8].copy_from_slice(&(cur_ver - 1).to_le_bytes());
     let sum = snapshot_checksum(&snap[HEADER_LEN..]);
     snap[8..16].copy_from_slice(&sum.to_le_bytes());
     assert!(Vm::from_snapshot(&snap, DEFAULT_MAX_HEAP_BYTES).is_err());
+}
+
+#[test]
+fn snapshot_preserves_tagged_template_object_identity_and_validates_entries() {
+    let ibc = ibex_compile::compile_source(
+        r#"
+        const tag = (strings) => strings;
+        globalThis.getTemplate = () => tag`hello ${1} world`;
+        globalThis.first = globalThis.getTemplate();
+        globalThis.check = () => globalThis.first === globalThis.getTemplate();
+        "#,
+        &ibex_compile::CompileOptions::default(),
+    )
+    .expect("compile");
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(ibc).unwrap();
+    assert_eq!(vm.call_global("check", &[]).unwrap(), Value::TRUE);
+
+    // Round-trip 1: restored VM preserves identical frozen template array at existing call site.
+    let snap1 = save_snapshot(&mut vm).unwrap();
+    let mut vm2 = Vm::from_snapshot(&snap1, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    assert_eq!(vm2.call_global("check", &[]).unwrap(), Value::TRUE);
+
+    // Round-trip 2: saving again from the restored VM also preserves identity.
+    let snap2 = save_snapshot(&mut vm2).unwrap();
+    let mut vm3 = Vm::from_snapshot(&snap2, DEFAULT_MAX_HEAP_BYTES).unwrap();
+    assert_eq!(vm3.call_global("check", &[]).unwrap(), Value::TRUE);
+
+    // HostCap in template_cache must be rejected on save.
+    vm3.roots
+        .template_cache
+        .insert((0, "bad_cap".into()), Value::from_host_cap(HostCap(7)));
+    assert!(
+        save_snapshot(&mut vm3).is_err(),
+        "must reject HostCap in template_cache"
+    );
+
+    // Corrupting the serialized template_cache entry (out-of-bounds module_id) with valid checksum
+    // must fail closed before heap install.
+    let mut bad_mid = snap1.clone();
+    // Section 11 is at the very end: u32 count (=1), u32 mid (=0), u32 site_len, site bytes, u64 val.
+    // Find the single template_cache entry by searching for its site string prefix "m0:t".
+    let needle = b"m0:t";
+    let site_pos = bad_mid
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .expect("template_cache site string present");
+    let mid_pos = site_pos - 8; // u32 mid precedes u32 site_len
+    bad_mid[mid_pos..mid_pos + 4].copy_from_slice(&999u32.to_le_bytes());
+    let sum = snapshot_checksum(&bad_mid[HEADER_LEN..]);
+    bad_mid[8..16].copy_from_slice(&sum.to_le_bytes());
+    assert!(
+        Vm::from_snapshot(&bad_mid, DEFAULT_MAX_HEAP_BYTES).is_err(),
+        "out-of-bounds template_cache module_id must be rejected"
+    );
+
+    // Corrupting the template_cache value to a non-object (number 1.0) must also be rejected.
+    let mut bad_val = snap1.clone();
+    let val_pos = bad_val.len() - 8;
+    bad_val[val_pos..val_pos + 8].copy_from_slice(&Value::from_f64(1.0).raw().to_le_bytes());
+    let sum2 = snapshot_checksum(&bad_val[HEADER_LEN..]);
+    bad_val[8..16].copy_from_slice(&sum2.to_le_bytes());
+    assert!(
+        Vm::from_snapshot(&bad_val, DEFAULT_MAX_HEAP_BYTES).is_err(),
+        "non-Array template_cache value must be rejected"
+    );
 }

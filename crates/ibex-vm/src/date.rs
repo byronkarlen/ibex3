@@ -4,8 +4,10 @@
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — complete Date.prototype & HostEnv determinism
 
 use crate::builtins::BuiltinId;
-use crate::object::{alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked};
+use crate::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
+use crate::shape::PROP_ACCESSOR;
 use crate::vm::Vm;
+use ibex_heap::{CellHeader, CellKind};
 use ibex_value::Value;
 
 const MS_PER_SECOND: i64 = 1_000;
@@ -132,16 +134,31 @@ fn tz_offset_ms(vm: &Vm) -> f64 {
     (vm.host_env.tz_offset_minutes as i64 * MS_PER_MINUTE) as f64
 }
 
-fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
-    if !this.is_object() {
-        return Err(vm.make_type_error("this is not a Date object"));
+/// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
+/// prototype chain (ES2024 §21.4.4 `thisTimeValue`).
+pub(crate) fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
+    if !val.is_object() {
+        return None;
     }
-    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
-    let v = get_prop_by_atom(vm, this, a_ms);
+    let ptr = val.as_ptr()?;
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    if hdr.kind() != Some(CellKind::Object) {
+        return None;
+    }
+    let a_ms = vm.roots.atoms.lookup_internal("\0@date_ms")?;
+    let desc = vm.shapes.lookup(hdr.extra, a_ms)?;
+    if (desc.attrs & PROP_ACCESSOR) != 0 {
+        return None;
+    }
+    let v = read_own_slot(vm, ptr, desc.slot);
     if !v.is_number() {
-        return Err(vm.make_type_error("this is not a Date object"));
+        return None;
     }
-    Ok(v.as_f64().unwrap_or(f64::NAN))
+    Some(v.as_f64().unwrap_or(f64::NAN))
+}
+
+fn read_date_ms(vm: &mut Vm, this: Value) -> Result<f64, Value> {
+    read_own_date_ms(vm, this).ok_or_else(|| vm.make_type_error("this is not a Date object"))
 }
 
 fn write_date_ms(vm: &mut Vm, this: Value, ms: f64) -> Result<Value, Value> {
@@ -559,10 +576,8 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         let mut scope = vm.root_scope();
         let h_a0 = scope.root(a0);
         if a0.is_object() {
-            let a_ms = scope.vm().roots.atoms.intern_internal("\0@date_ms");
-            let existing = get_prop_by_atom(scope.vm(), a0, a_ms);
-            if existing.is_number() {
-                time_clip(existing.as_f64().unwrap_or(f64::NAN))
+            if let Some(existing_ms) = read_own_date_ms(scope.vm_ref(), a0) {
+                time_clip(existing_ms)
             } else {
                 let v = scope.get(h_a0);
                 let prim =

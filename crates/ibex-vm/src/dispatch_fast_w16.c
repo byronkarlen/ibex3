@@ -398,6 +398,7 @@ static int ibex_try_regexp_test_global_fast(
     uint64_t *out_res
 ) {
     if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
+                         || vm->regexp_replace_valid_epoch != vm->proto_epoch
                          || slow_argc < 1u
                          || (slow_this & PTAG_MASK) != PTAG_OBJECT
                          || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;

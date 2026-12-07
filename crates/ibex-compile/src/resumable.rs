@@ -72,21 +72,15 @@ pub(crate) fn expr_suspends(expr: &Expression<'_>) -> bool {
             expr_suspends(&e.test) || expr_suspends(&e.consequent) || expr_suspends(&e.alternate)
         }
         Expression::SequenceExpression(e) => e.expressions.iter().any(expr_suspends),
-        Expression::AssignmentExpression(e) => {
-            target_suspends(&e.left) || expr_suspends(&e.right)
-        }
+        Expression::AssignmentExpression(e) => target_suspends(&e.left) || expr_suspends(&e.right),
         Expression::StaticMemberExpression(e) => expr_suspends(&e.object),
         Expression::ComputedMemberExpression(e) => {
             expr_suspends(&e.object) || expr_suspends(&e.expression)
         }
         Expression::PrivateFieldExpression(e) => expr_suspends(&e.object),
         Expression::PrivateInExpression(e) => expr_suspends(&e.right),
-        Expression::CallExpression(e) => {
-            expr_suspends(&e.callee) || args_suspend(&e.arguments)
-        }
-        Expression::NewExpression(e) => {
-            expr_suspends(&e.callee) || args_suspend(&e.arguments)
-        }
+        Expression::CallExpression(e) => expr_suspends(&e.callee) || args_suspend(&e.arguments),
+        Expression::NewExpression(e) => expr_suspends(&e.callee) || args_suspend(&e.arguments),
         Expression::ArrayExpression(e) => array_suspends(e),
         Expression::ObjectExpression(e) => object_suspends(e),
         Expression::TemplateLiteral(t) => t.expressions.iter().any(expr_suspends),
@@ -192,13 +186,17 @@ pub(crate) fn pattern_suspends(p: &BindingPattern<'_>) -> bool {
         }
         BindingPattern::ArrayPattern(a) => {
             a.elements.iter().flatten().any(pattern_suspends)
-                || a.rest.as_ref().is_some_and(|r| pattern_suspends(&r.argument))
+                || a.rest
+                    .as_ref()
+                    .is_some_and(|r| pattern_suspends(&r.argument))
         }
         BindingPattern::ObjectPattern(o) => {
             o.properties.iter().any(|prop| {
-                prop.key.as_expression().is_some_and(expr_suspends)
-                    || pattern_suspends(&prop.value)
-            }) || o.rest.as_ref().is_some_and(|r| pattern_suspends(&r.argument))
+                prop.key.as_expression().is_some_and(expr_suspends) || pattern_suspends(&prop.value)
+            }) || o
+                .rest
+                .as_ref()
+                .is_some_and(|r| pattern_suspends(&r.argument))
         }
     }
 }
@@ -208,12 +206,8 @@ fn class_suspends(c: &Class<'_>) -> bool {
         .as_ref()
         .is_some_and(|h| expr_suspends(&h.expression))
         || c.body.body.iter().any(|el| match el {
-            ClassElement::MethodDefinition(m) => {
-                m.key.as_expression().is_some_and(expr_suspends)
-            }
-            ClassElement::PropertyDefinition(p) => {
-                p.key.as_expression().is_some_and(expr_suspends)
-            }
+            ClassElement::MethodDefinition(m) => m.key.as_expression().is_some_and(expr_suspends),
+            ClassElement::PropertyDefinition(p) => p.key.as_expression().is_some_and(expr_suspends),
             _ => false,
         })
 }
@@ -262,7 +256,10 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub(crate) fn alloc_spill_slot(&mut self) -> u32 {
-        let r = self.resumable.as_mut().expect("alloc_spill_slot outside resumable");
+        let r = self
+            .resumable
+            .as_mut()
+            .expect("alloc_spill_slot outside resumable");
         let slot = r.spill_top;
         r.spill_top += 1;
         slot
@@ -394,12 +391,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::PutOwnBySlot, &[iter, 0, driver]);
 
                 let ret_fn = self.alloc()?;
-                let [a, b] = (self.fn_base + self.analysis.gen_helpers.unwrap().gen_return).to_le_bytes();
+                let [a, b] =
+                    (self.fn_base + self.analysis.gen_helpers.unwrap().gen_return).to_le_bytes();
                 self.emit(Opcode::NewClosure1, &[ret_fn, a, b, driver]);
                 self.emit(Opcode::PutOwnBySlot, &[iter, 1, ret_fn]);
 
                 let thr_fn = self.alloc()?;
-                let [a, b] = (self.fn_base + self.analysis.gen_helpers.unwrap().gen_throw).to_le_bytes();
+                let [a, b] =
+                    (self.fn_base + self.analysis.gen_helpers.unwrap().gen_throw).to_le_bytes();
                 self.emit(Opcode::NewClosure1, &[thr_fn, a, b, driver]);
                 self.emit(Opcode::PutOwnBySlot, &[iter, 2, thr_fn]);
 
@@ -409,7 +408,8 @@ impl<'a> Lower<'_, '_, 'a> {
                 let sym_iter = self.alloc()?;
                 self.get_id(sym_iter, sym, "iterator")?;
                 let iter_self = self.alloc()?;
-                let [a, b] = (self.fn_base + self.analysis.gen_helpers.unwrap().iter_self).to_le_bytes();
+                let [a, b] =
+                    (self.fn_base + self.analysis.gen_helpers.unwrap().iter_self).to_le_bytes();
                 self.emit(Opcode::NewClosure, &[iter_self, a, b, 0]);
                 self.emit(Opcode::PutByVal, &[iter, sym_iter, iter_self]);
 
@@ -421,7 +421,8 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             ResumableKind::Async => {
                 let runner = self.alloc()?;
-                let [a, b] = (self.fn_base + self.analysis.async_helpers.unwrap().run).to_le_bytes();
+                let [a, b] =
+                    (self.fn_base + self.analysis.async_helpers.unwrap().run).to_le_bytes();
                 self.emit(Opcode::NewClosure, &[runner, a, b, 0]);
                 let promise = self.alloc()?;
                 self.emit(Opcode::Call1, &[promise, runner, driver]);
@@ -485,7 +486,10 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.emit_module_dep_prologue()?;
                 }
                 self.statements(&program.body)?;
-                if self.analysis.is_module && !self.analysis.is_cjs && self.analysis.freeze_cjs_exports {
+                if self.analysis.is_module
+                    && !self.analysis.is_cjs
+                    && self.analysis.freeze_cjs_exports
+                {
                     self.emit_harden_module_exports()?;
                 }
             }
@@ -515,7 +519,8 @@ impl<'a> Lower<'_, '_, 'a> {
         // 2. Uncaught exception catch-all handler (pushed AFTER all inner try/catch/finally handlers!)
         let exc = self.alloc()?;
         self.ir.bind(outer_catch);
-        self.ir.handler(outer_try_start, outer_try_end, outer_catch, exc);
+        self.ir
+            .handler(outer_try_start, outer_try_end, outer_catch, exc);
         let neg1 = self.alloc()?;
         self.number(neg1, -1.0)?;
         self.store_synth(SynthId::ResumableState(outer_id), neg1)?;
@@ -550,7 +555,8 @@ impl<'a> Lower<'_, '_, 'a> {
         // Check state == -2 (already running, generator re-entrancy guard)
         if info.kind == ResumableKind::Generator {
             self.number(tag, -2.0)?;
-            self.ir.branch(Opcode::JStrictEq, &[st, tag], already_running);
+            self.ir
+                .branch(Opcode::JStrictEq, &[st, tag], already_running);
         }
 
         // Completed state (state == -1): never mutates state_cell.
@@ -732,12 +738,11 @@ impl<'a> Lower<'_, '_, 'a> {
         // where mode is undefined or 0 (falsy; both 1 and 2 are truthy).
         self.ir.branch(Opcode::JFalse, &[mode], normal);
 
-        let is_gen_like = matches!(kind, ResumableKind::Generator | ResumableKind::AsyncGenerator);
-        let check_ret = if is_gen_like {
-            self.ir.label()
-        } else {
-            normal
-        };
+        let is_gen_like = matches!(
+            kind,
+            ResumableKind::Generator | ResumableKind::AsyncGenerator
+        );
+        let check_ret = if is_gen_like { self.ir.label() } else { normal };
         self.number(tag, 1.0)?;
         self.ir.branch(Opcode::JStrictNeq, &[mode, tag], check_ret);
         self.emit(Opcode::LoadZero, &[mode]);
@@ -772,7 +777,9 @@ impl<'a> Lower<'_, '_, 'a> {
     ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
-        if expression.operator.as_str() == "=" && expression.left.as_simple_assignment_target().is_none() {
+        if expression.operator.as_str() == "="
+            && expression.left.as_simple_assignment_target().is_none()
+        {
             self.expr_into(&expression.right, dst)?;
             if target_suspends(&expression.left) {
                 let val_slot = self.spill(dst)?;
@@ -830,7 +837,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     let target = self.alloc()?;
                     self.load_super_base(target, "super property outside class method")?;
                     let target_slot = self.spill(target)?;
-                    SpilledPlace::SuperStatic(target_slot, recv_slot, self.atom(m.property.name.as_str())?)
+                    SpilledPlace::SuperStatic(
+                        target_slot,
+                        recv_slot,
+                        self.atom(m.property.name.as_str())?,
+                    )
                 } else {
                     let obj = self.expr(&m.object)?;
                     let obj_slot = self.spill(obj)?;
@@ -870,7 +881,9 @@ impl<'a> Lower<'_, '_, 'a> {
             let m = this.mark();
             match place {
                 SpilledPlace::Binding(sym, name) => this.load_binding(out, *sym, name)?,
-                SpilledPlace::ConstClassName(cid, name) => this.load_const_class_name(out, *cid, name)?,
+                SpilledPlace::ConstClassName(cid, name) => {
+                    this.load_const_class_name(out, *cid, name)?
+                }
                 SpilledPlace::StaticProp(obj_slot, atom) => {
                     let obj = this.alloc()?;
                     this.load_spill(obj, *obj_slot)?;
@@ -912,7 +925,9 @@ impl<'a> Lower<'_, '_, 'a> {
             let m = this.mark();
             match place {
                 SpilledPlace::Binding(sym, name) => this.store_binding(*sym, name, val)?,
-                SpilledPlace::ConstClassName(cid, name) => this.store_const_class_name(*cid, name)?,
+                SpilledPlace::ConstClassName(cid, name) => {
+                    this.store_const_class_name(*cid, name)?
+                }
                 SpilledPlace::StaticProp(obj_slot, atom) => {
                     let obj = this.alloc()?;
                     this.load_spill(obj, *obj_slot)?;
@@ -992,6 +1007,82 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    /// Evaluate a call/tag callee preserving its member receiver through parentheses and TS
+    /// wrappers, spilling both `(callee_slot, recv_slot)` across any suspension points.
+    fn eval_resumable_callee(&mut self, callee: &Expression<'a>) -> Result<(u32, u32)> {
+        let mark = self.mark();
+        let (callee_slot, recv_slot) = match crate::ts::unwrap_parens_and_ts(callee) {
+            Expression::StaticMemberExpression(m) => {
+                if matches!(m.object, Expression::Super(_)) {
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(m.property.name.as_str()),
+                        "super method call outside class method",
+                    )?;
+                    let recv_slot = self.spill(recv)?;
+                    let fn_reg = self.alloc()?;
+                    self.emit_super_get_ref(fn_reg, target, recv, &key)?;
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                    (self.spill(fn_reg)?, recv_slot)
+                } else {
+                    let obj = self.expr(&m.object)?;
+                    let recv_slot = self.spill(obj)?;
+                    let fn_reg = self.alloc()?;
+                    self.get_id(fn_reg, obj, m.property.name.as_str())?;
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                    (self.spill(fn_reg)?, recv_slot)
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if matches!(m.object, Expression::Super(_)) {
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&m.expression),
+                        None,
+                        "super method call outside class method",
+                    )?;
+                    let recv_slot = self.spill(recv)?;
+                    let fn_reg = self.alloc()?;
+                    self.emit_super_get_ref(fn_reg, target, recv, &key)?;
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                    (self.spill(fn_reg)?, recv_slot)
+                } else {
+                    let obj = self.expr(&m.object)?;
+                    let recv_slot = self.spill(obj)?;
+                    let key = self.expr(&m.expression)?;
+                    let obj2 = self.alloc()?;
+                    self.load_spill(obj2, recv_slot)?;
+                    let fn_reg = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[fn_reg, obj2, key]);
+                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                    (self.spill(fn_reg)?, recv_slot)
+                }
+            }
+            Expression::PrivateFieldExpression(m) => {
+                let obj = self.expr(&m.object)?;
+                let recv_slot = self.spill(obj)?;
+                let fn_reg = self.alloc()?;
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
+                self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                (self.spill(fn_reg)?, recv_slot)
+            }
+            Expression::ChainExpression(ch) => {
+                let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
+                self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
+                (self.spill(fn_reg)?, self.spill(recv_reg)?)
+            }
+            _ => {
+                let fn_reg = self.expr(callee)?;
+                let callee_slot = self.spill(fn_reg)?;
+                let u = self.alloc()?;
+                self.emit(Opcode::LoadUndef, &[u]);
+                (callee_slot, self.spill(u)?)
+            }
+        };
+        self.release(mark);
+        Ok((callee_slot, recv_slot))
+    }
+
     /// Lower a `CallExpression` or `NewExpression` when `callee` or any argument suspends.
     pub(crate) fn resumable_call(
         &mut self,
@@ -1005,85 +1096,15 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
 
-        let callee_slot;
-        let recv_slot;
-        if !construct {
-            match crate::ts::unwrap_parens_and_ts(callee) {
-                Expression::StaticMemberExpression(m) => {
-                    if matches!(m.object, Expression::Super(_)) {
-                        let (target, recv, key) = self.eval_super_ref(
-                            None,
-                            Some(m.property.name.as_str()),
-                            "super method call outside class method",
-                        )?;
-                        recv_slot = self.spill(recv)?;
-                        let fn_reg = self.alloc()?;
-                        self.emit_super_get_ref(fn_reg, target, recv, &key)?;
-                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                        callee_slot = self.spill(fn_reg)?;
-                    } else {
-                        let obj = self.expr(&m.object)?;
-                        recv_slot = self.spill(obj)?;
-                        let fn_reg = self.alloc()?;
-                        self.get_id(fn_reg, obj, m.property.name.as_str())?;
-                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                        callee_slot = self.spill(fn_reg)?;
-                    }
-                }
-                Expression::ComputedMemberExpression(m) => {
-                    if matches!(m.object, Expression::Super(_)) {
-                        let (target, recv, key) = self.eval_super_ref(
-                            Some(&m.expression),
-                            None,
-                            "super method call outside class method",
-                        )?;
-                        recv_slot = self.spill(recv)?;
-                        let fn_reg = self.alloc()?;
-                        self.emit_super_get_ref(fn_reg, target, recv, &key)?;
-                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                        callee_slot = self.spill(fn_reg)?;
-                    } else {
-                        let obj = self.expr(&m.object)?;
-                        recv_slot = self.spill(obj)?;
-                        let key = self.expr(&m.expression)?;
-                        let obj2 = self.alloc()?;
-                        self.load_spill(obj2, recv_slot)?;
-                        let fn_reg = self.alloc()?;
-                        self.emit(Opcode::GetByVal, &[fn_reg, obj2, key]);
-                        self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                        callee_slot = self.spill(fn_reg)?;
-                    }
-                }
-                Expression::PrivateFieldExpression(m) => {
-                    let obj = self.expr(&m.object)?;
-                    recv_slot = self.spill(obj)?;
-                    let fn_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
-                    self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
-                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                    callee_slot = self.spill(fn_reg)?;
-                }
-                Expression::ChainExpression(ch) => {
-                    let (fn_reg, recv_reg) = self.chain_with_receiver(&ch.expression)?;
-                    self.emit_outer_ts_wrappers_parens(callee, fn_reg)?;
-                    callee_slot = self.spill(fn_reg)?;
-                    recv_slot = self.spill(recv_reg)?;
-                }
-                _ => {
-                    let fn_reg = self.expr(callee)?;
-                    callee_slot = self.spill(fn_reg)?;
-                    let u = self.alloc()?;
-                    self.emit(Opcode::LoadUndef, &[u]);
-                    recv_slot = self.spill(u)?;
-                }
-            }
+        let (callee_slot, recv_slot) = if !construct {
+            self.eval_resumable_callee(callee)?
         } else {
             let fn_reg = self.expr(callee)?;
-            callee_slot = self.spill(fn_reg)?;
+            let callee_slot = self.spill(fn_reg)?;
             let u = self.alloc()?;
             self.emit(Opcode::LoadUndef, &[u]);
-            recv_slot = self.spill(u)?;
-        }
+            (callee_slot, self.spill(u)?)
+        };
         self.release(mark);
 
         let skip = self.ir.label();
@@ -1095,7 +1116,14 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release(mark);
         }
 
-        self.resumable_finish_call(callee_slot, recv_slot, arguments, dst, construct, has_spread)?;
+        self.resumable_finish_call(
+            callee_slot,
+            recv_slot,
+            arguments,
+            dst,
+            construct,
+            has_spread,
+        )?;
 
         if optional {
             self.ir.jump(end);
@@ -1197,7 +1225,11 @@ impl<'a> Lower<'_, '_, 'a> {
             .iter()
             .any(|e| matches!(e, ArrayExpressionElement::SpreadElement(_)));
         let arr = self.alloc()?;
-        self.emit_u16(Opcode::NewArray, arr, array.elements.len().min(65535) as u16);
+        self.emit_u16(
+            Opcode::NewArray,
+            arr,
+            array.elements.len().min(65535) as u16,
+        );
         let arr_slot = self.spill(arr)?;
         self.release(mark);
         for (index, element) in array.elements.iter().enumerate() {
@@ -1245,11 +1277,18 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Lower an `ObjectExpression` containing suspension points, preserving evaluation & spread order.
-    pub(crate) fn resumable_object(&mut self, object: &ObjectExpression<'a>, dst: u8) -> Result<()> {
+    pub(crate) fn resumable_object(
+        &mut self,
+        object: &ObjectExpression<'a>,
+        dst: u8,
+    ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
         let obj = self.alloc()?;
-        self.emit(Opcode::NewObject, &[obj, object.properties.len().min(255) as u8]);
+        self.emit(
+            Opcode::NewObject,
+            &[obj, object.properties.len().min(255) as u8],
+        );
         let obj_slot = self.spill(obj)?;
         self.release(mark);
         for property in &object.properties {
@@ -1292,7 +1331,11 @@ impl<'a> Lower<'_, '_, 'a> {
                             crate::lower::Key::Register(k)
                         };
                         self.define_accessor(o, key, val, p.kind == PropertyKind::Get)?;
-                    } else if !p.computed && static_k.as_deref() == Some("__proto__") && !p.shorthand {
+                    } else if !p.computed
+                        && !p.method
+                        && !p.shorthand
+                        && static_k.as_deref() == Some("__proto__")
+                    {
                         let set_proto = self.ir.label();
                         let skip_proto = self.ir.label();
                         let null_r = self.alloc()?;
@@ -1320,27 +1363,58 @@ impl<'a> Lower<'_, '_, 'a> {
                     let val = self.expr(&p.argument)?;
                     let o = self.alloc()?;
                     self.load_spill(o, obj_slot)?;
-                    let ob = self.alloc()?;
-                    self.get_global(ob, "Object")?;
-                    let assign = self.alloc()?;
-                    self.get_id(assign, ob, "assign")?;
                     let ign = self.alloc()?;
-                    self.call_registers(ign, assign, Some(ob), &[o, val])?;
+                    self.call_builtin(ign, crate::class::BUILTIN_COPY_DATA_PROPERTIES, &[o, val])?;
                 }
             }
             self.release(mark);
         }
         self.load_spill(dst, obj_slot)?;
+        if self.analysis.obj_home_spans.contains(&object.span.start) {
+            self.store_synth(crate::scope::SynthId::HomeObject(object.span.start), dst)?;
+        }
+        self.release_spill(spill_mark);
+        Ok(())
+    }
+
+    /// Lower a `TaggedTemplateExpression` containing suspension points, spilling the callee,
+    /// receiver, template object, and substitution results across `await`/`yield`.
+    pub(crate) fn resumable_tagged_template(
+        &mut self,
+        t: &TaggedTemplateExpression<'a>,
+        dst: u8,
+    ) -> Result<()> {
+        let spill_mark = self.spill_mark();
+        let mark = self.mark();
+        let (callee_slot, recv_slot) = self.eval_resumable_callee(&t.tag)?;
+        let cooked = self.alloc()?;
+        self.eval_template_object(&t.quasi, cooked)?;
+        let cooked_slot = self.spill(cooked)?;
+        self.release(mark);
+        let mut arg_slots = Vec::with_capacity(t.quasi.expressions.len());
+        for expr in &t.quasi.expressions {
+            let v = self.expr(expr)?;
+            arg_slots.push(self.spill(v)?);
+            self.release(mark);
+        }
+        let base = self.alloc_n(arg_slots.len() + 3)?;
+        self.load_spill(base, callee_slot)?;
+        self.load_spill(base + 1, recv_slot)?;
+        self.load_spill(base + 2, cooked_slot)?;
+        for (i, slot) in arg_slots.into_iter().enumerate() {
+            self.load_spill(base + 3 + i as u8, slot)?;
+        }
+        self.emit(
+            Opcode::Call,
+            &[dst, base, (1 + t.quasi.expressions.len()) as u8],
+        );
+        self.release(mark);
         self.release_spill(spill_mark);
         Ok(())
     }
 
     /// Lower a `TemplateLiteral` containing suspension points, stringifying each chunk before the next suspension.
-    pub(crate) fn resumable_template(
-        &mut self,
-        t: &TemplateLiteral<'a>,
-        dst: u8,
-    ) -> Result<()> {
+    pub(crate) fn resumable_template(&mut self, t: &TemplateLiteral<'a>, dst: u8) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
         let acc = self.alloc()?;
@@ -1381,7 +1455,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::Ret, &[t]);
             }
             Unit::GenReturn | Unit::GenThrow => {
-                let mode_val = if matches!(unit, Unit::GenThrow) { 1.0 } else { 2.0 };
+                let mode_val = if matches!(unit, Unit::GenThrow) {
+                    1.0
+                } else {
+                    2.0
+                };
                 let driver = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[driver, 0]);
                 let mode = self.alloc()?;

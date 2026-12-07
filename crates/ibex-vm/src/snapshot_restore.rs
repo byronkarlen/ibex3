@@ -320,6 +320,17 @@ pub fn restore_snapshot_with_caps(
         prelude_caps.push(CapSlot { slot, generation });
     }
 
+    let tc_len = r.u32()? as usize;
+    let mut template_cache = HashMap::with_capacity(tc_len.min(1024));
+    for _ in 0..tc_len {
+        let mid = r.u32()?;
+        let site = r.str()?;
+        let val = Value(r.u64()?);
+        if template_cache.insert((mid, site), val).is_some() {
+            return Err(VmError::Verify("duplicate IBS0 template_cache key".into()));
+        }
+    }
+
     if r.pos != r.data.len() {
         return Err(VmError::Verify("trailing bytes in IBS0 snapshot".into()));
     }
@@ -361,6 +372,7 @@ pub fn restore_snapshot_with_caps(
         &web_slots,
         abort_signal_atom,
         &prelude_caps,
+        &template_cache,
     )?;
 
     // Construct fresh VM shell and check geometry BEFORE installing heap bytes.
@@ -388,13 +400,14 @@ pub fn restore_snapshot_with_caps(
     vm.shapes = shapes;
     vm.roots.promise_settled = promise_settled;
     vm.roots.combinator_remaining = combinator_remaining;
-    vm.roots.bound_preset_bytes =
-        crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);
+    vm.roots.bound_preset_bytes = crate::aux_budget::bound_callbacks_preset_bytes(&bound_callbacks);
     vm.roots.bound_callbacks = bound_callbacks;
     vm.invalidate_bound_fn_fast();
     vm.roots.web_slots = web_slots;
     vm.roots.abort_signal_atom = abort_signal_atom;
-    vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+    vm.roots.template_cache = template_cache;
+    vm.sync_kernel_aux_bytes()
+        .map_err(|_| VmError::OutOfMemory)?;
     crate::host::rebind_snapshot_ext_natives(&mut vm, &ext_natives)?;
     for (slot, cb) in bindings {
         vm.roots.cap_table.bind_prelude_slot(slot, cb)?;
@@ -442,7 +455,8 @@ pub fn restore_snapshot_with_caps(
         }
     }
 
-    vm.sync_kernel_aux_bytes().map_err(|_| VmError::OutOfMemory)?;
+    vm.sync_kernel_aux_bytes()
+        .map_err(|_| VmError::OutOfMemory)?;
     vm.sync_state_from_heap();
     Ok(vm)
 }
@@ -475,6 +489,18 @@ impl Vm {
         restore_snapshot(bytes, cfg)
     }
 
+    /// Boot a fresh `Vm` from an `IBS0` snapshot with an explicit [`VmConfig`] (preserving
+    /// requested clock, time zone, RNG, console sink, fuel budget, and lockdown policy)
+    /// plus named external native dispatchers pre-registered for portable rebinding.
+    pub fn from_snapshot_with_config_and_natives(
+        bytes: &[u8],
+        mut config: VmConfig,
+        external_natives: Vec<(&'static str, crate::ExternalNativeFn)>,
+    ) -> Result<Self, VmError> {
+        config.external_natives = external_natives;
+        restore_snapshot(bytes, config)
+    }
+
     /// Invoke a global function by name on `globalThis` (with `this = globalThis`) and drain
     /// microtasks before returning its result.
     pub fn call_global(&mut self, name: &str, args: &[Value]) -> Result<Value, VmError> {
@@ -500,7 +526,6 @@ impl Vm {
     }
 }
 
-
 struct ShapeSummary {
     min_slots: usize,
     accessor_slots: Vec<usize>,
@@ -511,7 +536,9 @@ fn validate_shape_table(
     atoms: &AtomTable,
 ) -> Result<Vec<ShapeSummary>, VmError> {
     if shapes.shapes.len() < 2 {
-        return Err(VmError::Verify("IBS0 ShapeTable missing sentinel/root shapes".into()));
+        return Err(VmError::Verify(
+            "IBS0 ShapeTable missing sentinel/root shapes".into(),
+        ));
     }
     if shapes.shapes[0].id != 0
         || shapes.shapes[0].parent != 0
@@ -522,7 +549,9 @@ fn validate_shape_table(
         || shapes.shapes[1].key != u32::MAX
         || shapes.shapes[1].prop_count != 0
     {
-        return Err(VmError::Verify("malformed IBS0 ShapeTable root shapes".into()));
+        return Err(VmError::Verify(
+            "malformed IBS0 ShapeTable root shapes".into(),
+        ));
     }
     if shapes.frozen_empty_shape != 0 && (shapes.frozen_empty_shape as usize) >= shapes.shapes.len()
     {
@@ -556,10 +585,14 @@ fn validate_shape_table(
         if let Some(ref map) = sh.prop_map {
             for (&k, &desc) in map.iter() {
                 if (k as usize) >= n_atoms {
-                    return Err(VmError::Verify("IBS0 Shape prop_map atom out of bounds".into()));
+                    return Err(VmError::Verify(
+                        "IBS0 Shape prop_map atom out of bounds".into(),
+                    ));
                 }
                 if desc.slot > 1_000_000 {
-                    return Err(VmError::Verify("IBS0 Shape prop_map slot out of range".into()));
+                    return Err(VmError::Verify(
+                        "IBS0 Shape prop_map slot out of range".into(),
+                    ));
                 }
             }
         }
@@ -789,6 +822,7 @@ fn validate_snapshot_roots(
     combinator_remaining: &[u32],
     web_slots: &[Value],
     abort_signal_atom: u32,
+    template_cache: &HashMap<(u32, String), Value>,
 ) -> Result<(), VmError> {
     reject_graph_cycles(cells, tpl, old_bytes, bound_callbacks)?;
     validate_ptr_kind(
@@ -805,7 +839,13 @@ fn validate_snapshot_roots(
             return Err(verr("IBS0 intrinsics aliases private host_slots WeakMap"));
         }
         if i < 26 {
-            validate_ptr_kind(cells, ptr, false, |k| k == CellKind::Object, "intrinsics.proto")?;
+            validate_ptr_kind(
+                cells,
+                ptr,
+                false,
+                |k| k == CellKind::Object,
+                "intrinsics.proto",
+            )?;
         } else if i < 56 {
             validate_ptr_kind(cells, ptr, false, is_object_family, "intrinsics.core")?;
         } else if i < 70 {
@@ -984,6 +1024,24 @@ fn validate_snapshot_roots(
     }
     if abort_signal_atom != 0 && !atoms.is_private_atom(abort_signal_atom) {
         return Err(verr("invalid IBS0 abort_signal_atom"));
+    }
+    for ((mid, _site), &val) in template_cache {
+        if (!saved_modules.is_empty() && (*mid as usize) >= saved_modules.len())
+            || (saved_modules.is_empty() && *mid != 0)
+        {
+            return Err(verr("IBS0 template_cache module_id out of bounds"));
+        }
+        validate_value(cells, symbols, host_slots, val)?;
+        let Some(ptr) = val.as_ptr().filter(|_| val.is_object()) else {
+            return Err(verr("IBS0 template_cache entry is not an Object"));
+        };
+        validate_ptr_kind(
+            cells,
+            ptr,
+            false,
+            |k| k == CellKind::Array,
+            "template_cache.entry",
+        )?;
     }
     Ok(())
 }

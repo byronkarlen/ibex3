@@ -111,12 +111,29 @@ pub(crate) enum ImportTarget {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ModuleExport {
-    Local { exported_name: String, symbol: SymbolId },
+    Local {
+        exported_name: String,
+        symbol: SymbolId,
+    },
     DefaultExpr,
-    Indirect { exported_name: String, dep_mod: usize, remote_name: String },
-    Namespace { exported_name: String, dep_mod: usize },
-    CjsDefault { exported_name: String, dep_mod: usize },
-    CjsNamed { exported_name: String, dep_mod: usize, prop_name: String },
+    Indirect {
+        exported_name: String,
+        dep_mod: usize,
+        remote_name: String,
+    },
+    Namespace {
+        exported_name: String,
+        dep_mod: usize,
+    },
+    CjsDefault {
+        exported_name: String,
+        dep_mod: usize,
+    },
+    CjsNamed {
+        exported_name: String,
+        dep_mod: usize,
+        prop_name: String,
+    },
 }
 
 #[derive(Default)]
@@ -567,8 +584,7 @@ impl<'a> Analysis<'a> {
         result.register_static_blocks(&nodes)?;
         if !result.is_async_module
             && nodes.iter().any(|n| {
-                matches!(n.kind(), AstKind::AwaitExpression(_))
-                    && result.owner(n.scope_id()) == 0
+                matches!(n.kind(), AstKind::AwaitExpression(_)) && result.owner(n.scope_id()) == 0
             })
         {
             result.is_async_module = true;
@@ -579,9 +595,8 @@ impl<'a> Analysis<'a> {
             }
             let scope = result.scoping.symbol_scope_id(symbol);
             let flags = result.scoping.symbol_flags(symbol);
-            let is_root_lexical = scope == root
-                && !flags.is_function_scoped_declaration()
-                && !flags.is_function();
+            let is_root_lexical =
+                scope == root && !flags.is_function_scoped_declaration() && !flags.is_function();
             if is_module || result.is_async_module || scope != root || is_root_lexical {
                 result.owners.insert(symbol, result.owner(scope));
             }
@@ -652,7 +667,12 @@ impl<'a> Analysis<'a> {
                         );
                     }
                     if let Some(key) = crate::aggregate::static_key(&p.key) {
-                        if p.kind == PropertyKind::Init && key == "__proto__" && !p.shorthand {
+                        if !p.computed
+                            && p.kind == PropertyKind::Init
+                            && !p.method
+                            && !p.shorthand
+                            && key == "__proto__"
+                        {
                             result
                                 .atoms
                                 .extend(["Object", "setPrototypeOf"].map(str::to_string));
@@ -679,16 +699,6 @@ impl<'a> Analysis<'a> {
                     if let Some(key) = crate::aggregate::static_key(&p.name) {
                         result.atoms.push(key);
                     }
-                }
-                AstKind::ObjectExpression(object)
-                    if object
-                        .properties
-                        .iter()
-                        .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_))) =>
-                {
-                    result
-                        .atoms
-                        .extend(["Object", "assign"].map(str::to_string));
                 }
                 AstKind::ForInStatement(_) => result.atoms.extend(
                     [
@@ -774,10 +784,10 @@ impl<'a> Analysis<'a> {
                 }
                 AstKind::JSXElement(el) => {
                     result.atoms.extend(
-                        ["React", "createElement", "Object", "assign", "apply"]
-                            .map(str::to_string),
+                        ["React", "createElement", "Object", "assign", "apply"].map(str::to_string),
                     );
-                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into()) {
+                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into())
+                    {
                         result.jsx_react_symbols.insert(el.span.start, sym);
                         if result.owners.contains_key(&sym) {
                             let f = result.owner(node.scope_id());
@@ -806,7 +816,8 @@ impl<'a> Analysis<'a> {
                     result.atoms.extend(
                         ["React", "createElement", "Fragment", "apply"].map(str::to_string),
                     );
-                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into()) {
+                    if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into())
+                    {
                         result.jsx_react_symbols.insert(frag.span.start, sym);
                         if result.owners.contains_key(&sym) {
                             let f = result.owner(node.scope_id());
@@ -821,7 +832,9 @@ impl<'a> Analysis<'a> {
                     if !result.uses_import_meta {
                         result.uses_import_meta = true;
                         result.add_synth(SynthId::ImportMeta, 0, false);
-                        result.atoms.extend(["Object", "create", "url"].map(str::to_string));
+                        result
+                            .atoms
+                            .extend(["Object", "create", "url"].map(str::to_string));
                     }
                     let f = result.owner(node.scope_id());
                     if f != 0 {
@@ -1028,7 +1041,15 @@ impl<'a> Analysis<'a> {
             return;
         }
         self.add_synth(SynthId::ModulesArray, 0, false);
-        self.add_atoms(["Object", "defineProperty", "enumerable", "get", "TypeError", "default", "exports"]);
+        self.add_atoms([
+            "Object",
+            "defineProperty",
+            "enumerable",
+            "get",
+            "TypeError",
+            "default",
+            "exports",
+        ]);
         if self.is_cjs {
             self.add_synth(SynthId::CjsModule, 0, true);
             self.add_synth(SynthId::CjsExports, 0, true);
@@ -1149,7 +1170,10 @@ impl<'a> Analysis<'a> {
         for (idx, exp) in raw_exports.into_iter().enumerate() {
             let getter_fn = self.push_helper_unit(Unit::ModuleExportGetter(idx as u16));
             match &exp {
-                ModuleExport::Local { exported_name, symbol } => {
+                ModuleExport::Local {
+                    exported_name,
+                    symbol,
+                } => {
                     self.add_atom(exported_name.clone());
                     self.captured.insert(*symbol);
                     self.upvalues[getter_fn as usize].push(*symbol);
@@ -1200,7 +1224,11 @@ impl<'a> Analysis<'a> {
     }
 
     pub fn is_cell(&self, symbol: SymbolId) -> bool {
-        if self.module_exports.iter().any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)) {
+        if self
+            .module_exports
+            .iter()
+            .any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol))
+        {
             return true;
         }
         if let Some(&owner) = self.owners.get(&symbol)
@@ -1339,9 +1367,10 @@ impl<'a> Analysis<'a> {
                         }
                     } else if let Unit::Function(f) = self.functions[r_fn as usize]
                         && let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-                        && self.all_refs.get(&fn_sym).is_some_and(|refs| {
-                            refs.iter().any(|s| s.start < init_done_pos)
-                        })
+                        && self
+                            .all_refs
+                            .get(&fn_sym)
+                            .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
                     {
                         needs = true;
                         break;

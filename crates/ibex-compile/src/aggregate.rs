@@ -88,9 +88,9 @@ fn js_f64_to_string(n: f64) -> String {
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(s) => {
-            core::str::from_utf8(s.value.as_bytes()).ok().map(str::to_owned)
-        }
+        PropertyKey::StringLiteral(s) => core::str::from_utf8(s.value.as_bytes())
+            .ok()
+            .map(str::to_owned),
         PropertyKey::NumericLiteral(n) => Some(js_f64_to_string(n.value)),
         _ => None,
     }
@@ -178,14 +178,16 @@ impl<'a> Lower<'_, '_, 'a> {
                         if p.kind != PropertyKind::Init {
                             self.define_accessor(dst, key, value, p.kind == PropertyKind::Get)?;
                         } else if !p.computed
-                            && static_key(&p.key).as_deref() == Some("__proto__")
+                            && !p.method
                             && !p.shorthand
+                            && static_key(&p.key).as_deref() == Some("__proto__")
                         {
                             let set_proto = self.ir.label();
                             let skip_proto = self.ir.label();
                             let null_r = self.alloc()?;
                             self.emit(Opcode::LoadNull, &[null_r]);
-                            self.ir.branch(Opcode::JStrictEq, &[value, null_r], set_proto);
+                            self.ir
+                                .branch(Opcode::JStrictEq, &[value, null_r], set_proto);
                             self.branch_is_object_or_fn(value, set_proto)?;
                             self.ir.jump(skip_proto);
                             self.ir.bind(set_proto);
@@ -212,12 +214,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {
                         let value = self.expr(&p.argument)?;
-                        let object = self.alloc()?;
-                        self.get_global(object, "Object")?;
-                        let assign = self.alloc()?;
-                        self.get_id(assign, object, "assign")?;
                         let ignored = self.alloc()?;
-                        self.call_registers(ignored, assign, Some(object), &[dst, value])?;
+                        self.call_builtin(
+                            ignored,
+                            crate::class::BUILTIN_COPY_DATA_PROPERTIES,
+                            &[dst, value],
+                        )?;
                     }
                 }
                 self.release(mark);
@@ -229,7 +231,13 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub(crate) fn define_accessor(&mut self, dst: u8, key: Key, value: u8, get: bool) -> Result<()> {
+    pub(crate) fn define_accessor(
+        &mut self,
+        dst: u8,
+        key: Key,
+        value: u8,
+        get: bool,
+    ) -> Result<()> {
         let object = self.alloc()?;
         self.get_global(object, "Object")?;
         let define = self.alloc()?;

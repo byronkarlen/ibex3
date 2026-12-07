@@ -139,7 +139,7 @@ fn is_string_kind(kind: CellKind) -> bool {
 fn is_compiler_internal_builtin_id(id: u32) -> bool {
     matches!(
         id,
-        400..=408 | 410..=415 | 462 | 502 | 503 | 549 | 550 | 563 | 565 | 568 | 570 | 571 | 572
+        400..=408 | 410..=415 | 462 | 502 | 503 | 549 | 550 | 563 | 565 | 568 | 570 | 571 | 572 | 574
     )
 }
 
@@ -273,7 +273,10 @@ fn validate_value(
             return Err(VmError::Verify("malformed IBS0 Symbol Value".into()));
         }
         let sid = raw as u32;
-        if sid == 0 || sid > ibex_value::MAX_SMALL_ID || (sid as usize) >= symbols.descriptions.len() {
+        if sid == 0
+            || sid > ibex_value::MAX_SMALL_ID
+            || (sid as usize) >= symbols.descriptions.len()
+        {
             return Err(VmError::Verify("IBS0 Symbol Value out of bounds".into()));
         }
         return Ok(());
@@ -364,12 +367,15 @@ fn validate_snapshot_image(
     web_slots: &[Value; 4],
     abort_signal_atom: u32,
     prelude_caps: &[CapSlot],
+    template_cache: &HashMap<(u32, String), Value>,
 ) -> Result<(), VmError> {
     if tpl.len() < 8 || tpl.len() > TEMPLATE_END as usize || (tpl.len() & 7) != 0 {
         return Err(VmError::Verify("invalid IBS0 template region size".into()));
     }
     if tpl[0..8] != [0u8; 8] {
-        return Err(VmError::Verify("non-zero IBS0 template null sentinel".into()));
+        return Err(VmError::Verify(
+            "non-zero IBS0 template null sentinel".into(),
+        ));
     }
     if (saved_old_start & 7) != 0
         || saved_old_start < TEMPLATE_END
@@ -804,7 +810,11 @@ fn validate_snapshot_image(
                     mark_non_weak(overflow.raw());
                     let oc = &cells[&overflow.raw()];
                     let ob = if oc.in_old { old_bytes } else { tpl };
-                    (rd_u32_le(ob, oc.slice_off + 8) as usize, Some(ob), oc.slice_off)
+                    (
+                        rd_u32_le(ob, oc.slice_off + 8) as usize,
+                        Some(ob),
+                        oc.slice_off,
+                    )
                 } else {
                     (0usize, None, 0usize)
                 };
@@ -874,12 +884,11 @@ fn validate_snapshot_image(
                 )?;
 
                 let is_weak = matches!(cell.kind, CellKind::WeakMap | CellKind::WeakSet);
-                let stride: usize =
-                    if matches!(cell.kind, CellKind::Map | CellKind::WeakMap) {
-                        2
-                    } else {
-                        1
-                    };
+                let stride: usize = if matches!(cell.kind, CellKind::Map | CellKind::WeakMap) {
+                    2
+                } else {
+                    1
+                };
                 let ent_len = if !entries.is_null() {
                     let ec = &cells[&entries.raw()];
                     if is_weak {
@@ -1155,7 +1164,9 @@ fn validate_snapshot_image(
                         || byte_len != 0
                         || rd_i64_le(buf, off + 24) != 0
                     {
-                        return Err(verr("IBS0 non-empty or non-null-ptr TypedArray with null buffer"));
+                        return Err(verr(
+                            "IBS0 non-empty or non-null-ptr TypedArray with null buffer",
+                        ));
                     }
                 } else {
                     validate_ptr_kind(
@@ -1208,7 +1219,9 @@ fn validate_snapshot_image(
                         let child_sv = SmallValue(rd_u32_le(rbuf, rc.slice_off + 16 + (i + 2) * 4));
                         if child_sv != SmallValue::UNDEFINED {
                             if child_sv.tag() != STAG_OBJECT {
-                                return Err(verr("IBS0 Promise reaction child not Promise/undefined"));
+                                return Err(verr(
+                                    "IBS0 Promise reaction child not Promise/undefined",
+                                ));
                             }
                             validate_ptr_kind(
                                 &cells,
@@ -1284,13 +1297,7 @@ fn validate_snapshot_image(
                     } else if tv.tag() == STAG_OBJECT {
                         let tp = HeapPtr32::new(tv.0 & !7);
                         check_not_host_slots(tp)?;
-                        validate_ptr_kind(
-                            &cells,
-                            tp,
-                            false,
-                            is_object_family,
-                            "WeakRef.target",
-                        )?;
+                        validate_ptr_kind(&cells, tp, false, is_object_family, "WeakRef.target")?;
                     } else {
                         return Err(verr("invalid IBS0 WeakRef.target kind"));
                     }
@@ -1335,5 +1342,6 @@ fn validate_snapshot_image(
         combinator_remaining,
         web_slots,
         abort_signal_atom,
+        template_cache,
     )
 }

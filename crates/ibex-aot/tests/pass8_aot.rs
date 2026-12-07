@@ -211,3 +211,239 @@ console.log([
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
 }
+
+#[test]
+fn aot_parity_proto_method_spread_setter_and_suspending_tagged_templates() {
+    let (dir, rt) = (TempDir::new("issues20261206"), ensure_aot_rt_lib());
+    let src = r#"
+"use strict";
+// 1. Object-literal method named __proto__
+const proto = { tag: 1 };
+const oMethod = { __proto__() { return 12; } };
+const oColon = { __proto__: proto };
+const protoOk = Object.hasOwn(oMethod, "__proto__")
+  && Object.getPrototypeOf(oMethod) === Object.prototype
+  && oMethod.__proto__() === 12
+  && !Object.hasOwn(oColon, "__proto__")
+  && Object.getPrototypeOf(oColon) === proto;
+
+// 2. Object spread over own setter (ordinary + generator + async)
+let setN = 0;
+const sp = { set total(v) { setN++; }, ...{ total: 12 } };
+const spDesc = Object.getOwnPropertyDescriptor(sp, "total");
+const spreadOk = setN === 0 && sp.total === 12 && spDesc.writable === true;
+
+// 3 & 4. Parenthesized tagged template receiver + suspending tagged templates (yield + await)
+const recvObj = {
+  base: 10,
+  tag(s, ...vals) {
+    const b = this ? this.base : 0;
+    return [this === recvObj, s.join("|"), vals.reduce((a, x) => a + x, b)];
+  },
+};
+const parenOk = recvObj.tag`x`[0]
+  && (recvObj.tag)`x`[0]
+  && ((recvObj.tag))`x`[0]
+  && (recvObj["tag"])`x`[0]
+  && (recvObj?.tag)`x`[0]
+  && !(0, recvObj.tag)`x`[0];
+
+const add1 = (s, v) => v + 1;
+function* genTag() {
+  const a = add1`x${yield 1}y`;
+  const b = (recvObj.tag)`p${yield 2}q${yield 3}r`;
+  const c = { set total(v) { setN++; }, ...(yield 4) };
+  const d = { a: yield 5, __proto__() { return 33; } };
+  return a === 5
+    && b[0] === true && b[1] === "p|q|r" && b[2] === 19
+    && c.total === 77 && Object.getOwnPropertyDescriptor(c, "total").writable === true
+    && Object.hasOwn(d, "__proto__") && Object.getPrototypeOf(d) === Object.prototype && d.__proto__() === 33;
+}
+const git = genTag();
+git.next();
+git.next(4);
+git.next(4);
+git.next(5);
+git.next({ total: 77 });
+const genOk = git.next(1).value === true && setN === 0;
+
+(async () => {
+  const a1 = add1`x${await 4}y`;
+  const a2 = recvObj.tag`a${await 4}b${await 5}c`;
+  const a3 = (recvObj.tag)`a${await 2}b${await 3}c`;
+  const a4 = (recvObj[await Promise.resolve("tag")])`k${await 6}`;
+  const spA = { set total(v) { setN++; }, ...(await Promise.resolve({ total: 99 })) };
+  const pmA = { a: await 1, __proto__() { return 44; } };
+  const asyncOk = a1 === 5
+    && a2[0] === true && a2[1] === "a|b|c" && a2[2] === 19
+    && a3[0] === true && a3[2] === 15
+    && a4[0] === true && a4[2] === 16
+    && setN === 0 && spA.total === 99 && Object.getOwnPropertyDescriptor(spA, "total").writable === true
+    && Object.hasOwn(pmA, "__proto__") && Object.getPrototypeOf(pmA) === Object.prototype && pmA.__proto__() === 44;
+  console.log([protoOk, spreadOk, parenOk, genOk, asyncOk].join(","));
+})();
+"#;
+    let ibc = compile_source(
+        src,
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile_source failed");
+    let expected = "true,true,true,true,true";
+    // Interpreter run (drain microtasks after script)
+    let interp_out = {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let buf = Arc::new(Mutex::new(String::new()));
+        let buf2 = buf.clone();
+        vm.print_sink = Some(Box::new(move |s| {
+            let mut g = buf2.lock().unwrap();
+            g.push_str(s);
+            g.push('\n');
+        }));
+        vm.run_module(ibc.clone()).expect("interpreter run failed");
+        vm.drain_microtasks().expect("drain_microtasks failed");
+        buf.lock().unwrap().trim().to_owned()
+    };
+    assert_eq!(interp_out, expected);
+
+    let bin = dir.path().join("issues20261206_aot");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .expect("AOT UBSan build failed");
+
+    let out = Command::new(&bin)
+        .arg("--no-lockdown")
+        .output()
+        .expect("failed to run AOT binary");
+    assert!(
+        out.status.success(),
+        "AOT binary failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}
+
+#[test]
+fn aot_parity_json_date_regexp_test_and_typed_array_iterator() {
+    let (dir, rt) = (TempDir::new("issues20261206_vm"), ensure_aot_rt_lib());
+    let src = r#"
+"use strict";
+// 1. Compact vs indented JSON sparse array inherited elements
+const a = [2, , 4];
+Object.setPrototypeOf(a, { 1: 7 });
+const jsonOk = JSON.stringify(a) === "[2,7,4]"
+  && JSON.stringify(a, null, 2).replace(/\s+/g, "") === "[2,7,4]";
+
+// 2. Date methods reject receiver inheriting from Date + Date ctor does not copy inherited slot
+const fakeDate = Object.create(new Date(123));
+const throwsTypeError = (fn) => {
+  try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+};
+const dateOk = throwsTypeError(() => fakeDate.getTime())
+  && throwsTypeError(() => fakeDate.toISOString())
+  && throwsTypeError(() => fakeDate.setTime(456))
+  && throwsTypeError(() => new Date(fakeDate))
+  && new Date(123).getTime() === 123;
+
+// 3. RegExp.prototype.test resolves exec after input coercion
+const re = /cat/;
+let execCalls = 0;
+const input = {
+  toString() {
+    re.exec = () => { execCalls++; return null; };
+    return "cat";
+  }
+};
+const regexpOk = re.test(input) === false && execCalls === 1;
+
+// 4. TypedArray constructor captures iterator.next once
+let nextGets = 0;
+const iterable = {
+  [Symbol.iterator]() {
+    let i = 0;
+    const origNext = function() {
+      if (i === 0) {
+        this.next = () => ({ done: true });
+      }
+      if (i === 0) { i = 1; return { value: 2, done: false }; }
+      if (i === 1) { i = 2; return { value: 4, done: false }; }
+      return { done: true };
+    };
+    const it = {};
+    Object.defineProperty(it, "next", {
+      configurable: true,
+      get() { nextGets++; return origNext; },
+      set(_) {}
+    });
+    return it;
+  }
+};
+const ta = new Uint8Array(iterable);
+const taOk = ta.length === 2 && ta[0] === 2 && ta[1] === 4 && nextGets === 1;
+
+console.log([jsonOk, dateOk, regexpOk, taOk].join(","));
+"#;
+    let ibc = compile_source(
+        src,
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile_source failed");
+    let expected = "true,true,true,true";
+
+    let interp_out = {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let buf = Arc::new(Mutex::new(String::new()));
+        let buf2 = buf.clone();
+        vm.print_sink = Some(Box::new(move |s| {
+            let mut g = buf2.lock().unwrap();
+            g.push_str(s);
+            g.push('\n');
+        }));
+        vm.run_module(ibc.clone()).expect("interpreter run failed");
+        buf.lock().unwrap().trim().to_owned()
+    };
+    assert_eq!(interp_out, expected);
+
+    let bin = dir.path().join("issues20261206_vm_aot");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .expect("AOT UBSan build failed");
+
+    let out = Command::new(&bin)
+        .arg("--no-lockdown")
+        .output()
+        .expect("failed to run AOT binary");
+    assert!(
+        out.status.success(),
+        "AOT binary failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}

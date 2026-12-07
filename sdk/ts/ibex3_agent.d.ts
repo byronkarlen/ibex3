@@ -82,19 +82,14 @@ export interface ResumeSpec {
   divergencePolicy?: "failOnOrphanedCommitted" | "goLiveWithOrphans";
 }
 
-export interface RunOptions {
-  filename?: string;
-  input?: unknown;
+export interface TurnOptions {
   fuelBudget?: number;
   timeoutMs?: number;
-  record?: boolean;
   trace?: boolean;
   streamLogs?: boolean;
   maxRenderBytes?: number;
-  autoCheckpoint?: boolean;
   resultSchema?: Record<string, unknown>;
   rollbackOnInvalidResult?: boolean;
-  resume?: ResumeSpec;
   grantPolicy?:
     | { mode: "all" }
     | { mode: "only"; tools: string[] }
@@ -105,6 +100,23 @@ export interface RunOptions {
   onLog?: (level: string, message: string) => void;
   onApproval?: (req: ApprovalRequiredFrame) => ApprovalReply | Promise<ApprovalReply>;
   ledgerRecorder?: EffectLedgerRecorder;
+}
+
+export interface RunOptions extends TurnOptions {
+  filename?: string;
+  input?: unknown;
+  record?: boolean;
+  autoCheckpoint?: boolean;
+  resume?: ResumeSpec;
+}
+
+export interface PlanOptions extends TurnOptions {
+  filename?: string;
+  input?: unknown;
+}
+
+export interface CommitPlanOptions extends TurnOptions {
+  input?: unknown;
 }
 
 export interface DescribeOptions {
@@ -233,10 +245,10 @@ export class IbexAgentClient {
     options?: ImportCheckpointOptions,
   ): Promise<Record<string, unknown>>;
   prepare(code: string, filename?: string): Promise<Record<string, unknown>>;
-  runPrepared(preparedId: string, input?: unknown, options?: RunOptions): Promise<RunResult>;
+  runPrepared(preparedId: string, input?: unknown, options?: TurnOptions): Promise<RunResult>;
   run(code: string, options?: RunOptions): Promise<RunResult>;
-  plan(code: string, filenameOrOptions?: string | RunOptions, options?: RunOptions): Promise<RunResult>;
-  commitPlan(planId: string, options?: RunOptions): Promise<RunResult>;
+  plan(code: string, filenameOrOptions?: string | PlanOptions, options?: PlanOptions): Promise<RunResult>;
+  commitPlan(planId: string, options?: CommitPlanOptions): Promise<RunResult>;
   checkpoint(): Promise<string>;
   rollback(checkpointId: string): Promise<void>;
   dropCheckpoint(checkpointId: string): Promise<boolean>;

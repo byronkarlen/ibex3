@@ -28,7 +28,8 @@ fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
         use std::fs::File;
         use std::io::Read;
         let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-        f.read_exact(buf).map_err(|e| format!("read /dev/urandom: {e}"))
+        f.read_exact(buf)
+            .map_err(|e| format!("read /dev/urandom: {e}"))
     }
     #[cfg(not(unix))]
     {
@@ -56,8 +57,22 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             b[8] = (b[8] & 0x3f) | 0x80;
             let uuid = format!(
                 "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-                b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+                b[8],
+                b[9],
+                b[10],
+                b[11],
+                b[12],
+                b[13],
+                b[14],
+                b[15]
             );
             alloc_str_val(vm, &uuid)
         }
@@ -77,7 +92,12 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 "sha256" | "sha-256" => Sha256::digest(&data).to_vec(),
                 "sha384" | "sha-384" => Sha384::digest(&data).to_vec(),
                 "sha512" | "sha-512" => Sha512::digest(&data).to_vec(),
-                other => return Err(throw_io(vm, &format!("unsupported hash algorithm: {other}"))),
+                other => {
+                    return Err(throw_io(
+                        vm,
+                        &format!("unsupported hash algorithm: {other}"),
+                    ));
+                }
             };
             alloc_u8_array(vm, digest)
         }
@@ -110,7 +130,12 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                     m.update(&data);
                     m.finalize().into_bytes().to_vec()
                 }
-                other => return Err(throw_io(vm, &format!("unsupported hmac algorithm: {other}"))),
+                other => {
+                    return Err(throw_io(
+                        vm,
+                        &format!("unsupported hmac algorithm: {other}"),
+                    ));
+                }
             };
             alloc_u8_array(vm, out)
         }
@@ -120,11 +145,14 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let pass = extract_bytes(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let salt = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
             let raw_iters = args.get(2).and_then(|v| v.as_f64()).unwrap_or(1.0);
-            if !raw_iters.is_finite() || raw_iters < 1.0 || raw_iters > MAX_PBKDF2_ITERS {
-                return Err(throw_io(vm, "pbkdf2: iterations out of range (1..=10000000)"));
+            if !raw_iters.is_finite() || !(1.0..=MAX_PBKDF2_ITERS).contains(&raw_iters) {
+                return Err(throw_io(
+                    vm,
+                    "pbkdf2: iterations out of range (1..=10000000)",
+                ));
             }
             let raw_keylen = args.get(3).and_then(|v| v.as_f64()).unwrap_or(32.0);
-            if !raw_keylen.is_finite() || raw_keylen < 0.0 || raw_keylen > MAX_PBKDF2_KEYLEN {
+            if !raw_keylen.is_finite() || !(0.0..=MAX_PBKDF2_KEYLEN).contains(&raw_keylen) {
                 return Err(throw_io(vm, "pbkdf2: keylen out of range (0..=1 MiB)"));
             }
             let iters = raw_iters as u32;
@@ -159,7 +187,11 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             let keylen = raw_keylen as usize;
             let mut out = vec![0u8; keylen];
-            let salt_opt = if salt.is_empty() { None } else { Some(salt.as_slice()) };
+            let salt_opt = if salt.is_empty() {
+                None
+            } else {
+                Some(salt.as_slice())
+            };
             match alg_lc.as_str() {
                 "sha1" | "sha-1" => Hkdf::<Sha1>::new(salt_opt, &ikm)
                     .expand(&info, &mut out)

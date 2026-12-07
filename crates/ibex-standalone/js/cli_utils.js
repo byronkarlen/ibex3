@@ -4,28 +4,101 @@
 export function init(host, handle) {
   const { Buffer, EventEmitter, proc, normEnc, modules, pathDirname, pathResolve, fileURLToPath, readFileSync } = handle._ctx;
 
+  const _abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+  const _sabByteLength = typeof SharedArrayBuffer === "function"
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")?.get
+    : null;
+
+  function isArrayBufferInstance(x) {
+    if (!_abByteLength) return x instanceof ArrayBuffer;
+    try { _abByteLength.call(x); return true; } catch { return false; }
+  }
+
+  function isSharedArrayBufferInstance(x) {
+    if (!_sabByteLength) return false;
+    try { _sabByteLength.call(x); return true; } catch { return false; }
+  }
+
+  function bytesEqual(ua, ub) {
+    if (ua.length !== ub.length) return false;
+    for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
+    return true;
+  }
+
+  function ownEnumerableKeys(obj) {
+    const keys = [];
+    const names = Object.getOwnPropertyNames(obj);
+    for (let i = 0; i < names.length; i++) {
+      if (Object.prototype.propertyIsEnumerable.call(obj, names[i])) keys.push(names[i]);
+    }
+    const syms = Object.getOwnPropertySymbols(obj);
+    for (let i = 0; i < syms.length; i++) {
+      if (Object.prototype.propertyIsEnumerable.call(obj, syms[i])) keys.push(syms[i]);
+    }
+    return keys;
+  }
+
   // --- Deep strict equality (replaces JSON.stringify hack) ---
   function isDeepStrictEqual(a, b, seen) {
     if (Object.is(a, b)) return true;
     if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
     if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date) return Object.is(a.getTime(), b.getTime());
-    if (a instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-    if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
-      if (a.byteLength !== b.byteLength) return false;
-      const ua = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-      const ub = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      for (let i = 0; i < ua.length; i++) if (ua[i] !== ub[i]) return false;
-      return true;
+
+    const aIsDate = a instanceof Date;
+    const bIsDate = b instanceof Date;
+    if (aIsDate || bIsDate) {
+      if (!aIsDate || !bIsDate) return false;
+      let ta, tb;
+      try { ta = Date.prototype.getTime.call(a); } catch { ta = undefined; }
+      try { tb = Date.prototype.getTime.call(b); } catch { tb = undefined; }
+      if ((ta === undefined) !== (tb === undefined)) return false;
+      if (ta !== undefined && !Object.is(ta, tb)) return false;
     }
+
+    const aIsRe = a instanceof RegExp;
+    const bIsRe = b instanceof RegExp;
+    if (aIsRe || bIsRe) {
+      if (!aIsRe || !bIsRe || a.source !== b.source || a.flags !== b.flags) return false;
+    }
+
+    const aIsAb = isArrayBufferInstance(a);
+    const bIsAb = isArrayBufferInstance(b);
+    if (aIsAb || bIsAb) {
+      if (!aIsAb || !bIsAb) return false;
+      if (a.byteLength !== b.byteLength) return false;
+      if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
+    }
+
+    const aIsSab = isSharedArrayBufferInstance(a);
+    const bIsSab = isSharedArrayBufferInstance(b);
+    if (aIsSab || bIsSab) {
+      if (!aIsSab || !bIsSab) return false;
+      if (a.byteLength !== b.byteLength) return false;
+      if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
+    }
+
+    const aIsView = ArrayBuffer.isView(a);
+    const bIsView = ArrayBuffer.isView(b);
+    if (aIsView || bIsView) {
+      if (!aIsView || !bIsView) return false;
+      if (a.byteLength !== b.byteLength) return false;
+      if (!bytesEqual(
+        new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
+        new Uint8Array(b.buffer, b.byteOffset, b.byteLength),
+      )) return false;
+      if (!(a instanceof DataView)) return true;
+    }
+
+    const aIsArr = Array.isArray(a);
+    const bIsArr = Array.isArray(b);
+    if (aIsArr || bIsArr) {
+      if (!aIsArr || !bIsArr || a.length !== b.length) return false;
+    }
+
     if (!seen) seen = new Map();
     if (seen.get(a) === b) return true;
     seen.set(a, b);
-    if (Array.isArray(a)) {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) if (!isDeepStrictEqual(a[i], b[i], seen)) return false;
-      return true;
-    }
+
     if (a instanceof Map) {
       if (a.size !== b.size) return false;
       for (const [k, v] of a) if (!b.has(k) || !isDeepStrictEqual(v, b.get(k), seen)) return false;
@@ -36,8 +109,8 @@ export function init(host, handle) {
       for (const v of a) if (!b.has(v)) return false;
       return true;
     }
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
+    const ka = ownEnumerableKeys(a);
+    const kb = ownEnumerableKeys(b);
     if (ka.length !== kb.length) return false;
     for (let i = 0; i < ka.length; i++) {
       const k = ka[i];
@@ -157,7 +230,7 @@ export function init(host, handle) {
       isDate: (x) => x instanceof Date,
       isRegExp: (x) => x instanceof RegExp,
       isPromise: (x) => x instanceof Promise,
-      isArrayBuffer: (x) => x instanceof ArrayBuffer,
+      isArrayBuffer: (x) => isArrayBufferInstance(x),
     },
   };
 
@@ -317,10 +390,82 @@ export function init(host, handle) {
     CountQueuingStrategy: globalThis.CountQueuingStrategy,
   };
 
+  function toDecoderBytes(buf) {
+    if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
+    return Buffer.from(buf);
+  }
+
+  function concatPending(pending, bytes) {
+    if (!pending || pending.length === 0) return bytes;
+    if (bytes.length === 0) return pending;
+    const out = new Uint8Array(pending.length + bytes.length);
+    out.set(pending, 0);
+    out.set(bytes, pending.length);
+    return out;
+  }
+
   class StringDecoder {
-    constructor(enc = "utf8") { this.encoding = normEnc(enc); }
-    write(buf) { return Buffer.from(buf).toString(this.encoding); }
-    end(buf) { return buf ? this.write(buf) : ""; }
+    constructor(enc = "utf8") {
+      this.encoding = normEnc(enc);
+      this._td = this.encoding === "utf8" ? new TextDecoder("utf-8", { ignoreBOM: true }) : null;
+      this._pending = null;
+    }
+    write(buf) {
+      if (typeof buf === "string") return buf;
+      const bytes = toDecoderBytes(buf);
+      if (this.encoding === "utf8") {
+        if (bytes.length === 0) return "";
+        return this._td.decode(bytes, { stream: true });
+      }
+      if (this.encoding === "base64" || this.encoding === "base64url") {
+        const all = concatPending(this._pending, bytes);
+        const rem = all.length % 3;
+        const emitLen = all.length - rem;
+        this._pending = rem > 0 ? all.slice(emitLen) : null;
+        if (emitLen === 0) return "";
+        return new Buffer(all.buffer, all.byteOffset, emitLen).toString(this.encoding);
+      }
+      if (this.encoding === "utf16le") {
+        const all = concatPending(this._pending, bytes);
+        let emitLen = all.length & ~1;
+        if (emitLen >= 2) {
+          const lastUnit = all[emitLen - 2] | (all[emitLen - 1] << 8);
+          if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) emitLen -= 2;
+        }
+        this._pending = emitLen < all.length ? all.slice(emitLen) : null;
+        if (emitLen === 0) return "";
+        return new Buffer(all.buffer, all.byteOffset, emitLen).toString("utf16le");
+      }
+      return new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(this.encoding);
+    }
+    end(buf) {
+      let prefix = "";
+      if (typeof buf === "string") {
+        prefix = buf;
+        buf = undefined;
+      }
+      if (this.encoding === "utf8") {
+        if (buf === undefined) return prefix + this._td.decode(undefined, { stream: false });
+        const bytes = toDecoderBytes(buf);
+        return prefix + this._td.decode(bytes, { stream: false });
+      }
+      if (this.encoding === "base64" || this.encoding === "base64url") {
+        const bytes = buf === undefined ? new Uint8Array(0) : toDecoderBytes(buf);
+        const all = concatPending(this._pending, bytes);
+        this._pending = null;
+        if (all.length === 0) return prefix;
+        return prefix + new Buffer(all.buffer, all.byteOffset, all.length).toString(this.encoding);
+      }
+      if (this.encoding === "utf16le") {
+        const bytes = buf === undefined ? new Uint8Array(0) : toDecoderBytes(buf);
+        const all = concatPending(this._pending, bytes);
+        this._pending = null;
+        if (all.length < 2) return prefix;
+        return prefix + new Buffer(all.buffer, all.byteOffset, all.length).toString("utf16le");
+      }
+      return prefix + (buf !== undefined ? this.write(buf) : "");
+    }
   }
 
   const ttyMod = { isatty: (fd) => host.isTty(fd | 0) };
@@ -368,7 +513,10 @@ export function init(host, handle) {
   modules["node:console"] = Object.assign({}, globalThis.console, { default: globalThis.console });
 
   function createRequire(baseUrl) {
-    const baseDir = baseUrl ? pathDirname(fileURLToPath(baseUrl)) : host.cwd();
+    const basePath = baseUrl
+      ? (baseUrl instanceof URL || String(baseUrl).startsWith("file:") ? fileURLToPath(baseUrl) : String(baseUrl))
+      : null;
+    const baseDir = basePath ? pathDirname(basePath) : host.cwd();
     function req(spec) {
       const key = spec.startsWith("node:") ? spec : "node:" + spec;
       if (Object.hasOwn(modules, key)) return modules[key];

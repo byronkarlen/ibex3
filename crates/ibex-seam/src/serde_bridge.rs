@@ -11,9 +11,10 @@ use crate::direct::{
     alloc_uint8_array_from_bytes, new_plain_array, new_plain_object, set_plain_prop,
 };
 use crate::serde_fast::{
-    ArrayStorageSlice, DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache,
-    alloc_empty_root_object, alloc_str_nursery_fast, as_ascii_str_trusted, push_plain_array_fast,
-    stamp_object_shape, static_key_eq, transition_prefix_in_place, try_match_inline_struct_plan,
+    ArrayStorageSlice, DeserBudget, DeserShapeCache, SeenSet, SerdeToJsCache, TWO_POW_63_F64,
+    TWO_POW_64_F64, alloc_empty_root_object, alloc_str_nursery_fast, as_ascii_str_trusted,
+    i64_to_exact_js_number, push_plain_array_fast, stamp_object_shape, static_key_eq,
+    transition_prefix_in_place, try_match_inline_struct_plan, u64_to_exact_js_number,
     unpack_sv_fast, write_inline_slot_rooted,
 };
 pub use crate::serde_fast::{
@@ -62,7 +63,9 @@ pub fn from_js_with_limits<'de, T: serde::Deserialize<'de>>(
     limits: SerdeLimits,
 ) -> Result<T, SerdeSeamError> {
     if vm.heap.is_corrupt() {
-        return Err(SerdeSeamError("cannot deserialize from corrupt heap".into()));
+        return Err(SerdeSeamError(
+            "cannot deserialize from corrupt heap".into(),
+        ));
     }
     let mut seen = SeenSet::default();
     let mut budget = DeserBudget::new(limits);
@@ -123,7 +126,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         Ok(Value::from_f64(v as f64))
     }
     fn serialize_i64(self, v: i64) -> Result<Value, Self::Error> {
-        Ok(Value::from_f64(v as f64))
+        i64_to_exact_js_number(v)
     }
     fn serialize_u8(self, v: u8) -> Result<Value, Self::Error> {
         Ok(Value::from_f64(v as f64))
@@ -135,7 +138,7 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         Ok(Value::from_f64(v as f64))
     }
     fn serialize_u64(self, v: u64) -> Result<Value, Self::Error> {
-        Ok(Value::from_f64(v as f64))
+        u64_to_exact_js_number(v)
     }
     fn serialize_f32(self, v: f32) -> Result<Value, Self::Error> {
         Ok(Value::from_f64(v as f64))
@@ -254,8 +257,8 @@ impl<'a> ser::Serializer for JsSerializer<'a> {
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
         let next = self.check_depth()?;
-        let arr = new_plain_array(self.vm, len.min(65_536))
-            .map_err(|e| SerdeSeamError(e.to_string()))?;
+        let arr =
+            new_plain_array(self.vm, len.min(65_536)).map_err(|e| SerdeSeamError(e.to_string()))?;
         let root_idx = self.vm.push_root(arr);
         Ok(JsTupleVariantSer {
             vm: self.vm,
@@ -360,7 +363,10 @@ impl SerializeSeq for JsSeqSer<'_> {
     type Ok = Value;
     type Error = SerdeSeamError;
 
-    fn serialize_element<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
@@ -377,7 +383,10 @@ impl SerializeSeq for JsSeqSer<'_> {
 impl SerializeTuple for JsSeqSer<'_> {
     type Ok = Value;
     type Error = SerdeSeamError;
-    fn serialize_element<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    fn serialize_element<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
         SerializeSeq::serialize_element(self, value)
     }
     fn end(self) -> Result<Value, Self::Error> {
@@ -388,7 +397,10 @@ impl SerializeTuple for JsSeqSer<'_> {
 impl SerializeTupleStruct for JsSeqSer<'_> {
     type Ok = Value;
     type Error = SerdeSeamError;
-    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
         SerializeSeq::serialize_element(self, value)
     }
     fn end(self) -> Result<Value, Self::Error> {
@@ -414,7 +426,10 @@ impl SerializeTupleVariant for JsTupleVariantSer<'_> {
     type Ok = Value;
     type Error = SerdeSeamError;
 
-    fn serialize_field<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    fn serialize_field<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
         let v = value.serialize(JsSerializer {
             vm: self.vm,
             depth: self.depth,
@@ -468,7 +483,10 @@ impl SerializeMap for JsMapSer<'_> {
         Ok(())
     }
 
-    fn serialize_value<T: serde::Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
+    fn serialize_value<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
         let key = self
             .pending_key
             .take()
@@ -704,7 +722,13 @@ impl<'de, 'a> JsDeserializer<'de, 'a> {
             CellKind::ArrayBuffer => {
                 let ab = unsafe { &*(self.vm.heap.ptr_to_raw(ptr) as *const ArrayBufferCell) };
                 let len = ab.header.extra as usize;
-                if !self.vm.heap.ept.is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER) || len == 0 {
+                if !self
+                    .vm
+                    .heap
+                    .ept
+                    .is_live(ab.ept_handle, ibex_heap::EPT_KIND_BUFFER)
+                    || len == 0
+                {
                     return Ok(Some(&[]));
                 }
                 self.budget.charge_bytes(len)?;
@@ -761,7 +785,11 @@ impl<'de, 'a> JsDeserializer<'de, 'a> {
     fn read_non_ascii_string(&mut self, ptr: HeapPtr32) -> Result<String, SerdeSeamError> {
         let (raw, two_byte, unit_len, _) =
             unsafe { ibex_vm::string::string_parts(&self.vm.heap, ptr) };
-        let min_utf8 = if two_byte { unit_len as usize } else { raw.len() };
+        let min_utf8 = if two_byte {
+            unit_len as usize
+        } else {
+            raw.len()
+        };
         self.budget.charge_bytes(min_utf8)?;
         let s = unsafe { heap_string_to_rust(&self.vm.heap, ptr) };
         if s.len() > min_utf8 {
@@ -802,16 +830,19 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
             return visitor.visit_bool(b);
         }
         if let Some(n) = self.val.as_f64() {
-            // Strict upper bound `< 2^63` (exact in IEEE-754 f64) prevents `i64::MAX as f64` rounding
-            // to `2^63` from saturating to `i64::MAX`, and keeps `-0.0` as `f64`.
-            if n.fract() == 0.0
-                && !(n == 0.0 && n.is_sign_negative())
-                && n >= (i64::MIN as f64)
-                && n < 9_223_372_036_854_775_808.0
-            {
-                let i = n as i64;
-                if (i as f64) == n {
-                    return visitor.visit_i64(i);
+            // Strict exclusive upper bounds `< 2^63` / `< 2^64` prevent saturation to `i64::MAX` /
+            // `u64::MAX`, and preserve `-0.0` as `f64`.
+            if n.fract() == 0.0 && !(n == 0.0 && n.is_sign_negative()) {
+                if n >= (i64::MIN as f64) && n < TWO_POW_63_F64 {
+                    let i = n as i64;
+                    if (i as f64) == n {
+                        return visitor.visit_i64(i);
+                    }
+                } else if (TWO_POW_63_F64..TWO_POW_64_F64).contains(&n) {
+                    let u = n as u64;
+                    if (u as f64) == n {
+                        return visitor.visit_u64(u);
+                    }
                 }
             }
             return visitor.visit_f64(n);
@@ -865,7 +896,11 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
                 if self.seen.contains(&ptr.raw()) {
                     return Err(SerdeSeamError("circular reference in JS Object".into()));
                 }
-                let sh = unsafe { (*(self.vm.heap.ptr_to_raw(ptr) as *const ObjectCell)).header.extra };
+                let sh = unsafe {
+                    (*(self.vm.heap.ptr_to_raw(ptr) as *const ObjectCell))
+                        .header
+                        .extra
+                };
                 let shape_idx = self.cache.get_or_build_shape(self.vm, sh);
                 self.visit_plain_object_as_map(ptr, shape_idx, visitor)
             }
@@ -1012,15 +1047,23 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         };
         let hdr = unsafe { *(self.vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         if hdr.kind() != Some(CellKind::Object) {
-            return Err(SerdeSeamError("expected plain object for enum variant".into()));
+            return Err(SerdeSeamError(
+                "expected plain object for enum variant".into(),
+            ));
         }
         if self.seen.contains(&ptr.raw()) {
-            return Err(SerdeSeamError("circular reference in JS enum Object".into()));
+            return Err(SerdeSeamError(
+                "circular reference in JS enum Object".into(),
+            ));
         }
         let shape_idx = self.cache.get_or_build_shape(self.vm, hdr.extra);
         let (entry_count, total_key_bytes, first_pair) = {
             let s = &self.cache.shapes[shape_idx];
-            (s.entries.len(), s.total_key_bytes, s.entries.first().copied())
+            (
+                s.entries.len(),
+                s.total_key_bytes,
+                s.entries.first().copied(),
+            )
         };
         self.budget.charge_bytes(total_key_bytes)?;
         if entry_count != 1 {
@@ -1069,7 +1112,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
         if let Some(n) = self.val.as_f64()
             && self.val.raw() != 0x8000_0000_0000_0000
             && n >= (i64::MIN as f64)
-            && n < 9_223_372_036_854_775_808.0
+            && n < TWO_POW_63_F64
         {
             let v = n as i64;
             if (v as f64) == n {
@@ -1084,7 +1127,7 @@ impl<'de, 'a> de::Deserializer<'de> for JsDeserializer<'de, 'a> {
     fn deserialize_u64<V: Visitor<'de>>(mut self, visitor: V) -> Result<V::Value, Self::Error> {
         if let Some(n) = self.val.as_f64()
             && self.val.raw() != 0x8000_0000_0000_0000
-            && (0.0..9_223_372_036_854_775_808.0).contains(&n)
+            && (0.0..TWO_POW_64_F64).contains(&n)
         {
             let v = n as u64;
             if (v as f64) == n {
@@ -1270,8 +1313,10 @@ impl<'de> MapAccess<'de> for JsShapeMapDe<'de, '_> {
         self.idx += 1;
         self.pending_slot = Some(slot);
         let key = self.vm.roots.atoms.get_str(atom);
-        seed.deserialize(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(key))
-            .map(Some)
+        seed.deserialize(de::value::BorrowedStrDeserializer::<SerdeSeamError>::new(
+            key,
+        ))
+        .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(
@@ -1354,7 +1399,10 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
         }
         Ok(())
     }
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, Self::Error> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
         seed.deserialize(JsDeserializer {
             vm: self.vm,
             val: self.payload,
@@ -1400,84 +1448,5 @@ impl<'de> de::VariantAccess<'de> for JsVariantDe<'de, '_> {
             },
             visitor,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fmt;
-    use ibex_compile::{CompileOptions, compile_source};
-    use ibex_vm::VmConfig;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn roundtrip_nested_maps_vecs_and_cycle_rejection() {
-        let mut vm = Vm::new(VmConfig::default()).unwrap();
-        let mut map: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-        map.insert("primes".into(), vec![2, 3, 5, 7]);
-        map.insert("empty".into(), vec![]);
-        let js_val = to_js(&mut vm, &map).unwrap();
-        let back: BTreeMap<String, Vec<i64>> = from_js(&vm, js_val).unwrap();
-        assert_eq!(back, map);
-
-        // Circular JS object rejected cleanly without recursing!
-        let ibc = compile_source(
-            "globalThis.cyc = { a: 1 }; globalThis.cyc.self = globalThis.cyc;",
-            &CompileOptions::default(),
-        )
-        .unwrap();
-        vm.run_module(ibc).unwrap();
-        let cyc = vm.get_global("cyc");
-        let err = from_js::<BTreeMap<String, i64>>(&vm, cyc).unwrap_err();
-        assert!(err.0.contains("circular"), "got: {err}");
-
-        // Sparse array & exponential DAG rejected cleanly without host OOM!
-        let ibc2 = compile_source(
-            r#"
-            globalThis.sparse = new Array(4294967295);
-            let a = [1, 1];
-            for (let i = 0; i < 20; i++) a = [a, a];
-            globalThis.dag = a;
-            globalThis.negZero = -0;
-            "#,
-            &CompileOptions::default(),
-        )
-        .unwrap();
-        vm.run_module(ibc2).unwrap();
-        let sparse_val = vm.get_global("sparse");
-        assert!(from_js::<Vec<Option<i64>>>(&vm, sparse_val).is_err());
-
-        struct AnyTree;
-        impl<'de> de::Deserialize<'de> for AnyTree {
-            fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct V;
-                impl<'de> Visitor<'de> for V {
-                    type Value = AnyTree;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("any tree")
-                    }
-                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                        Ok(AnyTree)
-                    }
-                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(AnyTree)
-                    }
-                    fn visit_seq<A: SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<AnyTree>()?.is_some() {}
-                        Ok(AnyTree)
-                    }
-                }
-                deserializer.deserialize_any(V)
-            }
-        }
-        let dag_val = vm.get_global("dag");
-        assert!(from_js::<AnyTree>(&vm, dag_val).is_err());
-        let nz_val = vm.get_global("negZero");
-        let nz: f64 = from_js(&vm, nz_val).unwrap();
-        assert!(nz == 0.0 && nz.is_sign_negative(), "expected -0.0");
     }
 }

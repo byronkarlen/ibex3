@@ -140,6 +140,7 @@ function executeIbc(blob, widths) {
               case 570:{const seen=new Set();const walk=(v)=>{if((typeof v!=='object'&&typeof v!=='function')||v===null||seen.has(v)||Object.isFrozen(v))return;seen.add(v);const p=Object.getPrototypeOf(v);if(p)walk(p);for(const k of Reflect.ownKeys(v)){const d=Object.getOwnPropertyDescriptor(v,k);if(!d)continue;if('value'in d)walk(d.value);else{if(d.get)walk(d.get);if(d.set)walk(d.set);}}if(!ArrayBuffer.isView(v)||v.byteLength===0)Object.freeze(v);};walk(ba[0]);r[a]=ba[0];break;}
               case 571:Object.defineProperty(ba[0],ba[1],{value:ba[2],writable:true,enumerable:true,configurable:true});r[a]=ba[0];break;
               case 572:if(ba.length===2){const d=Boolean(ba[1]);r[a]=Promise.resolve(ba[0]).then(v=>({value:v,done:d}));}else{Promise.resolve(ba[0]).then(ba[1],ba[2]);r[a]=undefined;}break;
+              case 574:{const [dst,s]=ba;if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
               default:throw Error('unsupported builtin '+bid);
             }
             break;

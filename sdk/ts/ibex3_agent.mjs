@@ -5,6 +5,8 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { delimiter, join, resolve as resolvePath } from "node:path";
 import { createInterface } from "node:readline";
 
 const CHUNK_RAW_BYTES = 512 * 1024;
@@ -89,9 +91,48 @@ export class EffectLedgerRecorder {
   }
 }
 
+function resolveBinary(binary) {
+  if (!binary) return null;
+  const isWin = process.platform === "win32";
+  if (binary.includes("/") || (isWin && (binary.includes("\\") || /^[A-Za-z]:/.test(binary)))) {
+    return binary;
+  }
+  const pathKey = isWin
+    ? Object.keys(process.env).find((k) => k.toUpperCase() === "PATH")
+    : "PATH";
+  const rawPath = pathKey !== undefined ? process.env[pathKey] : undefined;
+  const searchPath = rawPath === undefined ? (isWin ? "" : "/usr/bin:/bin") : rawPath;
+  if (!searchPath) return null;
+
+  const exts = isWin
+    ? (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+    : [""];
+
+  for (let dir of searchPath.split(delimiter)) {
+    if (isWin && dir.startsWith('"') && dir.endsWith('"')) {
+      dir = dir.slice(1, -1);
+    }
+    const base = join(dir === "" ? "." : dir, binary);
+    const hasExt = isWin && exts.some((ext) => binary.toLowerCase().endsWith(ext.toLowerCase()));
+    const candidates = !isWin || hasExt ? [base] : [base, ...exts.map((ext) => `${base}${ext}`)];
+    for (const candidate of candidates) {
+      try {
+        const st = statSync(candidate);
+        if (!st.isFile()) continue;
+        if (!isWin) accessSync(candidate, fsConstants.X_OK);
+        return resolvePath(candidate);
+      } catch {
+        // Not present or not executable in this PATH entry; keep searching.
+      }
+    }
+  }
+  return null;
+}
+
 export class IbexAgentClient {
   constructor(options = {}) {
     const binary = options.binary ?? "ibex3-agent";
+    const resolvedBinary = resolveBinary(binary);
     const args = [
       "--max-heap-mb",
       String(options.maxHeapMb ?? 32),
@@ -106,16 +147,7 @@ export class IbexAgentClient {
     if (options.deterministicCryptoRng) args.push("--deterministic-crypto-rng");
     if (Array.isArray(options.extraArgs)) args.push(...options.extraArgs);
 
-    // Empty env ({}): never inherit host credentials into the worker subprocess!
-    this._proc = spawn(binary, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: {},
-    });
     this._stderr = "";
-    this._proc.stderr.on("data", (chunk) => {
-      this._stderr += chunk.toString("utf8");
-    });
-
     this._seq = 0;
     this._tools = new Map();
     this._toolCallCounts = new Map();
@@ -125,9 +157,15 @@ export class IbexAgentClient {
     this._inTurn = false;
     this._closed = false;
     this._closeErr = null;
+    this._proc = null;
+    this._rl = null;
 
     const failClient = (code, message, cause) => {
       this._closed = true;
+      if (this._rl) {
+        this._rl.close();
+        this._rl = null;
+      }
       const err = new WorkerError(code, message);
       if (cause !== undefined) err.cause = cause;
       if (!this._closeErr) this._closeErr = err;
@@ -136,7 +174,27 @@ export class IbexAgentClient {
       this._pendingById.clear();
     };
 
+    if (resolvedBinary === null) {
+      const err = Object.assign(new Error(`spawn ${binary} ENOENT`), {
+        code: "ENOENT",
+        syscall: `spawn ${binary}`,
+        path: binary,
+      });
+      failClient("spawn_error", `worker spawn failed: ${err.message}`, err);
+      return;
+    }
+
+    // Empty env ({}): never inherit host credentials into the worker subprocess!
+    this._proc = spawn(resolvedBinary, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {},
+    });
+    this._proc.stderr.on("data", (chunk) => {
+      this._stderr += chunk.toString("utf8");
+    });
+
     const rl = createInterface({ input: this._proc.stdout, crlfDelay: Infinity });
+    this._rl = rl;
     rl.on("line", (line) => {
       if (!line.trim()) return;
       let msg;
@@ -551,32 +609,49 @@ export class IbexAgentClient {
     );
   }
 
-  async runPrepared(preparedId, input = null, options = {}) {
-    const runId = this._nextId("rprep");
-    const frame = { type: "runPrepared", id: runId, preparedId, input };
-    if (options.grantPolicy !== undefined) frame.grantPolicy = options.grantPolicy;
-    return this._driveTurn(runId, frame, options);
-  }
-
-  async run(code, options = {}) {
-    const runId = this._nextId("run");
-    const frame = {
-      type: "run",
-      id: runId,
-      code,
-      filename: options.filename ?? "turn.ts",
-      record: Boolean(options.record),
-      streamLogs: Boolean(options.streamLogs),
-    };
-    if (options.input !== undefined) frame.input = options.input;
+  _applyTurnOptions(frame, options = {}, { includeInput = true } = {}) {
+    if (includeInput && options.input !== undefined) frame.input = options.input;
+    if (options.streamLogs !== undefined) frame.streamLogs = Boolean(options.streamLogs);
     if (options.fuelBudget !== undefined) frame.fuelBudget = options.fuelBudget;
     if (options.timeoutMs !== undefined) frame.timeoutMs = options.timeoutMs;
     if (options.trace !== undefined) frame.trace = options.trace;
     if (options.maxRenderBytes !== undefined) frame.maxRenderBytes = options.maxRenderBytes;
     if (options.grantPolicy !== undefined) frame.grantPolicy = options.grantPolicy;
-    if (options.autoCheckpoint) frame.autoCheckpoint = true;
     if (options.resultSchema !== undefined) frame.resultSchema = options.resultSchema;
     if (options.rollbackOnInvalidResult) frame.rollbackOnInvalidResult = true;
+    return frame;
+  }
+
+  async runPrepared(preparedId, input = null, options = {}) {
+    const runId = this._nextId("rprep");
+    const frame = this._applyTurnOptions(
+      {
+        type: "runPrepared",
+        id: runId,
+        preparedId,
+        input,
+        streamLogs: Boolean(options.streamLogs),
+      },
+      options,
+      { includeInput: false },
+    );
+    return this._driveTurn(runId, frame, options);
+  }
+
+  async run(code, options = {}) {
+    const runId = this._nextId("run");
+    const frame = this._applyTurnOptions(
+      {
+        type: "run",
+        id: runId,
+        code,
+        filename: options.filename ?? "turn.ts",
+        record: Boolean(options.record),
+        streamLogs: Boolean(options.streamLogs),
+      },
+      options,
+    );
+    if (options.autoCheckpoint) frame.autoCheckpoint = true;
     if (options.resume !== undefined) frame.resume = options.resume;
     return this._driveTurn(runId, frame, options);
   }
@@ -587,33 +662,29 @@ export class IbexAgentClient {
         ? filenameOrOptions
         : { filename: filenameOrOptions, ...maybeOptions };
     const runId = this._nextId("plan");
-    const frame = {
-      type: "plan",
-      id: runId,
-      code,
-      filename: opts.filename ?? "plan.ts",
-    };
-    if (opts.input !== undefined) frame.input = opts.input;
-    if (opts.grantPolicy !== undefined) frame.grantPolicy = opts.grantPolicy;
+    const frame = this._applyTurnOptions(
+      {
+        type: "plan",
+        id: runId,
+        code,
+        filename: opts.filename ?? "plan.ts",
+      },
+      opts,
+    );
     return this._driveTurn(runId, frame, opts);
   }
 
   async commitPlan(planId, options = {}) {
     const runId = this._nextId("cplan");
-    const frame = {
-      type: "commitPlan",
-      id: runId,
-      planId,
-      streamLogs: Boolean(options.streamLogs),
-    };
-    if (options.input !== undefined) frame.input = options.input;
-    if (options.fuelBudget !== undefined) frame.fuelBudget = options.fuelBudget;
-    if (options.timeoutMs !== undefined) frame.timeoutMs = options.timeoutMs;
-    if (options.trace !== undefined) frame.trace = options.trace;
-    if (options.maxRenderBytes !== undefined) frame.maxRenderBytes = options.maxRenderBytes;
-    if (options.grantPolicy !== undefined) frame.grantPolicy = options.grantPolicy;
-    if (options.resultSchema !== undefined) frame.resultSchema = options.resultSchema;
-    if (options.rollbackOnInvalidResult) frame.rollbackOnInvalidResult = true;
+    const frame = this._applyTurnOptions(
+      {
+        type: "commitPlan",
+        id: runId,
+        planId,
+        streamLogs: Boolean(options.streamLogs),
+      },
+      options,
+    );
     return this._driveTurn(runId, frame, options);
   }
 
@@ -834,16 +905,28 @@ export class IbexAgentClient {
   }
 
   async close() {
-    if (!this._closed) {
-      this._proc.stdin.end();
-      await new Promise((resolve) => {
-        this._proc.once("exit", resolve);
-        this._proc.once("error", resolve);
-        setTimeout(() => {
-          if (!this._closed) this._proc.kill();
-          resolve();
-        }, 2000);
-      });
-    }
+    if (this._closed || !this._proc) return;
+    this._proc.stdin?.end();
+    await new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this._proc.off("exit", finish);
+        this._proc.off("error", finish);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (!this._closed) this._proc.kill();
+        finish();
+      }, 2000);
+      timer.unref?.();
+      this._proc.once("exit", finish);
+      this._proc.once("error", finish);
+      if (this._proc.exitCode !== null || this._proc.signalCode !== null) {
+        finish();
+      }
+    });
   }
 }

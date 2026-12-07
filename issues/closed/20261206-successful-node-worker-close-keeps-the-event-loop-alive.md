@@ -1,6 +1,7 @@
 # Closing an idle Node worker keeps the parent process alive for two extra seconds
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Cleared and unref'd the forced-shutdown timer and closed readline on worker exit in sdk/ts/ibex3_agent.mjs so idle Node parent processes exit immediately.
 **Systems:** Node SDK, Worker lifecycle
 **Severity:** P3
 **Author:** Codex
@@ -12,4 +13,4 @@
 
 After one successful worker check, `close()` returned in about 2 ms. The otherwise idle parent process took about 2.14 seconds to exit. The two-second forced-shutdown timer remains referenced even when the normal child-exit promise has already won the race.
 
-Clear the timer when normal shutdown completes or remove its ability to keep Node alive. Check parent-process exit as well as settlement of the SDK promise. [SDK close, lines 836–847](../sdk/ts/ibex3_agent.mjs)
+Clear the timer when normal shutdown completes or remove its ability to keep Node alive. Check parent-process exit as well as settlement of the SDK promise. [SDK close, lines 836–847](../../sdk/ts/ibex3_agent.mjs)

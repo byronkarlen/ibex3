@@ -643,3 +643,135 @@ fn typescript_enums_namespaces_and_jsx_regressions() {
         &tsx_opts,
     );
 }
+
+#[test]
+fn object_literal_proto_spread_and_tagged_template_regressions() {
+    // 1. Object-literal method named __proto__ creates an own property instead of mutating [[Prototype]].
+    check(
+        r#"
+        async function benchMain() {
+            const p = { fromP: 7 };
+            const m = { __proto__() { return 12; } };
+            const am = { async __proto__() { return 34; } };
+            const gm = { *__proto__() { yield 56; } };
+            const __proto__ = p;
+            const sh = { __proto__ };
+            const comp = { ["__proto__"]: p };
+            const colon = { __proto__: p };
+            const colonStr = { "__proto__": p };
+            const both = { __proto__: p, __proto__() { return 99; } };
+            const resM = { a: await 1, __proto__() { return 12; } };
+            const resC = { a: await 1, __proto__: await Promise.resolve(p) };
+            return JSON.stringify([
+                Object.hasOwn(m, "__proto__"),
+                Object.getPrototypeOf(m) === Object.prototype,
+                m.__proto__(),
+                Object.hasOwn(am, "__proto__"),
+                Object.getPrototypeOf(am) === Object.prototype,
+                await am.__proto__(),
+                Object.hasOwn(gm, "__proto__"),
+                gm.__proto__().next().value,
+                Object.hasOwn(sh, "__proto__"),
+                Object.getPrototypeOf(sh) === Object.prototype,
+                Object.hasOwn(comp, "__proto__"),
+                Object.getPrototypeOf(comp) === Object.prototype,
+                Object.hasOwn(colon, "__proto__"),
+                Object.getPrototypeOf(colon) === p,
+                Object.hasOwn(colonStr, "__proto__"),
+                Object.getPrototypeOf(colonStr) === p,
+                Object.hasOwn(both, "__proto__"),
+                Object.getPrototypeOf(both) === p,
+                both.__proto__(),
+                Object.hasOwn(resM, "__proto__"),
+                Object.getPrototypeOf(resM) === Object.prototype,
+                resM.__proto__(),
+                Object.hasOwn(resC, "__proto__"),
+                Object.getPrototypeOf(resC) === p,
+            ]);
+        }
+        "#,
+        "[true,true,12,true,true,34,true,56,true,true,true,true,false,true,false,true,true,true,99,true,true,12,false,true]",
+    );
+
+    // 2. Object spread performs CopyDataProperties (never invokes an existing setter).
+    check(
+        r#"
+        async function benchMain() {
+            let n = 0;
+            const o = { set total(v) { n++; }, ...{ total: 12 } };
+            const d = Object.getOwnPropertyDescriptor(o, "total");
+            let n2 = 0;
+            const o2 = { set total(v) { n2++; }, ...(await Promise.resolve({ total: 24 })) };
+            const d2 = Object.getOwnPropertyDescriptor(o2, "total");
+            function* gen() {
+                let n3 = 0;
+                const o3 = { set total(v) { n3++; }, ...(yield 1) };
+                return [n3, o3.total, Object.getOwnPropertyDescriptor(o3, "total").writable];
+            }
+            const it = gen();
+            it.next();
+            const g3 = it.next({ total: 36 }).value;
+            return JSON.stringify([n, o.total, d.writable, n2, o2.total, d2.writable, ...g3]);
+        }
+        "#,
+        "[0,12,true,0,24,true,0,36,true]",
+    );
+
+    // 3 & 4. Tagged template receiver through parentheses + suspending substitutions in async/generator.
+    check(
+        r#"
+        async function benchMain() {
+            const tag = (s, v) => v + 1;
+            const o = {
+                base: 10,
+                tag(s, ...vals) {
+                    return [this === o, s.join("|"), vals.reduce((a, b) => a + b, this.base)];
+                },
+            };
+            const syncRes = [
+                o.tag`x`[0],
+                (o.tag)`x`[0],
+                ((o.tag))`x`[0],
+                (o["tag"])`x`[0],
+                (o?.tag)`x`[0],
+                (0, o.tag)`x`[0],
+            ];
+            const a1 = tag`v=${await 4}`;
+            const a2 = (o.tag)`a${await 4}b${await 5}c`;
+            const a3 = (o[await Promise.resolve("tag")])`p${await 2}q${await 3}r`;
+            const a4 = ((await Promise.resolve(o)).tag)`m${await 7}`;
+            const outer = (s, a, b) => `${s[0]}[${a}]${s[1]}[${b}]${s[2]}`;
+            const a5 = outer`L${tag`${await 4}`}M${await 9}R`;
+            function* gen() {
+                const r1 = tag`g=${yield 1}`;
+                const r2 = (o.tag)`x${yield 2}y${yield 3}z`;
+                return [r1, r2];
+            }
+            const it = gen();
+            it.next();
+            it.next(4);
+            it.next(6);
+            const g = it.next(7).value;
+            return JSON.stringify({ syncRes, a1, a2, a3, a4, a5, g });
+        }
+        "#,
+        r#"{"syncRes":[true,true,true,true,true,false],"a1":5,"a2":[true,"a|b|c",19],"a3":[true,"p|q|r",15],"a4":[true,"m|",17],"a5":"L[5]M[9]R","g":[5,[true,"x|y|z",23]]}"#,
+    );
+
+    // 4b. TypeScript wrapper around parenthesized member tag preserves receiver.
+    let ts_opts = CompileOptions {
+        is_typescript: true,
+        filename: "test.ts".into(),
+        ..Default::default()
+    };
+    check_options(
+        r#"
+        async function benchMain() {
+            const o = { tag(s: TemplateStringsArray, v: number) { return (this === o ? 100 : 0) + v; } };
+            return (o.tag as any)`${1}` + ((o["tag"]!))`${await 2}`;
+        }
+        "#,
+        "203",
+        &ts_opts,
+    );
+}

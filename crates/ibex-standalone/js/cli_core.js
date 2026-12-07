@@ -28,16 +28,73 @@ export function init(host) {
     return out;
   }
 
+  const _b64Lut = new Int8Array(128).fill(-1);
+  for (let i = 0; i < 26; i++) {
+    _b64Lut[65 + i] = i;
+    _b64Lut[97 + i] = 26 + i;
+  }
+  for (let i = 0; i < 10; i++) _b64Lut[48 + i] = 52 + i;
+  _b64Lut[43] = 62;
+  _b64Lut[45] = 62;
+  _b64Lut[47] = 63;
+  _b64Lut[95] = 63;
+
   function encodeBase64(bytes) {
     let bin = "";
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin);
   }
 
+  function encodeBase64Url(bytes) {
+    return encodeBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
   function decodeBase64(str) {
-    const bin = atob(String(str).replace(/\s+/g, ""));
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    const s = String(str);
+    const out = new Uint8Array(Math.floor((s.length * 3) / 4));
+    let outLen = 0;
+    let buf = 0;
+    let count = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c === 61) break;
+      if (c >= 128) continue;
+      const v = _b64Lut[c];
+      if (v < 0) continue;
+      buf = (buf << 6) | v;
+      count++;
+      if (count === 4) {
+        out[outLen++] = (buf >>> 16) & 0xff;
+        out[outLen++] = (buf >>> 8) & 0xff;
+        out[outLen++] = buf & 0xff;
+        buf = 0;
+        count = 0;
+      }
+    }
+    if (count === 2) {
+      out[outLen++] = (buf >>> 4) & 0xff;
+    } else if (count === 3) {
+      out[outLen++] = (buf >>> 10) & 0xff;
+      out[outLen++] = (buf >>> 2) & 0xff;
+    }
+    return outLen === out.length ? out : out.subarray(0, outLen);
+  }
+
+  function encodeUtf16le(str) {
+    const s = String(str);
+    const out = new Uint8Array(s.length * 2);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      out[i * 2] = c & 0xff;
+      out[i * 2 + 1] = c >>> 8;
+    }
+    return out;
+  }
+
+  function decodeUtf16le(bytes) {
+    let out = "";
+    const n = bytes.length & ~1;
+    for (let i = 0; i < n; i += 2) out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
     return out;
   }
 
@@ -56,12 +113,14 @@ export function init(host) {
 
   function normEnc(enc) {
     if (!enc) return "utf8";
-    const e = String(enc).toLowerCase().replace(/-/g, "");
-    if (e === "utf8" || e === "utf") return "utf8";
+    const e = String(enc).toLowerCase();
+    if (e === "utf8" || e === "utf-8") return "utf8";
+    if (e === "utf16le" || e === "utf-16le" || e === "ucs2" || e === "ucs-2") return "utf16le";
     if (e === "latin1" || e === "binary") return "latin1";
     if (e === "ascii") return "ascii";
     if (e === "hex") return "hex";
-    if (e === "base64" || e === "base64url") return "base64";
+    if (e === "base64") return "base64";
+    if (e === "base64url") return "base64url";
     return "utf8";
   }
 
@@ -70,7 +129,8 @@ export function init(host) {
       if (typeof value === "string") {
         const enc = normEnc(encodingOrOffset);
         if (enc === "hex") return new Buffer(decodeHex(value));
-        if (enc === "base64") return new Buffer(decodeBase64(value));
+        if (enc === "base64" || enc === "base64url") return new Buffer(decodeBase64(value));
+        if (enc === "utf16le") return new Buffer(encodeUtf16le(value));
         if (enc === "latin1" || enc === "ascii") return new Buffer(encodeLatin1(value));
         return new Buffer(toUtf8Bytes(value));
       }
@@ -112,8 +172,13 @@ export function init(host) {
     static isBuffer(obj) { return obj instanceof Buffer; }
     static isEncoding(enc) {
       if (typeof enc !== "string") return false;
-      const e = enc.toLowerCase().replace(/-/g, "");
-      return e === "utf8" || e === "hex" || e === "base64" || e === "base64url" || e === "latin1" || e === "binary" || e === "ascii";
+      const e = enc.toLowerCase();
+      return (
+        e === "utf8" || e === "utf-8" ||
+        e === "utf16le" || e === "utf-16le" || e === "ucs2" || e === "ucs-2" ||
+        e === "hex" || e === "base64" || e === "base64url" ||
+        e === "latin1" || e === "binary" || e === "ascii"
+      );
     }
     static byteLength(value, encoding) {
       if (typeof value === "string") return Buffer.from(value, encoding).byteLength;
@@ -149,14 +214,24 @@ export function init(host) {
       const enc = normEnc(encoding);
       if (enc === "hex") return encodeHex(slice);
       if (enc === "base64") return encodeBase64(slice);
+      if (enc === "base64url") return encodeBase64Url(slice);
+      if (enc === "utf16le") return decodeUtf16le(slice);
       if (enc === "latin1" || enc === "ascii") return decodeLatin1(slice);
       return _td.decode(slice);
     }
     equals(other) { return Buffer.compare(this, other) === 0; }
-    write(str, offset = 0, length, encoding) {
-      const bytes = Buffer.from(str, typeof offset === "string" ? offset : encoding);
-      const off = typeof offset === "number" ? offset : 0;
-      const maxLen = typeof length === "number" ? length : this.length - off;
+    write(str, offset, length, encoding) {
+      if (typeof offset === "string") {
+        encoding = offset;
+        offset = 0;
+        length = undefined;
+      } else if (typeof length === "string") {
+        encoding = length;
+        length = undefined;
+      }
+      const off = offset === undefined ? 0 : offset;
+      const bytes = Buffer.from(str, encoding);
+      const maxLen = length === undefined ? this.length - off : length;
       const n = Math.min(bytes.length, maxLen, this.length - off);
       if (n > 0) this.set(bytes.subarray(0, n), off);
       return Math.max(0, n);
@@ -169,8 +244,13 @@ export function init(host) {
       const sub = super.subarray(start, end);
       return new Buffer(sub.buffer, sub.byteOffset, sub.byteLength);
     }
-    indexOf(val, byteOffset = 0, encoding) {
-      let off = byteOffset < 0 ? Math.max(0, this.length + byteOffset) : byteOffset;
+    indexOf(val, byteOffset, encoding) {
+      if (typeof byteOffset === "string") {
+        encoding = byteOffset;
+        byteOffset = 0;
+      }
+      const rawOff = byteOffset === undefined ? 0 : byteOffset;
+      const off = rawOff < 0 ? Math.max(0, this.length + rawOff) : rawOff;
       if (typeof val === "number") return super.indexOf(val & 0xff, off);
       const needle = typeof val === "string" ? Buffer.from(val, encoding) : Buffer.from(val);
       if (needle.length === 0) return off <= this.length ? off : this.length;
@@ -183,7 +263,7 @@ export function init(host) {
       }
       return -1;
     }
-    includes(val, byteOffset = 0, encoding) {
+    includes(val, byteOffset, encoding) {
       return this.indexOf(val, byteOffset, encoding) !== -1;
     }
     toJSON() { return { type: "Buffer", data: Array.from(this) }; }
@@ -563,7 +643,9 @@ export function init(host) {
     proc.argv = host.getArgv();
     proc.argv0 = proc.argv[0] || "ibex";
     proc.execPath = proc.argv[0] || "ibex";
-    globalThis.__ibex_main_url = "file://" + (proc.argv[1] || "");
+    globalThis.__ibex_main_url = handle._ctx.pathToFileURL && proc.argv[1]
+      ? handle._ctx.pathToFileURL(proc.argv[1]).href
+      : "file://" + (proc.argv[1] || "");
     proc.pid = host.pid();
     proc.platform = osInfo.platform;
     proc.arch = osInfo.arch;

@@ -312,7 +312,10 @@ impl SerdeToJsCache {
 /// slots. Safe for GC tracing while nested field serializers execute; final `shape_id` is stamped
 /// only in `SerializeStruct::end()`.
 #[inline]
-pub(crate) fn alloc_empty_root_object(vm: &mut Vm, inline_cap: u16) -> Result<HeapPtr32, &'static str> {
+pub(crate) fn alloc_empty_root_object(
+    vm: &mut Vm,
+    inline_cap: u16,
+) -> Result<HeapPtr32, &'static str> {
     let sz = object_size(inline_cap);
     let obj_ptr = if !vm.heap.gc_stress && !vm.heap.is_poisoned() {
         if let Some(next) = vm.state.nursery_ptr.checked_add(sz as u32)
@@ -421,7 +424,11 @@ pub(crate) fn pack_sv_inline(val: Value) -> Option<SmallValue> {
     } else if val.is_undefined() {
         Some(SmallValue::UNDEFINED)
     } else if let Some(b) = val.as_bool() {
-        Some(if b { SmallValue::TRUE } else { SmallValue::FALSE })
+        Some(if b {
+            SmallValue::TRUE
+        } else {
+            SmallValue::FALSE
+        })
     } else if let Some(n) = val.as_f64()
         && val.raw() != 0x8000_0000_0000_0000
         && let Some(smi) = SmallValue::from_smi(n as i32)
@@ -457,13 +464,18 @@ pub(crate) fn unpack_sv_fast(cage_base: *const u8, sv: SmallValue) -> Value {
 ///
 /// @ref LLP 0007.009#1-direct-slice-serde--inline-unpack_sv_fast-cratesibex-seam — inline array push for serde seq
 #[inline(always)]
-pub(crate) fn push_plain_array_fast(vm: &mut Vm, arr: Value, val: Value) -> Result<(), SerdeSeamError> {
+pub(crate) fn push_plain_array_fast(
+    vm: &mut Vm,
+    arr: Value,
+    val: Value,
+) -> Result<(), SerdeSeamError> {
     if !vm.heap.is_poisoned()
         && let Some(arr_ptr) = arr.as_ptr().filter(|_| arr.is_object())
         && let Some(sv) = pack_sv_inline(val)
     {
         unsafe {
-            let arr_raw = vm.state.cage_base.add(arr_ptr.raw() as usize) as *mut ibex_heap::ArrayCell;
+            let arr_raw =
+                vm.state.cage_base.add(arr_ptr.raw() as usize) as *mut ibex_heap::ArrayCell;
             let hdr = (*arr_raw).header;
             if hdr.kind() == Some(CellKind::Array)
                 && hdr.aux() == ibex_heap::ElementsKind::PackedValues as u16
@@ -529,8 +541,7 @@ impl<'de> ArrayStorageSlice<'de> {
                         && (st.len as usize) >= len
                         && (st.header.extra as usize) >= len
                     {
-                        let base = st_raw
-                            .add(core::mem::size_of::<ibex_heap::DoubleArrayCell>())
+                        let base = st_raw.add(core::mem::size_of::<ibex_heap::DoubleArrayCell>())
                             as *const f64;
                         return Self::Doubles(core::slice::from_raw_parts(base, len));
                     }
@@ -635,11 +646,7 @@ pub(crate) fn stamp_object_shape(vm: &mut Vm, root_idx: usize, shape_id: u32) {
 
 /// Materialize the intermediate shape for the already-written inline slots `0..count` when a
 /// cached struct bails out mid-serialization (name collision or `skip_serializing_if` short finish).
-pub(crate) fn transition_prefix_in_place(
-    vm: &mut Vm,
-    root_idx: usize,
-    key_atoms_prefix: &[u32],
-) {
+pub(crate) fn transition_prefix_in_place(vm: &mut Vm, root_idx: usize, key_atoms_prefix: &[u32]) {
     let mut sh = vm.shapes.root_shape_id();
     for &atom in key_atoms_prefix {
         if let Some((next_sh, _slot)) = vm.shapes.transition_add(sh, atom, PROP_DEFAULT) {
@@ -718,10 +725,7 @@ impl DeserShapeCache {
         let fields_ptr = fields.as_ptr() as usize;
         let fields_len = fields.len();
         for (i, p) in self.struct_plans.iter().enumerate() {
-            if p.shape_id == shape_id
-                && p.fields_ptr == fields_ptr
-                && p.fields_len == fields_len
-            {
+            if p.shape_id == shape_id && p.fields_ptr == fields_ptr && p.fields_len == fields_len {
                 return i;
             }
         }
@@ -774,5 +778,36 @@ impl DeserShapeCache {
             shape_idx,
         });
         plan_idx
+    }
+}
+
+/// Exact IEEE-754 `f64` value of `2^63` (exclusive upper bound for `i64` in `f64`).
+pub(crate) const TWO_POW_63_F64: f64 = 9_223_372_036_854_775_808.0;
+/// Exact IEEE-754 `f64` value of `2^64` (exclusive upper bound for `u64` in `f64`).
+pub(crate) const TWO_POW_64_F64: f64 = 18_446_744_073_709_551_616.0;
+
+/// Convert `i64` to a JS Number only when IEEE-754 `f64` represents it losslessly.
+#[inline(always)]
+pub(crate) fn i64_to_exact_js_number(v: i64) -> Result<Value, SerdeSeamError> {
+    let f = v as f64;
+    if f < TWO_POW_63_F64 && (f as i64) == v {
+        Ok(Value::from_f64(f))
+    } else {
+        Err(SerdeSeamError(format!(
+            "i64 value {v} cannot be represented losslessly as a JS Number"
+        )))
+    }
+}
+
+/// Convert `u64` to a JS Number only when IEEE-754 `f64` represents it losslessly.
+#[inline(always)]
+pub(crate) fn u64_to_exact_js_number(v: u64) -> Result<Value, SerdeSeamError> {
+    let f = v as f64;
+    if f < TWO_POW_64_F64 && (f as u64) == v {
+        Ok(Value::from_f64(f))
+    } else {
+        Err(SerdeSeamError(format!(
+            "u64 value {v} cannot be represented losslessly as a JS Number"
+        )))
     }
 }

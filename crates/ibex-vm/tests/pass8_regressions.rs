@@ -127,8 +127,14 @@ return [
 
     // Verify IBS0 snapshot save/restore preserves lone-surrogate atom identity!
     let snap = save_snapshot(&mut vm).expect("save_snapshot failed");
-    let mut vm2 = restore_snapshot(&snap, VmConfig { lockdown: false, ..Default::default() })
-        .expect("restore_snapshot failed");
+    let mut vm2 = restore_snapshot(
+        &snap,
+        VmConfig {
+            lockdown: false,
+            ..Default::default()
+        },
+    )
+    .expect("restore_snapshot failed");
     let check_ibc = compile_source(
         r#"
         const hi = String.fromCharCode(0xd800);
@@ -144,7 +150,10 @@ return [
           ks[2].charCodeAt(0) === 0xfffd
         ) ? "SNAP_OK" : "SNAP_FAIL";
         "#,
-        &CompileOptions { is_script: true, ..Default::default() },
+        &CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     vm2.run_module(check_ibc).unwrap();
@@ -573,6 +582,206 @@ return [
   bx === 1,
   side === 1,
 ].every(Boolean) ? "OK" : "FAIL";
+"#,
+        false,
+    );
+    assert_eq!(out, "OK");
+}
+
+#[test]
+fn compact_json_sparse_array_date_own_slot_regexp_test_and_ta_iterator_regressions() {
+    let out = run_js_str(
+        r#"
+// 1. Compact vs indented JSON on sparse arrays with inherited elements & getters
+const a = [2, , 4];
+Object.setPrototypeOf(a, { 1: 7 });
+const compact1 = JSON.stringify(a);
+const pretty1 = JSON.stringify(a, null, 2).replace(/\s+/g, "");
+
+let getterHits = 0;
+const b = [1, , 3];
+Object.setPrototypeOf(b, {
+  get 1() {
+    getterHits++;
+    b[2] = 9;
+    return 8;
+  }
+});
+const compact2 = JSON.stringify(b);
+b[2] = 3;
+const pretty2 = JSON.stringify(b, null, 2).replace(/\s+/g, "");
+
+const c = new Array(3);
+Object.setPrototypeOf(c, { 0: "x", 2: "z" });
+const compact3 = JSON.stringify(c);
+const pretty3 = JSON.stringify(c, null, 2).replace(/\s+/g, "");
+
+const jsonOk = compact1 === "[2,7,4]"
+  && compact1 === pretty1
+  && compact2 === "[1,8,9]"
+  && compact2 === pretty2
+  && getterHits === 2
+  && compact3 === '["x",null,"z"]'
+  && compact3 === pretty3;
+
+// 2. Date methods reject receivers that merely inherit from a Date instance
+const realDate = new Date(123);
+const fakeDate = Object.create(realDate);
+const mustThrowTypeError = (fn) => {
+  try {
+    fn();
+    return false;
+  } catch (e) {
+    return e instanceof TypeError;
+  }
+};
+const dateMethodsOk = [
+  () => fakeDate.getTime(),
+  () => fakeDate.valueOf(),
+  () => fakeDate.getUTCFullYear(),
+  () => fakeDate.getFullYear(),
+  () => fakeDate.getTimezoneOffset(),
+  () => fakeDate.setTime(456),
+  () => fakeDate.setUTCFullYear(2025),
+  () => fakeDate.toISOString(),
+  () => fakeDate.toUTCString(),
+  () => fakeDate.toDateString(),
+  () => fakeDate.toTimeString(),
+  () => fakeDate.toString(),
+  () => fakeDate.toJSON(),
+  () => new Date(fakeDate),
+].every(mustThrowTypeError);
+
+const fakeWithValueOf = Object.create(realDate);
+fakeWithValueOf.toString = () => "1970-01-01T00:00:00.999Z";
+const ctorCustomOk = new Date(fakeWithValueOf).getTime() === 999
+  && realDate.getTime() === 123
+  && new Date(realDate).getTime() === 123;
+
+class SubDate extends Date {}
+const subDateOk = new SubDate(456).getTime() === 456;
+
+// 3. RegExp.prototype.test coerces input BEFORE resolving exec / lastIndex
+const re1 = /cat/;
+let execCalls1 = 0;
+const inp1 = {
+  toString() {
+    re1.exec = function(s) {
+      execCalls1++;
+      return null;
+    };
+    return "cat";
+  }
+};
+const t1 = re1.test(inp1);
+
+const re2 = /cat/g;
+const inp2 = {
+  toString() {
+    re2.lastIndex = 5;
+    return "cat";
+  }
+};
+const t2 = re2.test(inp2);
+
+const re3 = /cat/;
+let execCalls3 = 0;
+const inp3 = {
+  toString() {
+    Object.setPrototypeOf(re3, {
+      exec() {
+        execCalls3++;
+        return null;
+      }
+    });
+    return "cat";
+  }
+};
+const t3 = re3.test(inp3);
+
+// Also verify overriding RegExp.prototype.exec during literal .test coercion (non-lockdown)
+const origProtoExec = RegExp.prototype.exec;
+let protoExecCalls = 0;
+const inp4 = {
+  toString() {
+    RegExp.prototype.exec = function() {
+      protoExecCalls++;
+      return null;
+    };
+    return "cat";
+  }
+};
+const t4 = /cat/.test(inp4);
+const t5 = /cat/.test("cat");
+RegExp.prototype.exec = origProtoExec;
+const t6 = /cat/.test("cat");
+
+const regexpOk = t1 === false && execCalls1 === 1
+  && t2 === false && re2.lastIndex === 0
+  && t3 === false && execCalls3 === 1
+  && t4 === false && t5 === false && protoExecCalls === 2
+  && t6 === true;
+
+// 4. TypedArray constructor captures iterator.next once (does not refetch per step)
+let nextReads = 0;
+const iterable = {
+  [Symbol.iterator]() {
+    let step = 0;
+    const origNext = function() {
+      if (step === 0) {
+        step = 1;
+        this.next = () => ({ value: 99, done: true });
+        return { value: 2, done: false };
+      }
+      if (step === 1) {
+        step = 2;
+        return { value: 4, done: false };
+      }
+      return { value: undefined, done: true };
+    };
+    const it = {};
+    Object.defineProperty(it, "next", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        nextReads++;
+        return origNext;
+      },
+      set(_) {}
+    });
+    return it;
+  }
+};
+const ta = new Uint8Array(iterable);
+let nextReadsMut = 0;
+const mutIterable = {
+  [Symbol.iterator]() {
+    let i = 0;
+    const vals = [2, 4];
+    const it = {
+      next() {
+        if (i === 0) {
+          it.next = () => ({ done: true });
+        }
+        if (i < vals.length) {
+          return { value: vals[i++], done: false };
+        }
+        return { done: true };
+      }
+    };
+    return it;
+  }
+};
+const taMut = new Uint8Array(mutIterable);
+const taFrom = Uint8Array.from(mutIterable);
+const taOk = ta.length === 2 && ta[0] === 2 && ta[1] === 4 && nextReads === 1
+  && taMut.length === 2 && taMut[0] === 2 && taMut[1] === 4
+  && taFrom.length === 2 && taFrom[0] === 2 && taFrom[1] === 4
+  && nextReadsMut === 0;
+
+return [jsonOk, dateMethodsOk, ctorCustomOk, subDateOk, regexpOk, taOk].every(Boolean)
+  ? "OK"
+  : `FAIL:${[jsonOk, dateMethodsOk, ctorCustomOk, subDateOk, regexpOk, taOk]}`;
 "#,
         false,
     );

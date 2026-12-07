@@ -936,7 +936,7 @@ pub fn put_prop_with_ic(
                         || vm.roots.atoms.symbol_for_atom(atom).is_some()
                         || matches!(
                             vm.roots.atoms.get_str(atom),
-                            "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec"
+                            "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec" | "test"
                         )))
                     || vm.roots.atoms.symbol_for_atom(atom) == Some(crate::symbol::SYM_SPECIES)
                 {

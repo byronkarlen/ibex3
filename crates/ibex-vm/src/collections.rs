@@ -997,20 +997,20 @@ pub fn collect_iterable_with_method(
     }
     let iter_root = vm.push_root(iter_obj);
     let a_next = vm.roots.atoms.intern("next");
+    let next_fn = match get_prop_result(vm, vm.root_at(iter_root), a_next, None) {
+        Ok(f) => f,
+        Err(e) => {
+            vm.pop_roots(saved);
+            return Err(e);
+        }
+    };
+    let next_root = vm.push_root(next_fn);
     let a_done = vm.roots.atoms.intern("done");
     let a_val = vm.roots.atoms.intern("value");
     let out_base = vm.roots.handles.len();
     let mut count = 0usize;
     for _ in 0..1_000_000 {
-        let cur_iter = vm.root_at(iter_root);
-        let next_fn = match get_prop_result(vm, cur_iter, a_next, None) {
-            Ok(f) => f,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        let step = match vm.call_value(next_fn, vm.root_at(iter_root), &[]) {
+        let step = match vm.call_value(vm.root_at(next_root), vm.root_at(iter_root), &[]) {
             Ok(s) => s,
             Err(e) => {
                 vm.pop_roots(saved);

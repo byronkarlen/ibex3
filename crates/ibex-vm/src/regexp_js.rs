@@ -580,21 +580,8 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     if !this.is_object() {
         return Err(vm.make_type_error("RegExp.prototype.test called on non-object"));
     }
-    let fast = is_regexp(vm, this) && {
-        let p = this.as_ptr().unwrap();
-        let c = unsafe { &*(vm.heap.ptr_to_raw(p) as *const RegExpCell) };
-        c.props.is_null() && c.last_index.as_smi().is_some() && c.proto == vm.roots.intrinsics.regexp_proto
-    };
-    if !fast {
-        let saved = vm.push_root(this);
-        let s = args.first().copied().unwrap_or(Value::UNDEFINED);
-        let sp = ensure_str_ptr(vm, s).inspect_err(|_| vm.pop_roots(saved))?;
-        let t_live = vm.root_at(saved);
-        let m = crate::regexp_es2024::regexp_exec(vm, t_live, Value::from_string(sp))
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        vm.pop_roots(saved);
-        return Ok(Value::from_bool(!m.is_null()));
-    }
+    // ES2024 §22.2.6.13: coerce `string = ToString(S)` BEFORE resolving `RegExpExec(R, string)`
+    // so mutations to `this.exec`, `this.lastIndex`, or `RegExp.prototype` during coercion are observed.
     let saved = vm.push_root(this);
     let s = args.first().copied().unwrap_or(Value::UNDEFINED);
     let str_ptr = match ensure_str_ptr(vm, s) {
@@ -605,7 +592,24 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         }
     };
     vm.push_root(Value::from_string(str_ptr));
-    let re_ptr = vm.root_at(saved).as_ptr().unwrap();
+    let re_val = vm.root_at(saved);
+    let fast = is_regexp(vm, re_val)
+        && crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm)
+        && {
+            let p = re_val.as_ptr().unwrap();
+            let c = unsafe { &*(vm.heap.ptr_to_raw(p) as *const RegExpCell) };
+            c.props.is_null()
+                && c.last_index.as_smi().is_some()
+                && c.proto == vm.roots.intrinsics.regexp_proto
+        };
+    if !fast {
+        let str_live = vm.root_at(saved + 1);
+        let m = crate::regexp_es2024::regexp_exec(vm, re_val, str_live)
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        vm.pop_roots(saved);
+        return Ok(Value::from_bool(!m.is_null()));
+    }
+    let re_ptr = re_val.as_ptr().unwrap();
     let str_live = vm.root_at(saved + 1).as_ptr().unwrap();
     let (compiled_id, cflags) = unsafe {
         let cell = &*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell);

@@ -215,22 +215,52 @@ fn abort_controller_signal_any_and_rust_host_hooks() {
     let hits_already = Arc::new(AtomicUsize::new(0));
 
     let h1_cnt = hits_sig1.clone();
-    let _h1 = register_abort_hook(&vm, sig1, Box::new(move || { h1_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
+    let _h1 = register_abort_hook(
+        &vm,
+        sig1,
+        Box::new(move || {
+            h1_cnt.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
     let ha_cnt = hits_any.clone();
-    let _ha = register_abort_hook(&vm, any_sig, Box::new(move || { ha_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
+    let _ha = register_abort_hook(
+        &vm,
+        any_sig,
+        Box::new(move || {
+            ha_cnt.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
     let h2_cnt = hits_sig2.clone();
-    let h2 = register_abort_hook(&vm, sig2, Box::new(move || { h2_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
+    let h2 = register_abort_hook(
+        &vm,
+        sig2,
+        Box::new(move || {
+            h2_cnt.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
     assert!(unregister_abort_hook(h2.clone()));
     assert!(!unregister_abort_hook(h2));
 
     // Registering on an already-aborted signal fires immediately!
     let hal_cnt = hits_already.clone();
-    let _hal = register_abort_hook(&vm, already, Box::new(move || { hal_cnt.fetch_add(1, Ordering::SeqCst); })).unwrap();
+    let _hal = register_abort_hook(
+        &vm,
+        already,
+        Box::new(move || {
+            hal_cnt.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
     assert_eq!(hits_already.load(Ordering::SeqCst), 1);
 
     // Trigger c1.abort() from JS -> fires JS listeners + host hooks on both c1.signal AND anySig!
     let trigger = vm.get_global("__trigger");
-    let res = vm.call_value(trigger, ibex_value::Value::UNDEFINED, &[]).unwrap();
+    let res = vm
+        .call_value(trigger, ibex_value::Value::UNDEFINED, &[])
+        .unwrap();
     assert_eq!(
         vm.format_value(res),
         "l1:abort:AbortError|any:true:AbortError|threw:AbortError:20"
@@ -339,8 +369,13 @@ fn detached_array_buffer_throws_type_error_on_dataview_and_text_decoder() {
     let ab = vm.get_global("__ab");
     vm.detach_array_buffer(ab).unwrap();
     let check = vm.get_global("__checkAfterDetach");
-    let out = vm.call_value(check, ibex_value::Value::UNDEFINED, &[]).unwrap();
-    assert_eq!(vm.format_value(out), "TypeError,TypeError,TypeError,TypeError");
+    let out = vm
+        .call_value(check, ibex_value::Value::UNDEFINED, &[])
+        .unwrap();
+    assert_eq!(
+        vm.format_value(out),
+        "TypeError,TypeError,TypeError,TypeError"
+    );
 }
 
 #[test]
@@ -411,5 +446,96 @@ fn url_ipv6_non_special_and_invalid_errors() {
     assert_eq!(
         out,
         vec!["[::1] 8080 http://[::1]:8080 data: null text/plain;base64,SGVsbG8= null true"]
+    );
+}
+
+#[cfg(feature = "web-fetch")]
+#[test]
+fn request_null_body_preserves_inherited_post_body_and_edges() {
+    let src = r#"
+        (async () => {
+            // 1. new Request(original, { body: null }) preserves POST payload and consumes original.
+            const orig1 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            const req1 = new Request(orig1, { body: null });
+            const t1 = await req1.text();
+
+            // 2. new Request(original, { body: undefined }) behaves identically.
+            const orig2 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            const req2 = new Request(orig2, { body: undefined });
+            const t2 = await req2.text();
+
+            // 3. Changing method to PUT with body: null still transfers payload.
+            const orig3 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            const req3 = new Request(orig3, { method: "PUT", body: null });
+            const t3 = await req3.text();
+
+            // 4. Changing method to GET/HEAD with body: null throws TypeError without consuming original.
+            const orig4 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            let getNullThrew = false;
+            try { new Request(orig4, { method: "GET", body: null }); } catch (e) { getNullThrew = e instanceof TypeError; }
+            let headNullThrew = false;
+            try { new Request(orig4, { method: "HEAD", body: null }); } catch (e) { headNullThrew = e instanceof TypeError; }
+            const orig4StillUnused = !orig4.bodyUsed;
+            const orig4Text = await orig4.text();
+
+            // 5. Explicit replacement body leaves original unconsumed.
+            const orig5 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            const req5 = new Request(orig5, { body: "replacement" });
+            const orig5UnusedAfter = !orig5.bodyUsed;
+            const req5Text = await req5.text();
+            const orig5Text = await orig5.text();
+
+            // 6. URL + { method: "POST", body: null } has null body and empty text.
+            const req6 = new Request("https://example.com/", { method: "POST", body: null });
+            const t6 = await req6.text();
+
+            // 7. Already-used POST Request: { body: null } throws TypeError, { body: "fresh" } succeeds.
+            const orig7 = new Request("https://example.com/", { method: "POST", body: "payload" });
+            await orig7.text();
+            let usedNullThrew = false;
+            try { new Request(orig7, { body: null }); } catch (e) { usedNullThrew = e instanceof TypeError; }
+            const req7Fresh = new Request(orig7, { body: "fresh" });
+            const t7Fresh = await req7Fresh.text();
+
+            // 8. Streaming POST Request + { body: null } transfers stream and marks original used.
+            const stream = new ReadableStream({
+                start(c) {
+                    c.enqueue(new TextEncoder().encode("stream-payload"));
+                    c.close();
+                }
+            });
+            const orig8 = new Request("https://example.com/", { method: "POST", body: stream });
+            const req8 = new Request(orig8, { body: null });
+            const t8 = await req8.text();
+
+            console.log(JSON.stringify({
+                c1: t1 === "payload" && orig1.bodyUsed === true,
+                c2: t2 === "payload" && orig2.bodyUsed === true,
+                c3: t3 === "payload" && req3.method === "PUT" && orig3.bodyUsed === true,
+                c4: getNullThrew && headNullThrew && orig4StillUnused && orig4Text === "payload",
+                c5: orig5UnusedAfter && req5Text === "replacement" && orig5Text === "payload",
+                c6: req6.method === "POST" && req6.body === null && t6 === "",
+                c7: usedNullThrew && t7Fresh === "fresh",
+                c8: t8 === "stream-payload" && orig8.bodyUsed === true,
+            }));
+        })();
+    "#;
+    let ibc = compile_source(src, &CompileOptions::default()).expect("compile failed");
+    let mut vm = Vm::new(VmConfig::default()).expect("vm init failed");
+    install(&mut vm).expect("web-core install failed");
+    ibex_web_core::install_web_fetch(&mut vm).expect("web-fetch install failed");
+    let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let logs_clone = logs.clone();
+    vm.print_sink = Some(Box::new(move |s| {
+        logs_clone.lock().unwrap().push(s.to_owned());
+    }));
+    vm.run_module(ibc).expect("js runtime error");
+    vm.drain_microtasks().expect("microtask drain error");
+    let out = logs.lock().unwrap().clone();
+    assert_eq!(
+        out,
+        vec![
+            r#"{"c1":true,"c2":true,"c3":true,"c4":true,"c5":true,"c6":true,"c7":true,"c8":true}"#
+        ]
     );
 }

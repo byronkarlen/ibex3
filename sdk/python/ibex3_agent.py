@@ -15,10 +15,13 @@ from __future__ import annotations
 import base64
 import collections
 import concurrent.futures
+import errno
 import hashlib
 import inspect
 import json
+import os
 import queue
+import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -187,12 +190,25 @@ def _handler_accepts_two_args(fn: Callable[..., Any]) -> bool:
     return pos >= 2
 
 
+def _resolve_binary(binary: str | os.PathLike[str]) -> str:
+    """Resolve a bare worker executable name against the caller's PATH before spawning with `env={}`."""
+    binary_str = os.fspath(binary)
+    if not binary_str:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), binary_str)
+    if not os.path.dirname(binary_str):
+        resolved = shutil.which(binary_str)
+        if resolved is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), binary_str)
+        return os.path.abspath(resolved)
+    return binary_str
+
+
 class IbexAgentClient:
     """Synchronous/concurrent host client for one `ibex3-agent` subprocess."""
 
     def __init__(
         self,
-        binary: str = "ibex3-agent",
+        binary: str | os.PathLike[str] = "ibex3-agent",
         *,
         max_heap_mb: int = 32,
         fuel_budget: int = 2_000_000,
@@ -205,8 +221,9 @@ class IbexAgentClient:
         extra_args: list[str] | None = None,
         max_workers: int = 8,
     ) -> None:
+        resolved_binary = _resolve_binary(binary)
         cmd = [
-            binary,
+            resolved_binary,
             "--max-heap-mb",
             str(max_heap_mb),
             "--fuel-budget",
@@ -730,12 +747,49 @@ class IbexAgentClient:
             "prepareResult",
         )
 
+    @staticmethod
+    def _apply_turn_options(
+        frame: dict[str, Any],
+        *,
+        fuel_budget: int | None = None,
+        timeout_ms: int | None = None,
+        trace: bool | None = None,
+        stream_logs: bool = False,
+        max_render_bytes: int | None = None,
+        grant_policy: dict[str, Any] | list[str] | str | None = None,
+        result_schema: dict[str, Any] | None = None,
+        rollback_on_invalid_result: bool = False,
+    ) -> None:
+        if stream_logs:
+            frame["streamLogs"] = True
+        if fuel_budget is not None:
+            frame["fuelBudget"] = fuel_budget
+        if timeout_ms is not None:
+            frame["timeoutMs"] = timeout_ms
+        if trace is not None:
+            frame["trace"] = trace
+        if max_render_bytes is not None:
+            frame["maxRenderBytes"] = max_render_bytes
+        if grant_policy is not None:
+            frame["grantPolicy"] = grant_policy
+        if result_schema is not None:
+            frame["resultSchema"] = result_schema
+        if rollback_on_invalid_result:
+            frame["rollbackOnInvalidResult"] = True
+
     def run_prepared(
         self,
         prepared_id: str,
         input_val: Any = None,
         *,
+        fuel_budget: int | None = None,
+        timeout_ms: int | None = None,
+        trace: bool | None = None,
+        stream_logs: bool = False,
+        max_render_bytes: int | None = None,
         grant_policy: dict[str, Any] | list[str] | str | None = None,
+        result_schema: dict[str, Any] | None = None,
+        rollback_on_invalid_result: bool = False,
         on_log: Callable[[str, str], None] | None = None,
         on_approval: Callable[[dict[str, Any]], ApprovalReply] | None = None,
         ledger_recorder: EffectLedgerRecorder | None = None,
@@ -746,9 +800,19 @@ class IbexAgentClient:
             "id": run_id,
             "preparedId": prepared_id,
             "input": input_val,
+            "streamLogs": bool(stream_logs),
         }
-        if grant_policy is not None:
-            frame["grantPolicy"] = grant_policy
+        self._apply_turn_options(
+            frame,
+            fuel_budget=fuel_budget,
+            timeout_ms=timeout_ms,
+            trace=trace,
+            stream_logs=stream_logs,
+            max_render_bytes=max_render_bytes,
+            grant_policy=grant_policy,
+            result_schema=result_schema,
+            rollback_on_invalid_result=rollback_on_invalid_result,
+        )
         return self._drive_turn(
             run_id,
             frame,
@@ -786,26 +850,23 @@ class IbexAgentClient:
             "code": code,
             "filename": filename,
             "record": record,
-            "streamLogs": stream_logs,
+            "streamLogs": bool(stream_logs),
         }
         if input_val is not None:
             frame["input"] = input_val
-        if fuel_budget is not None:
-            frame["fuelBudget"] = fuel_budget
-        if timeout_ms is not None:
-            frame["timeoutMs"] = timeout_ms
-        if trace is not None:
-            frame["trace"] = trace
-        if max_render_bytes is not None:
-            frame["maxRenderBytes"] = max_render_bytes
-        if grant_policy is not None:
-            frame["grantPolicy"] = grant_policy
+        self._apply_turn_options(
+            frame,
+            fuel_budget=fuel_budget,
+            timeout_ms=timeout_ms,
+            trace=trace,
+            stream_logs=stream_logs,
+            max_render_bytes=max_render_bytes,
+            grant_policy=grant_policy,
+            result_schema=result_schema,
+            rollback_on_invalid_result=rollback_on_invalid_result,
+        )
         if auto_checkpoint:
             frame["autoCheckpoint"] = True
-        if result_schema is not None:
-            frame["resultSchema"] = result_schema
-        if rollback_on_invalid_result:
-            frame["rollbackOnInvalidResult"] = True
         if resume is not None:
             frame["resume"] = resume
         return self._drive_turn(
@@ -823,7 +884,14 @@ class IbexAgentClient:
         filename: str = "plan.ts",
         *,
         input_val: Any = None,
+        fuel_budget: int | None = None,
+        timeout_ms: int | None = None,
+        trace: bool | None = None,
+        stream_logs: bool = False,
+        max_render_bytes: int | None = None,
         grant_policy: dict[str, Any] | list[str] | str | None = None,
+        result_schema: dict[str, Any] | None = None,
+        rollback_on_invalid_result: bool = False,
         on_log: Callable[[str, str], None] | None = None,
         on_approval: Callable[[dict[str, Any]], ApprovalReply] | None = None,
     ) -> dict[str, Any]:
@@ -837,8 +905,17 @@ class IbexAgentClient:
         }
         if input_val is not None:
             frame["input"] = input_val
-        if grant_policy is not None:
-            frame["grantPolicy"] = grant_policy
+        self._apply_turn_options(
+            frame,
+            fuel_budget=fuel_budget,
+            timeout_ms=timeout_ms,
+            trace=trace,
+            stream_logs=stream_logs,
+            max_render_bytes=max_render_bytes,
+            grant_policy=grant_policy,
+            result_schema=result_schema,
+            rollback_on_invalid_result=rollback_on_invalid_result,
+        )
         return self._drive_turn(
             run_id,
             frame,
@@ -874,20 +951,17 @@ class IbexAgentClient:
         }
         if input_val is not None:
             frame["input"] = input_val
-        if fuel_budget is not None:
-            frame["fuelBudget"] = fuel_budget
-        if timeout_ms is not None:
-            frame["timeoutMs"] = timeout_ms
-        if trace is not None:
-            frame["trace"] = trace
-        if max_render_bytes is not None:
-            frame["maxRenderBytes"] = max_render_bytes
-        if result_schema is not None:
-            frame["resultSchema"] = result_schema
-        if rollback_on_invalid_result:
-            frame["rollbackOnInvalidResult"] = True
-        if grant_policy is not None:
-            frame["grantPolicy"] = grant_policy
+        self._apply_turn_options(
+            frame,
+            fuel_budget=fuel_budget,
+            timeout_ms=timeout_ms,
+            trace=trace,
+            stream_logs=stream_logs,
+            max_render_bytes=max_render_bytes,
+            grant_policy=grant_policy,
+            result_schema=result_schema,
+            rollback_on_invalid_result=rollback_on_invalid_result,
+        )
         return self._drive_turn(
             run_id,
             frame,

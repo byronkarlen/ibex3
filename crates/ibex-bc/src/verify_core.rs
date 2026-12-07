@@ -436,7 +436,7 @@ pub proof fn lemma_upval_mask_with_bit_superset(m: UpvalMask, idx: u8)
     lemma_u64_or_superset(m.w3, bit);
 }
 
-/// Exact 34-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
+/// Exact 35-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
 /// `formal/IbexFormal/Verifier.lean`.
 pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     (bid == 14u16 && argc >= 1u8)
@@ -469,6 +469,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 570u16 && argc == 1u8)
     || (bid == 571u16 && argc == 3u8)
     || (bid == 572u16 && (argc == 2u8 || argc == 3u8))
+    || (bid == 574u16 && argc == 2u8)
 }
 
 } // verus!
@@ -491,7 +492,8 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
         ok ==> bid != 459u16,  // InvokeExternalNative
         ok ==> bid != 555u16,  // PromiseCapExecutor
         ok ==> bid != 566u16,  // WebApi
-        ok ==> bid <= 572u16,
+        ok ==> bid != 573u16,  // AsyncFromSyncFulfill
+        ok ==> bid <= 574u16,
 ))]
 #[inline(always)]
 pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
@@ -526,6 +528,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         570 => argc == 1,              // HardenExportGraph
         571 => argc == 3,              // CreateDataProperty
         572 => argc == 2 || argc == 3, // AwaitPromiseThen
+        574 => argc == 2,              // CopyDataProperties
         _ => false,
     }
 }
@@ -542,12 +545,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         }
 ))]
 #[inline(always)]
-pub const fn check_table_range(
-    total: usize,
-    off: u32,
-    count: u32,
-    stride: usize,
-) -> Option<usize> {
+pub const fn check_table_range(total: usize, off: u32, count: u32, stride: usize) -> Option<usize> {
     let span = match (count as usize).checked_mul(stride) {
         Some(s) => s,
         None => return None,
@@ -689,10 +687,7 @@ pub const fn is_valid_put_own_by_slot_obj(ty: RegType) -> bool {
         }
 ))]
 #[inline(always)]
-pub const fn check_cell_operand_kind(
-    ty: RegType,
-    value_demands: UpvalMask,
-) -> CellCheckResult {
+pub const fn check_cell_operand_kind(ty: RegType, value_demands: UpvalMask) -> CellCheckResult {
     match ty {
         RegType::Cell => CellCheckResult::OkCell,
         RegType::Upval(u) => {

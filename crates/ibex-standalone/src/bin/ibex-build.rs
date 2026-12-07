@@ -10,12 +10,8 @@
 //! @ref LLP 0019#31-build--packaging-pipeline — single-file CLI packager
 
 use ibex_aot::{EmitOptions, emit_c_module_with_options};
-use ibex_standalone::bundler::{
-    BundlerMode, StubProfile, compile_entry, detect_stub_format,
-};
-use ibex_standalone::cli_host::{
-    CliHostHandle, install_cli_host_with_profile, set_embedded_vfs,
-};
+use ibex_standalone::bundler::{BundlerMode, StubProfile, compile_entry, detect_stub_format};
+use ibex_standalone::cli_host::{CliHostHandle, install_cli_host_with_profile, set_embedded_vfs};
 use ibex_standalone::stubs_fetch::run_stubs_command;
 use ibex_standalone::trailer::{
     FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
@@ -34,7 +30,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static BUILD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn create_unique_tmp_file(dir: &std::path::Path, prefix: &str, ext: &str) -> Result<PathBuf, String> {
+fn create_unique_tmp_file(
+    dir: &std::path::Path,
+    prefix: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
     for _ in 0..32 {
         let seq = BUILD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let ns = SystemTime::now()
@@ -129,12 +129,16 @@ fn parse_args() -> Result<BuildOpts, String> {
             }
             "-o" | "--outfile" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| "-o requires a path".to_string())?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "-o requires a path".to_string())?;
                 output = Some(PathBuf::from(v));
             }
             "--stub" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| "--stub requires a path".to_string())?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "--stub requires a path".to_string())?;
                 stub = Some(PathBuf::from(v));
             }
             "--profile" => {
@@ -146,9 +150,9 @@ fn parse_args() -> Result<BuildOpts, String> {
             }
             "--target" => {
                 i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "--target requires a target name (e.g. linux-x64, macos-arm64)".to_string())?;
+                let v = args.get(i).ok_or_else(|| {
+                    "--target requires a target name (e.g. linux-x64, macos-arm64)".to_string()
+                })?;
                 if v.is_empty()
                     || v.starts_with('-')
                     || v.starts_with('.')
@@ -179,9 +183,9 @@ fn parse_args() -> Result<BuildOpts, String> {
             "--aot" => aot = true,
             "--aot-rt" => {
                 i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or_else(|| "--aot-rt requires a path to libibex_standalone_aot_rt.a".to_string())?;
+                let v = args.get(i).ok_or_else(|| {
+                    "--aot-rt requires a path to libibex_standalone_aot_rt.a".to_string()
+                })?;
                 aot_rt = Some(PathBuf::from(v));
                 aot = true;
             }
@@ -256,7 +260,10 @@ fn locate_aot_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         if p.is_file() {
             return Ok(p);
         }
-        return Err(format!("specified --aot-rt does not exist: {}", p.display()));
+        return Err(format!(
+            "specified --aot-rt does not exist: {}",
+            p.display()
+        ));
     }
     if let Ok(p) = env::var("IBEX_STANDALONE_AOT_RT_LIB") {
         let pb = PathBuf::from(p);
@@ -275,7 +282,9 @@ fn locate_aot_rt_lib(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
             cands.push(td.join("debug/libibex_standalone_aot_rt.a"));
         }
     }
-    cands.push(PathBuf::from("target/release-size/libibex_standalone_aot_rt.a"));
+    cands.push(PathBuf::from(
+        "target/release-size/libibex_standalone_aot_rt.a",
+    ));
     cands.push(PathBuf::from("target/release/libibex_standalone_aot_rt.a"));
     cands.push(PathBuf::from("target/debug/libibex_standalone_aot_rt.a"));
     cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
@@ -378,7 +387,10 @@ fn build_aot_cli_binary(
 
     fs::rename(&tmp_out, output_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_out);
-        format!("failed to rename AOT binary to {}: {e}", output_path.display())
+        format!(
+            "failed to rename AOT binary to {}: {e}",
+            output_path.display()
+        )
     })?;
     let size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(size)
@@ -509,8 +521,10 @@ fn main() {
         explicit => {
             let incompatible = matches!(
                 (explicit, required_profile),
-                (StubProfile::Cli, StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite)
-                    | (StubProfile::Crypto, StubProfile::Net | StubProfile::Sqlite)
+                (
+                    StubProfile::Cli,
+                    StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+                ) | (StubProfile::Crypto, StubProfile::Net | StubProfile::Sqlite)
                     | (StubProfile::Net, StubProfile::Sqlite)
             );
             if incompatible {
@@ -648,7 +662,10 @@ fn main() {
         match status {
             Ok(s) => process::exit(s.code().unwrap_or(1)),
             Err(e) => {
-                eprintln!("ibex-build run: failed to launch {}: {e}", stub_path.display());
+                eprintln!(
+                    "ibex-build run: failed to launch {}: {e}",
+                    stub_path.display()
+                );
                 process::exit(1);
             }
         }
@@ -799,7 +816,7 @@ fn main() {
         if vfs.is_empty() {
             String::new()
         } else {
-            format!(" | vfs: {} file(s)", vfs.len())
+            format!(" | vfs: {} file(s), {} dir(s)", vfs.len(), vfs.dir_len())
         }
     );
     if !used_node.is_empty() {

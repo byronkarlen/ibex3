@@ -363,9 +363,7 @@ impl<'a> Oracle<'a> {
                             }
                             Value::Array(array) => {
                                 key == "length"
-                                    || key
-                                        .parse::<usize>()
-                                        .is_ok_and(|i| i < array.borrow().len())
+                                    || key.parse::<usize>().is_ok_and(|i| i < array.borrow().len())
                             }
                             _ => false,
                         };
@@ -473,23 +471,45 @@ impl<'a> Oracle<'a> {
                     }
                     BitAndI8N { dst, src, imm } => {
                         let v = r(src);
-                        Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
+                        Some((
+                            dst,
+                            Value::Number(((v.number() as i32) & imm as i32) as f64),
+                        ))
                     }
                     BitAndU16N { dst, src, imm } => {
                         let v = r(src);
-                        Some((dst, Value::Number(((v.number() as i32) & imm as i32) as f64)))
+                        Some((
+                            dst,
+                            Value::Number(((v.number() as i32) & imm as i32) as f64),
+                        ))
                     }
                     ShlI8 { dst, src, imm } => {
                         let v = r(src);
-                        Some((dst, Value::Number(((v.number() as i32).wrapping_shl((imm & 31) as u32)) as f64)))
+                        Some((
+                            dst,
+                            Value::Number(
+                                ((v.number() as i32).wrapping_shl((imm & 31) as u32)) as f64,
+                            ),
+                        ))
                     }
                     ShrI8 { dst, src, imm } => {
                         let v = r(src);
-                        Some((dst, Value::Number(((v.number() as i32).wrapping_shr((imm & 31) as u32)) as f64)))
+                        Some((
+                            dst,
+                            Value::Number(
+                                ((v.number() as i32).wrapping_shr((imm & 31) as u32)) as f64,
+                            ),
+                        ))
                     }
                     UShrI8 { dst, src, imm } => {
                         let v = r(src);
-                        Some((dst, Value::Number((((v.number() as i32) as u32).wrapping_shr((imm & 31) as u32)) as f64)))
+                        Some((
+                            dst,
+                            Value::Number(
+                                (((v.number() as i32) as u32).wrapping_shr((imm & 31) as u32))
+                                    as f64,
+                            ),
+                        ))
                     }
                     Add { dst, a, b }
                     | AddN { dst, a, b }
@@ -514,8 +534,16 @@ impl<'a> Oracle<'a> {
                     | Le { dst, a, b }
                     | Gt { dst, a, b }
                     | Ge { dst, a, b }
-                    | In { dst, key: a, obj: b }
-                    | InstanceOf { dst, lhs: a, rhs: b } => {
+                    | In {
+                        dst,
+                        key: a,
+                        obj: b,
+                    }
+                    | InstanceOf {
+                        dst,
+                        lhs: a,
+                        rhs: b,
+                    } => {
                         let (a, b) = (r(a), r(b));
                         let (na, nb) = (a.number(), b.number());
                         if matches!(
@@ -558,7 +586,11 @@ impl<'a> Oracle<'a> {
                                             | (Value::Undefined, Value::Null)
                                     )
                                     || na == nb;
-                                Value::Bool(if matches!(inst.op, Eq { .. }) { eq } else { !eq })
+                                Value::Bool(if matches!(inst.op, Eq { .. }) {
+                                    eq
+                                } else {
+                                    !eq
+                                })
                             }
                             Lt { .. } => Value::Bool(na < nb),
                             Le { .. } => Value::Bool(na <= nb),
@@ -608,17 +640,18 @@ impl<'a> Oracle<'a> {
                     | JLeN { a, b, target }
                     | JStrictEq { a, b, target }
                     | JStrictNeq { a, b, target }
-                    | IncAndJLessN { ra: a, rb: b, target } => {
+                    | IncAndJLessN {
+                        ra: a,
+                        rb: b,
+                        target,
+                    } => {
                         let mut va = r(a);
                         let vb = r(b);
                         if matches!(inst.op, IncAndJLessN { .. }) {
                             va = Value::Number(va.number() + 1.0);
                             regs[a as usize] = va.clone();
                         }
-                        if matches!(
-                            inst.op,
-                            JLessN { .. } | JLeN { .. } | IncAndJLessN { .. }
-                        ) {
+                        if matches!(inst.op, JLessN { .. } | JLeN { .. } | IncAndJLessN { .. }) {
                             assert!(matches!((&va, &vb), (Value::Number(_), Value::Number(_))));
                         }
                         let take = match inst.op {
@@ -736,9 +769,7 @@ impl<'a> Oracle<'a> {
                         None
                     }
                     GetUpval { dst, idx } => Some((dst, upvalues[idx as usize].clone())),
-                    NewCell { dst, src } => {
-                        Some((dst, Value::Cell(Rc::new(RefCell::new(r(src))))))
-                    }
+                    NewCell { dst, src } => Some((dst, Value::Cell(Rc::new(RefCell::new(r(src)))))),
                     LoadCell { dst, cell } => {
                         let Value::Cell(cell) = r(cell) else {
                             panic!("not a cell")
@@ -758,7 +789,12 @@ impl<'a> Oracle<'a> {
                     Call1 { dst, callee, a0 } => {
                         Some((dst, self.call(r(callee), Value::Undefined, &[r(a0)])?))
                     }
-                    Call2 { dst, callee, a0, a1 } => Some((
+                    Call2 {
+                        dst,
+                        callee,
+                        a0,
+                        a1,
+                    } => Some((
                         dst,
                         self.call(r(callee), Value::Undefined, &[r(a0), r(a1)])?,
                     )),
@@ -777,13 +813,22 @@ impl<'a> Oracle<'a> {
                         let callee = Self::get(&obj, &self.string(atom as u32));
                         Some((dst, self.call(callee, obj, &[])?))
                     }
-                    CallProp1 { dst, obj, a0, atom, .. } => {
+                    CallProp1 {
+                        dst, obj, a0, atom, ..
+                    } => {
                         let obj = r(obj);
                         let arg0 = r(a0);
                         let callee = Self::get(&obj, &self.string(atom as u32));
                         Some((dst, self.call(callee, obj, &[arg0])?))
                     }
-                    CallProp2 { dst, obj, a0, a1, atom, .. } => {
+                    CallProp2 {
+                        dst,
+                        obj,
+                        a0,
+                        a1,
+                        atom,
+                        ..
+                    } => {
                         let obj = r(obj);
                         let arg0 = r(a0);
                         let arg1 = r(a1);
@@ -826,7 +871,12 @@ impl<'a> Oracle<'a> {
                         Some((dst, res))
                     }
                     CallBuiltin { dst, bid: 408, .. } => Some((dst, Value::Bool(false))),
-                    CallBuiltin { dst, bid: 411, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 411,
+                        base,
+                        ..
+                    } => {
                         let target = regs[base as usize].clone();
                         let src = regs[base as usize + 1].clone();
                         if let (Value::Array(da), Value::Array(sa)) = (&target, &src) {
@@ -850,7 +900,12 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Undefined))
                     }
-                    CallBuiltin { dst, bid: 262, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 262,
+                        base,
+                        ..
+                    } => {
                         let target = regs[base as usize].clone();
                         let key = match &regs[base as usize + 1] {
                             Value::String(s) => s.clone(),
@@ -861,7 +916,12 @@ impl<'a> Oracle<'a> {
                         Self::put(&target, &key, val);
                         Some((dst, target))
                     }
-                    CallBuiltin { dst, bid: 261, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 261,
+                        base,
+                        ..
+                    } => {
                         let target = regs[base as usize].clone();
                         let proto = regs[base as usize + 1].clone();
                         if let Value::Object(obj) = &target {
@@ -872,14 +932,28 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, target))
                     }
-                    CallBuiltin { dst, bid: 565, base, argc } => {
-                        let v = if argc >= 2 { regs[base as usize + 1].clone() } else { Value::Undefined };
+                    CallBuiltin {
+                        dst,
+                        bid: 565,
+                        base,
+                        argc,
+                    } => {
+                        let v = if argc >= 2 {
+                            regs[base as usize + 1].clone()
+                        } else {
+                            Value::Undefined
+                        };
                         Some((dst, v))
                     }
-                    CallBuiltin { dst, bid: 502 | 503 | 549 | 563, base, .. } => {
-                        Some((dst, regs[base as usize].clone()))
-                    }
-                    CallBuiltin { dst, bid: 98, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 502 | 503 | 549 | 563,
+                        base,
+                        ..
+                    } => Some((dst, regs[base as usize].clone())),
+                    CallBuiltin {
+                        dst, bid: 98, base, ..
+                    } => {
                         let a = regs[base as usize].number();
                         let b = regs[base as usize + 1].number();
                         let r = if b.is_nan() {
@@ -893,12 +967,22 @@ impl<'a> Oracle<'a> {
                         };
                         Some((dst, Value::Number(r)))
                     }
-                    CallBuiltin { dst, bid: 550, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 550,
+                        base,
+                        ..
+                    } => {
                         let a = regs[base as usize].number();
                         let d = regs[base as usize + 1].number();
                         Some((dst, Value::Number(a + d)))
                     }
-                    CallBuiltin { dst, bid: 568, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 568,
+                        base,
+                        ..
+                    } => {
                         let mut keys = Vec::new();
                         let mut seen = std::collections::HashSet::new();
                         let mut cur = Some(regs[base as usize].clone());
@@ -913,7 +997,12 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Array(Rc::new(RefCell::new(keys)))))
                     }
-                    CallBuiltin { dst, bid: 571, base, .. } => {
+                    CallBuiltin {
+                        dst,
+                        bid: 571,
+                        base,
+                        ..
+                    } => {
                         let target = regs[base as usize].clone();
                         let key = match &regs[base as usize + 1] {
                             Value::String(s) => s.clone(),
@@ -922,6 +1011,37 @@ impl<'a> Oracle<'a> {
                         };
                         let val = regs[base as usize + 2].clone();
                         Self::put(&target, &key, val);
+                        Some((dst, target))
+                    }
+                    CallBuiltin {
+                        dst,
+                        bid: 574,
+                        base,
+                        ..
+                    } => {
+                        let target = regs[base as usize].clone();
+                        match &regs[base as usize + 1] {
+                            Value::Object(obj) => {
+                                for (k, v) in obj.borrow().properties.clone() {
+                                    Self::put(&target, &k, v);
+                                }
+                            }
+                            Value::Array(arr) => {
+                                for (i, v) in arr.borrow().clone().into_iter().enumerate() {
+                                    Self::put(&target, &i.to_string(), v);
+                                }
+                            }
+                            Value::String(s) => {
+                                for (i, ch) in s.chars().enumerate() {
+                                    Self::put(
+                                        &target,
+                                        &i.to_string(),
+                                        Value::String(ch.to_string()),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                         Some((dst, target))
                     }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),

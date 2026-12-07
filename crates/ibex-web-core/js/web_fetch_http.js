@@ -508,10 +508,10 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
       let bodyStream = null;
       let bodyBytes = null;
 
-      if (requestIsRequest(input)) {
-        if (input.bodyUsed) {
-          throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
-        }
+      const inputIsRequest = requestIsRequest(input);
+      let inputHasBody = false;
+
+      if (inputIsRequest) {
         method = input.#method;
         url = input.#url;
         headers = new Headers(input.#headers);
@@ -524,16 +524,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         referrerPolicy = input.#referrerPolicy;
         integrity = input.#integrity;
         keepalive = input.#keepalive;
-        if ((input.#body !== null || input.#bodyBytes !== null) && (init === undefined || init === null || init.body === undefined)) {
-          if (input.#body !== null && streamsInternal.isReadableStreamLocked(input.#body)) {
-            throw new TypeError("Failed to construct 'Request': Request body is locked.");
-          }
-          bodyStream = input.#body;
-          bodyBytes = input.#bodyBytes;
-          input.#body = null;
-          input.#bodyBytes = null;
-          input.#bodyUsed = true;
-        }
+        inputHasBody = input.#hadBody || input.#body !== null || input.#bodyBytes !== null;
       } else {
         const parsed = new URL(String(input));
         if (parsed.username !== "" || parsed.password !== "") {
@@ -542,6 +533,7 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
         url = parsed.href;
       }
 
+      let initBody = null;
       if (init !== undefined && init !== null) {
         if (typeof init !== "object") {
           throw new TypeError("Failed to construct 'Request': parameter 2 is not of type 'RequestInit'.");
@@ -574,20 +566,35 @@ export function init(bridge, coreInternal, dataInternal, streamsInternal) {
             signal = init.signal;
           }
         }
-        if (init.body !== undefined && init.body !== null) {
-          if (method === "GET" || method === "HEAD") {
-            throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
-          }
-          const extracted = extractBody(init.body);
-          bodyStream = extracted.stream;
-          bodyBytes = extracted.bytes;
-          if (extracted.contentType !== null && !headers.has("content-type")) {
-            headers.append("content-type", extracted.contentType);
-          }
+        const rawBody = init.body;
+        if (rawBody !== undefined && rawBody !== null) {
+          initBody = rawBody;
         }
       }
-      if ((method === "GET" || method === "HEAD") && (bodyStream !== null || bodyBytes !== null)) {
+
+      if ((method === "GET" || method === "HEAD") && (initBody !== null || inputHasBody)) {
         throw new TypeError("Failed to construct 'Request': Request with GET/HEAD method cannot have body.");
+      }
+
+      if (initBody !== null) {
+        const extracted = extractBody(initBody);
+        bodyStream = extracted.stream;
+        bodyBytes = extracted.bytes;
+        if (extracted.contentType !== null && !headers.has("content-type")) {
+          headers.append("content-type", extracted.contentType);
+        }
+      } else if (inputHasBody) {
+        if (input.bodyUsed) {
+          throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+        }
+        if (input.#body !== null && streamsInternal.isReadableStreamLocked(input.#body)) {
+          throw new TypeError("Failed to construct 'Request': Request body is locked.");
+        }
+        bodyStream = input.#body;
+        bodyBytes = input.#bodyBytes;
+        input.#body = null;
+        input.#bodyBytes = null;
+        input.#bodyUsed = true;
       }
 
       this.#method = method;

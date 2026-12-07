@@ -1153,6 +1153,14 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         return vm.call_value(test_fn, re_live, &[inp_live]);
     }
 
+    if !inp.is_string() || !crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm) {
+        let saved = vm.push_root(inp);
+        let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        let inp_live = vm.root_at(saved);
+        vm.pop_roots(saved);
+        return crate::regexp_js::builtin_regexp_test(vm, re, &[inp_live]);
+    }
     let p_ptr = pat.as_ptr().unwrap();
     let f_ptr = if flg.is_string() {
         flg.as_ptr().unwrap()
@@ -1161,21 +1169,14 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     };
     let Some((compiled_id, re_flags)) = resolve_regexp_lit_cached(vm, p_ptr, f_ptr)? else {
         let saved = vm.push_root(inp);
-        let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])?;
+        let re = crate::regexp_js::builtin_regexp_ctor(vm, &[pat, flg])
+            .inspect_err(|_| vm.pop_roots(saved))?;
         let inp_live = vm.root_at(saved);
         vm.pop_roots(saved);
         return crate::regexp_js::builtin_regexp_test(vm, re, &[inp_live]);
     };
     crate::object_fast::record_regexp_ctor_cache(vm, p_ptr, f_ptr, p_ptr, compiled_id, re_flags);
-    let _ = crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm);
-
-    let str_ptr = if inp.is_string() {
-        inp.as_ptr().unwrap()
-    } else {
-        let rs = crate::coerce::to_string_val(vm, inp)?;
-        vm.alloc_str(&rs)
-            .map_err(|_| vm.make_range_error("Out of memory"))?
-    };
+    let str_ptr = inp.as_ptr().unwrap();
     let avail = vm.available_fuel();
     if avail == u64::MAX
         && (re_flags & (crate::regexp::FLAG_G | crate::regexp::FLAG_Y)) == 0

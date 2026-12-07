@@ -80,7 +80,13 @@ pub fn append_payload_with_vfs(
             extra_flags | FLAG_HAS_VFS,
         );
     }
-    append_payload(stub_path, out_path, ibc_bytes, gzip, extra_flags & !FLAG_HAS_VFS)
+    append_payload(
+        stub_path,
+        out_path,
+        ibc_bytes,
+        gzip,
+        extra_flags & !FLAG_HAS_VFS,
+    )
 }
 
 /// Package `ibc_bytes` onto `stub_path`, writing a runnable standalone executable to `out_path`.
@@ -91,8 +97,8 @@ pub fn append_payload(
     gzip: bool,
     extra_flags: u32,
 ) -> Result<PackageStats, String> {
-    let stub_bytes =
-        fs::read(stub_path).map_err(|e| format!("failed to read stub {}: {e}", stub_path.display()))?;
+    let stub_bytes = fs::read(stub_path)
+        .map_err(|e| format!("failed to read stub {}: {e}", stub_path.display()))?;
     let payload_offset = stub_bytes.len() as u64;
 
     let (stored, flags) = if gzip {
@@ -189,8 +195,8 @@ pub fn append_payload(
 
 /// Inspect `exe_path` for an appended `IBEXBIN1` payload. Returns `Ok(None)` when no trailer exists.
 pub fn read_embedded_payload(exe_path: &Path) -> Result<Option<EmbeddedPayload>, String> {
-    let mut f = File::open(exe_path)
-        .map_err(|e| format!("failed to open {}: {e}", exe_path.display()))?;
+    let mut f =
+        File::open(exe_path).map_err(|e| format!("failed to open {}: {e}", exe_path.display()))?;
     let file_len = f
         .metadata()
         .map_err(|e| format!("failed to stat {}: {e}", exe_path.display()))?
@@ -282,6 +288,91 @@ mod tests {
         let got_raw = read_embedded_payload(&out_raw).unwrap().unwrap();
         assert_eq!(got_raw.ibc_bytes, sample_ibc);
         assert_eq!(got_raw.flags, FLAG_NO_LOCKDOWN);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trailer_vfs_roundtrips_empty_and_nested_empty_directories() {
+        let tmp =
+            std::env::temp_dir().join(format!("ibex-trailer-vfs-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let assets = tmp.join("assets");
+        fs::create_dir_all(assets.join("empty")).unwrap();
+        fs::create_dir_all(assets.join("nested").join("deep_empty")).unwrap();
+        fs::write(assets.join("marker"), b"ok").unwrap();
+
+        let only_empty = tmp.join("only_empty");
+        fs::create_dir_all(only_empty.join("sub_empty")).unwrap();
+
+        let stub = tmp.join("stub.bin");
+        fs::write(&stub, b"FAKE_STUB_BINARY_CONTENT").unwrap();
+        let sample_ibc = b"IBC0_TEST_PAYLOAD";
+
+        // 1. Mixed file + empty dir + nested empty dir
+        let mut vfs = EmbeddedVfs::new();
+        let count = vfs.add_host_path(&assets, "/$ibex/assets").unwrap();
+        assert_eq!(count, 1);
+        let out_mixed = tmp.join("mixed.bin");
+        append_payload_with_vfs(&stub, &out_mixed, sample_ibc, Some(&vfs), true, 0).unwrap();
+        let got = read_embedded_payload(&out_mixed).unwrap().unwrap();
+        assert_eq!(got.flags & FLAG_HAS_VFS, FLAG_HAS_VFS);
+        assert!(got.vfs.exists("/$ibex/assets/marker"));
+        assert!(got.vfs.exists("/$ibex/assets/empty"));
+        assert!(got.vfs.exists("/$ibex/assets/nested"));
+        assert!(got.vfs.exists("/$ibex/assets/nested/deep_empty"));
+        assert_eq!(got.vfs.stat("/$ibex/assets/empty"), Some((0, true)));
+        assert_eq!(
+            got.vfs.stat("/$ibex/assets/nested/deep_empty"),
+            Some((0, true))
+        );
+        let direct: Vec<String> = got
+            .vfs
+            .readdir("/$ibex/assets", false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(direct, vec!["empty", "marker", "nested"]);
+        assert_eq!(got.vfs.readdir("/$ibex/assets/empty", false), Some(vec![]));
+        let rec: Vec<String> = got
+            .vfs
+            .readdir("/$ibex/assets", true)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(rec, vec!["empty", "marker", "nested", "nested/deep_empty"]);
+
+        // 2. Empty-only VFS (zero files, only empty directories)
+        let mut empty_vfs = EmbeddedVfs::new();
+        let empty_count = empty_vfs
+            .add_host_path(&only_empty, "/$ibex/only_empty")
+            .unwrap();
+        assert_eq!(empty_count, 0);
+        assert!(!empty_vfs.is_empty());
+        let out_empty = tmp.join("empty_only.bin");
+        append_payload_with_vfs(&stub, &out_empty, sample_ibc, Some(&empty_vfs), false, 0).unwrap();
+        let got_empty = read_embedded_payload(&out_empty).unwrap().unwrap();
+        assert_eq!(got_empty.flags & FLAG_HAS_VFS, FLAG_HAS_VFS);
+        assert!(got_empty.vfs.exists("/$ibex/only_empty"));
+        assert!(got_empty.vfs.exists("/$ibex/only_empty/sub_empty"));
+        assert_eq!(
+            got_empty.vfs.stat("/$ibex/only_empty/sub_empty"),
+            Some((0, true))
+        );
+        let entries: Vec<String> = got_empty
+            .vfs
+            .readdir("/$ibex/only_empty", false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(entries, vec!["sub_empty"]);
+        assert_eq!(
+            got_empty.vfs.readdir("/$ibex/only_empty/sub_empty", false),
+            Some(vec![])
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

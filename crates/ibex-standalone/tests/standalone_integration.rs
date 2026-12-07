@@ -29,7 +29,9 @@ fn run_cli_js(src: &str, argv: Vec<String>) -> (String, i32) {
     let handle = install_cli_host(&mut vm, argv, true, true).expect("install_cli_host failed");
 
     let _ = vm.run_module(ibc).expect("run_module failed");
-    handle.run_until_idle(&mut vm).expect("run_until_idle failed");
+    handle
+        .run_until_idle(&mut vm)
+        .expect("run_until_idle failed");
     let val = vm.get_global("__test_out");
     let out = vm.format_value(val);
     let code = handle.exit_code(&mut vm);
@@ -173,7 +175,9 @@ fn trailer_append_and_read_compiled_ibc() {
     vfs.insert_file("/$ibex/assets/hello.txt", b"embedded-vfs-ok".to_vec());
     vfs.insert_file("/$ibex/assets/sub/info.json", b"{\"v\":1}".to_vec());
 
-    let stats = append_payload_with_vfs(&fake_stub, &out_bin, &ibc, Some(&vfs), true, FLAG_WEB_FETCH).unwrap();
+    let stats =
+        append_payload_with_vfs(&fake_stub, &out_bin, &ibc, Some(&vfs), true, FLAG_WEB_FETCH)
+            .unwrap();
     assert!(stats.final_binary_bytes > stats.stub_bytes);
 
     let embedded = read_embedded_payload(&out_bin).unwrap().unwrap();
@@ -444,9 +448,21 @@ globalThis.__rawOk = rawOk;
         ]
     );
     let captured = logs.lock().unwrap();
-    assert!(captured.iter().any(|(err, s)| !err && s.contains("hello-console")));
-    assert!(captured.iter().any(|(err, s)| !err && s.contains("hello-stdout")));
-    assert!(captured.iter().any(|(err, s)| *err && s.contains("hello-stderr")));
+    assert!(
+        captured
+            .iter()
+            .any(|(err, s)| !err && s.contains("hello-console"))
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|(err, s)| !err && s.contains("hello-stdout"))
+    );
+    assert!(
+        captured
+            .iter()
+            .any(|(err, s)| *err && s.contains("hello-stderr"))
+    );
 }
 
 #[test]
@@ -468,7 +484,10 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     let (bundled, imports, backend) =
         bundle_entry(&script, true, BundlerMode::Native).expect("native bundle");
     assert_eq!(backend, "native");
-    assert_eq!(imports, vec!["node:fs".to_string(), "node:path".to_string()]);
+    assert_eq!(
+        imports,
+        vec!["node:fs".to_string(), "node:path".to_string()]
+    );
     let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, "a/function");
@@ -514,7 +533,8 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     )
     .unwrap();
 
-    let compiled = compile_entry(&multi, true, BundlerMode::Native, false).expect("multi-file native");
+    let compiled =
+        compile_entry(&multi, true, BundlerMode::Native, false).expect("multi-file native");
     assert_eq!(compiled.bundler_used, "native");
     assert_eq!(compiled.required_profile, StubProfile::Crypto);
     assert_eq!(compiled.module_count, 5);
@@ -564,8 +584,13 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
         compile_entry(&npm_entry, true, BundlerMode::Native, false).expect("npm native compile");
     assert_eq!(npm_compiled.bundler_used, "native");
     let mut vm2 = Vm::new(VmConfig::default()).unwrap();
-    let h2 = install_cli_host(&mut vm2, vec!["ibex".into(), "npm_entry.ts".into()], true, false)
-        .unwrap();
+    let h2 = install_cli_host(
+        &mut vm2,
+        vec!["ibex".into(), "npm_entry.ts".into()],
+        true,
+        false,
+    )
+    .unwrap();
     vm2.run_module(npm_compiled.ibc_bytes).unwrap();
     h2.run_until_idle(&mut vm2).unwrap();
     let a_out2 = vm2.roots.atoms.intern("__test_out");
@@ -632,4 +657,363 @@ globalThis.__test_out = JSON.stringify({{
         out,
         r#"{"r1":{"changes":1,"lastInsertRowid":1},"r2":{"changes":1,"lastInsertRowid":2},"got":{"id":1,"name":"alpha","score":1.5,"note":null},"allLen":2,"blob0":[1,2,3],"blob1":[9,8],"iterNames":["alpha","beta"],"openBefore":true,"openAfter":false,"reopenCount":2}"#
     );
+}
+
+#[test]
+fn standalone_buffer_base64url_deep_equality_file_urls_and_string_decoder() {
+    let tmp = std::env::temp_dir().join(format!("ibex-fixes-it-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let special_file = tmp.join("Chapter #4 why? %20.md");
+    fs::write(&special_file, "special-file-ok").unwrap();
+
+    let js = format!(
+        r#"
+const util = globalThis.__ibex_node_modules["node:util"];
+const assert = globalThis.__ibex_node_modules["node:assert"];
+const assertStrict = globalThis.__ibex_node_modules["node:assert/strict"];
+const url = globalThis.__ibex_node_modules["node:url"];
+const fs = globalThis.__ibex_node_modules["node:fs"];
+const {{ StringDecoder }} = globalThis.__ibex_node_modules["node:string_decoder"];
+
+const failures = [];
+function expectEq(label, actual, expected) {{
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) failures.push(label + ": got " + a + " expected " + e);
+}}
+
+// 1. Buffer base64 vs base64url (both directions + byteLength/write/alloc/indexOf/isEncoding)
+expectEq("b64Std", Buffer.from([0xfb, 0xff]).toString("base64"), "+/8=");
+expectEq("b64Url2", Buffer.from([0xfb, 0xff]).toString("base64url"), "-_8");
+expectEq("b64Url1", Buffer.from([0xfb]).toString("base64url"), "-w");
+expectEq("b64Url3", Buffer.from([0xfb, 0xff, 0xfe]).toString("base64url"), "-__-");
+expectEq("decUrlUnpadded", Array.from(Buffer.from("-_8", "base64url")), [251, 255]);
+expectEq("decUrlPadded", Array.from(Buffer.from("-_8=", "base64url")), [251, 255]);
+expectEq("decUrl1", Array.from(Buffer.from("-w", "base64url")), [251]);
+expectEq("decUrlWs", Array.from(Buffer.from(" -_\n8 ", "base64url")), [251, 255]);
+expectEq("decUrlStdChars", Array.from(Buffer.from("+/8=", "base64url")), [251, 255]);
+expectEq("decStdUrlChars", Array.from(Buffer.from("-_8", "base64")), [251, 255]);
+expectEq("decUrlLen1", Array.from(Buffer.from("a", "base64url")), []);
+expectEq("decUrlMidPad", Array.from(Buffer.from("YQ=YQ", "base64url")), [97]);
+expectEq("byteLenUrl", Buffer.byteLength("-_8", "base64url"), 2);
+expectEq("byteLenUrlPad", Buffer.byteLength("-_8=", "base64url"), 2);
+expectEq("isEncUrl", Buffer.isEncoding("base64url"), true);
+expectEq("isEncBadDash", Buffer.isEncoding("base64-url"), false);
+
+const wbuf1 = Buffer.alloc(4);
+expectEq("w1", [wbuf1.write("-_8", "base64url"), Array.from(wbuf1)], [2, [251, 255, 0, 0]]);
+const wbuf2 = Buffer.alloc(4);
+expectEq("w2", [wbuf2.write("-_8", 1, "base64url"), Array.from(wbuf2)], [2, [0, 251, 255, 0]]);
+const wbuf3 = Buffer.alloc(4);
+expectEq("w3", [wbuf3.write("-_8", 1, 1, "base64url"), Array.from(wbuf3)], [1, [0, 251, 0, 0]]);
+expectEq("allocFill", Array.from(Buffer.alloc(5, "-_8", "base64url")), [251, 255, 251, 255, 251]);
+expectEq("idxUrl2Arg", Buffer.from([0x00, 0xfb, 0xff]).indexOf("-_8", "base64url"), 1);
+expectEq("idxUrl3Arg", Buffer.from([0x00, 0xfb, 0xff]).indexOf("-_8", 0, "base64url"), 1);
+
+// 2. isDeepStrictEqual & assert.deepStrictEqual (sparse arrays + ArrayBuffer/DataView/TypedArray)
+function checkEq(label, a, b, expected) {{
+  const u = util.isDeepStrictEqual(a, b);
+  let asrt = true;
+  try {{ assert.deepStrictEqual(a, b); }} catch {{ asrt = false; }}
+  let strictAsrt = true;
+  try {{ assertStrict.deepStrictEqual(a, b); }} catch {{ strictAsrt = false; }}
+  if (u !== expected || asrt !== expected || strictAsrt !== expected) {{
+    failures.push(label + ": util=" + u + " assert=" + asrt + " strict=" + strictAsrt + " expected=" + expected);
+  }}
+}}
+
+const ab1 = new Uint8Array([1]).buffer;
+const ab2 = new Uint8Array([2]).buffer;
+const ab1b = new Uint8Array([1]).buffer;
+const abProp = new Uint8Array([1]).buffer;
+abProp.extra = 1;
+const arrProp = [1];
+arrProp.extra = 2;
+const dv1 = new DataView(new Uint8Array([1, 2]).buffer);
+const dv2 = new DataView(new Uint8Array([1, 3]).buffer);
+const dvSlice = new DataView(new Uint8Array([9, 1, 2]).buffer, 1, 2);
+
+checkEq("sparseVsUndef", [,], [undefined], false);
+checkEq("sparseVsSparse", [,], [,], true);
+checkEq("sparseMidVsUndef", [1, , 3], [1, undefined, 3], false);
+checkEq("sparseMidVsSame", [1, , 3], [1, , 3], true);
+checkEq("sparsePosDiff", [1, ,], [, 1], false);
+checkEq("sparseLenDiff", new Array(2), new Array(3), false);
+checkEq("arrExtraProp", arrProp, [1], false);
+checkEq("arrVsFakeProto", [], Object.create(Array.prototype), false);
+checkEq("abDiff", ab1, ab2, false);
+checkEq("abSame", ab1, ab1b, true);
+checkEq("abLenDiff", ab1, new ArrayBuffer(2), false);
+checkEq("abEmptySame", new ArrayBuffer(0), new ArrayBuffer(0), true);
+checkEq("abExtraProp", abProp, ab1b, false);
+checkEq("abVsFakeProto", Object.create(ArrayBuffer.prototype), new ArrayBuffer(0), false);
+checkEq("dvDiff", dv1, dv2, false);
+checkEq("dvSliceSame", dv1, dvSlice, true);
+checkEq("bufVsU8", Buffer.from([1, 2]), new Uint8Array([1, 2]), false);
+checkEq("bufDiff", Buffer.from([1, 2]), Buffer.from([1, 3]), false);
+checkEq("bufSame", Buffer.from([1, 2]), Buffer.from([1, 2]), true);
+
+// 3. pathToFileURL & fileURLToPath (#, ?, %, spaces, backslashes, control chars, unicode, trailing slash)
+const urlPairs = [
+  ["/tmp/Chapter #4.md", "file:///tmp/Chapter%20%234.md"],
+  ["/tmp/why?.md", "file:///tmp/why%3F.md"],
+  ["/tmp/100% real %20.md", "file:///tmp/100%25%20real%20%2520.md"],
+  ["/tmp/a b/c+d&e=f;g:h@i!j$k'l(m)n*o,p.md", "file:///tmp/a%20b/c+d&e=f;g:h@i!j$k'l(m)n*o,p.md"],
+  ["/tmp/back\\slash.txt", "file:///tmp/back%5Cslash.txt"],
+  ["/tmp/tab\tline\ncr\r.txt", "file:///tmp/tab%09line%0Acr%0D.txt"],
+  ["/tmp/unicode-\u20ac-\u65e5\u672c\u8a9e-\ud83d\ude00.txt", "file:///tmp/unicode-%E2%82%AC-%E6%97%A5%E6%9C%AC%E8%AA%9E-%F0%9F%98%80.txt"],
+  ["/tmp/dir/", "file:///tmp/dir/"],
+  ["/", "file:///"],
+  ["/tmp/a~b[1].txt", "file:///tmp/a%7Eb%5B1%5D.txt"],
+];
+for (const [p, expectedHref] of urlPairs) {{
+  const u = url.pathToFileURL(p);
+  expectEq("href:" + p, u.href, expectedHref);
+  expectEq("rtObj:" + p, url.fileURLToPath(u), p);
+  expectEq("rtStr:" + p, url.fileURLToPath(u.href), p);
+}}
+expectEq("localhostUrl", url.fileURLToPath("file://localhost/tmp/a"), "/tmp/a");
+let nonFileCode = "";
+try {{ url.fileURLToPath("http://example.com/a"); }} catch (e) {{ nonFileCode = e.code; }}
+expectEq("nonFileCode", nonFileCode, "ERR_INVALID_URL_SCHEME");
+let badHostCode = "";
+try {{ url.fileURLToPath("file://otherhost/tmp/a"); }} catch (e) {{ badHostCode = e.code; }}
+expectEq("badHostCode", badHostCode, "ERR_INVALID_FILE_URL_HOST");
+let encSlashCode = "";
+try {{ url.fileURLToPath("file:///tmp/a%2Fb"); }} catch (e) {{ encSlashCode = e.code; }}
+expectEq("encSlashCode", encSlashCode, "ERR_INVALID_FILE_URL_PATH");
+expectEq("readViaUrl", fs.readFileSync(url.pathToFileURL({special_file:?}), "utf8"), "special-file-ok");
+
+// 4. StringDecoder streaming UTF-8, base64, base64url, utf16le
+function runDec(enc, chunks, endChunk) {{
+  const d = new StringDecoder(enc);
+  const out = chunks.map((c) => d.write(typeof c === "string" ? c : Buffer.from(c)));
+  out.push(endChunk !== undefined ? d.end(typeof endChunk === "string" ? endChunk : Buffer.from(endChunk)) : d.end());
+  return out;
+}}
+
+expectEq("sd.complete", runDec("utf8", [[0x61, 0xc2, 0xa2, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80]]), ["a\u00a2\u20ac\ud83d\ude00", ""]);
+expectEq("sd.split2", runDec("utf8", [[0xc2]], [0xa2]), ["", "\u00a2"]);
+expectEq("sd.split3_2_1", runDec("utf8", [[0xe2, 0x82]], [0xac]), ["", "\u20ac"]);
+expectEq("sd.split3_1_1_1", runDec("utf8", [[0xe2], [0x82]], [0xac]), ["", "", "\u20ac"]);
+expectEq("sd.split4_1_1_1_1", runDec("utf8", [[0xf0], [0x9f], [0x98]], [0x80]), ["", "", "", "\ud83d\ude00"]);
+expectEq("sd.split4_2_2", runDec("utf8", [[0xf0, 0x9f]], [0x98, 0x80]), ["", "\ud83d\ude00"]);
+expectEq("sd.mixed", runDec("utf8", [[0x61, 0xe2, 0x82], [0xac, 0x62]]), ["a", "\u20acb", ""]);
+expectEq("sd.incompleteEnd2", runDec("utf8", [[0xe2, 0x82]]), ["", "\ufffd"]);
+expectEq("sd.incompleteEnd3", runDec("utf8", [[0xf0, 0x9f, 0x98]]), ["", "\ufffd"]);
+expectEq("sd.incompleteEnd1", runDec("utf8", [[0xc2]]), ["", "\ufffd"]);
+expectEq("sd.invalidCont", runDec("utf8", [[0xe2, 0x82], [0x41]]), ["", "\ufffdA", ""]);
+expectEq("sd.overlong", runDec("utf8", [[0xe0], [0x80, 0x41]]), ["", "\ufffd\ufffdA", ""]);
+expectEq("sd.invalidLead", runDec("utf8", [[0xc0], [0xaf]]), ["\ufffd", "\ufffd", ""]);
+expectEq("sd.loneCont", runDec("utf8", [[0x80]]), ["\ufffd", ""]);
+expectEq("sd.emptyMiddle", runDec("utf8", [[0xe2], [], [0x82]], [0xac]), ["", "", "", "\u20ac"]);
+expectEq("sd.bomSplit", runDec("utf8", [[0xef, 0xbb], [0xbf, 0x61]]), ["", "\ufeffa", ""]);
+
+const fullEuro = Buffer.from([0x00, 0xe2, 0x82, 0xac, 0x00]);
+const subDec = new StringDecoder("utf8");
+expectEq("sd.subarray", [subDec.write(fullEuro.subarray(1, 3)), subDec.end(fullEuro.subarray(3, 4))], ["", "\u20ac"]);
+
+const reuseDec = new StringDecoder("utf8");
+expectEq("sd.reuse", [
+  reuseDec.write(Buffer.from([0xe2, 0x82])),
+  reuseDec.end(),
+  reuseDec.write(Buffer.from([0xe2, 0x82])),
+  reuseDec.end(Buffer.from([0xac])),
+], ["", "\ufffd", "", "\u20ac"]);
+
+expectEq("sd.b64Split", runDec("base64", [[0xfb], [0xff]], [0xfe]), ["", "", "+//+"]);
+expectEq("sd.b64Tail", runDec("base64", [[0xfb, 0xff]]), ["", "+/8="]);
+expectEq("sd.b64uSplit", runDec("base64url", [[0xfb], [0xff]], [0xfe]), ["", "", "-__-"]);
+expectEq("sd.b64uTail", runDec("base64url", [[0xfb, 0xff]]), ["", "-_8"]);
+expectEq("sd.utf16Surrogate", runDec("utf16le", [[0x3d, 0xd8]], [0x00, 0xde]), ["", "\ud83d\ude00"]);
+expectEq("sd.utf16OddByte", runDec("utf16le", [[0x41], [0x00, 0x42], [0x00]]), ["", "A", "B", ""]);
+expectEq("sd.utf16IncompleteByte", runDec("utf16le", [[0x41]]), ["", ""]);
+const u16Surr = runDec("utf16le", [[0x3d, 0xd8]]);
+expectEq("sd.utf16IncompleteSurrogate", [u16Surr[0], u16Surr[1].length, u16Surr[1].charCodeAt(0)], ["", 1, 0xd83d]);
+
+globalThis.__test_out = failures.length === 0 ? "OK" : failures.join("\n");
+"#,
+        special_file = special_file.to_string_lossy()
+    );
+
+    let (out, code) = run_cli_js(&js, vec!["ibex".into(), "fixes.mjs".into()]);
+    let _ = fs::remove_dir_all(&tmp);
+    assert_eq!(code, 0);
+    assert_eq!(out, "OK", "failures:\n{out}");
+}
+
+#[cfg(feature = "builder")]
+#[test]
+fn packaged_cli_executable_verifies_embedded_empty_dirs_and_all_five_fixes() {
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!("ibex-e2e-packaged-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let assets = tmp.join("assets");
+    fs::create_dir_all(assets.join("empty")).unwrap();
+    fs::create_dir_all(assets.join("nested").join("deep_empty")).unwrap();
+    fs::write(assets.join("marker"), "hello-marker").unwrap();
+
+    let only_empty = tmp.join("only_empty");
+    fs::create_dir_all(only_empty.join("leaf")).unwrap();
+
+    let entry = tmp.join("cli_check.mjs");
+    fs::write(
+        &entry,
+        r#"
+import fs from "node:fs";
+import util from "node:util";
+import assert from "node:assert";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { StringDecoder } from "node:string_decoder";
+
+// 1. Embedded empty subdirectories
+const markerExists = fs.existsSync("/$ibex/assets/marker");
+const emptyExists = fs.existsSync("/$ibex/assets/empty");
+const deepExists = fs.existsSync("/$ibex/assets/nested/deep_empty");
+const emptyStat = fs.statSync("/$ibex/assets/empty");
+const deepStat = fs.statSync("/$ibex/assets/nested/deep_empty");
+const dirEntries = fs.readdirSync("/$ibex/assets");
+const dirents = fs.readdirSync("/$ibex/assets", { withFileTypes: true }).map((d) => [d.name, d.isFile(), d.isDirectory()]);
+const recEntries = fs.readdirSync("/$ibex/assets", { recursive: true });
+const emptyList = fs.readdirSync("/$ibex/assets/empty");
+let readDirCode = "";
+try { fs.readFileSync("/$ibex/assets/empty"); } catch (e) { readDirCode = e.code; }
+let readdirFileCode = "";
+try { fs.readdirSync("/$ibex/assets/marker"); } catch (e) { readdirFileCode = e.code; }
+
+// 2. Buffer base64url
+const b64u = Buffer.from([0xfb, 0xff]).toString("base64url");
+const b64uDec = Array.from(Buffer.from("-_8", "base64url"));
+
+// 3. Deep equality
+const sparseEq = util.isDeepStrictEqual([,], [undefined]);
+const abEq = util.isDeepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer);
+let assertRejected = false;
+try { assert.deepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer); } catch { assertRejected = true; }
+
+// 4. file URLs
+const rtHash = fileURLToPath(pathToFileURL("/tmp/Chapter #4.md"));
+const rtQuery = fileURLToPath(pathToFileURL("/tmp/why?.md"));
+
+// 5. StringDecoder
+const dec = new StringDecoder("utf8");
+const sd1 = dec.write(Buffer.from([0xe2, 0x82]));
+const sd2 = dec.end(Buffer.from([0xac]));
+
+console.log(JSON.stringify({
+  markerExists,
+  emptyExists,
+  deepExists,
+  emptyIsDir: emptyStat.isDirectory() && !emptyStat.isFile(),
+  deepIsDir: deepStat.isDirectory() && !deepStat.isFile(),
+  dirEntries,
+  dirents,
+  recEntries,
+  emptyList,
+  readDirCode,
+  readdirFileCode,
+  b64u,
+  b64uDec,
+  sparseEq,
+  abEq,
+  assertRejected,
+  rtHash,
+  rtQuery,
+  sd: [sd1, sd2],
+}));
+"#,
+    )
+    .unwrap();
+
+    let build_bin = env!("CARGO_BIN_EXE_ibex-build");
+    let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
+    let app_bin = tmp.join("app_cli");
+
+    let build_out = Command::new(build_bin)
+        .arg(&entry)
+        .arg("-o")
+        .arg(&app_bin)
+        .arg("--profile")
+        .arg("cli")
+        .arg("--bundler")
+        .arg("native")
+        .arg("--stub")
+        .arg(stub_bin)
+        .arg("--embed")
+        .arg(&assets)
+        .output()
+        .expect("failed to run ibex-build");
+    assert!(
+        build_out.status.success(),
+        "ibex-build failed: {}\n{}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let run_out = Command::new(&app_bin)
+        .output()
+        .expect("failed to execute packaged CLI");
+    assert!(
+        run_out.status.success(),
+        "packaged CLI failed ({}): {}",
+        run_out.status,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":"/tmp/Chapter #4.md","rtQuery":"/tmp/why?.md","sd":["","€"]}"#
+    );
+
+    // Also test a packaged CLI embedding ONLY an empty directory tree (zero files)
+    let entry_empty = tmp.join("empty_only.mjs");
+    fs::write(
+        &entry_empty,
+        r#"
+import fs from "node:fs";
+console.log(JSON.stringify({
+  root: fs.existsSync("/$ibex/only_empty"),
+  leaf: fs.existsSync("/$ibex/only_empty/leaf"),
+  isDir: fs.statSync("/$ibex/only_empty/leaf").isDirectory(),
+  entries: fs.readdirSync("/$ibex/only_empty"),
+  leafEntries: fs.readdirSync("/$ibex/only_empty/leaf"),
+}));
+"#,
+    )
+    .unwrap();
+    let app_empty = tmp.join("app_empty_only");
+    let build_empty = Command::new(build_bin)
+        .arg(&entry_empty)
+        .arg("-o")
+        .arg(&app_empty)
+        .arg("--profile")
+        .arg("cli")
+        .arg("--bundler")
+        .arg("native")
+        .arg("--stub")
+        .arg(stub_bin)
+        .arg("--embed")
+        .arg(&only_empty)
+        .output()
+        .expect("failed to build empty-only CLI");
+    assert!(
+        build_empty.status.success(),
+        "empty-only ibex-build failed: {}",
+        String::from_utf8_lossy(&build_empty.stderr)
+    );
+    let run_empty = Command::new(&app_empty)
+        .output()
+        .expect("failed to execute empty-only CLI");
+    assert!(
+        run_empty.status.success(),
+        "empty-only CLI failed: {}",
+        String::from_utf8_lossy(&run_empty.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_empty.stdout).trim(),
+        r#"{"root":true,"leaf":true,"isDir":true,"entries":["leaf"],"leafEntries":[]}"#
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

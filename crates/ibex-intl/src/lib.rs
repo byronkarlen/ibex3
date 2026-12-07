@@ -57,7 +57,10 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
 }
 
 /// Resolve the first valid locale from `requested` or fall back to `default_locale` (then `"en-US"`).
-pub fn resolve_locale(requested: &[String], default_locale: &str) -> Result<(Locale, String), String> {
+pub fn resolve_locale(
+    requested: &[String],
+    default_locale: &str,
+) -> Result<(Locale, String), String> {
     let canonical = get_canonical_locales(requested)?;
     let chosen_str = if let Some(first) = canonical.into_iter().next() {
         first
@@ -170,13 +173,13 @@ impl NumberFormatter {
 
         // Clamp default minimumFractionDigits to explicit maximumFractionDigits per ECMA-402
         // SetNumberFormatDigitOptions (e.g. `{ style: "currency", currency: "USD", maximumFractionDigits: 0 }`).
-        let (min_frac, max_frac) = match (opts.minimum_fraction_digits, opts.maximum_fraction_digits)
-        {
-            (Some(min_f), Some(max_f)) => (min_f, max_f),
-            (Some(min_f), None) => (min_f, def_max.max(min_f)),
-            (None, Some(max_f)) => (def_min.min(max_f), max_f),
-            (None, None) => (def_min, def_max),
-        };
+        let (min_frac, max_frac) =
+            match (opts.minimum_fraction_digits, opts.maximum_fraction_digits) {
+                (Some(min_f), Some(max_f)) => (min_f, max_f),
+                (Some(min_f), None) => (min_f, def_max.max(min_f)),
+                (None, Some(max_f)) => (def_min.min(max_f), max_f),
+                (None, None) => (def_min, def_max),
+            };
         if min_frac > 20 || max_frac > 20 || min_frac > max_frac {
             return Err(IntlError::Range(format!(
                 "fraction digits out of range: min={min_frac}, max={max_frac}"
@@ -306,28 +309,30 @@ impl NumberFormatter {
         if value.is_nan() {
             return self.apply_style("", "NaN");
         }
-        let scaled = match self.resolved.style {
-            NumberStyle::Percent => value * 100.0,
-            _ => value,
-        };
-        if !scaled.is_finite() {
-            let sign = if scaled.is_sign_negative() { "-" } else { "" };
+        if !value.is_finite() {
+            let sign = if value.is_sign_negative() { "-" } else { "" };
             return self.apply_style(sign, "∞");
         }
 
-        let neg = scaled.is_sign_negative();
-        let abs_val = scaled.abs();
+        let neg = value.is_sign_negative();
+        let abs_val = value.abs();
         let max_f = self.resolved.maximum_fraction_digits as i16;
         let min_f = self.resolved.minimum_fraction_digits as i16;
 
         // Round half-away-from-zero (`halfExpand`) per ECMA-402 §15.5.4 using shortest round-trip
-        // decimal digits (avoids Rust `{:.N}` half-to-even divergence).
-        let mut dec = Decimal::try_from_str(&format!("{abs_val:e}"))
-            .unwrap_or_else(|_| Decimal::from(0));
+        // decimal digits (avoids Rust `{:.N}` half-to-even divergence). Scale percentages in base-10
+        // rather than binary64 `* 100.0` so decimal half-increments (e.g. 0.145 -> 14.5) and large
+        // finite inputs (e.g. 1e307) are not distorted or overflowed to infinity.
+        let mut dec =
+            Decimal::try_from_str(&format!("{abs_val:e}")).unwrap_or_else(|_| Decimal::from(0));
+        if self.resolved.style == NumberStyle::Percent && !dec.is_zero() {
+            dec.multiply_pow10(2);
+        }
         dec.round_with_mode(
             -max_f,
             SignedRoundingMode::Unsigned(UnsignedRoundingMode::HalfExpand),
         );
+        dec.trim_start();
         dec.trim_end();
         if min_f > 0 {
             dec.pad_end(-min_f);
@@ -415,7 +420,10 @@ pub fn resolve_time_zone(
             if default_tz_offset_minutes == 0 {
                 Ok(("UTC".to_string(), 0))
             } else {
-                Ok((format_tz_offset(default_tz_offset_minutes), default_tz_offset_minutes))
+                Ok((
+                    format_tz_offset(default_tz_offset_minutes),
+                    default_tz_offset_minutes,
+                ))
             }
         }
         Some(raw) => {
@@ -637,7 +645,11 @@ impl DateTimeFormatter {
                     tp,
                 },
                 (false, true) => DtfMode::Time(tp),
-                (true, false) => match (opts.year.is_some(), opts.month.is_some(), opts.day.is_some()) {
+                (true, false) => match (
+                    opts.year.is_some(),
+                    opts.month.is_some(),
+                    opts.day.is_some(),
+                ) {
                     (true, true, true) => DtfMode::Date {
                         len: date_len,
                         year_style,
@@ -731,7 +743,13 @@ impl DateTimeFormatter {
         if parts.len() != 10 {
             return Err(IntlError::Range("invalid DateTimeFormat key".into()));
         }
-        let opt_s = |s: &str| if s.is_empty() { None } else { Some(s.to_string()) };
+        let opt_s = |s: &str| {
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        };
         let date_style = if parts[2].is_empty() {
             None
         } else {
@@ -774,8 +792,8 @@ impl DateTimeFormatter {
         let (year, month, day, hour, minute, second, ns) = split_epoch_ms(local_ms);
         let date = Date::try_new_gregorian(year, month, day)
             .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
-        let time = Time::try_new(hour, minute, second, ns)
-            .map_err(|e| format!("Invalid time: {e}"))?;
+        let time =
+            Time::try_new(hour, minute, second, ns).map_err(|e| format!("Invalid time: {e}"))?;
         let dt = DateTime { date, time };
         let prefs = DateTimeFormatterPreferences::from(&self.locale);
 
@@ -960,11 +978,15 @@ mod tests {
     #[test]
     fn number_format_pinned_cldr_goldens() {
         // Decimal with grouping
-        let nf_us = NumberFormatter::try_new(&["en-US".into()], "en-US", NumberFormatOptions::default()).unwrap();
+        let nf_us =
+            NumberFormatter::try_new(&["en-US".into()], "en-US", NumberFormatOptions::default())
+                .unwrap();
         assert_eq!(nf_us.format(1_234_567.89), "1,234,567.89");
         assert_eq!(nf_us.format(-0.5), "-0.5");
 
-        let nf_de = NumberFormatter::try_new(&["de-DE".into()], "en-US", NumberFormatOptions::default()).unwrap();
+        let nf_de =
+            NumberFormatter::try_new(&["de-DE".into()], "en-US", NumberFormatOptions::default())
+                .unwrap();
         assert_eq!(nf_de.format(1_234_567.89), "1.234.567,89");
 
         // useGrouping: false + fixed fraction digits
@@ -1059,8 +1081,14 @@ mod tests {
         .unwrap();
         let out_jst = dtf_jst.format(epoch_ms).unwrap();
         assert_eq!(dtf_jst.resolved_options().time_zone, "+09:00");
-        assert!(out_jst.contains("2025/01/16") || out_jst.contains("2025/1/16"), "got: {out_jst}");
-        assert!(out_jst.contains("1:09") || out_jst.contains("01:09"), "got: {out_jst}");
+        assert!(
+            out_jst.contains("2025/01/16") || out_jst.contains("2025/1/16"),
+            "got: {out_jst}"
+        );
+        assert!(
+            out_jst.contains("1:09") || out_jst.contains("01:09"),
+            "got: {out_jst}"
+        );
 
         // Explicit timeZone overrides realm default
         let dtf_override = DateTimeFormatter::try_new(
@@ -1272,5 +1300,80 @@ mod tests {
             ),
             Err(IntlError::Type(_))
         ));
+    }
+
+    #[test]
+    fn percent_decimal_scaling_half_expand_and_large_finite_values() {
+        let pct0 = NumberFormatter::try_new(
+            &["en-US".into()],
+            "en-US",
+            NumberFormatOptions {
+                style: NumberStyle::Percent,
+                maximum_fraction_digits: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Decimal half-increments (must not lose .5 to binary64 `* 100.0`)
+        assert_eq!(pct0.format(0.004), "0%");
+        assert_eq!(pct0.format(0.005), "1%");
+        assert_eq!(pct0.format(0.05), "5%");
+        assert_eq!(pct0.format(0.145), "15%");
+        assert_eq!(pct0.format(0.285), "29%");
+        assert_eq!(pct0.format(0.995), "100%");
+        assert_eq!(pct0.format(1.005), "101%");
+        assert_eq!(pct0.format(-0.005), "-1%");
+        assert_eq!(pct0.format(-0.145), "-15%");
+        assert_eq!(pct0.format(-0.285), "-29%");
+        assert_eq!(pct0.format(-0.995), "-100%");
+        assert_eq!(pct0.format(-1.005), "-101%");
+
+        // Zero, negative zero, and tiny subnormal values
+        assert_eq!(pct0.format(0.0), "0%");
+        assert_eq!(pct0.format(-0.0), "-0%");
+        assert_eq!(pct0.format(1e-320), "0%");
+
+        // Large finite values must remain finite percentages (matching Node en-US)
+        let pos_large = pct0.format(1e307);
+        assert!(pos_large.starts_with("1,000,000,000,"), "got: {pos_large}");
+        assert!(pos_large.ends_with(",000%"), "got: {pos_large}");
+        assert_eq!(pos_large.len(), 414);
+
+        let neg_large = pct0.format(-1e307);
+        assert!(neg_large.starts_with("-1,000,000,000,"), "got: {neg_large}");
+        assert!(neg_large.ends_with(",000%"), "got: {neg_large}");
+        assert_eq!(neg_large.len(), 415);
+
+        let max_val = pct0.format(f64::MAX);
+        assert!(
+            max_val.starts_with("17,976,931,348,623,157,"),
+            "got: {max_val}"
+        );
+        assert!(max_val.ends_with(",000%"), "got: {max_val}");
+        assert_eq!(max_val.len(), 415);
+
+        // Non-finite inputs still keep percent affixes
+        assert_eq!(pct0.format(f64::INFINITY), "∞%");
+        assert_eq!(pct0.format(f64::NEG_INFINITY), "-∞%");
+        assert_eq!(pct0.format(f64::NAN), "NaN%");
+
+        // Fractional percent rounding with decimal scaling
+        let pct1 = NumberFormatter::try_new(
+            &["en-US".into()],
+            "en-US",
+            NumberFormatOptions {
+                style: NumberStyle::Percent,
+                minimum_fraction_digits: Some(1),
+                maximum_fraction_digits: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pct1.format(0.256), "25.6%");
+        assert_eq!(pct1.format(0.00145), "0.1%");
+        assert_eq!(pct1.format(0.00285), "0.3%");
+        assert_eq!(pct1.format(-0.0004), "-0.0%");
+        assert_eq!(pct1.format(-0.0005), "-0.1%");
     }
 }

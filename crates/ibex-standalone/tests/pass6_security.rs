@@ -34,7 +34,9 @@ fn run_cli_js(src: &str) -> String {
     let handle = install_cli_host(&mut vm, vec!["ibex".into()], true, true)
         .expect("install_cli_host failed");
     let _ = vm.run_module(ibc).expect("run_module failed");
-    handle.run_until_idle(&mut vm).expect("run_until_idle failed");
+    handle
+        .run_until_idle(&mut vm)
+        .expect("run_until_idle failed");
     let val = vm.get_global("__p6_out");
     vm.format_value(val)
 }
@@ -143,6 +145,92 @@ fn pass6_vfs_decode_rejects_excessive_file_count() {
     assert!(err.contains("exceeds limit"), "unexpected err: {err}");
 }
 
+#[test]
+fn vfs_decode_rejects_malicious_duplicate_and_conflicting_entries() {
+    fn encode_raw_bundle(files: &[(&str, &[u8])], dirs: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u32.to_le_bytes()); // ibc_len = 0
+        out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+        for (p, data) in files {
+            out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+            out.extend_from_slice(p.as_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(&(dirs.len() as u32).to_le_bytes());
+        for d in dirs {
+            out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            out.extend_from_slice(d.as_bytes());
+        }
+        out
+    }
+
+    // 1. Excessive dir_count
+    let mut too_many_dirs = Vec::new();
+    too_many_dirs.extend_from_slice(&0u32.to_le_bytes()); // ibc_len
+    too_many_dirs.extend_from_slice(&0u32.to_le_bytes()); // file_count
+    too_many_dirs.extend_from_slice(&100_000u32.to_le_bytes()); // dir_count > 65_536
+    let err = EmbeddedVfs::decode_bundle(&too_many_dirs).unwrap_err();
+    assert!(err.contains("exceeds limit"), "unexpected err: {err}");
+
+    // 2. Duplicate file path
+    let dup_file = encode_raw_bundle(&[("/$ibex/a", b"1"), ("/$ibex/a", b"2")], &[]);
+    let err = EmbeddedVfs::decode_bundle(&dup_file).unwrap_err();
+    assert!(err.contains("duplicate file"), "unexpected err: {err}");
+
+    // 3. Duplicate directory path
+    let dup_dir = encode_raw_bundle(&[], &["/$ibex/empty", "/$ibex/empty"]);
+    let err = EmbeddedVfs::decode_bundle(&dup_dir).unwrap_err();
+    assert!(err.contains("duplicate directory"), "unexpected err: {err}");
+
+    // 4. File / directory conflicts (same path, parent/child in either order)
+    for bad in [
+        encode_raw_bundle(&[("/$ibex/x", b"1")], &["/$ibex/x"]),
+        encode_raw_bundle(&[("/$ibex/x", b"1")], &["/$ibex/x/child"]),
+        encode_raw_bundle(&[("/$ibex/x", b"1"), ("/$ibex/x/child", b"2")], &[]),
+        encode_raw_bundle(&[("/$ibex/x/child", b"2"), ("/$ibex/x", b"1")], &[]),
+    ] {
+        let err = EmbeddedVfs::decode_bundle(&bad).unwrap_err();
+        assert!(err.contains("conflicts"), "unexpected err: {err}");
+    }
+
+    // 5. Malicious / non-canonical / traversal / NUL / root-file paths
+    for bad_path in [
+        "",
+        "relative/path",
+        "/../etc/passwd",
+        "/$ibex/../etc/passwd",
+        "/$ibex/./a",
+        "/$ibex//a",
+        "/$ibex/a/",
+        "/$ibex/a\0b",
+    ] {
+        let bad_f = encode_raw_bundle(&[(bad_path, b"x")], &[]);
+        assert!(
+            EmbeddedVfs::decode_bundle(&bad_f).is_err(),
+            "expected file path {bad_path:?} to be rejected"
+        );
+        let bad_d = encode_raw_bundle(&[], &[bad_path]);
+        assert!(
+            EmbeddedVfs::decode_bundle(&bad_d).is_err(),
+            "expected dir path {bad_path:?} to be rejected"
+        );
+    }
+    let root_file = encode_raw_bundle(&[("/", b"x")], &[]);
+    assert!(EmbeddedVfs::decode_bundle(&root_file).is_err());
+
+    // 6. Truncated dir section and trailing garbage bytes
+    let mut trunc = Vec::new();
+    trunc.extend_from_slice(&0u32.to_le_bytes()); // ibc_len
+    trunc.extend_from_slice(&0u32.to_le_bytes()); // file_count
+    assert!(EmbeddedVfs::decode_bundle(&trunc).is_err());
+
+    let mut trailing = encode_raw_bundle(&[("/$ibex/ok", b"1")], &["/$ibex/empty"]);
+    trailing.push(0x99);
+    let err = EmbeddedVfs::decode_bundle(&trailing).unwrap_err();
+    assert!(err.contains("trailing"), "unexpected err: {err}");
+}
+
 #[cfg(feature = "builder")]
 #[test]
 fn pass6_stubs_manifest_rejects_symlink_targets() {
@@ -240,7 +328,10 @@ globalThis.__p6_out = [
     let mut before: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
     before.c_lflag |= libc::ECHO | libc::ICANON;
-    assert_eq!(unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &before) }, 0);
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave_fd, libc::TCSANOW, &before) },
+        0
+    );
 
     let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
     let slave_for_stdin =

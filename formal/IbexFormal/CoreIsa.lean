@@ -903,12 +903,14 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
     simp only [readReg_ok st.regs _ hr]
     exact thrown_safe _
   | loadStr | loadGlobal | typeOf
+  | shlI8 | shrI8 | ushrI8 | jstrictEqI8 | jstrictNeqI8 | bitAndU16N
   | newObject | newObjectWithBuffer | getById | putById
   | getGlobalById | putGlobalById | getByVal | putByVal
   | newArray | newArrayWithBuffer | arrayPush | getLength
   | putOwnBySlot | newObjectWithProto | deleteById | deleteByVal
   | setClosureUpval | getUpval | newCell | loadCell | storeCell
-  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | newRestArray
+  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3
+  | callProp0 | callProp1 | callProp2 | newRestArray
   | instanceOf | inOp =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 

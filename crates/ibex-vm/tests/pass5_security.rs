@@ -324,7 +324,11 @@ fn object_literal_uses_create_data_property_and_respects_integrity() {
         );
         vm.run_module(ibc).unwrap();
         vm.drain_microtasks().unwrap();
-        assert_eq!(vm.get_global("__cdp_ok"), Value::TRUE, "lockdown={lockdown}");
+        assert_eq!(
+            vm.get_global("__cdp_ok"),
+            Value::TRUE,
+            "lockdown={lockdown}"
+        );
         let check = vm.get_global("__check_async");
         assert_eq!(
             vm.call_value(check, Value::UNDEFINED, &[]).unwrap(),
@@ -341,9 +345,22 @@ fn object_literal_uses_create_data_property_and_respects_integrity() {
     let s_bad = mb.intern_string("polluted");
     let mut code = Vec::new();
     // GetGlobalById r0, atom=s_obj, ic=0
-    code.extend_from_slice(&[ibex_bc::Opcode::GetGlobalById as u8, 0, s_obj as u8, (s_obj >> 8) as u8, 0]);
+    code.extend_from_slice(&[
+        ibex_bc::Opcode::GetGlobalById as u8,
+        0,
+        s_obj as u8,
+        (s_obj >> 8) as u8,
+        0,
+    ]);
     // GetById r1, r0, atom=s_proto, ic=1
-    code.extend_from_slice(&[ibex_bc::Opcode::GetById as u8, 1, 0, s_proto as u8, (s_proto >> 8) as u8, 1]);
+    code.extend_from_slice(&[
+        ibex_bc::Opcode::GetById as u8,
+        1,
+        0,
+        s_proto as u8,
+        (s_proto >> 8) as u8,
+        1,
+    ]);
     // LoadStr r2, sid=s_bad (u32)
     code.push(ibex_bc::Opcode::LoadStr as u8);
     code.push(2);
@@ -351,7 +368,14 @@ fn object_literal_uses_create_data_property_and_respects_integrity() {
     // LoadI8 r3, 1
     code.extend_from_slice(&[ibex_bc::Opcode::LoadI8 as u8, 3, 1]);
     // CallBuiltin r4, bid=571, base=1, argc=3
-    code.extend_from_slice(&[ibex_bc::Opcode::CallBuiltin as u8, 4, 571u16 as u8, (571u16 >> 8) as u8, 1, 3]);
+    code.extend_from_slice(&[
+        ibex_bc::Opcode::CallBuiltin as u8,
+        4,
+        571u16 as u8,
+        (571u16 >> 8) as u8,
+        1,
+        3,
+    ]);
     // Ret r4
     code.extend_from_slice(&[ibex_bc::Opcode::Ret as u8, 4]);
     let fn_id = mb.add_function(ibex_bc::FuncBuild {
@@ -373,7 +397,73 @@ fn object_literal_uses_create_data_property_and_respects_integrity() {
         "expected TypeError mutating frozen Object.prototype via builtin 571, got {err:?}"
     );
     assert!(
-        vm.run_module(compile("globalThis.__polluted = ('polluted' in ({}));")).is_ok()
+        vm.run_module(compile("globalThis.__polluted = ('polluted' in ({}));"))
+            .is_ok()
             && vm.get_global("__polluted") == Value::FALSE
+    );
+
+    // Crafted bytecode calling Builtin 574 (CopyDataProperties) on frozen Object.prototype must fail with TypeError.
+    let mut mb2 = ibex_bc::ModuleBuilder::new();
+    let name2 = mb2.intern_string("main");
+    let s_obj2 = mb2.intern_string("Object");
+    let s_proto2 = mb2.intern_string("prototype");
+    let s_bad2 = mb2.intern_string("polluted2");
+    let mut code2 = Vec::new();
+    code2.extend_from_slice(&[
+        ibex_bc::Opcode::GetGlobalById as u8,
+        0,
+        s_obj2 as u8,
+        (s_obj2 >> 8) as u8,
+        0,
+    ]);
+    code2.extend_from_slice(&[
+        ibex_bc::Opcode::GetById as u8,
+        1,
+        0,
+        s_proto2 as u8,
+        (s_proto2 >> 8) as u8,
+        1,
+    ]);
+    code2.extend_from_slice(&[ibex_bc::Opcode::NewObject as u8, 2, 1]);
+    code2.extend_from_slice(&[ibex_bc::Opcode::LoadI8 as u8, 3, 1]);
+    code2.extend_from_slice(&[
+        ibex_bc::Opcode::PutById as u8,
+        2,
+        3,
+        s_bad2 as u8,
+        (s_bad2 >> 8) as u8,
+        2,
+    ]);
+    code2.extend_from_slice(&[
+        ibex_bc::Opcode::CallBuiltin as u8,
+        4,
+        574u16 as u8,
+        (574u16 >> 8) as u8,
+        1,
+        2,
+    ]);
+    code2.extend_from_slice(&[ibex_bc::Opcode::Ret as u8, 4]);
+    let fn_id2 = mb2.add_function(ibex_bc::FuncBuild {
+        name_str: name2,
+        num_regs: 8,
+        num_params: 0,
+        num_ics: 3,
+        num_upvalues: 0,
+        flags: 0,
+        code: code2,
+        handlers: vec![],
+    });
+    mb2.set_entry(fn_id2 as u32);
+    let ibc2 = mb2.finish();
+    let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+    let err2 = vm2.run_module(ibc2).unwrap_err();
+    assert!(
+        format!("{err2:?}").contains("TypeError") || format!("{err2:?}").contains("Exception"),
+        "expected TypeError mutating frozen Object.prototype via builtin 574, got {err2:?}"
+    );
+    assert!(
+        vm2.run_module(compile("globalThis.__polluted2 = ('polluted2' in ({}));"))
+            .is_ok()
+            && vm2.get_global("__polluted2") == Value::FALSE
     );
 }

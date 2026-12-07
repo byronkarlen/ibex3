@@ -3,11 +3,14 @@
 // plus the Zero-Diagnostic Pre-Flight Oracle over tests/{conformance,test262-core,real-libs}.mjs.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
-import { EffectLedgerRecorder, IbexAgentClient } from '../sdk/ts/ibex3_agent.mjs';
+import { EffectLedgerRecorder, IbexAgentClient, WorkerError } from '../sdk/ts/ibex3_agent.mjs';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const BIN = process.env.IBEX3_AGENT_BIN || join(ROOT, 'target/release/ibex3-agent');
@@ -416,6 +419,100 @@ console.log(before, after, repo.count(), urgent.join("|"));
   console.log(`  PASS  ts-sdk-zero-diagnostic-oracle (${checkedCount}/${checkedCount}, 0 false positives)`);
 }
 
+async function testPathResolutionPreparedSchemaAndFastClose() {
+  const origPath = process.env.PATH;
+  const tmp = mkdtempSync(join(tmpdir(), 'ibex3-sdk-path-'));
+  try {
+    const decoyDir = join(tmp, 'decoy');
+    const binDir = join(tmp, 'custom-bin');
+    mkdirSync(decoyDir);
+    mkdirSync(binDir);
+    const decoy = join(decoyDir, 'ibex3-agent');
+    writeFileSync(decoy, '#!/bin/sh\nexit 1\n');
+    chmodSync(decoy, 0o644); // non-executable decoy must be skipped
+    symlinkSync(resolve(BIN), join(binDir, 'ibex3-agent'));
+
+    // 1. Bare default binary name resolves against caller PATH outside system defaults
+    process.env.PATH = `${decoyDir}${delimiter}${binDir}`;
+    const client = new IbexAgentClient({ sandboxOs: SANDBOX_OS });
+    try {
+      const chk = await client.check('return 1 + 2;');
+      assert.equal(chk.ok, true);
+
+      // 2. runPrepared forwards resultSchema and rollbackOnInvalidResult identically to run()
+      const directBad = await client.run('return 42;', { resultSchema: { type: 'string' } });
+      assert.equal(directBad.ok, false);
+      assert.equal(directBad.error?.kind, 'result_schema_invalid');
+
+      const prep = await client.prepare('const prepGhost = 7; return 42;');
+      const prepBad = await client.runPrepared(prep.preparedId, null, {
+        resultSchema: { type: 'string' },
+        rollbackOnInvalidResult: true,
+      });
+      assert.equal(prepBad.ok, false);
+      assert.equal(prepBad.error?.kind, 'result_schema_invalid');
+      const desc = await client.describe();
+      assert.equal(
+        (desc.bindings || []).some((b) => b.name === 'prepGhost'),
+        false,
+        'rollbackOnInvalidResult must revert prepared turn bindings',
+      );
+
+      const prepOk = await client.runPrepared(prep.preparedId, null, {
+        resultSchema: { type: 'number' },
+      });
+      assert.equal(prepOk.ok, true);
+      assert.equal(prepOk.result, 42);
+    } finally {
+      await client.close();
+    }
+
+    // 3. Genuinely missing bare binary fails cleanly with ENOENT without spawning arbitrary paths
+    const missing = new IbexAgentClient({ binary: 'ibex3-agent-definitely-missing-xyz' });
+    await assert.rejects(
+      () => missing.check('return 1;'),
+      (err) => err instanceof WorkerError && err.code === 'spawn_error' && err.cause?.code === 'ENOENT',
+    );
+    await missing.close();
+
+    // Empty PATH also fails cleanly with ENOENT
+    process.env.PATH = '';
+    const emptyPathClient = new IbexAgentClient();
+    await assert.rejects(
+      () => emptyPathClient.check('return 1;'),
+      (err) => err instanceof WorkerError && err.code === 'spawn_error' && err.cause?.code === 'ENOENT',
+    );
+    await emptyPathClient.close();
+  } finally {
+    if (origPath === undefined) delete process.env.PATH;
+    else process.env.PATH = origPath;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 4. Closing an idle worker must not keep the Node parent event loop alive for 2 seconds
+  const sdkUrl = pathToFileURL(join(ROOT, 'sdk/ts/ibex3_agent.mjs')).href;
+  const script = `
+    import { IbexAgentClient } from ${JSON.stringify(sdkUrl)};
+    const client = new IbexAgentClient({ binary: ${JSON.stringify(BIN)}, sandboxOs: ${JSON.stringify(SANDBOX_OS)} });
+    const chk = await client.check("return 1;");
+    if (!chk.ok) throw new Error("check failed");
+    await client.close();
+  `;
+  const t0 = performance.now();
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(child.status, 0, `child exited with ${child.status}: ${child.stderr}`);
+  assert.ok(
+    elapsedMs < 1000,
+    `parent Node process took ${elapsedMs.toFixed(1)}ms after close(); forced-shutdown timer likely still referenced`,
+  );
+  console.log(`  PASS  ts-sdk-path-prepared-schema-and-fast-close (${elapsedMs.toFixed(0)}ms exit)`);
+}
+
 await testTsSdkE2e();
 await testZeroDiagnosticOracle();
-console.log('Node/TS SDK E2E summary: 2/2 passed, 0 failed.');
+await testPathResolutionPreparedSchemaAndFastClose();
+console.log('Node/TS SDK E2E summary: 3/3 passed, 0 failed.');

@@ -157,7 +157,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
                     && !self.analysis.class_inner_refs.contains_key(&id.span.start)
-                    && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
+                    && !self
+                        .analysis
+                        .scoping
+                        .symbol_flags(symbol)
+                        .is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let old = self.alloc()?;
@@ -180,7 +184,11 @@ impl<'a> Lower<'_, '_, 'a> {
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
                     && !self.analysis.class_inner_refs.contains_key(&id.span.start)
-                    && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
+                    && !self
+                        .analysis
+                        .scoping
+                        .symbol_flags(symbol)
+                        .is_const_variable()
                     && let Some(&local) = self.locals.get(&symbol) =>
             {
                 let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
@@ -511,7 +519,11 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             if matches!(op, "<<" | ">>" | ">>>") && (-2147483648.0..=4294967295.0).contains(&n) {
                 let sh = ((n as i64) as u32 & 31) as u8;
-                let opc = match op { "<<" => Opcode::ShlI8, ">>" => Opcode::ShrI8, _ => Opcode::UShrI8 };
+                let opc = match op {
+                    "<<" => Opcode::ShlI8,
+                    ">>" => Opcode::ShrI8,
+                    _ => Opcode::UShrI8,
+                };
                 self.emit(opc, &[dst, a, sh]);
                 return Ok(());
             }
@@ -557,7 +569,10 @@ impl<'a> Lower<'_, '_, 'a> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
                 Expression::StaticMemberExpression(e) => {
-                    if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
+                    if matches!(
+                        crate::ts::unwrap_parens_and_ts(&e.object),
+                        Expression::Super(_)
+                    ) {
                         let tmp = self.alloc()?;
                         self.load_this(tmp)?;
                         self.throw_error("ReferenceError", "Unsupported reference to 'super'")?;
@@ -569,7 +584,10 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                 }
                 Expression::ComputedMemberExpression(e) => {
-                    if matches!(crate::ts::unwrap_parens_and_ts(&e.object), Expression::Super(_)) {
+                    if matches!(
+                        crate::ts::unwrap_parens_and_ts(&e.object),
+                        Expression::Super(_)
+                    ) {
                         let tmp = self.alloc()?;
                         self.load_this(tmp)?;
                         let _ = self.expr(&e.expression)?;
@@ -612,7 +630,10 @@ impl<'a> Lower<'_, '_, 'a> {
                 })
                 .unwrap_or(true)
                 && !(self.analysis.is_cjs && (id.name == "module" || id.name == "exports"))
-                && !self.analysis.injected_globals.contains_key(id.name.as_str())
+                && !self
+                    .analysis
+                    .injected_globals
+                    .contains_key(id.name.as_str())
                 && !(id.name == "arguments"
                     && self.analysis.fn_arguments_target.contains_key(&self.id))
                 && id.name != "globalThis"
@@ -789,31 +810,21 @@ impl<'a> Lower<'_, '_, 'a> {
         }
     }
 
-    fn tagged_template(&mut self, t: &TaggedTemplateExpression<'a>, dst: u8) -> Result<()> {
+    pub(crate) fn eval_template_object(
+        &mut self,
+        quasi: &TemplateLiteral<'a>,
+        cooked: u8,
+    ) -> Result<()> {
         let mark = self.mark();
-        let (callee, receiver) = match &t.tag {
-            Expression::StaticMemberExpression(m) => {
-                let obj = self.expr(&m.object)?;
-                let f = self.alloc()?;
-                self.get_id(f, obj, m.property.name.as_str())?;
-                (f, Some(obj))
-            }
-            Expression::ComputedMemberExpression(m) => {
-                let obj = self.expr(&m.object)?;
-                let key = self.expr(&m.expression)?;
-                let f = self.alloc()?;
-                self.emit(Opcode::GetByVal, &[f, obj, key]);
-                (f, Some(obj))
-            }
-            tag => (self.expr(tag)?, None),
-        };
-        let n = t.quasi.quasis.len();
+        let n = quasi.quasis.len();
         let site_reg = self.alloc()?;
         self.string(
             site_reg,
-            &format!("m{}:t{}:{}", self.analysis.module_id, t.quasi.span.start, t.quasi.span.end),
+            &format!(
+                "m{}:t{}:{}",
+                self.analysis.module_id, quasi.span.start, quasi.span.end
+            ),
         );
-        let cooked = self.alloc()?;
         self.call_builtin(cooked, 565, &[site_reg])?;
         let cached = self.ir.label();
         let undef = self.alloc()?;
@@ -823,7 +834,7 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit_u16(Opcode::NewArray, cooked, n as u16);
         self.emit_u16(Opcode::NewArray, raw, n as u16);
         let tmp = self.alloc()?;
-        for q in &t.quasi.quasis {
+        for q in &quasi.quasis {
             if let Some(c) = q.value.cooked {
                 self.string_wtf8(tmp, c.as_bytes());
             } else {
@@ -846,10 +857,82 @@ impl<'a> Lower<'_, '_, 'a> {
         self.put_id(desc, "configurable", f_false)?;
         let k_raw = self.alloc()?;
         self.string(k_raw, "raw");
-        self.call_builtin(ign, crate::class::BUILTIN_OBJECT_DEFINE_PROP, &[cooked, k_raw, desc])?;
+        self.call_builtin(
+            ign,
+            crate::class::BUILTIN_OBJECT_DEFINE_PROP,
+            &[cooked, k_raw, desc],
+        )?;
         self.call_builtin(ign, 16, &[cooked])?; // ObjectFreeze = 16
         self.call_builtin(cooked, 565, &[site_reg, cooked])?;
         self.ir.bind(cached);
+        self.release(mark);
+        Ok(())
+    }
+
+    fn tagged_template(&mut self, t: &TaggedTemplateExpression<'a>, dst: u8) -> Result<()> {
+        if self.is_resumable()
+            && (expr_suspends(&t.tag) || t.quasi.expressions.iter().any(expr_suspends))
+        {
+            return self.resumable_tagged_template(t, dst);
+        }
+        let mark = self.mark();
+        let (callee, receiver) = match crate::ts::unwrap_parens_and_ts(&t.tag) {
+            Expression::StaticMemberExpression(m) => {
+                if matches!(m.object, Expression::Super(_)) {
+                    let (target, recv, key) = self.eval_super_ref(
+                        None,
+                        Some(m.property.name.as_str()),
+                        "super method call outside class method",
+                    )?;
+                    let f = self.alloc()?;
+                    self.emit_super_get_ref(f, target, recv, &key)?;
+                    self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                    (f, Some(recv))
+                } else {
+                    let obj = self.expr(&m.object)?;
+                    let f = self.alloc()?;
+                    self.get_id(f, obj, m.property.name.as_str())?;
+                    self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                    (f, Some(obj))
+                }
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if matches!(m.object, Expression::Super(_)) {
+                    let (target, recv, key) = self.eval_super_ref(
+                        Some(&m.expression),
+                        None,
+                        "super method call outside class method",
+                    )?;
+                    let f = self.alloc()?;
+                    self.emit_super_get_ref(f, target, recv, &key)?;
+                    self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                    (f, Some(recv))
+                } else {
+                    let obj = self.expr(&m.object)?;
+                    let key = self.expr(&m.expression)?;
+                    let f = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[f, obj, key]);
+                    self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                    (f, Some(obj))
+                }
+            }
+            Expression::PrivateFieldExpression(m) => {
+                let obj = self.expr(&m.object)?;
+                let f = self.alloc()?;
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                self.emit_private_get(f, obj, class_id, priv_idx)?;
+                self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                (f, Some(obj))
+            }
+            Expression::ChainExpression(ch) => {
+                let (f, recv) = self.chain_with_receiver(&ch.expression)?;
+                self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
+                (f, Some(recv))
+            }
+            _ => (self.expr(&t.tag)?, None),
+        };
+        let cooked = self.alloc()?;
+        self.eval_template_object(&t.quasi, cooked)?;
         let mut arg_regs = Vec::with_capacity(1 + t.quasi.expressions.len());
         arg_regs.push(cooked);
         for expr in &t.quasi.expressions {
@@ -1091,7 +1174,14 @@ impl<'a> Lower<'_, '_, 'a> {
                     Some(e.property.name.as_str()),
                     "super method call outside class method",
                 )?;
-                return self.emit_super_method_call_ref(target, recv, &key, orig_callee, arguments, dst);
+                return self.emit_super_method_call_ref(
+                    target,
+                    recv,
+                    &key,
+                    orig_callee,
+                    arguments,
+                    dst,
+                );
             }
             if let Expression::ComputedMemberExpression(e) = callee
                 && matches!(e.object, Expression::Super(_))
@@ -1101,7 +1191,14 @@ impl<'a> Lower<'_, '_, 'a> {
                     None,
                     "super method call outside class method",
                 )?;
-                return self.emit_super_method_call_ref(target, recv, &key, orig_callee, arguments, dst);
+                return self.emit_super_method_call_ref(
+                    target,
+                    recv,
+                    &key,
+                    orig_callee,
+                    arguments,
+                    dst,
+                );
             }
         }
         if arguments.iter().any(|a| a.as_expression().is_none()) {
@@ -1152,7 +1249,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         for (idx, arg) in arguments.iter().enumerate() {
                             arg_regs[idx] = self.expr(arg.to_expression())?;
                         }
-                        self.call_registers(dst, callee_reg, Some(obj), &arg_regs[..arguments.len()])?;
+                        self.call_registers(
+                            dst,
+                            callee_reg,
+                            Some(obj),
+                            &arg_regs[..arguments.len()],
+                        )?;
                     }
                     self.release(mark);
                     return Ok(());
@@ -1259,7 +1361,10 @@ impl<'a> Lower<'_, '_, 'a> {
             | Expression::NullLiteral(_) => true,
             Expression::UnaryExpression(u)
                 if matches!(u.operator.as_str(), "-" | "+")
-                    && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_)) =>
+                    && matches!(
+                        u.argument.without_parentheses(),
+                        Expression::NumericLiteral(_)
+                    ) =>
             {
                 true
             }

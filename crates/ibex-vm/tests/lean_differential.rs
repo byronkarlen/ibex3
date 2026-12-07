@@ -249,18 +249,78 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
     // `function call(f) { return f(); }` -> `Call0 r1, r0; Ret r1`
     // Plus compact call1..call3, callProp0, newClosure1.
     let cases: Vec<(&'static str, u16, Vec<u8>, bool)> = vec![
-        ("call0_valid", 2, vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 1], true),
-        ("call0_oob", 1, vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 0], false),
-        ("call1_valid", 3, vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1], true),
-        ("call1_oob", 2, vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1], false),
-        ("call2_valid", 4, vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1], true),
-        ("call2_oob", 3, vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1], false),
-        ("call3_valid", 5, vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1], true),
-        ("call3_oob", 4, vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1], false),
-        ("callprop0_valid", 2, vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 1], true),
-        ("callprop0_oob", 1, vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 0], false),
-        ("newclosure1_valid", 2, vec![Opcode::NewClosure1 as u8, 1, 0, 0, 0, Opcode::Ret as u8, 1], true),
-        ("newclosure1_oob", 1, vec![Opcode::NewClosure1 as u8, 0, 0, 0, 1, Opcode::Ret as u8, 0], false),
+        (
+            "call0_valid",
+            2,
+            vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "call0_oob",
+            1,
+            vec![Opcode::Call0 as u8, 1, 0, Opcode::Ret as u8, 0],
+            false,
+        ),
+        (
+            "call1_valid",
+            3,
+            vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "call1_oob",
+            2,
+            vec![Opcode::Call1 as u8, 1, 0, 2, Opcode::Ret as u8, 1],
+            false,
+        ),
+        (
+            "call2_valid",
+            4,
+            vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "call2_oob",
+            3,
+            vec![Opcode::Call2 as u8, 1, 0, 2, 3, Opcode::Ret as u8, 1],
+            false,
+        ),
+        (
+            "call3_valid",
+            5,
+            vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "call3_oob",
+            4,
+            vec![Opcode::Call3 as u8, 1, 0, 2, 3, 4, Opcode::Ret as u8, 1],
+            false,
+        ),
+        (
+            "callprop0_valid",
+            2,
+            vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "callprop0_oob",
+            1,
+            vec![Opcode::CallProp0 as u8, 1, 0, 0, 0, 0, Opcode::Ret as u8, 0],
+            false,
+        ),
+        (
+            "newclosure1_valid",
+            2,
+            vec![Opcode::NewClosure1 as u8, 1, 0, 0, 0, Opcode::Ret as u8, 1],
+            true,
+        ),
+        (
+            "newclosure1_oob",
+            1,
+            vec![Opcode::NewClosure1 as u8, 0, 0, 0, 1, Opcode::Ret as u8, 0],
+            false,
+        ),
     ];
 
     // Cover every single valid opcode byte in 0x00..=0xFF!
@@ -408,11 +468,13 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
         let rust_ok = rust_verify(nr, code, 0);
         let lean_ok = lean_out == "OK verified";
         assert_eq!(rust_ok, expect, "Rust verifier mismatch on {name}");
-        assert_eq!(lean_ok, expect, "Lean verifier mismatch on {name} (got `{lean_out}`)");
+        assert_eq!(
+            lean_ok, expect,
+            "Lean verifier mismatch on {name} (got `{lean_out}`)"
+        );
     }
-    for ((b, nr, code, expect), lean_out) in all_valid_op_cases
-        .into_iter()
-        .zip(&lean_lines[num_cases..])
+    for ((b, nr, code, expect), lean_out) in
+        all_valid_op_cases.into_iter().zip(&lean_lines[num_cases..])
     {
         let num_uv = if b == Opcode::GetUpval as u8 { 1 } else { 0 };
         let rust_ok = rust_verify(nr, code, num_uv);
@@ -528,9 +590,9 @@ fn dispatch_c_handlers_match_opcode_specs_lengths_and_labels() {
                         );
                         l
                     } else {
-                        rhs.trim_end_matches('u')
-                            .parse::<u8>()
-                            .unwrap_or_else(|_| panic!("unparseable NEXT_AT(ip + {rhs}) in {}", spec.name))
+                        rhs.trim_end_matches('u').parse::<u8>().unwrap_or_else(|_| {
+                            panic!("unparseable NEXT_AT(ip + {rhs}) in {}", spec.name)
+                        })
                     };
                     assert_eq!(
                         actual_len, spec.byte_len,
@@ -865,28 +927,40 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                     let bid_argc3 = 412u16.to_le_bytes().to_vec();
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc0_max", spec.name),
-                        code: build_stream(spec, &[(2, bid_argc0.clone()), (off, vec![NUM_REGS as u8, 0])]),
+                        code: build_stream(
+                            spec,
+                            &[(2, bid_argc0.clone()), (off, vec![NUM_REGS as u8, 0])],
+                        ),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc0_oob", spec.name),
-                        code: build_stream(spec, &[(2, bid_argc0), (off, vec![(NUM_REGS + 1) as u8, 0])]),
+                        code: build_stream(
+                            spec,
+                            &[(2, bid_argc0), (off, vec![(NUM_REGS + 1) as u8, 0])],
+                        ),
                         expect_rust_ok: false,
                         expect_lean_ok: false,
                         expect_rust_err_kind: Some("inst.builtin_window"),
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_max", spec.name),
-                        code: build_stream(spec, &[(2, bid_argc3.clone()), (off, vec![(NUM_REGS - 3) as u8, 3])]),
+                        code: build_stream(
+                            spec,
+                            &[(2, bid_argc3.clone()), (off, vec![(NUM_REGS - 3) as u8, 3])],
+                        ),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.window_argc3_oob", spec.name),
-                        code: build_stream(spec, &[(2, bid_argc3), (off, vec![(NUM_REGS - 3) as u8, 4])]),
+                        code: build_stream(
+                            spec,
+                            &[(2, bid_argc3), (off, vec![(NUM_REGS - 3) as u8, 4])],
+                        ),
                         expect_rust_ok: false,
                         expect_lean_ok: false,
                         expect_rust_err_kind: Some("inst.builtin_window"),
@@ -899,6 +973,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("allow_571_argc3", 571u16, 3u8, true),
                         ("allow_572_argc2", 572u16, 2u8, true),
                         ("allow_572_argc3", 572u16, 3u8, true),
+                        ("allow_574_argc2", 574u16, 2u8, true),
                         ("forbid_0_argc0", 0u16, 0u8, false),
                         ("forbid_host_cap_7", 7u16, 0u8, false),
                         ("forbid_eval_333", 333u16, 1u8, false),
@@ -913,6 +988,8 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("bad_arity_572_argc1", 572u16, 1u8, false),
                         ("bad_arity_572_argc4", 572u16, 4u8, false),
                         ("forbid_573_argc1", 573u16, 1u8, false),
+                        ("bad_arity_574_argc1", 574u16, 1u8, false),
+                        ("bad_arity_574_argc3", 574u16, 3u8, false),
                     ] {
                         cases.push(LeanCase {
                             desc: format!("{}.{label}", spec.name),
@@ -922,7 +999,11 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             ),
                             expect_rust_ok: expect_ok,
                             expect_lean_ok: expect_ok,
-                            expect_rust_err_kind: if expect_ok { None } else { Some("inst.forbidden_builtin") },
+                            expect_rust_err_kind: if expect_ok {
+                                None
+                            } else {
+                                Some("inst.forbidden_builtin")
+                            },
                         });
                     }
                 }
@@ -1017,7 +1098,10 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.str_oob", spec.name),
-                        code: build_stream(spec, &[(off, (NUM_STRINGS as u32).to_le_bytes().to_vec())]),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_STRINGS as u32).to_le_bytes().to_vec())],
+                        ),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.str"),
@@ -1033,7 +1117,10 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                 OperandKind::AtomU16 => {
                     cases.push(LeanCase {
                         desc: format!("{}.atom_max", spec.name),
-                        code: build_stream(spec, &[(off, (NUM_STRINGS - 1).to_le_bytes().to_vec())]),
+                        code: build_stream(
+                            spec,
+                            &[(off, (NUM_STRINGS - 1).to_le_bytes().to_vec())],
+                        ),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
@@ -1158,15 +1245,14 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             (572u16, 2u8, true, "await_promise_then_argc2_allowed"),
                             (572u16, 3u8, true, "await_promise_then_argc3_allowed"),
                             (573u16, 1u8, false, "async_from_sync_fulfill_forbidden"),
+                            (574u16, 2u8, true, "copy_data_properties_argc2_allowed"),
+                            (574u16, 1u8, false, "copy_data_properties_argc1_forbidden"),
                         ] {
                             cases.push(LeanCase {
                                 desc: format!("{}.{}", spec.name, label),
                                 code: build_stream(
                                     spec,
-                                    &[
-                                        (off, bid.to_le_bytes().to_vec()),
-                                        (5, vec![argc]),
-                                    ],
+                                    &[(off, bid.to_le_bytes().to_vec()), (5, vec![argc])],
                                 ),
                                 expect_rust_ok: allow,
                                 expect_lean_ok: allow,

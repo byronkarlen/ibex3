@@ -70,11 +70,7 @@ fn collect_readdir(
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
-        let parent = path
-            .parent()
-            .unwrap_or(root)
-            .to_string_lossy()
-            .into_owned();
+        let parent = path.parent().unwrap_or(root).to_string_lossy().into_owned();
         let name = if recursive {
             rel
         } else {
@@ -92,8 +88,18 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
     match op {
         OP_FS_READ_FILE => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            if let Some(vfs_bytes) = EMBEDDED_VFS.with(|v| v.borrow().read_file(&path).map(|b| b.to_vec())) {
+            if let Some(vfs_bytes) =
+                EMBEDDED_VFS.with(|v| v.borrow().read_file(&path).map(|b| b.to_vec()))
+            {
                 return alloc_u8_array(vm, vfs_bytes);
+            }
+            if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, true)))) {
+                return Err(throw_errno(
+                    vm,
+                    &io::Error::from_raw_os_error(libc::EISDIR),
+                    "read",
+                    Some(&path),
+                ));
             }
             let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             alloc_u8_array(vm, bytes)
@@ -116,6 +122,14 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                         .map_err(|_| throw_io(vm, "Out of memory allocating string")),
                     Err(s) => alloc_str_val(vm, &s),
                 };
+            }
+            if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, true)))) {
+                return Err(throw_errno(
+                    vm,
+                    &io::Error::from_raw_os_error(libc::EISDIR),
+                    "read",
+                    Some(&path),
+                ));
             }
             let bytes = fs::read(&path).map_err(|e| throw_errno(vm, &e, "open", Some(&path)))?;
             if bytes.is_ascii() {
@@ -166,7 +180,16 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 let r_o = vm.push_root(Value::from_object(obj));
                 let set_res = (|| -> Result<(), Value> {
                     set_prop(vm, r_o, "size", Value::from_f64(size as f64))?;
-                    set_prop(vm, r_o, "mode", Value::from_f64(if is_dir { 0o40555 as f64 } else { 0o100444 as f64 }))?;
+                    set_prop(
+                        vm,
+                        r_o,
+                        "mode",
+                        Value::from_f64(if is_dir {
+                            0o40555 as f64
+                        } else {
+                            0o100444 as f64
+                        }),
+                    )?;
                     set_prop(vm, r_o, "mtimeMs", Value::from_f64(0.0))?;
                     set_prop(vm, r_o, "isFile", Value::from_bool(!is_dir))?;
                     set_prop(vm, r_o, "isDirectory", Value::from_bool(is_dir))?;
@@ -195,7 +218,11 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 meta.mode() as f64
             };
             #[cfg(not(unix))]
-            let mode = if meta.is_dir() { 0o40755 as f64 } else { 0o100644 as f64 };
+            let mode = if meta.is_dir() {
+                0o40755 as f64
+            } else {
+                0o100644 as f64
+            };
 
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| throw_io(vm, "OOM"))?;
@@ -206,7 +233,12 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 set_prop(vm, r_o, "mtimeMs", Value::from_f64(mtime_ms))?;
                 set_prop(vm, r_o, "isFile", Value::from_bool(meta.is_file()))?;
                 set_prop(vm, r_o, "isDirectory", Value::from_bool(meta.is_dir()))?;
-                set_prop(vm, r_o, "isSymlink", Value::from_bool(meta.file_type().is_symlink()))
+                set_prop(
+                    vm,
+                    r_o,
+                    "isSymlink",
+                    Value::from_bool(meta.file_type().is_symlink()),
+                )
             })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
@@ -223,6 +255,13 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                     .into_iter()
                     .map(|(n, p, f, d)| (n, p, f, d, false))
                     .collect();
+            } else if EMBEDDED_VFS.with(|v| matches!(v.borrow().stat(&path), Some((_, false)))) {
+                return Err(throw_errno(
+                    vm,
+                    &io::Error::from_raw_os_error(libc::ENOTDIR),
+                    "scandir",
+                    Some(&path),
+                ));
             } else {
                 let root = Path::new(&path);
                 collect_readdir(root, root, recursive, &mut entries)
@@ -342,8 +381,7 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         OP_FS_RENAME => {
             let old_p = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let new_p = to_string_val(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            fs::rename(&old_p, &new_p)
-                .map_err(|e| throw_errno(vm, &e, "rename", Some(&old_p)))?;
+            fs::rename(&old_p, &new_p).map_err(|e| throw_errno(vm, &e, "rename", Some(&old_p)))?;
             Ok(Value::UNDEFINED)
         }
         OP_FS_COPY_FILE => {
@@ -387,8 +425,8 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
         }
         OP_FS_READLINK => {
             let path = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let target = fs::read_link(&path)
-                .map_err(|e| throw_errno(vm, &e, "readlink", Some(&path)))?;
+            let target =
+                fs::read_link(&path).map_err(|e| throw_errno(vm, &e, "readlink", Some(&path)))?;
             alloc_str_val(vm, &target.to_string_lossy())
         }
         OP_FS_OPEN => {
@@ -401,16 +439,36 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
                 .unwrap_or_else(|| "r".to_string());
             let mut opts = OpenOptions::new();
             match flags.as_str() {
-                "r" | "rs" | "sr" => { opts.read(true); }
-                "r+" | "rs+" | "sr+" => { opts.read(true).write(true); }
-                "w" => { opts.write(true).create(true).truncate(true); }
-                "wx" | "xw" => { opts.write(true).create_new(true); }
-                "w+" => { opts.read(true).write(true).create(true).truncate(true); }
-                "wx+" | "xw+" => { opts.read(true).write(true).create_new(true); }
-                "a" => { opts.append(true).create(true); }
-                "ax" | "xa" => { opts.append(true).create_new(true); }
-                "a+" => { opts.read(true).append(true).create(true); }
-                _ => { opts.read(true); }
+                "r" | "rs" | "sr" => {
+                    opts.read(true);
+                }
+                "r+" | "rs+" | "sr+" => {
+                    opts.read(true).write(true);
+                }
+                "w" => {
+                    opts.write(true).create(true).truncate(true);
+                }
+                "wx" | "xw" => {
+                    opts.write(true).create_new(true);
+                }
+                "w+" => {
+                    opts.read(true).write(true).create(true).truncate(true);
+                }
+                "wx+" | "xw+" => {
+                    opts.read(true).write(true).create_new(true);
+                }
+                "a" => {
+                    opts.append(true).create(true);
+                }
+                "ax" | "xa" => {
+                    opts.append(true).create_new(true);
+                }
+                "a+" => {
+                    opts.read(true).append(true).create(true);
+                }
+                _ => {
+                    opts.read(true);
+                }
             }
             let file = opts
                 .open(&path)
@@ -428,8 +486,11 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             const MAX_READ_FD_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
             let fd = args.first().and_then(|v| v.as_f64()).unwrap_or(-1.0) as i32;
             let raw_max_len = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if !raw_max_len.is_finite() || raw_max_len < 0.0 || raw_max_len > MAX_READ_FD_BYTES {
-                return Err(throw_io(vm, "fs.readSync: length out of range (0..=64 MiB)"));
+            if !raw_max_len.is_finite() || !(0.0..=MAX_READ_FD_BYTES).contains(&raw_max_len) {
+                return Err(throw_io(
+                    vm,
+                    "fs.readSync: length out of range (0..=64 MiB)",
+                ));
             }
             let max_len = raw_max_len as usize;
             let pos = match args.get(2).and_then(|v| v.as_f64()) {
@@ -441,10 +502,9 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             };
             let res: io::Result<Vec<u8>> = FD_TABLE.with(|t| {
                 let mut t = t.borrow_mut();
-                let f = t
-                    .1
-                    .get_mut(&fd)
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+                let f =
+                    t.1.get_mut(&fd)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
                 if let Some(off) = pos {
                     f.seek(SeekFrom::Start(off))?;
                 }
@@ -461,17 +521,19 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
             let pos = match args.get(2).and_then(|v| v.as_f64()) {
                 Some(n) if !n.is_finite() || n < 0.0 => {
-                    return Err(throw_io(vm, "fs.writeSync: negative or non-finite position"));
+                    return Err(throw_io(
+                        vm,
+                        "fs.writeSync: negative or non-finite position",
+                    ));
                 }
                 Some(n) => Some(n as u64),
                 None => None,
             };
             let res: io::Result<usize> = FD_TABLE.with(|t| {
                 let mut t = t.borrow_mut();
-                let f = t
-                    .1
-                    .get_mut(&fd)
-                    .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+                let f =
+                    t.1.get_mut(&fd)
+                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
                 if let Some(off) = pos {
                     f.seek(SeekFrom::Start(off))?;
                 }
@@ -498,10 +560,9 @@ pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value>
             let meta = FD_TABLE
                 .with(|t| {
                     let t = t.borrow();
-                    let f = t
-                        .1
-                        .get(&fd)
-                        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+                    let f =
+                        t.1.get(&fd)
+                            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
                     f.metadata()
                 })
                 .map_err(|e| throw_errno(vm, &e, "fstat", None))?;

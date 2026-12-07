@@ -407,7 +407,7 @@ unsafe fn read_own_slot_sv(cage: *const u8, obj_ptr: HeapPtr32, icap: u32, slot:
     }
 }
 
-fn ensure_enum_cache_charged(vm: &mut Vm, shape_id: u32) -> Result<(), Value> {
+pub(crate) fn ensure_enum_cache_charged(vm: &mut Vm, shape_id: u32) -> Result<(), Value> {
     if vm.shapes.get(shape_id).enum_cache.is_none() {
         let est = core::mem::size_of::<crate::shape::ShapeEnumCache>()
             .saturating_add((vm.shapes.get(shape_id).prop_count as usize).saturating_mul(8));

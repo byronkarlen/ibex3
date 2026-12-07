@@ -169,15 +169,32 @@ pub fn call_builtin(
                         return Ok(Value::TRUE);
                     }
                     let is_boxed_idx = !vm.roots.atoms.is_hidden_atom(atom)
-                        && vm.roots.atoms.get_str(atom).as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        && vm
+                            .roots
+                            .atoms
+                            .get_str(atom)
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_digit)
                         && crate::es2024_ops::boxed_string_indices(vm, raw_obj).is_some();
                     if !is_boxed_idx {
                         if raw_key.is_string() && !vm.shapes.is_dict(sh) {
-                            let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+                            let proto = unsafe {
+                                (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto
+                            };
                             let proto_absent = proto.is_null()
                                 || (proto == vm.roots.intrinsics.object_proto && {
-                                    let op_sh = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).header.extra };
-                                    let op_pr = unsafe { (*(vm.heap.ptr_to_raw(proto) as *const ibex_heap::ObjectCell)).proto };
+                                    let op_sh = unsafe {
+                                        (*(vm.heap.ptr_to_raw(proto)
+                                            as *const ibex_heap::ObjectCell))
+                                            .header
+                                            .extra
+                                    };
+                                    let op_pr = unsafe {
+                                        (*(vm.heap.ptr_to_raw(proto)
+                                            as *const ibex_heap::ObjectCell))
+                                            .proto
+                                    };
                                     op_pr.is_null() && vm.shapes.lookup(op_sh, atom).is_none()
                                 });
                             if proto_absent {
@@ -442,7 +459,11 @@ pub fn call_builtin(
         BuiltinId::MathCeil => Ok(Value::from_f64(crate::coerce::to_number(vm, arg0)?.ceil())),
         BuiltinId::MathRound => {
             let x = crate::coerce::to_number(vm, arg0)?;
-            let r = if x.is_nan() || x.is_infinite() || x == 0.0 || x.abs() >= 4_503_599_627_370_496.0 {
+            let r = if x.is_nan()
+                || x.is_infinite()
+                || x == 0.0
+                || x.abs() >= 4_503_599_627_370_496.0
+            {
                 x
             } else if x > 0.0 && x < 0.5 {
                 0.0
@@ -903,10 +924,9 @@ pub fn call_builtin(
         BuiltinId::ArrayBufferSlice => {
             crate::typed_array::builtin_array_buffer_slice(vm, this_val, args)
         }
-        BuiltinId::HardenExportGraph => {
-            crate::lockdown::builtin_harden_export_graph(vm, args)
-        }
+        BuiltinId::HardenExportGraph => crate::lockdown::builtin_harden_export_graph(vm, args),
         BuiltinId::CreateDataProperty => builtin_create_data_property(vm, args),
+        BuiltinId::CopyDataProperties => builtin_copy_data_properties(vm, args),
         BuiltinId::AwaitPromiseThen => crate::promise_es2024::builtin_await_promise_then(vm, args),
         BuiltinId::AsyncFromSyncFulfill => {
             crate::promise_es2024::builtin_async_from_sync_fulfill(vm, args, bound_cap)
@@ -952,6 +972,27 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
     let h_val = scope.root(val);
     let key_live = scope.get(h_key);
     let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key_live)?;
+    let o_live = scope.get(h_obj);
+    let k_live = scope.get(h_key);
+    let v_live = scope.get(h_val);
+    create_data_property_by_atom(scope.vm(), o_live, Some(k_live), atom, v_live)
+}
+
+/// Core ES2024 §7.3.6 `CreateDataPropertyOrThrow(obj, atom, val)`.
+fn create_data_property_by_atom(
+    vm: &mut Vm,
+    obj: Value,
+    key_val: Option<Value>,
+    atom: u32,
+    val: Value,
+) -> Result<Value, Value> {
+    if !obj.is_object() {
+        return Err(vm.make_type_error("CreateDataProperty called on non-object"));
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_key = key_val.map(|k| scope.root(k));
+    let h_val = scope.root(val);
     let obj_live = scope.get(h_obj);
     let ptr = obj_live.as_ptr().unwrap();
     let hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -976,8 +1017,11 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
                 if is_proto {
                     scope.vm().shapes.bump_proto_epoch();
                     scope.vm().sync_epoch_and_caches();
-                } else if scope.get(h_key).is_string() && desc.slot <= 0x007f_ffff {
-                    let key_ptr = scope.get(h_key).as_ptr().unwrap();
+                } else if let Some(hk) = h_key
+                    && scope.get(hk).is_string()
+                    && desc.slot <= 0x007f_ffff
+                {
+                    let key_ptr = scope.get(hk).as_ptr().unwrap();
                     let vm_mut = scope.vm();
                     // @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — cache PROP_DEFAULT overwrite in by_val_put using absolute slot (bit 23)
                     crate::pic_cache::record_by_val_put(
@@ -997,20 +1041,30 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         } else {
             let icap = hdr.aux() as u32;
             let v_live = scope.get(h_val);
-            let proto = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
+            let proto = unsafe {
+                (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto
+            };
             let can_cache_add = !is_proto
-                && scope.get(h_key).is_string()
+                && h_key.is_some_and(|hk| scope.get(hk).is_string())
                 && (proto.is_null()
-                    || !crate::object::has_prop_by_atom(scope.vm(), Value::from_object(proto), atom));
+                    || !crate::object::has_prop_by_atom(
+                        scope.vm(),
+                        Value::from_object(proto),
+                        atom,
+                    ));
             crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if is_proto {
                 scope.vm().shapes.bump_proto_epoch();
                 scope.vm().sync_epoch_and_caches();
-            } else if can_cache_add {
+            } else if can_cache_add && let Some(hk) = h_key {
                 let ptr_live = scope.get(h_obj).as_ptr().unwrap();
-                let key_ptr = scope.get(h_key).as_ptr().unwrap();
-                let new_sh = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const ibex_heap::ObjectCell)).header.extra };
+                let key_ptr = scope.get(hk).as_ptr().unwrap();
+                let new_sh = unsafe {
+                    (*(scope.vm_ref().heap.ptr_to_raw(ptr_live) as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
+                };
                 if let Some(desc) = scope.vm_ref().shapes.lookup(new_sh, atom)
                     && desc.slot < 255
                     && !scope.vm_ref().shapes.is_dict(new_sh)
@@ -1057,6 +1111,157 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
     let o_live = scope.get(h_obj);
     let d_live = scope.get(h_desc);
     crate::descriptor::builtin_define_property(scope.vm(), o_live, key_val, d_live)
+}
+
+/// Builtin 574 (`CopyDataProperties(target, source)`): ES2024 §7.3.24 `CopyDataProperties`
+/// with empty `excludedItems`, used for object-literal spread (`{ ...src }`).
+/// Defines own writable/enumerable/configurable data properties via `CreateDataPropertyOrThrow`
+/// without invoking existing own or inherited setters on `target`.
+fn builtin_copy_data_properties(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let source = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    if !target.is_object() {
+        return Err(vm.make_type_error("CopyDataProperties called on non-object"));
+    }
+    if source.is_null() || source.is_undefined() {
+        return Ok(target);
+    }
+    let mut scope = vm.root_scope();
+    let h_tgt = scope.root(target);
+    let h_src = scope.root(source);
+
+    if source.is_string() {
+        let len = unsafe {
+            crate::string::string_parts(&scope.vm_ref().heap, source.as_ptr().unwrap()).2
+        };
+        if len > 32 {
+            scope
+                .vm()
+                .charge_runtime_fuel((len / 32) as u64)
+                .map_err(|_| Value::UNDEFINED)?;
+        }
+        for i in 0..len {
+            let s_ptr = scope.get_ptr(h_src);
+            let ch = unsafe {
+                let (bytes, two_byte, _, _) =
+                    crate::string::string_parts(&scope.vm_ref().heap, s_ptr);
+                if !two_byte {
+                    bytes[i as usize] as u16
+                } else {
+                    u16::from_le_bytes([bytes[(i as usize) * 2], bytes[(i as usize) * 2 + 1]])
+                }
+            };
+            let cp = if ch < 128 {
+                scope.vm().get_ascii_char_str(ch as u8)
+            } else if ch < 256 {
+                scope.vm().alloc_ascii(&[ch as u8])
+            } else {
+                scope.vm().alloc_utf16(&[ch])
+            }
+            .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+            let atom = scope.vm().roots.atoms.intern(&i.to_string());
+            let tgt_live = scope.get(h_tgt);
+            create_data_property_by_atom(scope.vm(), tgt_live, None, atom, Value::from_string(cp))?;
+        }
+        return Ok(scope.get(h_tgt));
+    }
+    if !source.is_object() {
+        return Ok(scope.get(h_tgt));
+    }
+
+    let src_ptr = scope.get_ptr(h_src);
+    let tgt_ptr = scope.get_ptr(h_tgt);
+    let src_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(src_ptr) as *const CellHeader) };
+    let tgt_hdr = unsafe { *(scope.vm_ref().heap.ptr_to_raw(tgt_ptr) as *const CellHeader) };
+    if src_ptr != tgt_ptr
+        && src_hdr.kind() == Some(CellKind::Object)
+        && tgt_hdr.kind() == Some(CellKind::Object)
+        && !scope.vm_ref().shapes.is_dict(src_hdr.extra)
+        && !scope.vm_ref().shapes.has_accessor(src_hdr.extra)
+    {
+        let src_sh = src_hdr.extra;
+        crate::object_fast::ensure_enum_cache_charged(scope.vm(), src_sh)?;
+        let (has_boxed_prim, n_str, n_sym) = {
+            let cache = scope
+                .vm_ref()
+                .shapes
+                .get(src_sh)
+                .enum_cache
+                .as_ref()
+                .unwrap();
+            (
+                cache.has_boxed_prim,
+                cache.str_keys.len(),
+                cache.sym_keys.len(),
+            )
+        };
+        if !has_boxed_prim {
+            let total_keys = n_str.saturating_add(n_sym);
+            if total_keys > 32 {
+                scope
+                    .vm()
+                    .charge_runtime_fuel((total_keys / 32) as u64)
+                    .map_err(|_| Value::UNDEFINED)?;
+            }
+            for k in 0..total_keys {
+                let (atom, slot) = {
+                    let c = scope
+                        .vm_ref()
+                        .shapes
+                        .get(src_sh)
+                        .enum_cache
+                        .as_ref()
+                        .unwrap();
+                    if k < n_str {
+                        c.str_keys[k]
+                    } else {
+                        c.sym_keys[k - n_str]
+                    }
+                };
+                let src_live = scope.get_ptr(h_src);
+                let val = crate::object::read_own_slot(scope.vm_ref(), src_live, slot);
+                let tgt_live = scope.get(h_tgt);
+                create_data_property_by_atom(scope.vm(), tgt_live, None, atom, val)?;
+            }
+            return Ok(scope.get(h_tgt));
+        }
+    }
+
+    // General ES2024 spec path: Proxy, Array, TypedArray, Closure, dict/accessor Object, boxed String.
+    let src_live = scope.get(h_src);
+    let keys_arr = crate::proxy::builtin_reflect(scope.vm(), 6, &[src_live])?;
+    let h_keys = scope.root(keys_arr);
+    let h_k = scope.root(Value::UNDEFINED);
+    let klen = array_len(scope.vm_ref(), scope.get_ptr(h_keys));
+    if klen > 32 {
+        scope
+            .vm()
+            .charge_runtime_fuel((klen / 32) as u64)
+            .map_err(|_| Value::UNDEFINED)?;
+    }
+    let a_enum = scope.vm().roots.atoms.intern("enumerable");
+    for i in 0..klen {
+        let key = array_get(scope.vm_ref(), scope.get_ptr(h_keys), i);
+        scope.set(h_k, key);
+        let key_live = scope.get(h_k);
+        let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key_live)?;
+        let src_now = scope.get(h_src);
+        let key_live = scope.get(h_k);
+        let desc =
+            crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), src_now, key_live)?;
+        if desc.is_undefined() || desc.is_null() {
+            continue;
+        }
+        let ev = crate::object::get_prop_result(scope.vm(), desc, a_enum, None)?;
+        if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), ev) } {
+            continue;
+        }
+        let src_now = scope.get(h_src);
+        let val = crate::object::get_prop_result(scope.vm(), src_now, atom, None)?;
+        let tgt_live = scope.get(h_tgt);
+        create_data_property_by_atom(scope.vm(), tgt_live, None, atom, val)?;
+    }
+    Ok(scope.get(h_tgt))
 }
 
 const MAX_APPLY_ARGS: usize = 262_144;

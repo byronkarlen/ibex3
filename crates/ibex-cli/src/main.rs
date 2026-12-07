@@ -191,7 +191,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 opts.timeout_ms = Some(parse_u64_flag("--timeout-ms", raw)?);
             }
             a if a.starts_with("--timeout-ms=") => {
-                opts.timeout_ms = Some(parse_u64_flag("--timeout-ms", &a["--timeout-ms=".len()..])?);
+                opts.timeout_ms =
+                    Some(parse_u64_flag("--timeout-ms", &a["--timeout-ms=".len()..])?);
             }
             "--max-heap-mb" => {
                 let raw = take_flag_value("--max-heap-mb", args, &mut i)?;
@@ -235,7 +236,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             #[cfg(feature = "inspect")]
             "--cpu-profile" => {
-                opts.cpu_profile = Some(take_flag_value("--cpu-profile", args, &mut i)?.to_string());
+                opts.cpu_profile =
+                    Some(take_flag_value("--cpu-profile", args, &mut i)?.to_string());
             }
             #[cfg(feature = "inspect")]
             a if a.starts_with("--cpu-profile=") => {
@@ -435,7 +437,12 @@ fn classify_vm_error(vm: &Vm, err: &VmError) -> (i32, CliErrorPayload, String) {
     }
 }
 
-fn emit_simple_failure(json_output: bool, exit_code: i32, kind: &'static str, message: String) -> ! {
+fn emit_simple_failure(
+    json_output: bool,
+    exit_code: i32,
+    kind: &'static str,
+    message: String,
+) -> ! {
     if json_output {
         let rep = JsonReport {
             ok: false,
@@ -559,38 +566,24 @@ fn main() {
                 format!("failed to read snapshot {snap_path}: {e}"),
             ),
         };
-        #[cfg(feature = "web")]
-        let restored = if web {
-            Vm::from_snapshot_with_natives(
-                &snap_bytes,
-                cfg.max_heap_bytes,
-                ibex_web_core::snapshot_natives(),
-            )
-        } else if !no_lockdown
-            && !allow_eval
-            && fuel_budget.is_none()
-            && now_ms.is_none()
-            && seed.is_none()
-            && tz_minutes.is_none()
-            && !json_output
-        {
-            Vm::from_snapshot(&snap_bytes, cfg.max_heap_bytes)
-        } else {
-            restore_snapshot(&snap_bytes, cfg)
+        #[cfg(feature = "web-core")]
+        let restored = {
+            #[cfg(feature = "web")]
+            let needs_web_natives = web || web_core;
+            #[cfg(not(feature = "web"))]
+            let needs_web_natives = web_core;
+            if needs_web_natives {
+                Vm::from_snapshot_with_config_and_natives(
+                    &snap_bytes,
+                    cfg,
+                    ibex_web_core::snapshot_natives(),
+                )
+            } else {
+                restore_snapshot(&snap_bytes, cfg)
+            }
         };
-        #[cfg(not(feature = "web"))]
-        let restored = if !no_lockdown
-            && !allow_eval
-            && fuel_budget.is_none()
-            && now_ms.is_none()
-            && seed.is_none()
-            && tz_minutes.is_none()
-            && !json_output
-        {
-            Vm::from_snapshot(&snap_bytes, cfg.max_heap_bytes)
-        } else {
-            restore_snapshot(&snap_bytes, cfg)
-        };
+        #[cfg(not(feature = "web-core"))]
+        let restored = restore_snapshot(&snap_bytes, cfg);
         match restored {
             Ok(v) => v,
             Err(e) => emit_simple_failure(
@@ -634,8 +627,8 @@ fn main() {
     }
     #[cfg(feature = "web")]
     if web && load_snap.is_none() {
-        if let Err(e) = ibex_web_core::install(&mut vm)
-            .and_then(|()| ibex_web_core::install_web_fetch(&mut vm))
+        if let Err(e) =
+            ibex_web_core::install(&mut vm).and_then(|()| ibex_web_core::install_web_fetch(&mut vm))
         {
             emit_simple_failure(
                 json_output,
@@ -650,6 +643,7 @@ fn main() {
     }
     #[cfg(feature = "web-core")]
     if web_core
+        && load_snap.is_none()
         && {
             #[cfg(feature = "web")]
             {
@@ -769,7 +763,10 @@ fn main() {
         .into_iter()
         .map(|v| vm.inspect_thrown(v))
         .collect();
-    if !allow_unhandled_rejections && exit_code == EXIT_OK && (!unhandled_reports.is_empty() || unhandled_overflow > 0) {
+    if !allow_unhandled_rejections
+        && exit_code == EXIT_OK
+        && (!unhandled_reports.is_empty() || unhandled_overflow > 0)
+    {
         if !json_output {
             for rep in &unhandled_reports {
                 eprintln!(
@@ -778,9 +775,7 @@ fn main() {
                 );
             }
             if unhandled_overflow > 0 {
-                eprintln!(
-                    "ibex3: ... and {unhandled_overflow} more unhandled promise rejections"
-                );
+                eprintln!("ibex3: ... and {unhandled_overflow} more unhandled promise rejections");
             }
         }
         exit_code = if unhandled_reports.iter().any(|r| r.is_cap_denied()) {
@@ -792,46 +787,74 @@ fn main() {
 
     // Format result string BEFORE any major-GC snapshot export so `last_val` is never read stale!
     let preformatted_result = if exit_code == EXIT_OK && (path.is_some() || call_entry.is_some()) {
-        Some(format_inspect(&vm, last_val, &InspectFormatOptions::console()))
+        Some(format_inspect(
+            &vm,
+            last_val,
+            &InspectFormatOptions::console(),
+        ))
     } else {
         None
     };
 
     #[cfg(feature = "inspect")]
     {
-        if let Some(mut prof) = ibex_inspect::Profiler::detach(&mut vm) {
-            if let Some(ref cpu_path) = cpu_profile
-                && let Err(e) = fs::File::create(cpu_path).and_then(|mut f| prof.write_cpuprofile(&mut f))
-            {
-                if !json_output {
-                    eprintln!("ibex3: failed to write CPU profile {cpu_path}: {e}");
-                }
+        let mut record_inspect_io_error = |reason: &'static str, msg: String| {
+            if !json_output {
+                eprintln!("ibex3: {msg}");
+            }
+            if exit_code == EXIT_OK {
                 exit_code = EXIT_USAGE_OR_IO;
             }
-            if let Some(ref fuel_path) = fuel_profile
-                && let Err(e) = fs::File::create(fuel_path).and_then(|mut f| prof.write_folded_fuel(&mut f))
-            {
-                if !json_output {
-                    eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
+            match &mut error_payload {
+                None => {
+                    error_payload = Some(CliErrorPayload::Simple {
+                        kind: "io",
+                        reason,
+                        message: msg,
+                    });
                 }
-                exit_code = EXIT_USAGE_OR_IO;
+                Some(CliErrorPayload::Simple { message, .. }) => {
+                    message.push_str("; ");
+                    message.push_str(&msg);
+                }
+                Some(_) => {}
+            }
+        };
+        if let Some(mut prof) = ibex_inspect::Profiler::detach(&mut vm) {
+            if let Some(ref cpu_path) = cpu_profile
+                && let Err(e) =
+                    fs::File::create(cpu_path).and_then(|mut f| prof.write_cpuprofile(&mut f))
+            {
+                record_inspect_io_error(
+                    "cpu_profile_write_failed",
+                    format!("failed to write CPU profile {cpu_path}: {e}"),
+                );
+            }
+            if let Some(ref fuel_path) = fuel_profile
+                && let Err(e) =
+                    fs::File::create(fuel_path).and_then(|mut f| prof.write_folded_fuel(&mut f))
+            {
+                record_inspect_io_error(
+                    "fuel_profile_write_failed",
+                    format!("failed to write fuel profile {fuel_path}: {e}"),
+                );
             }
         }
         if let Some(ref snap_path) = heap_snapshot {
             match fs::File::create(snap_path) {
                 Ok(mut f) => {
                     if let Err(e) = ibex_inspect::write_heap_snapshot(&mut vm, &mut f) {
-                        if !json_output {
-                            eprintln!("ibex3: failed to write heap snapshot {snap_path}: {e}");
-                        }
-                        exit_code = EXIT_USAGE_OR_IO;
+                        record_inspect_io_error(
+                            "heap_snapshot_write_failed",
+                            format!("failed to write heap snapshot {snap_path}: {e}"),
+                        );
                     }
                 }
                 Err(e) => {
-                    if !json_output {
-                        eprintln!("ibex3: failed to create {snap_path}: {e}");
-                    }
-                    exit_code = EXIT_USAGE_OR_IO;
+                    record_inspect_io_error(
+                        "heap_snapshot_write_failed",
+                        format!("failed to create heap snapshot {snap_path}: {e}"),
+                    );
                 }
             }
         }

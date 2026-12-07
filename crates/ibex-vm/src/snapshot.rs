@@ -17,11 +17,11 @@ use ibex_bc::verify_module_header;
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ExternalPayload, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
-    FLAG_EXTERNAL,
-    FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA, FLAG_IMMUTABLE_PROTO, FLAG_PROMISE_UNHANDLED,
-    FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell,
-    ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell, StringInlineCell,
-    StringSliceCell, TEMPLATE_END, TypedArrayCell, UpvalCell, WeakRefCell, align8,
+    FLAG_EXTERNAL, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA, FLAG_IMMUTABLE_PROTO,
+    FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell,
+    ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell, StringExternalCell,
+    StringInlineCell, StringSliceCell, TEMPLATE_END, TypedArrayCell, UpvalCell, WeakRefCell,
+    align8,
 };
 use ibex_value::{
     ETAG_BOOL, ETAG_EMPTY, ETAG_HOST_CAP, ETAG_MASK, ETAG_NULL, ETAG_SYMBOL, ETAG_UNDEFINED,
@@ -32,8 +32,8 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — IBS0 v11 4-way parallel checksum
-pub const SNAPSHOT_VERSION: u32 = 11;
+/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — IBS0 4-way parallel checksum
+pub const SNAPSHOT_VERSION: u32 = 12;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 /// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 v11 snapshots.
@@ -59,10 +59,22 @@ pub fn snapshot_checksum(bytes: &[u8]) -> u64 {
         let w1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
         let w2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
         let w3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
-        v0 = v0.wrapping_add(w0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-        v1 = v1.wrapping_add(w1.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-        v2 = v2.wrapping_add(w2.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-        v3 = v3.wrapping_add(w3.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        v0 = v0
+            .wrapping_add(w0.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        v1 = v1
+            .wrapping_add(w1.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        v2 = v2
+            .wrapping_add(w2.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
+        v3 = v3
+            .wrapping_add(w3.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1);
     }
 
     let mut h = if bytes.len() >= 32 {
@@ -411,10 +423,21 @@ fn scan_live_cells_for_snapshot(
             ));
         }
     }
-    // Also reject any HostCap held inside web_slots!
+    // Also reject any HostCap held inside web_slots or template_cache!
     if vm.roots.web_slots.iter().copied().any(val_is_host_cap) {
         return Err(VmError::Verify(
             "cannot save IBS0 snapshot containing live HostCap handles in web_slots".into(),
+        ));
+    }
+    if vm
+        .roots
+        .template_cache
+        .values()
+        .copied()
+        .any(val_is_host_cap)
+    {
+        return Err(VmError::Verify(
+            "cannot save IBS0 snapshot containing live HostCap handles in template_cache".into(),
         ));
     }
     Ok(regexp_ptrs)
@@ -494,13 +517,28 @@ pub fn save_snapshot_with_prelude_caps(
 
     // 2. AtomTable (strings + cached cell pointers + namespace kinds)
     w.u32(vm.roots.atoms.names.len() as u32);
-    for (i, (s, c)) in vm.roots.atoms.names.iter().zip(vm.roots.atoms.cells.iter()).enumerate() {
+    for (i, (s, c)) in vm
+        .roots
+        .atoms
+        .names
+        .iter()
+        .zip(vm.roots.atoms.cells.iter())
+        .enumerate()
+    {
         if let Some(u16s) = vm.roots.atoms.get_utf16(i as u32) {
-            w.str(s); w.u32(c.raw()); w.u8(4); w.u32(u16s.len() as u32);
-            for &u in u16s { w.u16(u); }
+            w.str(s);
+            w.u32(c.raw());
+            w.u8(4);
+            w.u32(u16s.len() as u32);
+            for &u in u16s {
+                w.u16(u);
+            }
         } else {
             let (tag, sid) = AtomTable::encode_kind(vm.roots.atoms.kind(i as u32));
-            w.str(s); w.u32(c.raw()); w.u8(tag); w.u32(sid);
+            w.str(s);
+            w.u32(c.raw());
+            w.u8(tag);
+            w.u32(sid);
         }
     }
 
@@ -697,6 +735,21 @@ pub fn save_snapshot_with_prelude_caps(
     for cap in prelude_caps {
         w.u32(cap.slot);
         w.u32(cap.generation);
+    }
+
+    // 11. Realm-side ES2024 tagged-template object cache (v12; sorted for determinism)
+    let mut tpl_entries: Vec<(u32, &str, Value)> = vm
+        .roots
+        .template_cache
+        .iter()
+        .map(|((mid, site), &val)| (*mid, site.as_str(), val))
+        .collect();
+    tpl_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    w.u32(tpl_entries.len() as u32);
+    for (mid, site, val) in tpl_entries {
+        w.u32(mid);
+        w.str(site);
+        w.u64(val.raw());
     }
 
     let checksum = snapshot_checksum(&w.0[HEADER_LEN..]);

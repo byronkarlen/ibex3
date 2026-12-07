@@ -103,7 +103,12 @@ pub(crate) enum LocaleDateMode {
     TimeOnly,
 }
 
-fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {
+fn def_method(
+    vm: &mut Vm,
+    target: HeapPtr32,
+    name: &str,
+    id: BuiltinId,
+) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
     let fn_ptr = alloc_native_fn(vm, id as u32, name, 0)?;
     let atom = vm.roots.atoms.intern(name);
@@ -126,19 +131,34 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     let nf_proto = alloc_object_with_proto(vm, op, 4)?;
     let r_nfp = vm.push_root(Value::from_object(nf_proto));
-    def_method(vm, vm.root_at(r_nfp).as_ptr().unwrap(), "format", BuiltinId::IntlNumberFormatFormat)?;
+    def_method(
+        vm,
+        vm.root_at(r_nfp).as_ptr().unwrap(),
+        "format",
+        BuiltinId::IntlNumberFormatFormat,
+    )?;
     def_method(
         vm,
         vm.root_at(r_nfp).as_ptr().unwrap(),
         "resolvedOptions",
         BuiltinId::IntlNumberFormatResolvedOptions,
     )?;
-    let nf_ctor = alloc_native_fn(vm, BuiltinId::IntlNumberFormatCtor as u32, "NumberFormat", 0)?;
+    let nf_ctor = alloc_native_fn(
+        vm,
+        BuiltinId::IntlNumberFormatCtor as u32,
+        "NumberFormat",
+        0,
+    )?;
     let r_nfc = vm.push_root(Value::from_object(nf_ctor));
     let nfp_v = vm.root_at(r_nfp);
     def_val(vm, vm.root_at(r_nfc).as_ptr().unwrap(), "prototype", nfp_v)?;
     let nfc_v = vm.root_at(r_nfc);
-    def_val(vm, vm.root_at(r_nfp).as_ptr().unwrap(), "constructor", nfc_v)?;
+    def_val(
+        vm,
+        vm.root_at(r_nfp).as_ptr().unwrap(),
+        "constructor",
+        nfc_v,
+    )?;
 
     let op = vm.roots.intrinsics.object_proto;
     let dtf_proto = alloc_object_with_proto(vm, op, 4)?;
@@ -155,20 +175,49 @@ pub fn init_intl_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         "resolvedOptions",
         BuiltinId::IntlDateTimeFormatResolvedOptions,
     )?;
-    let dtf_ctor =
-        alloc_native_fn(vm, BuiltinId::IntlDateTimeFormatCtor as u32, "DateTimeFormat", 0)?;
+    let dtf_ctor = alloc_native_fn(
+        vm,
+        BuiltinId::IntlDateTimeFormatCtor as u32,
+        "DateTimeFormat",
+        0,
+    )?;
     let r_dtfc = vm.push_root(Value::from_object(dtf_ctor));
     let dtfp_v = vm.root_at(r_dtfp);
-    def_val(vm, vm.root_at(r_dtfc).as_ptr().unwrap(), "prototype", dtfp_v)?;
+    def_val(
+        vm,
+        vm.root_at(r_dtfc).as_ptr().unwrap(),
+        "prototype",
+        dtfp_v,
+    )?;
     let dtfc_v = vm.root_at(r_dtfc);
-    def_val(vm, vm.root_at(r_dtfp).as_ptr().unwrap(), "constructor", dtfc_v)?;
+    def_val(
+        vm,
+        vm.root_at(r_dtfp).as_ptr().unwrap(),
+        "constructor",
+        dtfc_v,
+    )?;
 
     let intl_ptr = vm.root_at(r_intl).as_ptr().unwrap();
-    def_method(vm, intl_ptr, "getCanonicalLocales", BuiltinId::IntlGetCanonicalLocales)?;
+    def_method(
+        vm,
+        intl_ptr,
+        "getCanonicalLocales",
+        BuiltinId::IntlGetCanonicalLocales,
+    )?;
     let nfc_v = vm.root_at(r_nfc);
-    def_val(vm, vm.root_at(r_intl).as_ptr().unwrap(), "NumberFormat", nfc_v)?;
+    def_val(
+        vm,
+        vm.root_at(r_intl).as_ptr().unwrap(),
+        "NumberFormat",
+        nfc_v,
+    )?;
     let dtfc_v = vm.root_at(r_dtfc);
-    def_val(vm, vm.root_at(r_intl).as_ptr().unwrap(), "DateTimeFormat", dtfc_v)?;
+    def_val(
+        vm,
+        vm.root_at(r_intl).as_ptr().unwrap(),
+        "DateTimeFormat",
+        dtfc_v,
+    )?;
 
     let intl_v = vm.root_at(r_intl);
     let g = vm.roots.intrinsics.global_obj;
@@ -378,11 +427,7 @@ fn lookup_intl_proto(vm: &mut Vm, ctor_name: &str) -> HeapPtr32 {
     vm.roots.intrinsics.object_proto
 }
 
-pub(crate) fn format_number_locale(
-    vm: &mut Vm,
-    num: f64,
-    args: &[Value],
-) -> Result<Value, Value> {
+pub(crate) fn format_number_locale(vm: &mut Vm, num: f64, args: &[Value]) -> Result<Value, Value> {
     let locales = extract_locale_list(vm, args.first().copied())?;
     let opts = parse_nf_options(vm, args.get(1).copied())?;
     let nf = NumberFormatter::try_new(&locales, &vm.host_env.default_locale, opts)
@@ -467,11 +512,16 @@ fn attach_bound_format(
         Value::from_object(nf)
     };
     let r_target = vm.push_root(target_v);
-    let bound = alloc_native_fn(vm, BuiltinId::BoundCallback as u32, "bound format", u32::MAX)
-        .map_err(|_| {
-            vm.pop_roots(r_target);
-            vm.make_range_error("Out of memory")
-        })?;
+    let bound = alloc_native_fn(
+        vm,
+        BuiltinId::BoundCallback as u32,
+        "bound format",
+        u32::MAX,
+    )
+    .map_err(|_| {
+        vm.pop_roots(r_target);
+        vm.make_range_error("Out of memory")
+    })?;
     let target_live = vm.root_at(r_target);
     let obj_live = vm.root_at(obj_root);
     vm.attach_bound_callback(
@@ -513,8 +563,12 @@ pub(crate) fn dispatch_intl(
         BuiltinId::IntlGetCanonicalLocales => {
             let req = extract_locale_list(vm, args.first().copied())?;
             let canonical = get_canonical_locales(&req).map_err(|e| vm.make_range_error(&e))?;
-            let arr = alloc_array(vm, canonical.len().max(4), ibex_heap::ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            let arr = alloc_array(
+                vm,
+                canonical.len().max(4),
+                ibex_heap::ElementsKind::PackedValues,
+            )
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_arr = vm.push_root(Value::from_object(arr));
             for tag in &canonical {
                 let s = vm
@@ -665,10 +719,8 @@ pub(crate) fn dispatch_intl(
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_object() => {
-                    let a_ms = vm.roots.atoms.intern_internal("\0@date_ms");
-                    let d = get_prop_by_atom(vm, v, a_ms);
-                    if d.is_number() {
-                        d.as_f64().unwrap_or(f64::NAN)
+                    if let Some(d) = crate::date::read_own_date_ms(vm, v) {
+                        d
                     } else {
                         value_to_number(vm, v)
                     }

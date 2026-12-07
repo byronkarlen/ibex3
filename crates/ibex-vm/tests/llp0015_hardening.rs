@@ -274,7 +274,14 @@ fn llp0015_ept_contains_in_cage_attacker_corruption_across_kinds_and_bounds() {
 
     // 1. Cross-kind EPT handle confusion (T1b attacker swaps handles between cell kinds):
     //    EPT tags MUST reject every mismatched kind cleanly without touching backing memory.
-    let bad_handles = [0u32, orig_str_h, orig_bi_h, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff];
+    let bad_handles = [
+        0u32,
+        orig_str_h,
+        orig_bi_h,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+    ];
     for &bh in &bad_handles {
         unsafe {
             let tc = vm.heap.ptr_to_raw(ta_ptr) as *mut TypedArrayCell;
@@ -317,12 +324,18 @@ fn llp0015_ept_contains_in_cage_attacker_corruption_across_kinds_and_bounds() {
         let sc = vm.heap.ptr_to_raw(str_ptr) as *mut StringExternalCell;
         (*sc).ept_handle = orig_ta_h; // BUFFER handle in STRING cell -> MUST reject!
         let s = ibex_vm::string::heap_string_to_rust(&vm.heap, str_ptr);
-        assert!(s.is_empty(), "BUFFER EPT handle in StringExternalCell MUST resolve empty");
+        assert!(
+            s.is_empty(),
+            "BUFFER EPT handle in StringExternalCell MUST resolve empty"
+        );
 
         (*sc).ept_handle = orig_str_h;
         (*sc).byte_len = 0xffff_fff0; // exceeds kernel EPT byte_len -> MUST reject!
         let s2 = ibex_vm::string::heap_string_to_rust(&vm.heap, str_ptr);
-        assert!(s2.is_empty(), "oversized cage byte_len MUST be rejected by EPT");
+        assert!(
+            s2.is_empty(),
+            "oversized cage byte_len MUST be rejected by EPT"
+        );
 
         // Leave byte_len VALID (20000), corrupt ONLY header.extra (UTF-16 length) past host allocation!
         (*sc).byte_len = 20000;
@@ -362,30 +375,60 @@ fn llp0015_ept_contains_in_cage_attacker_corruption_across_kinds_and_bounds() {
         let host_slice = b"borrowed_seam_payload_for_gc_invalidation";
         let bh = unsafe { vm.heap.register_borrowed_arena_string(host_slice) };
         vm.sync_state_from_heap();
-        assert!(vm.heap.ept.resolve(bh, ibex_heap::EPT_KIND_STRING).is_some());
+        assert!(
+            vm.heap
+                .ept
+                .resolve(bh, ibex_heap::EPT_KIND_STRING)
+                .is_some()
+        );
         vm.sync_heap_from_state();
         vm.heap.collect_minor(&mut vm.roots).unwrap();
         vm.sync_state_from_heap();
         assert!(
-            vm.heap.ept.resolve(bh, ibex_heap::EPT_KIND_STRING).is_none(),
+            vm.heap
+                .ept
+                .resolve(bh, ibex_heap::EPT_KIND_STRING)
+                .is_none(),
             "borrowed arena EPT handle MUST be invalidated after minor GC"
         );
 
         let (ext_id, h_gen1) = vm
-            .alloc_external_gc(vec![0x11u8; 32].into_boxed_slice(), ibex_heap::EPT_KIND_BUFFER)
+            .alloc_external_gc(
+                vec![0x11u8; 32].into_boxed_slice(),
+                ibex_heap::EPT_KIND_BUFFER,
+            )
             .unwrap();
-        assert!(vm.heap.ept.resolve(h_gen1, ibex_heap::EPT_KIND_BUFFER).is_some());
+        assert!(
+            vm.heap
+                .ept
+                .resolve(h_gen1, ibex_heap::EPT_KIND_BUFFER)
+                .is_some()
+        );
         vm.heap.release_external(ext_id);
         let (ext_id2, h_gen2) = vm
-            .alloc_external_gc(vec![0x22u8; 32].into_boxed_slice(), ibex_heap::EPT_KIND_BUFFER)
+            .alloc_external_gc(
+                vec![0x22u8; 32].into_boxed_slice(),
+                ibex_heap::EPT_KIND_BUFFER,
+            )
             .unwrap();
         assert_eq!(ext_id, ext_id2, "freelist should recycle slot");
-        assert_ne!(h_gen1, h_gen2, "recycled slot MUST receive a distinct generation tag");
+        assert_ne!(
+            h_gen1, h_gen2,
+            "recycled slot MUST receive a distinct generation tag"
+        );
         assert!(
-            vm.heap.ept.resolve(h_gen1, ibex_heap::EPT_KIND_BUFFER).is_none(),
+            vm.heap
+                .ept
+                .resolve(h_gen1, ibex_heap::EPT_KIND_BUFFER)
+                .is_none(),
             "stale generation handle MUST NOT resolve recycled EPT slot"
         );
-        assert!(vm.heap.ept.resolve(h_gen2, ibex_heap::EPT_KIND_BUFFER).is_some());
+        assert!(
+            vm.heap
+                .ept
+                .resolve(h_gen2, ibex_heap::EPT_KIND_BUFFER)
+                .is_some()
+        );
         vm.heap.release_external(ext_id2);
     }
 
@@ -410,11 +453,8 @@ fn llp0015_ept_contains_in_cage_attacker_corruption_across_kinds_and_bounds() {
         let hdr = vm.heap.ptr_to_raw(fn_ptr) as *mut ibex_heap::CellHeader;
         (*hdr).extra = 0x7fff_0000;
     }
-    let call_forged = ibex_compile::compile_source(
-        "extFn();",
-        &ibex_compile::CompileOptions::default(),
-    )
-    .unwrap();
+    let call_forged =
+        ibex_compile::compile_source("extFn();", &ibex_compile::CompileOptions::default()).unwrap();
     let err = vm.run_module(call_forged);
     assert!(
         err.is_err(),
@@ -574,6 +614,7 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
                 570 => argc == 1,
                 571 => argc == 3,
                 572 => argc == 2 || argc == 3,
+                574 => argc == 2,
                 _ => false,
             };
             assert_eq!(
@@ -587,7 +628,7 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
             allowed_ids += 1;
         }
     }
-    assert_eq!(allowed_ids, 34);
+    assert_eq!(allowed_ids, 35);
 
     // 4. CapTableCore pure state machine parity (matches formal/verus/cap_table_proofs.rs).
     let mut core = ibex_vm::cap_table_core::CapTableCore::new();
@@ -605,22 +646,55 @@ fn llp0015_verus_and_lean_proof_lockstep_parity() {
     let (h3, _, new3) = core.try_alloc_slot().unwrap();
     assert!(!new3 && h3.slot == h1.slot && h3.generation > h1.generation);
     assert!(!core.is_valid(h1) && core.is_valid(h3));
-    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)), Some(h3));
-    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h1.generation)), None);
+    assert_eq!(
+        core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)),
+        Some(h3)
+    );
+    assert_eq!(
+        core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h1.generation)),
+        None
+    );
     core.revoke_all();
     assert!(!core.is_valid(h2) && !core.is_valid(h3));
-    assert_eq!(core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)), None);
+    assert_eq!(
+        core.authorize_invoke(h3.slot, ibex_vm::CapTable::gen_tag(h3.generation)),
+        None
+    );
     // clear() bumps epoch, invalidates all handles, and advances active slot generations:
     core.clear();
     assert_eq!(core.live_count(), 0);
     // bind_prelude_meta enforces generation 1..=65_535, slot < max_caps, and no duplicate live slot:
-    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 0, generation: 0 }).is_err());
-    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 0, generation: 65_536 }).is_err());
-    assert!(core.bind_prelude_meta(ibex_vm::CapSlot { slot: 2, generation: 1 }).is_err());
-    let p0 = ibex_vm::CapSlot { slot: 0, generation: 7 };
+    assert!(
+        core.bind_prelude_meta(ibex_vm::CapSlot {
+            slot: 0,
+            generation: 0
+        })
+        .is_err()
+    );
+    assert!(
+        core.bind_prelude_meta(ibex_vm::CapSlot {
+            slot: 0,
+            generation: 65_536
+        })
+        .is_err()
+    );
+    assert!(
+        core.bind_prelude_meta(ibex_vm::CapSlot {
+            slot: 2,
+            generation: 1
+        })
+        .is_err()
+    );
+    let p0 = ibex_vm::CapSlot {
+        slot: 0,
+        generation: 7,
+    };
     assert!(core.bind_prelude_meta(p0).is_ok());
     assert!(core.is_valid(p0));
-    assert!(core.bind_prelude_meta(p0).is_err(), "duplicate live slot must be rejected");
+    assert!(
+        core.bind_prelude_meta(p0).is_err(),
+        "duplicate live slot must be rejected"
+    );
 }
 
 #[test]
@@ -632,7 +706,8 @@ fn llp0015_m6_local_short_borrow_and_vm_scratch_pilot() {
     })
     .unwrap();
     let before = vm.heap.charged_bytes();
-    let mut scratch = ibex_vm::root::VmScratch::<u64>::try_with_capacity(&mut vm.heap, 1024).unwrap();
+    let mut scratch =
+        ibex_vm::root::VmScratch::<u64>::try_with_capacity(&mut vm.heap, 1024).unwrap();
     assert!(vm.heap.charged_bytes() >= before + 1024 * 8);
     for i in 0..1024u64 {
         scratch.try_push(&mut vm.heap, i).unwrap();

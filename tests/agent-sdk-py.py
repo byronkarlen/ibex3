@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end Python SDK suite for ibex3-agent (LLP 0017.000 - 0017.003)."""
+import errno
 import hashlib
 import json
 import os
@@ -336,7 +337,71 @@ export const FACTOR: number = 3;
     print("  PASS  python-sdk-preludes-and-artifact-json")
 
 
+def test_path_resolution_and_prepared_result_schema():
+    print("[py] 3. PATH resolution for bare worker name, missing worker ENOENT, and run_prepared result_schema...")
+    orig_path = os.environ.get("PATH")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            decoy_dir = os.path.join(tmp, "decoy")
+            bin_dir = os.path.join(tmp, "custom-bin")
+            os.makedirs(decoy_dir)
+            os.makedirs(bin_dir)
+            decoy = os.path.join(decoy_dir, "ibex3-agent")
+            with open(decoy, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(decoy, 0o644)  # non-executable decoy must be skipped
+            os.symlink(os.path.abspath(BIN), os.path.join(bin_dir, "ibex3-agent"))
+
+            os.environ["PATH"] = f"{decoy_dir}{os.pathsep}{bin_dir}"
+            with IbexAgentClient(sandbox_os=SANDBOX_OS, read_timeout_s=15.0) as client:
+                chk = client.check("return 1 + 2;")
+                assert chk["ok"], chk
+
+                # Verify run_prepared enforces result_schema & rollback_on_invalid_result identically to run()
+                direct_bad = client.run("return 42;", result_schema={"type": "string"})
+                assert not direct_bad["ok"], direct_bad
+                assert direct_bad["error"]["kind"] == "result_schema_invalid", direct_bad
+
+                prep = client.prepare("const preparedGhost = 99; return 42;")
+                prep_id = prep["preparedId"]
+                prep_bad = client.run_prepared(
+                    prep_id,
+                    result_schema={"type": "string"},
+                    rollback_on_invalid_result=True,
+                )
+                assert not prep_bad["ok"], prep_bad
+                assert prep_bad["error"]["kind"] == "result_schema_invalid", prep_bad
+                desc = client.describe()
+                assert not any(b["name"] == "preparedGhost" for b in desc.get("bindings", [])), desc
+
+                prep_ok = client.run_prepared(prep_id, result_schema={"type": "number"})
+                assert prep_ok["ok"] and prep_ok["result"] == 42, prep_ok
+
+        # Genuinely missing bare executable fails cleanly with FileNotFoundError (ENOENT)
+        try:
+            IbexAgentClient(binary="ibex3-agent-definitely-missing-xyz")
+            raise AssertionError("expected FileNotFoundError for missing bare binary")
+        except FileNotFoundError as exc:
+            assert exc.errno == errno.ENOENT, exc
+
+        # Empty PATH must fail cleanly without falling back to system directories
+        os.environ["PATH"] = ""
+        try:
+            IbexAgentClient()
+            raise AssertionError("expected FileNotFoundError when PATH is empty")
+        except FileNotFoundError as exc:
+            assert exc.errno == errno.ENOENT, exc
+    finally:
+        if orig_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = orig_path
+
+    print("  PASS  python-sdk-path-and-prepared-schema")
+
+
 if __name__ == "__main__":
     test_core_durability_midturn_get_plan_commit_resume_check()
     test_preludes_and_artifact_json()
-    print("Python SDK E2E summary: 2/2 passed, 0 failed.")
+    test_path_resolution_and_prepared_result_schema()
+    print("Python SDK E2E summary: 3/3 passed, 0 failed.")

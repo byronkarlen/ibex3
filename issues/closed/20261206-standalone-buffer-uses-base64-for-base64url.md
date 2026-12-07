@@ -1,6 +1,7 @@
 # Standalone Buffer emits standard Base64 and rejects valid Base64URL input
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Kept base64 and base64url distinct in crates/ibex-standalone/js/cli_core.js with unpadded URL-safe encoding and lookup-table decoding matching Node.
 **Systems:** Standalone CLI, Buffer encoding
 **Severity:** P2
 **Author:** Codex
@@ -12,4 +13,4 @@
 
 For bytes `fb ff`, `Buffer.toString("base64url")` returned `+/8=`. Node returned the URL-safe, unpadded `-_8`. Giving the latter spelling to the Ibex decoder raised InvalidCharacterError, while Node decoded the original two bytes.
 
-The shim normalizes both encoding names onto the same standard Base64 implementation. Preserve the selected alphabet and padding behavior in both directions. [Standalone Buffer, lines 57–74 and 149–152](../crates/ibex-standalone/js/cli_core.js)
+The shim normalizes both encoding names onto the same standard Base64 implementation. Preserve the selected alphabet and padding behavior in both directions. [Standalone Buffer, lines 57–74 and 149–152](../../crates/ibex-standalone/js/cli_core.js)

@@ -928,7 +928,9 @@ int ibex_try_call_native_fast(
                 }
             }
         }
-    } else if ((bid == 172u || bid == 171u || (bid == 174u && vm->regexp_replace_valid_epoch == vm->proto_epoch))
+    } else if (((bid == 172u && vm->regexp_replace_valid_epoch == vm->proto_epoch)
+        || bid == 171u
+        || (bid == 174u && vm->regexp_replace_valid_epoch == vm->proto_epoch))
         && vm->fuel_remaining_u64 == UINT64_MAX && slow_argc >= 1u
         && ((bid == 174u)
             ? ((slow_this & PTAG_MASK) == PTAG_STRING && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT)

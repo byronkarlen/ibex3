@@ -52,7 +52,8 @@ impl<'a> Analysis<'a> {
         let mut has_any_class = false;
         let mut has_non_simple = false;
         let mut has_any_heritage = false;
-        let mut pending_inner_name_refs = Vec::<(u16, oxc_semantic::ScopeId, oxc_span::Span)>::new();
+        let mut pending_inner_name_refs =
+            Vec::<(u16, oxc_semantic::ScopeId, oxc_span::Span)>::new();
         let mut super_spans = Vec::<u32>::new();
         for node in nodes.iter() {
             if let AstKind::Super(s) = node.kind() {
@@ -346,7 +347,9 @@ impl<'a> Analysis<'a> {
 
         // 8. Wire captures for ClassCtor, init_fn, computed keys, methods, static blocks, static fields.
         for class_id in 0..self.classes.len() as u16 {
-            let has_ctor_cell = self.synth_owners.contains_key(&SynthId::ClassCtor(class_id));
+            let has_ctor_cell = self
+                .synth_owners
+                .contains_key(&SynthId::ClassCtor(class_id));
             let ctor_fn = self.classes[class_id as usize].ctor_fn;
             let init_fn = self.classes[class_id as usize].init_fn;
             let has_inst_priv = self.classes[class_id as usize].has_instance_privates;
@@ -442,8 +445,7 @@ impl<'a> Analysis<'a> {
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f)
-                    if f.r#type == FunctionType::FunctionExpression
-                        && f.body.is_some() =>
+                    if f.r#type == FunctionType::FunctionExpression && f.body.is_some() =>
                 {
                     if let Some(id) = &f.id
                         && let Some(sym) = id.symbol_id.get()
@@ -572,7 +574,13 @@ impl<'a> Analysis<'a> {
                         info.privates
                             .iter()
                             .position(|p| p.name == name)
-                            .map(|pidx| (cid as u16, pidx as u16, info.class.span.end - info.class.span.start))
+                            .map(|pidx| {
+                                (
+                                    cid as u16,
+                                    pidx as u16,
+                                    info.class.span.end - info.class.span.start,
+                                )
+                            })
                     } else {
                         None
                     }
@@ -901,7 +909,7 @@ pub(crate) fn inferred_binding_name<'a>(
                         PropertyKind::Get => Some(format!("get {k}")),
                         PropertyKind::Set => Some(format!("set {k}")),
                         PropertyKind::Init => {
-                            if !m.computed && k == "__proto__" {
+                            if !m.computed && !m.method && !m.shorthand && k == "__proto__" {
                                 None
                             } else {
                                 Some(k)
@@ -914,7 +922,10 @@ pub(crate) fn inferred_binding_name<'a>(
             AstKind::MethodDefinition(m) => {
                 let child_span = nodes.kind(id).span();
                 if m.value.span() == child_span
-                    && matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set)
+                    && matches!(
+                        m.kind,
+                        MethodDefinitionKind::Get | MethodDefinitionKind::Set
+                    )
                 {
                     let k = crate::aggregate::static_key(&m.key)?;
                     return Some(if m.kind == MethodDefinitionKind::Get {
@@ -939,7 +950,12 @@ pub(crate) fn compute_fn_flags(
     needs_argc: bool,
 ) -> u16 {
     let mut fn_flags: u16 = 0;
-    if is_ctor || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)) {
+    if is_ctor
+        || matches!(
+            unit,
+            Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)
+        )
+    {
         fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
     }
     if is_derived_ctor || matches!(unit, Unit::DerivedEmptyConstructor(_)) {

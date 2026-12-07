@@ -35,6 +35,7 @@ pub(crate) const BUILTIN_CALL_SUPER: u16 = 412;
 pub(crate) const BUILTIN_CALL_SUPER_SPREAD: u16 = 413;
 pub(crate) const BUILTIN_CALL_ARGC: u16 = 414;
 pub(crate) const BUILTIN_HARDEN_EXPORT_GRAPH: u16 = 570;
+pub(crate) const BUILTIN_COPY_DATA_PROPERTIES: u16 = 574;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
@@ -284,7 +285,9 @@ impl<'a> Lower<'_, '_, 'a> {
                         if method.computed {
                             self.emit_set_fn_name(closure, key_reg, fn_prefix)?;
                         }
-                        self.define_class_prop(target, key_reg, field_name, closure, false, writable)?;
+                        self.define_class_prop(
+                            target, key_reg, field_name, closure, false, writable,
+                        )?;
                     }
                     ClassElement::TSIndexSignature(_) => {}
                     _ => {}
@@ -330,12 +333,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 .as_ref()
                 .is_some_and(|h| crate::resumable::expr_suspends(&h.expression))
                 || class.body.body.iter().any(|el| match el {
-                    ClassElement::MethodDefinition(m) => {
-                        m.key.as_expression().is_some_and(crate::resumable::expr_suspends)
-                    }
-                    ClassElement::PropertyDefinition(p) => {
-                        p.key.as_expression().is_some_and(crate::resumable::expr_suspends)
-                    }
+                    ClassElement::MethodDefinition(m) => m
+                        .key
+                        .as_expression()
+                        .is_some_and(crate::resumable::expr_suspends),
+                    ClassElement::PropertyDefinition(p) => p
+                        .key
+                        .as_expression()
+                        .is_some_and(crate::resumable::expr_suspends),
                     _ => false,
                 }));
         let mut swapped_upvals: Vec<(SynthId, u8)> = Vec::new();
@@ -447,7 +452,8 @@ impl<'a> Lower<'_, '_, 'a> {
             let null_reg = self.alloc()?;
             self.emit(Opcode::LoadNull, &[null_reg]);
             let skip_ctor_proto = self.ir.label();
-            self.ir.branch(Opcode::JStrictEq, &[base, null_reg], skip_ctor_proto);
+            self.ir
+                .branch(Opcode::JStrictEq, &[base, null_reg], skip_ctor_proto);
             self.call_builtin(ign, BUILTIN_OBJECT_SET_PROTO, &[dst, base])?;
             self.ir.bind(skip_ctor_proto);
             self.release(hm);
@@ -515,10 +521,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     if field.r#static && !field.declare && !field.r#type.is_abstract() =>
                 {
                     let val = self.alloc()?;
-                    if let Some(&init_fn_id) =
-                        self.analysis.classes[class_id as usize]
-                            .static_field_fns
-                            .get(&elem_idx)
+                    if let Some(&init_fn_id) = self.analysis.classes[class_id as usize]
+                        .static_field_fns
+                        .get(&elem_idx)
                     {
                         let fn_reg = self.alloc()?;
                         self.closure(fn_reg, init_fn_id)?;
@@ -780,11 +785,7 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Lower `super(args...)` inside a derived constructor.
-    pub(crate) fn emit_super_call(
-        &mut self,
-        arguments: &[Argument<'a>],
-        dst: u8,
-    ) -> Result<()> {
+    pub(crate) fn emit_super_call(&mut self, arguments: &[Argument<'a>], dst: u8) -> Result<()> {
         let Some(&ctor_fn_id) = self.analysis.derived_this_target.get(&self.id) else {
             return Err(CompileError::new("super() outside derived constructor"));
         };
@@ -876,7 +877,8 @@ impl<'a> Lower<'_, '_, 'a> {
         let undef = self.alloc()?;
         self.emit(Opcode::LoadUndef, &[undef]);
         let not_undef = self.ir.label();
-        self.ir.branch(Opcode::JStrictNeq, &[value, undef], not_undef);
+        self.ir
+            .branch(Opcode::JStrictNeq, &[value, undef], not_undef);
         let self_val = self.alloc()?;
         self.load_synth(self_val, SynthId::DerivedThis(ctor_fn_id))?;
         self.emit(Opcode::Ret, &[self_val]);
@@ -1095,7 +1097,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(dst, g, Some(obj), &[])?;
                 }
                 PrivateKind::Setter => {
-                    self.throw_internal_type_error("Private property was defined without a getter")?;
+                    self.throw_internal_type_error(
+                        "Private property was defined without a getter",
+                    )?;
                 }
             }
         } else {
@@ -1124,7 +1128,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_registers(dst, g, Some(obj), &[])?;
                 }
                 PrivateKind::Setter => {
-                    self.throw_internal_type_error("Private property was defined without a getter")?;
+                    self.throw_internal_type_error(
+                        "Private property was defined without a getter",
+                    )?;
                 }
             }
         }
@@ -1236,4 +1242,3 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 }
-

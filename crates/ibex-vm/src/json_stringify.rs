@@ -840,21 +840,23 @@ fn stringify_object_fast(
                     let ac = &*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ArrayCell);
                     (!ac.props.is_null(), ac.storage)
                 };
-                if ek == 0 && !has_props && !storage.is_null() {
+                let fast_double = if ek == 0 && !has_props && !storage.is_null() {
                     let base = scope.vm_ref().heap.cage_base();
                     let da_len = unsafe {
                         (*(base.add(storage.raw() as usize) as *const DoubleArrayCell)).len as usize
                     };
+                    da_len >= len
+                } else {
+                    false
+                };
+                if fast_double {
+                    let base = scope.vm_ref().heap.cage_base();
                     let data_ptr = unsafe { base.add(storage.raw() as usize + 16) as *const f64 };
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');
                         }
-                        if i < da_len {
-                            write_number_fast(out, unsafe { *data_ptr.add(i) });
-                        } else {
-                            out.extend_from_slice(b"null");
-                        }
+                        write_number_fast(out, unsafe { *data_ptr.add(i) });
                     }
                 } else {
                     for i in 0..len {
@@ -867,11 +869,13 @@ fn stringify_object_fast(
                             (*(scope.vm_ref().heap.ptr_to_raw(cur_arr) as *const ArrayCell)).props
                         }
                         .is_null();
-                        let elem = if cur_has_props {
+                        let elem = if !cur_has_props
+                            && let Some(v) = read_own_dense_elem(scope.vm_ref(), cur_arr, i)
+                        {
+                            v
+                        } else {
                             let a_i = scope.vm().roots.atoms.intern(&i.to_string());
                             crate::object::get_prop_result(scope.vm(), cur_arr_val, a_i, None)?
-                        } else {
-                            read_packed_sv_elem(scope.vm_ref(), cur_arr, i)
                         };
                         // Inline primitive elements without recursion
                         if let Some(n) = elem.as_f64() {
@@ -1164,21 +1168,31 @@ fn stringify_object_fast(
 }
 
 #[inline(always)]
-fn read_packed_sv_elem(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Value {
+fn read_own_dense_elem(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Option<Value> {
     let base = vm.heap.cage_base();
     let arr = unsafe { &*(base.add(arr_ptr.raw() as usize) as *const ArrayCell) };
+    if idx >= arr.header.extra as usize || arr.storage.is_null() {
+        return None;
+    }
     let ek = (arr.header.meta >> 16) as u16;
-    if ek == 1 && !arr.storage.is_null() {
-        let sva_raw = unsafe { base.add(arr.storage.raw() as usize) };
-        let sva = unsafe { &*(sva_raw as *const SmallValueArrayCell) };
+    let st_raw = unsafe { base.add(arr.storage.raw() as usize) };
+    if ek == 0 {
+        let da = unsafe { &*(st_raw as *const DoubleArrayCell) };
+        if idx < da.len as usize {
+            return Some(Value::from_f64(unsafe {
+                *(st_raw.add(16 + idx * 8) as *const f64)
+            }));
+        }
+    } else if ek == 1 || ek == 2 {
+        let sva = unsafe { &*(st_raw as *const SmallValueArrayCell) };
         if idx < sva.len as usize {
-            let sv = unsafe { *(sva_raw.add(16 + idx * 4) as *const SmallValue) };
+            let sv = unsafe { *(st_raw.add(16 + idx * 4) as *const SmallValue) };
             if sv != SmallValue::EMPTY {
-                return vm.unpack_small_value(sv);
+                return Some(vm.unpack_small_value(sv));
             }
         }
     }
-    crate::array::array_get(vm, arr_ptr, idx)
+    None
 }
 
 fn stringify_prop_general(
