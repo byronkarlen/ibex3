@@ -1,7 +1,7 @@
 //! Bottom-up acyclic modular call summaries, `BinaryRead`/`BinaryWrite` DBM discharge,
 //! program-constant widening thresholds, and `@ibx:require(trap-atomic)` verification (v0.5.2).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::diag::DiagBag;
 use crate::ir::*;
@@ -348,121 +348,6 @@ fn join_ret_minus_var(exits: &[ExitReturnState], target_var: usize) -> Option<(i
     }
 }
 
-/// Substitute formal parameter locals in `e` with caller argument expressions so a callee's
-/// `requires(...)` clause can be proved directly in the caller's DBM state!
-pub(crate) fn substitute_expr_args(
-    e: &Expr,
-    formal_params: &[LocalId],
-    actual_args: &[Expr],
-) -> Expr {
-    let mut map = BTreeMap::new();
-    for (&fp, arg) in formal_params.iter().zip(actual_args.iter()) {
-        map.insert(fp, arg);
-    }
-    subst_expr_inner(e, &map)
-}
-
-fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::Local(l) => {
-            if let Some(rep) = map.get(l) {
-                return (*rep).clone();
-            }
-            ExprKind::Local(*l)
-        }
-        ExprKind::Bin { op, left, right } => ExprKind::Bin {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-        },
-        ExprKind::I53Bin {
-            op,
-            left,
-            right,
-            unchecked,
-            spec_exact,
-        } => ExprKind::I53Bin {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-            unchecked: *unchecked,
-            spec_exact: *spec_exact,
-        },
-        ExprKind::IntDiv {
-            op,
-            left,
-            right,
-            unchecked,
-        } => ExprKind::IntDiv {
-            op: *op,
-            left: Box::new(subst_expr_inner(left, map)),
-            right: Box::new(subst_expr_inner(right, map)),
-            unchecked: *unchecked,
-        },
-        ExprKind::Un { op, arg } => ExprKind::Un {
-            op: *op,
-            arg: Box::new(subst_expr_inner(arg, map)),
-        },
-        ExprKind::Cast { to, arg, mode } => ExprKind::Cast {
-            to: *to,
-            arg: Box::new(subst_expr_inner(arg, map)),
-            mode: *mode,
-        },
-        ExprKind::LengthGet { buf } => ExprKind::LengthGet {
-            buf: Box::new(subst_expr_inner(buf, map)),
-        },
-        ExprKind::FieldGet {
-            base,
-            struct_id,
-            field_idx,
-        } => ExprKind::FieldGet {
-            base: Box::new(subst_expr_inner(base, map)),
-            struct_id: *struct_id,
-            field_idx: *field_idx,
-        },
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => ExprKind::Ternary {
-            cond: Box::new(subst_expr_inner(cond, map)),
-            then_expr: Box::new(subst_expr_inner(then_expr, map)),
-            else_expr: Box::new(subst_expr_inner(else_expr, map)),
-        },
-        ExprKind::RangedCheck {
-            expr,
-            lo,
-            hi,
-            runtime_checked,
-            unchecked,
-        } => ExprKind::RangedCheck {
-            expr: Box::new(subst_expr_inner(expr, map)),
-            lo: *lo,
-            hi: *hi,
-            runtime_checked: *runtime_checked,
-            unchecked: *unchecked,
-        },
-        ExprKind::Clamp {
-            val,
-            lo,
-            hi,
-            unchecked,
-        } => ExprKind::Clamp {
-            val: Box::new(subst_expr_inner(val, map)),
-            lo: Box::new(subst_expr_inner(lo, map)),
-            hi: Box::new(subst_expr_inner(hi, map)),
-            unchecked: *unchecked,
-        },
-        other => other.clone(),
-    };
-    Expr {
-        ty: e.ty,
-        span: e.span,
-        brand: e.brand,
-        kind,
-    }
-}
-
 /// Check every `requires(...)` clause of `callee_summary` at a caller call site.
 /// Returns `Vec<(proved, label)>`.
 pub(crate) fn check_call_requires(
@@ -473,8 +358,12 @@ pub(crate) fn check_call_requires(
 ) -> Vec<(bool, String)> {
     let mut out = Vec::with_capacity(summary.requires_clauses.len());
     for (req_expr, req_label) in &summary.requires_clauses {
-        let subst = substitute_expr_args(req_expr, &summary.formal_params, args);
-        let ok = is_cond_proved(caller_state, &subst, caller_vmap);
+        let ok = crate::verify_v010::substitute_expr_args_checked(
+            req_expr,
+            &summary.formal_params,
+            args,
+        )
+        .is_some_and(|subst| is_cond_proved(caller_state, &subst, caller_vmap));
         let lbl = req_label
             .clone()
             .unwrap_or_else(|| format!("callee `{}` requires", summary.fn_name));

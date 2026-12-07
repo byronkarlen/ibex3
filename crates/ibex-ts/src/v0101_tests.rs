@@ -389,9 +389,54 @@ int main(void) {{
 "#
     );
     let leak_out = run_c_asan_or_ubsan(&dir, "leak_trk", &c_leak_driver);
+    let allocs: i64 = leak_out
+        .split("ALLOCS=")
+        .nth(1)
+        .and_then(|s| s.split('|').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     assert!(
-        leak_out.starts_with("0|1|0|ALLOCS=") && leak_out.ends_with("|LIVE=0"),
-        "deep old() snapshots MUST leak 0 allocations across normal, trap, and recursive calls: {leak_out}"
+        leak_out.starts_with("0|1|0|ALLOCS=") && allocs >= 2 && leak_out.ends_with("|LIVE=0"),
+        "deep old() snapshots MUST perform >=2 heap allocs and leak 0 across normal/trap/recursive calls: {leak_out}"
+    );
+
+    // Deterministic ValueArray leak-counter check (100 iterations + mid-body trap): ALLOCS >= 100 && LIVE == 0!
+    let va_leak_driver = format!(
+        r#"#include <stdlib.h>
+#include <stdio.h>
+static long g_va_live = 0;
+static long g_va_allocs = 0;
+static void *trk_malloc(size_t n) {{ void *p = malloc(n); if (p) {{ g_va_allocs++; g_va_live++; }} return p; }}
+static void *trk_realloc(void *oldp, size_t n) {{ void *p = realloc(oldp, n); if (p && !oldp) {{ g_va_allocs++; g_va_live++; }} return p; }}
+static void trk_free(void *p) {{ if (p) {{ g_va_live--; }} free(p); }}
+#define malloc trk_malloc
+#define realloc trk_realloc
+#define free trk_free
+{c_va}
+#undef malloc
+#undef realloc
+#undef free
+int main(void) {{
+  const char *trap = NULL;
+  int32_t res = 0;
+  for (int i = 0; i < 100; i++) {{
+    if (ibx_impl_3_runScenario(NULL, &res, &trap) != 0) return 1;
+  }}
+  printf("VA_OK=%d|ALLOCS=%ld|LIVE=%ld\n", res, g_va_allocs, g_va_live);
+  return 0;
+}}
+"#
+    );
+    let va_leak_out = run_c_asan_or_ubsan(&dir, "va_leak_trk", &va_leak_driver);
+    let va_allocs: i64 = va_leak_out
+        .split("ALLOCS=")
+        .nth(1)
+        .and_then(|s| s.split('|').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        va_leak_out.starts_with("VA_OK=2310|ALLOCS=") && va_allocs >= 100 && va_leak_out.ends_with("|LIVE=0"),
+        "ValueArray must free every allocation on exit (ALLOCS>=100, LIVE=0): {va_leak_out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -534,6 +579,235 @@ function bad(): i32 { return mk().subarray(1).length; }
                 ),
             );
             assert_eq!(p_ok, "JSON_OK");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v0102_w1_exhaustive_verifier_abi_and_dx_closure() {
+    use crate::{RepairClass, check_and_certify_with_report};
+    let dir = temp_dir("v0102");
+
+    // 1. Seat 2 CRITICAL #1: `subst_expr_inner` LocalId capture exploit!
+    // Caller proves `good.kind === 0` while passing `bad` (`bad.kind === 1`) to `f(u, a)`.
+    let capture_src = r#"
+type A = { readonly kind: 0; readonly x: i32 };
+type B = { readonly kind: 1; readonly y: i32 };
+type U = A | B;
+function f(u: U, a: Int32Array): i32 {
+  requires(u.kind === 0 && a.length >= 1);
+  return a[u.kind];
+}
+function g(good: U, bad: U, a: Int32Array): i32 {
+  if (good.kind === 0 && a.length >= 1) {
+    return f(bad, a);
+  }
+  return 0;
+}
+export function entry(a: Int32Array): i32 {
+  const good: U = { kind: 0, x: 1 };
+  const bad: U = { kind: 1, y: 2 };
+  return g(good, bad, a);
+}
+"#;
+    let cm_cap = check_and_certify("capture.ibx.ts", capture_src, false).unwrap();
+    // `f` MUST keep `unchecked_depends_on_requires == true` so C11 ContractMode::Erase traps on bad.kind=1 with len=1!
+    assert!(
+        cm_cap.module.functions[0].unchecked_depends_on_requires,
+        "subst_expr_inner MUST NOT capture caller LocalId(0) to prove callee requires!"
+    );
+
+    // 2. Seat 2 CRITICAL #2: Contract `Call` with unverified `Ranged` arg MUST emit IBX2014!
+    let contract_ranged = r#"
+function readAt(p: Ranged<i32, 0, 1>, a: Int32Array): i32 {
+  requires(a.length >= 2);
+  return a[p];
+}
+export function caller(x: i32, a: Int32Array): i32 {
+  requires(a.length >= 2 && readAt(x, a) >= 0);
+  return 1;
+}
+"#;
+    let err_cr = check_and_certify("contract_ranged.ibx.ts", contract_ranged, false).unwrap_err();
+    assert!(
+        err_cr.iter().any(|d| d.code == "IBX2014"),
+        "Call with unverified Ranged arg inside requires() MUST fail IBX2014"
+    );
+
+    // 3. Seat 2 HIGH #3: Sequential ValueArray havoc inside If condition & IndexGet subexpr!
+    let va_havoc_src = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function wipe(a: ValueArray<Pt>): i32 {
+  a.clear();
+  return 0;
+}
+function testIfHavoc(): i32 {
+  const a: ValueArray<Pt> = new ValueArray<Pt>(2);
+  a.push({ x: 99 });
+  if (a.length > 0) {
+    if (wipe(a) === 0) {
+      return a.get(0).x;
+    }
+  }
+  return 0;
+}
+function testIdxHavoc(): i32 {
+  const a: ValueArray<Pt> = new ValueArray<Pt>(2);
+  a.push({ x: 77 });
+  if (a.length > 0) {
+    return a.get(wipe(a)).x;
+  }
+  return 0;
+}
+"#;
+    let cm_vh = check_and_certify("va_havoc.ibx.ts", va_havoc_src, false).unwrap();
+    let c_vh = emit_c(&cm_vh.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let c_vh_driver = format!(
+        r#"{c_vh}
+#include <stdio.h>
+int main(void) {{
+  const char *trap = NULL;
+  int32_t out = 0;
+  uint32_t r1 = ibx_impl_1_testIfHavoc(NULL, &out, &trap);
+  uint32_t r2 = ibx_impl_2_testIdxHavoc(NULL, &out, &trap);
+  printf("%u|%u\n", r1 == IBX_TRAP_BOUNDS, r2 == IBX_TRAP_BOUNDS);
+  return 0;
+}}
+"#
+    );
+    assert_eq!(
+        run_c_asan_or_ubsan(&dir, "va_havoc", &c_vh_driver),
+        "1|1",
+        "ValueArray cleared in If cond or IndexGet subexpr MUST trap IBX_TRAP_BOUNDS (no stale unchecked)!"
+    );
+
+    // 4. Seat 2 HIGH #4: `@ibx:require(finite)` NaN in `else` branch MUST fail IBX2012!
+    let nan_else = r#"
+export function badFinite(x: f64): f64 {
+  certify("finite");
+  if (x < 0.0) { return 0.0; }
+  return x;
+}
+"#;
+    let err_nan = check_and_certify("nan_else.ibx.ts", nan_else, false).unwrap_err();
+    assert!(
+        err_nan.iter().any(|d| d.code == "IBX2012"),
+        "NaN entering else branch of `x < 0.0` MUST fail certify(\"finite\") IBX2012"
+    );
+
+    // 5. Seat 1 & 4 checker fixes: reserved `i32`/`strSlice`, trailing comma `--fix` + zero spurious IBX1045,
+    // wrong-bounds auto-fix, cyclic alias `IBX1007`, `ReadonlyArray<SlabFieldSpec>`, returning borrowed VA param `IBX1044`!
+    for reserved in [
+        "function i32(x: f64): i32 { return 7; }",
+        "function strSlice(s: Bytes): i32 { return s.length; }",
+    ] {
+        let errs = check_and_certify("res2.ibx.ts", reserved, false).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "IBX1006"), "shadowing `{reserved}` must fail IBX1006");
+    }
+
+    let trailing_cb = r#"type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
+export function mk(x: i32): SafeScore { return checkedBrand<SafeScore>(x,); }
+"#;
+    let errs_tr = check_and_certify("tr_cb.ibx.ts", trailing_cb, false).unwrap_err();
+    assert!(errs_tr.iter().any(|d| d.code == "IBX1046"));
+    assert!(!errs_tr.iter().any(|d| d.code == "IBX1045"), "1-arg checkedBrand must not cascade spurious IBX1045");
+    let (fixed_tr, n_tr) = apply_diagnostic_fixes(trailing_cb, &errs_tr);
+    assert_eq!(n_tr, 1);
+    assert!(fixed_tr.contains("checkedBrand<SafeScore>(x, 0, 100)"), "trailing comma fix malformed: {fixed_tr}");
+    check_and_certify("tr_cb_ok.ibx.ts", &fixed_tr, false).unwrap();
+
+    let wrong_cb = r#"type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
+export function mk(x: i32): SafeScore { return checkedBrand<SafeScore>(x, 0, 99); }
+"#;
+    let errs_wr = check_and_certify("wr_cb.ibx.ts", wrong_cb, false).unwrap_err();
+    let (fixed_wr, n_wr) = apply_diagnostic_fixes(wrong_cb, &errs_wr);
+    assert_eq!(n_wr, 1);
+    check_and_certify("wr_cb_ok.ibx.ts", &fixed_wr, false).unwrap();
+
+    let cyc = "type X = Y; type Y = X; export function f(a: i32): i32 { return a; }";
+    let err_cyc = check_and_certify("cyc.ibx.ts", cyc, false).unwrap_err();
+    assert!(err_cyc.iter().any(|d| d.code == "IBX1007"), "cyclic type alias must emit IBX1007");
+
+    let ra_layout = r#"
+type Row = Value<{ readonly v: i32 }>;
+const L: ReadonlyArray<SlabFieldSpec> = [["v", "i32"]] as const;
+export function rd(raw: Uint8Array): i32 {
+  const s: SlabView<Row> = openSlab<Row>(raw, L);
+  return s.length > 0 ? s.at(0).v : 0;
+}
+"#;
+    check_and_certify("ra_layout.ibx.ts", ra_layout, false).unwrap();
+
+    let ret_va_param = r#"
+type Pt = Value<{ readonly x: i32 }>;
+function badRet(a: ValueArray<Pt>): ValueArray<Pt> { return a; }
+"#;
+    let err_rvp = check_and_certify("rvp.ibx.ts", ret_va_param, false).unwrap_err();
+    assert!(err_rvp.iter().any(|d| d.code == "IBX1044"), "returning borrowed ValueArray param must fail IBX1044");
+
+    // 6. Seat 2 & 4: `GoalCheck::Overflow` live counterexample + `ModuleTheoremLock` struct-field range hashing!
+    let ovf_src = r#"
+export function addOvf(a: i32, b: i32): i32 {
+  certify("no-trap");
+  return a + b;
+}
+"#;
+    let (_, rep_ovf) = check_and_certify_with_report("ovf.ibx.ts", ovf_src, false).unwrap_err();
+    let pkt_ovf = rep_ovf
+        .unwrap()
+        .repair_packets
+        .into_iter()
+        .find(|p| p.fn_name == "addOvf")
+        .expect("addOvf repair packet");
+    assert_eq!(
+        pkt_ovf.classification,
+        RepairClass::ReachableCounterexample,
+        "GoalCheck::Overflow must produce a concrete ReachableCounterexample: {pkt_ovf:?}"
+    );
+    assert!(!pkt_ovf.vertex.is_empty());
+
+    let struct_lock_1 = r#"
+type S = Value<{ readonly sc: Ranged<i32, 0, 100> }>;
+export function f(s: S): i32 { return s.sc; }
+"#;
+    let struct_lock_2 = r#"
+type S = Value<{ readonly sc: Ranged<i32, 0, 200> }>;
+export function f(s: S): i32 { return s.sc; }
+"#;
+    let sm1 = check_and_certify("sl1.ibx.ts", struct_lock_1, false).unwrap();
+    let sm2 = check_and_certify("sl2.ibx.ts", struct_lock_2, false).unwrap();
+    assert!(
+        !check_theorem_lock(&ModuleTheoremLock::from_checked(&sm1), &ModuleTheoremLock::from_checked(&sm2)).ok,
+        "loosening struct-field Ranged bound MUST fail ModuleTheoremLock"
+    );
+
+    // 7. Seat 4: CLI `--verify --certify-json --explain --self-audit` emits ONE valid JSON object on stdout!
+    if let Some(ibex3c) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("ibex3c")))
+        .filter(|p| p.is_file())
+    {
+        let ok_file = dir.join("combo.ibx.ts");
+        std::fs::write(&ok_file, "export function id(x: i32): i32 { return x; }\n").unwrap();
+        let out = Command::new(&ibex3c)
+            .args(["--ibx", "--verify", "--certify-json", "--explain", "--self-audit"])
+            .arg(&ok_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if has_tool("node") {
+            let parsed = run_node(
+                &dir,
+                "check_combo_json.mjs",
+                &format!(
+                    "const o = JSON.parse({:?}); if (!Array.isArray(o.functions) || !Array.isArray(o.repairPackets) || !o.falsify) throw new Error('missing fields'); console.log('SINGLE_JSON_OK');",
+                    stdout.trim()
+                ),
+            );
+            assert_eq!(parsed, "SINGLE_JSON_OK");
         }
     }
 

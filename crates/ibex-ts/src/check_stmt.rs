@@ -272,6 +272,18 @@ impl Checker {
             Statement::ReturnStatement(ret) => {
                 let value = if let Some(arg) = &ret.argument {
                     let e = self.check_expr(arg, Some(ctx.ret_ty), ctx);
+                    if let ExprKind::Local(l) = e.kind
+                        && matches!(e.ty, Ty::ValueArray(_))
+                        && ctx.locals[l.0 as usize].is_param
+                    {
+                        self.diags.error(
+                            "IBX1044",
+                            ret.span.start,
+                            "Cannot return a borrowed `ValueArray<T>` parameter",
+                            "Returning a `ValueArray<T>` parameter would create two C11 owners for the same heap allocation.",
+                            "Mutate the caller's `ValueArray<T>` parameter in place and return `void` or a scalar.",
+                        );
+                    }
                     self.expect_type(ctx.ret_ty, e.ty, ret.span.start, "`return` value");
                     self.expect_brand(
                         ctx.ret_brand,

@@ -477,6 +477,10 @@ for (const t of __auditTargets) {
         rc.msg.indexOf("index out of bounds") !== -1 ||
         rc.msg.indexOf("division by zero") !== -1 ||
         rc.msg.indexOf("i53 overflow") !== -1 ||
+        rc.msg.indexOf("i32 overflow") !== -1 ||
+        rc.msg.indexOf("u32 overflow") !== -1 ||
+        rc.msg.indexOf("subarray") !== -1 ||
+        rc.msg.indexOf("slice") !== -1 ||
         rc.msg.indexOf("clamp:") !== -1 ||
         rc.msg.indexOf("ranged brand") !== -1 ||
         (t.provedEnsures && rc.msg.indexOf("ensures failed") !== -1);

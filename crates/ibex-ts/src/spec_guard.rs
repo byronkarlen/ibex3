@@ -81,7 +81,7 @@ impl ModuleTheoremLock {
                     ParamMode::Out => "Out",
                     ParamMode::InOut => "InOut",
                 };
-                let _ = write!(sig, "{mode}:{}", l.ty.display(&checked.module.types));
+                let _ = write!(sig, "{mode}:{}", ty_lock_sig(l.ty, &checked.module));
                 if let Some((lo, hi)) = l.range {
                     let _ = write!(sig, "[{lo}..{hi}]");
                 }
@@ -89,7 +89,7 @@ impl ModuleTheoremLock {
                     let _ = write!(sig, "@{}", checked.module.interner.resolve(b));
                 }
             }
-            let _ = write!(sig, "->{}", f.ret_ty.display(&checked.module.types));
+            let _ = write!(sig, "->{}", ty_lock_sig(f.ret_ty, &checked.module));
             if let Some((lo, hi)) = f.ret_range {
                 let _ = write!(sig, "[{lo}..{hi}]");
             }
@@ -441,7 +441,57 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
             let a: Vec<String> = args.iter().map(|x| canonical_expr(x, func, module)).collect();
             format!("{}({})", module.functions[callee.0 as usize].name, a.join(","))
         }
+        ExprKind::Math { op, args } => {
+            let a: Vec<String> = args.iter().map(|x| canonical_expr(x, func, module)).collect();
+            format!("Math.{op:?}({})", a.join(","))
+        }
+        ExprKind::UnionTag { base, .. } => format!("{}.kind", canonical_expr(base, func, module)),
+        ExprKind::UnionFieldGet { base, struct_id, field_idx, .. } => {
+            let fname = &module.types.struct_def(*struct_id).fields[*field_idx].name;
+            format!("{}.{fname}", canonical_expr(base, func, module))
+        }
+        ExprKind::StructLit { struct_id, fields } => {
+            let s = module.types.struct_def(*struct_id);
+            let f: Vec<String> = fields.iter().map(|x| canonical_expr(x, func, module)).collect();
+            format!("{}{{{}}}", s.name, f.join(","))
+        }
         _ => format!("{:?}", e.ty),
+    }
+}
+
+fn ty_lock_sig(ty: Ty, module: &Module) -> String {
+    match ty {
+        Ty::Struct(sid) => {
+            let s = module.types.struct_def(sid);
+            let mut out = format!("{}{{", s.name);
+            for (i, fld) in s.fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}:{}", fld.name, fld.ty.display(&module.types));
+                if let Some((lo, hi)) = fld.range {
+                    let _ = write!(out, "[{lo}..{hi}]");
+                }
+                if let Some(b) = fld.brand {
+                    let _ = write!(out, "@{}", module.interner.resolve(b));
+                }
+            }
+            out.push('}');
+            out
+        }
+        Ty::Union(uid) => {
+            let u = module.types.union_def(uid);
+            let mut out = format!("{}(", u.name);
+            for (i, arm) in u.arms.iter().enumerate() {
+                if i > 0 {
+                    out.push('|');
+                }
+                out.push_str(&ty_lock_sig(Ty::Struct(arm.struct_id), module));
+            }
+            out.push(')');
+            out
+        }
+        _ => ty.display(&module.types),
     }
 }
 

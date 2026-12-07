@@ -72,6 +72,12 @@ impl<'a> FnCEmitter<'a> {
             self.emit_fn_contract_ensures(Some(&rtmp));
             self.write_indent();
             let _ = writeln!(self.out, "*ibx_out = {rtmp};");
+            if let ExprKind::Local(l) = v.kind
+                && self.owned_va_ptrs.contains(&l)
+            {
+                self.write_indent();
+                let _ = writeln!(self.out, "(*l_{0}).ptr = NULL; (*l_{0}).len = 0u; (*l_{0}).cap = 0u;", l.0);
+            }
         } else {
             self.emit_fn_contract_ensures(None);
         }
@@ -632,7 +638,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && std::is_same<decltype((({va} *)0)->ptr), {sc} *>::value, \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && _Generic((({va} *)0)->ptr, {sc} *: 1, default: 0), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
     for u in &module.types.unions {
@@ -656,7 +662,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && std::is_same<decltype((({va} *)0)->ptr), {uc} *>::value, \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && _Generic((({va} *)0)->ptr, {uc} *: 1, default: 0), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
 }

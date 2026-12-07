@@ -296,7 +296,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -423,29 +423,36 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         }
     };
 
-    let ok_cert_json = certify && (certify_json || diagnostics_json);
-    if ok_cert_json && run_explain {
-        let cj = checked.report.format_json();
-        let pj = format_repair_packets_json(&checked.report.repair_packets);
-        let cj_inner = cj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("");
-        let pj_inner = pj.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("\"repairPackets\":[]");
-        println!("{{{cj_inner},{pj_inner}}}");
-    } else {
-        if certify {
-            if certify_json || diagnostics_json {
-                println!("{}", checked.report.format_json());
-            } else {
-                print!("{}", checked.report.format_human());
+    let json_stdout_active =
+        (certify && (certify_json || diagnostics_json)) || run_explain || ((run_falsify || run_verify) && (certify_json || diagnostics_json));
+    let mut json_parts: Vec<String> = Vec::new();
+    let mut exit_fail = false;
+
+    if certify {
+        if certify_json || diagnostics_json {
+            let cj = checked.report.format_json();
+            if let Some(inner) = cj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                json_parts.push(inner.to_owned());
             }
+        } else if json_stdout_active {
+            eprint!("{}", checked.report.format_human());
+        } else {
+            print!("{}", checked.report.format_human());
         }
-        if run_explain {
-            println!("{}", format_repair_packets_json(&checked.report.repair_packets));
+    }
+    if run_explain {
+        let pj = format_repair_packets_json(&checked.report.repair_packets);
+        if let Some(inner) = pj.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            json_parts.push(inner.to_owned());
+        }
+        if diagnostics_json && !certify {
+            json_parts.insert(0, "\"ok\":true,\"diagnostics\":[]".to_owned());
         }
     }
 
     if let Some((ref ff, line)) = facts_at_spec {
         let text = format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line);
-        if ok_cert_json || run_explain {
+        if json_stdout_active {
             eprint!("{text}");
         } else {
             print!("{text}");
@@ -455,9 +462,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     if run_self_audit {
         match self_audit_module(&checked, &SelfAuditOptions::default()) {
             Ok(ar) => {
-                print!("{}", ar.format_human());
+                if json_stdout_active {
+                    eprint!("{}", ar.format_human());
+                } else {
+                    print!("{}", ar.format_human());
+                }
                 if !ar.ok {
-                    return ExitCode::from(1);
+                    exit_fail = true;
                 }
             }
             Err(e) => {
@@ -474,12 +485,14 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 let cur_lock = ModuleTheoremLock::from_checked(&checked);
                 let lrep = check_theorem_lock(&base_lock, &cur_lock);
                 if !lrep.ok {
-                    if certify_json || diagnostics_json {
+                    if json_stdout_active {
+                        json_parts.push(format!("\"specLock\":{}", format_diagnostics_json(&lrep.diagnostics)));
+                    } else if certify_json || diagnostics_json {
                         println!("{}", format_diagnostics_json(&lrep.diagnostics));
                     } else {
                         eprintln!("{}", format_diagnostics_human(&lrep.diagnostics));
                     }
-                    return ExitCode::from(1);
+                    exit_fail = true;
                 }
             }
             Err(diags) => {
@@ -495,7 +508,11 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     if run_spec_strength {
         match analyze_spec_strength(&checked) {
             Ok(srep) => {
-                print!("{}", srep.format_human());
+                if json_stdout_active {
+                    eprint!("{}", srep.format_human());
+                } else {
+                    print!("{}", srep.format_human());
+                }
             }
             Err(e) => {
                 eprintln!("ibex3c --ibx --spec-strength: {e}");
@@ -508,12 +525,23 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         match falsify_module(&checked, &FalsifyOptions::default()) {
             Ok(frep) => {
                 if certify_json || diagnostics_json {
-                    println!("{}", frep.format_json());
+                    if json_parts.is_empty() {
+                        let fj = frep.format_json();
+                        if let Some(inner) = fj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                            json_parts.push(inner.to_owned());
+                        }
+                    } else {
+                        json_parts.push(format!("\"falsify\":{}", frep.format_json().trim()));
+                    }
                 } else if run_falsify || !frep.findings.is_empty() {
-                    print!("{}", frep.format_human());
+                    if json_stdout_active {
+                        eprint!("{}", frep.format_human());
+                    } else {
+                        print!("{}", frep.format_human());
+                    }
                 }
                 if !frep.ok {
-                    return ExitCode::from(1);
+                    exit_fail = true;
                 }
             }
             Err(e) => {
@@ -521,6 +549,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+
+    if !json_parts.is_empty() {
+        println!("{{{}}}", json_parts.join(","));
+    }
+    if exit_fail {
+        return ExitCode::from(1);
     }
 
     let raw_stem = module_name.clone().unwrap_or_else(|| {

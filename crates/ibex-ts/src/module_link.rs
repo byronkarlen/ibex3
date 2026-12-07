@@ -64,6 +64,23 @@ impl FileSegment {
         endpoint_hit
     }
 
+    fn map_combined_byte_end(&self, comb_off: u32) -> Option<(u32, u32, u32)> {
+        if comb_off < self.combined_byte_start || comb_off > self.combined_orig_byte_end {
+            return None;
+        }
+        let local = comb_off - self.combined_byte_start;
+        for &(c_off, o_off, len) in &self.chunks {
+            if local == c_off + len {
+                let orig_byte = o_off + len;
+                let line_idx = self.orig_line_starts.partition_point(|&s| s <= orig_byte).saturating_sub(1);
+                let line = (line_idx as u32) + 1;
+                let col = orig_byte.saturating_sub(self.orig_line_starts[line_idx]) + 1;
+                return Some((orig_byte, line, col));
+            }
+        }
+        self.map_combined_byte(comb_off)
+    }
+
     fn remap_line_col(&self, local_line: u32, comb_col: u32) -> (u32, u32) {
         let idx = local_line.saturating_sub(1) as usize;
         if let Some(&ls) = self.comb_line_starts.get(idx) {
@@ -97,8 +114,13 @@ impl LinkedSource {
                     d.line = ol;
                     d.col = oc;
                     d.edits.retain_mut(|ed| {
+                        let end_mapped = if ed.end > ed.start {
+                            seg.map_combined_byte_end(ed.end)
+                        } else {
+                            seg.map_combined_byte(ed.end)
+                        };
                         if let (Some((os, _, _)), Some((oe, _, _))) =
-                            (seg.map_combined_byte(ed.start), seg.map_combined_byte(ed.end))
+                            (seg.map_combined_byte(ed.start), end_mapped)
                         {
                             ed.start = os;
                             ed.end = oe;

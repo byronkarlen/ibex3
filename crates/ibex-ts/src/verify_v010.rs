@@ -814,3 +814,194 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::FnRef(_) => {}
     }
 }
+
+/// Exhaustive capture-free substitution of callee `formal_params` with `actual_args`.
+/// Returns `None` if ANY free `LocalId` not in `formal_params` appears anywhere in `e`,
+/// preventing callee locals from capturing unrelated caller locals (`verify_summary`).
+pub(crate) fn substitute_expr_args_checked(
+    e: &Expr,
+    formal_params: &[LocalId],
+    actual_args: &[Expr],
+) -> Option<Expr> {
+    let mut map = std::collections::BTreeMap::new();
+    for (&fp, arg) in formal_params.iter().zip(actual_args.iter()) {
+        map.insert(fp, arg);
+    }
+    subst_expr_checked_inner(e, &map)
+}
+
+fn subst_expr_checked_inner(
+    e: &Expr,
+    map: &std::collections::BTreeMap<LocalId, &Expr>,
+) -> Option<Expr> {
+    let kind = match &e.kind {
+        ExprKind::Local(l) => return map.get(l).map(|rep| (*rep).clone()),
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => e.kind.clone(),
+        ExprKind::Bin { op, left, right } => ExprKind::Bin {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+        },
+        ExprKind::I53Bin { op, left, right, unchecked, spec_exact } => ExprKind::I53Bin {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+            unchecked: *unchecked,
+            spec_exact: *spec_exact,
+        },
+        ExprKind::IntDiv { op, left, right, unchecked } => ExprKind::IntDiv {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::Un { op, arg } => ExprKind::Un {
+            op: *op,
+            arg: Box::new(subst_expr_checked_inner(arg, map)?),
+        },
+        ExprKind::Cast { to, arg, mode } => ExprKind::Cast {
+            to: *to,
+            arg: Box::new(subst_expr_checked_inner(arg, map)?),
+            mode: *mode,
+        },
+        ExprKind::LengthGet { buf } => ExprKind::LengthGet {
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+        },
+        ExprKind::FieldGet { base, struct_id, field_idx } => ExprKind::FieldGet {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            struct_id: *struct_id,
+            field_idx: *field_idx,
+        },
+        ExprKind::UnionTag { base, union_id } => ExprKind::UnionTag {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            union_id: *union_id,
+        },
+        ExprKind::UnionFieldGet { base, union_id, arm_tag, struct_id, field_idx } => {
+            ExprKind::UnionFieldGet {
+                base: Box::new(subst_expr_checked_inner(base, map)?),
+                union_id: *union_id,
+                arm_tag: *arm_tag,
+                struct_id: *struct_id,
+                field_idx: *field_idx,
+            }
+        }
+        ExprKind::IndexGet { buf, index, unchecked } => ExprKind::IndexGet {
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::SlabAtField { slab, struct_id, index, field_idx, unchecked, range } => {
+            ExprKind::SlabAtField {
+                slab: Box::new(subst_expr_checked_inner(slab, map)?),
+                struct_id: *struct_id,
+                index: Box::new(subst_expr_checked_inner(index, map)?),
+                field_idx: *field_idx,
+                unchecked: *unchecked,
+                range: *range,
+            }
+        }
+        ExprKind::SlabRowRev { slab, index, unchecked } => ExprKind::SlabRowRev {
+            slab: Box::new(subst_expr_checked_inner(slab, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::BinaryRead { kind, buf, offset, unchecked } => ExprKind::BinaryRead {
+            kind: *kind,
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            offset: Box::new(subst_expr_checked_inner(offset, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::OpenSlab { struct_id, bytes } => ExprKind::OpenSlab {
+            struct_id: *struct_id,
+            bytes: Box::new(subst_expr_checked_inner(bytes, map)?),
+        },
+        ExprKind::NewTypedArray { kind, len } => ExprKind::NewTypedArray {
+            kind: *kind,
+            len: Box::new(subst_expr_checked_inner(len, map)?),
+        },
+        ExprKind::NewValueArray { elem, initial_cap } => ExprKind::NewValueArray {
+            elem: *elem,
+            initial_cap: Box::new(subst_expr_checked_inner(initial_cap, map)?),
+        },
+        ExprKind::ValueArrayPush { arr, value } => ExprKind::ValueArrayPush {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+            value: Box::new(subst_expr_checked_inner(value, map)?),
+        },
+        ExprKind::ValueArrayPop { arr } => ExprKind::ValueArrayPop {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+        },
+        ExprKind::ValueArrayClear { arr } => ExprKind::ValueArrayClear {
+            arr: Box::new(subst_expr_checked_inner(arr, map)?),
+        },
+        ExprKind::Ternary { cond, then_expr, else_expr } => ExprKind::Ternary {
+            cond: Box::new(subst_expr_checked_inner(cond, map)?),
+            then_expr: Box::new(subst_expr_checked_inner(then_expr, map)?),
+            else_expr: Box::new(subst_expr_checked_inner(else_expr, map)?),
+        },
+        ExprKind::StrSlice { base, start, end } => ExprKind::StrSlice {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            start: Box::new(subst_expr_checked_inner(start, map)?),
+            end: Box::new(subst_expr_checked_inner(end, map)?),
+        },
+        ExprKind::Subarray { base, start, end, unchecked } => ExprKind::Subarray {
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            start: Box::new(subst_expr_checked_inner(start, map)?),
+            end: Box::new(subst_expr_checked_inner(end, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::RangedCheck { expr, lo, hi, runtime_checked, unchecked } => {
+            ExprKind::RangedCheck {
+                expr: Box::new(subst_expr_checked_inner(expr, map)?),
+                lo: *lo,
+                hi: *hi,
+                runtime_checked: *runtime_checked,
+                unchecked: *unchecked,
+            }
+        }
+        ExprKind::Clamp { val, lo, hi, unchecked } => ExprKind::Clamp {
+            val: Box::new(subst_expr_checked_inner(val, map)?),
+            lo: Box::new(subst_expr_checked_inner(lo, map)?),
+            hi: Box::new(subst_expr_checked_inner(hi, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::Old(inner) => ExprKind::Old(Box::new(subst_expr_checked_inner(inner, map)?)),
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: *callee,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::Math { op, args } => ExprKind::Math {
+            op: *op,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::StrOp { op, args } => ExprKind::StrOp {
+            op: *op,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::StructLit { struct_id, fields } => ExprKind::StructLit {
+            struct_id: *struct_id,
+            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::UnionLit { union_id, arm_tag, struct_id, fields } => ExprKind::UnionLit {
+            union_id: *union_id,
+            arm_tag: *arm_tag,
+            struct_id: *struct_id,
+            fields: fields.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
+        },
+        ExprKind::CallParam { .. } | ExprKind::Quantifier { .. } => return None,
+    };
+    Some(Expr {
+        ty: e.ty,
+        span: e.span,
+        brand: e.brand,
+        kind,
+    })
+}

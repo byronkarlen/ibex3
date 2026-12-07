@@ -442,7 +442,9 @@ impl<'a> FnVerifier<'a> {
                     loop_body_open_brace_end: None,
                     caller_depends_on_requires: false,
                 };
-                let b_in = refine_cond(st, cond, true, vmap);
+                let mut cond_st = st.clone();
+                havoc_push_effects(&mut cond_st, cond, vmap);
+                let b_in = refine_cond(&cond_st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);
                 out.normal = out.normal.join(&out.continues);
                 out
@@ -485,6 +487,7 @@ impl<'a> FnVerifier<'a> {
             let mut fallback = entry.clone();
             let mut modified = BTreeSet::new();
             collect_assigned_locals(body, &mut modified);
+            collect_pushed_locals_expr(cond, &mut modified);
             for l in modified {
                 forget_local_dbm(&mut fallback, l, self.vmap);
             }
@@ -579,6 +582,7 @@ impl<'a> FnVerifier<'a> {
         }
         let mut loop_mod_locals = BTreeSet::new();
         collect_assigned_locals(body, &mut loop_mod_locals);
+        collect_pushed_locals_expr(cond, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
         for l in &loop_mod_locals {
             collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
@@ -587,7 +591,9 @@ impl<'a> FnVerifier<'a> {
         loop_inv_facts.kill_vars(&loop_mod_vars);
         self.facts = loop_inv_facts.clone();
         self.check_expr(cond, &safe_inv);
-        let body_in = refine_cond(&safe_inv, cond, true, self.vmap);
+        let mut cond_post = safe_inv.clone();
+        havoc_push_effects(&mut cond_post, cond, self.vmap);
+        let body_in = refine_cond(&cond_post, cond, true, self.vmap);
         self.facts.refine_cond(cond, true, &body_in, self.vmap);
         let prev_in_loop = self.in_loop;
         let prev_in_block = self.cur_stmt_in_block;

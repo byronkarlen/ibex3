@@ -668,8 +668,14 @@ impl<'a> FnVerifier<'a> {
             } => {
                 self.record_line_facts(*span, &state);
                 self.check_expr(buf, &state);
+                self.kill_pushed_facts(buf);
+                havoc_push_effects(&mut state, buf, self.vmap);
                 self.check_expr(index, &state);
+                self.kill_pushed_facts(index);
+                havoc_push_effects(&mut state, index, self.vmap);
                 self.check_expr(value, &state);
+                self.kill_pushed_facts(value);
+                havoc_push_effects(&mut state, value, self.vmap);
                 if !*unchecked && self.discharge {
                     let (line, col) = self.diags.line_col(*span);
                     if let Some(reason) = prove_buf_index(&state, buf, index, self.vmap) {
@@ -692,12 +698,6 @@ impl<'a> FnVerifier<'a> {
                         self.emit_buf_residual("bounds", "index write", line, col, buf, index, 1, &state);
                     }
                 }
-                self.kill_pushed_facts(buf);
-                self.kill_pushed_facts(index);
-                self.kill_pushed_facts(value);
-                havoc_push_effects(&mut state, buf, self.vmap);
-                havoc_push_effects(&mut state, index, self.vmap);
-                havoc_push_effects(&mut state, value, self.vmap);
                 FlowOut::normal(state)
             }
             Stmt::BinaryWrite {
@@ -772,6 +772,8 @@ impl<'a> FnVerifier<'a> {
             Stmt::Print { args, .. } => {
                 for a in args {
                     self.check_expr(a, &state);
+                    self.kill_pushed_facts(a);
+                    havoc_push_effects(&mut state, a, self.vmap);
                 }
                 FlowOut::normal(state)
             }
@@ -816,6 +818,8 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 self.check_expr(cond, &state);
+                self.kill_pushed_facts(cond);
+                havoc_push_effects(&mut state, cond, self.vmap);
                 let s_then = refine_cond(&state, cond, true, self.vmap);
                 let s_else = refine_cond(&state, cond, false, self.vmap);
                 let base_facts = self.facts.clone();
@@ -915,6 +919,8 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 self.check_expr(scrutinee, &state);
+                self.kill_pushed_facts(scrutinee);
+                havoc_push_effects(&mut state, scrutinee, self.vmap);
                 let s_lin = eval_lin_expr(scrutinee, &state, self.vmap);
                 let mut normal = Dbm::bottom(n);
                 let mut continues = Dbm::bottom(n);
@@ -1095,8 +1101,10 @@ impl<'a> FnVerifier<'a> {
                 else_expr,
             } => {
                 self.check_expr(cond, state);
-                let s_t = refine_cond(state, cond, true, self.vmap);
-                let s_f = refine_cond(state, cond, false, self.vmap);
+                let mut post = state.clone();
+                havoc_push_effects(&mut post, cond, self.vmap);
+                let s_t = refine_cond(&post, cond, true, self.vmap);
+                let s_f = refine_cond(&post, cond, false, self.vmap);
                 self.check_expr(then_expr, &s_t);
                 self.check_expr(else_expr, &s_f);
             }
@@ -1106,14 +1114,30 @@ impl<'a> FnVerifier<'a> {
                 unchecked,
             } => {
                 self.check_expr(buf, state);
-                self.check_expr(index, state);
+                let mut post = state.clone();
+                havoc_push_effects(&mut post, buf, self.vmap);
+                self.check_expr(index, &post);
+                havoc_push_effects(&mut post, index, self.vmap);
+                let mut idx_facts = self.facts.clone();
+                let mut touched = BTreeSet::new();
+                collect_pushed_locals_expr(buf, &mut touched);
+                collect_pushed_locals_expr(index, &mut touched);
+                if !touched.is_empty() {
+                    let mut killed = BTreeSet::new();
+                    for l in touched {
+                        if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                            killed.insert(lv);
+                        }
+                    }
+                    idx_facts.kill_vars(&killed);
+                }
                 if !*unchecked && self.discharge {
                     let (line, col) = self.diags.line_col(span);
-                    if let Some(reason) = prove_buf_index(state, buf, index, self.vmap) {
+                    if let Some(reason) = prove_buf_index(&post, buf, index, self.vmap) {
                         *unchecked = true;
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &reason);
                     } else if let Some((reason, cert)) =
-                        prove_farkas_or_2d_index(&self.facts, state, buf, index, 1, self.vmap)
+                        prove_farkas_or_2d_index(&idx_facts, &post, buf, index, 1, self.vmap)
                     {
                         *unchecked = true;
                         let seed = if let Some(c) = cert {
@@ -1126,7 +1150,7 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("bounds", line, col, ObligationStatus::Proved, "index read", &seed);
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index read", "");
-                        self.emit_buf_residual("bounds", "index read", line, col, buf, index, 1, state);
+                        self.emit_buf_residual("bounds", "index read", line, col, buf, index, 1, &post);
                     }
                 }
             }

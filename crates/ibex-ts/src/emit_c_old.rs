@@ -184,13 +184,14 @@ impl<'a> FnCEmitter<'a> {
     pub(crate) fn emit_impl_fn_with_old_snaps(
         &mut self,
         targets: &OldSnapTargets,
+        owned_vas: &[LocalId],
         req_prefix: usize,
     ) {
         let is_rec = self.is_fn_recursive(self.func.id);
         let pfx = &self.opts.symbol_prefix;
         let chk_name = format!("ibx_chkbody_{}", c_fn_symbol(self.func, pfx));
 
-        // 1. Emit inner `static uint32_t ibx_chkbody_{name}(..., old_snaps...)` first.
+        // 1. Emit inner `static uint32_t ibx_chkbody_{name}(..., old_snaps..., owned_vas...)` first.
         let _ = write!(self.out, "static uint32_t {chk_name}(");
         let mut first = true;
         for &pid in &self.func.params {
@@ -231,6 +232,10 @@ impl<'a> FnCEmitter<'a> {
             let p = &self.func.locals[pid.0 as usize];
             let _ = write!(self.out, ", {} ibx_old_p_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
         }
+        for &vid in owned_vas {
+            let v = &self.func.locals[vid.0 as usize];
+            let _ = write!(self.out, ", {} *l_{}", c_type(&self.module.types, v.ty, pfx), vid.0);
+        }
         self.out.push_str(") {\n");
         self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
         if is_rec {
@@ -240,6 +245,7 @@ impl<'a> FnCEmitter<'a> {
         for &pid in targets.buf_params.iter().chain(targets.val_params.iter()) {
             self.old_param_snaps.push((pid, format!("ibx_old_p_{}", pid.0)));
         }
+        self.owned_va_ptrs = owned_vas.to_vec();
         self.emit_fn_contract_entry();
         self.emit_stmts(&self.func.body[req_prefix..]);
         if !matches!(self.func.body.last(), Some(Stmt::Return { .. })) {
@@ -249,6 +255,7 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n\n");
         self.old_param_snaps.clear();
         self.old_snapshots.clear();
+        self.owned_va_ptrs.clear();
 
         // 2. Emit outer `ibx_impl_{name}` performing guards + leading `requires` + deep snapshots + cleanup.
         crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.out);
@@ -342,6 +349,11 @@ impl<'a> FnCEmitter<'a> {
         for &pid in &targets.val_params {
             snap_args.push(format!("l_{}", pid.0));
         }
+        for &vid in owned_vas {
+            let v = &self.func.locals[vid.0 as usize];
+            let _ = writeln!(self.out, "    {} l_{} = {{ NULL, 0u, 0u }};", c_type(&self.module.types, v.ty, pfx), vid.0);
+            snap_args.push(format!("&l_{}", vid.0));
+        }
 
         let _ = write!(self.out, "    uint32_t ibx_body_rc = {chk_name}(");
         let mut first = true;
@@ -376,6 +388,9 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str(");\n");
         for hv in &heap_vars {
             let _ = writeln!(self.out, "    if ({hv}) free({hv});");
+        }
+        for &vid in owned_vas {
+            let _ = writeln!(self.out, "    if (l_{0}.ptr) free(l_{0}.ptr);", vid.0);
         }
         self.out.push_str("    return ibx_body_rc;\n}\n\n");
     }

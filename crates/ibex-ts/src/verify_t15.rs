@@ -446,6 +446,8 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
         ExprKind::Bin { op, left, right }
             if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) =>
         {
+            // IEEE-754 soundness: a negated comparison `!(x < c)` holds when `x` is NaN!
+            // Only invert a comparison when the variable is ALREADY proven finite (non-NaN).
             let eff = if want_true {
                 *op
             } else {
@@ -458,7 +460,9 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
                 }
             };
             if let (ExprKind::Local(l), Some(c)) = (&left.kind, const_f64_val(right)) {
-                tighten_float_local(*l, eff, c, env);
+                if want_true || env.get(l).is_some_and(|iv| iv.finite) {
+                    tighten_float_local(*l, eff, c, env);
+                }
             } else if let (Some(c), ExprKind::Local(l)) = (const_f64_val(left), &right.kind) {
                 let flipped = match eff {
                     BinOp::Lt => BinOp::Gt,
@@ -467,7 +471,9 @@ fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, F
                     BinOp::Ge => BinOp::Le,
                     _ => return,
                 };
-                tighten_float_local(*l, flipped, c, env);
+                if want_true || env.get(l).is_some_and(|iv| iv.finite) {
+                    tighten_float_local(*l, flipped, c, env);
+                }
             }
         }
         _ => {}
@@ -642,6 +648,58 @@ fn check_finite_stmts(
             }
             Stmt::IndexAssign { value, .. } if value.ty == Ty::F64 => {
                 let _ = eval_finite_expr(value, env, violations);
+            }
+            Stmt::While { cond, body, .. } => {
+                let mut modified = std::collections::BTreeSet::new();
+                crate::verify_v010::collect_assigned_locals(body, &mut modified);
+                for l in modified {
+                    env.insert(l, FloatInterval::TOP);
+                }
+                let _ = eval_finite_expr(cond, env, violations);
+                let mut eb = env.clone();
+                refine_float_cond(cond, true, &mut eb);
+                check_finite_stmts(body, &mut eb, violations);
+            }
+            Stmt::ForCounted(cf) => {
+                let mut modified = std::collections::BTreeSet::new();
+                crate::verify_v010::collect_assigned_locals(&cf.body, &mut modified);
+                for l in modified {
+                    env.insert(l, FloatInterval::TOP);
+                }
+                check_finite_stmts(&cf.body, env, violations);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                let base = env.clone();
+                for arm in arms {
+                    let mut ea = base.clone();
+                    check_finite_stmts(&arm.body, &mut ea, violations);
+                    for (k, v) in ea {
+                        env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                    }
+                }
+                let mut ed = base;
+                check_finite_stmts(default_body, &mut ed, violations);
+                for (k, v) in ed {
+                    env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                }
+            }
+            Stmt::SwitchInt { arms, default_body, .. } => {
+                let base = env.clone();
+                for (_, body) in arms {
+                    let mut ea = base.clone();
+                    check_finite_stmts(body, &mut ea, violations);
+                    for (k, v) in ea {
+                        env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                    }
+                }
+                let mut ed = base;
+                check_finite_stmts(default_body, &mut ed, violations);
+                for (k, v) in ed {
+                    env.entry(k).and_modify(|e| *e = e.join(v)).or_insert(v);
+                }
+            }
+            Stmt::ExprStmt { expr, .. } if expr.ty == Ty::F64 => {
+                let _ = eval_finite_expr(expr, env, violations);
             }
             _ => {}
         }

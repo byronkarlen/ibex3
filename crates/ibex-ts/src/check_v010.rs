@@ -9,6 +9,7 @@
 //! @ref LLP 0017.007#2-milestone-a--first-class-exprbrand-checked-constructors--surface-parity
 
 use oxc_ast::ast::*;
+use oxc_span::GetSpan;
 
 use crate::check::{Checker, FnCtx};
 use crate::check_expr::err_expr;
@@ -30,7 +31,11 @@ pub(crate) struct SlabLayoutEntry {
 pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
     matches!(
         name,
-        "clamp"
+        "i32"
+            | "u32"
+            | "i53"
+            | "f64"
+            | "clamp"
             | "checkedBrand"
             | "brand"
             | "unbrand"
@@ -47,6 +52,42 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
             | "subview"
             | "asBytes"
             | "bytes"
+            | "strSlice"
+            | "strEq"
+            | "strStartsWith"
+            | "strContains"
+            | "strContainsAsciiFold"
+            | "strCompare"
+            | "strHash32"
+            | "readU16LE"
+            | "readI16LE"
+            | "readI32LE"
+            | "readU32LE"
+            | "readF32LE"
+            | "readF64LE"
+            | "writeU16LE"
+            | "writeI16LE"
+            | "writeI32LE"
+            | "writeU32LE"
+            | "writeF32LE"
+            | "writeF64LE"
+            | "readU16BE"
+            | "readI16BE"
+            | "readI32BE"
+            | "readU32BE"
+            | "readF32BE"
+            | "readF64BE"
+            | "writeU16BE"
+            | "writeI16BE"
+            | "writeI32BE"
+            | "writeU32BE"
+            | "writeF32BE"
+            | "writeF64BE"
+            | "f64Table"
+            | "f32Table"
+            | "i32Table"
+            | "u32Table"
+            | "u8Table"
             | "certify"
             | "requires"
             | "ensures"
@@ -61,7 +102,8 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
     )
 }
 
-/// True when a variable type annotation is omitted or explicitly `readonly SlabFieldSpec[]` / `SlabFieldSpec[]`.
+/// True when a variable type annotation is omitted, `readonly SlabFieldSpec[]`, `SlabFieldSpec[]`,
+/// or `ReadonlyArray<SlabFieldSpec>` / `Array<SlabFieldSpec>`.
 pub(crate) fn is_slab_layout_type_ann(ann: Option<&oxc_ast::ast::TSTypeAnnotation<'_>>) -> bool {
     let Some(a) = ann else {
         return true;
@@ -75,6 +117,16 @@ pub(crate) fn is_slab_layout_type_ann(ann: Option<&oxc_ast::ast::TSTypeAnnotatio
         && let TSTypeName::IdentifierReference(id) = &tr.type_name
     {
         return id.name.as_str() == "SlabFieldSpec";
+    }
+    if let TSType::TSTypeReference(tr) = t
+        && let TSTypeName::IdentifierReference(id) = &tr.type_name
+        && matches!(id.name.as_str(), "ReadonlyArray" | "Array")
+        && let Some(ta) = &tr.type_arguments
+        && ta.params.len() == 1
+        && let TSType::TSTypeReference(elem) = &ta.params[0]
+        && let TSTypeName::IdentifierReference(eid) = &elem.type_name
+    {
+        return eid.name.as_str() == "SlabFieldSpec";
     }
     false
 }
@@ -335,9 +387,9 @@ impl Checker {
             self.diags.error(
                 "IBX1010",
                 span,
-                "`checkedBrand<Target>(x, lo?, hi?)` requires a ranged `Brand` type argument",
+                "`checkedBrand<Target>(x, lo, hi)` requires a ranged `Brand` type argument",
                 "Specify the ranged nominal brand type to validate and construct at runtime.",
-                "Write `checkedBrand<SafeScore>(x)` or `checkedBrand<SafeScore>(x, 0, 100)`.",
+                "Write `checkedBrand<SafeScore>(x, 0, 100)`.",
             );
             return err_expr(span);
         };
@@ -348,15 +400,21 @@ impl Checker {
             self.diags.error(
                 "IBX1046",
                 span,
-                "`checkedBrand<Target>(x)` requires a ranged `Brand<Ranged<Lo, Hi>, Tag>` type argument",
+                "`checkedBrand<Target>(x, lo, hi)` requires a ranged `Brand<Ranged<Lo, Hi>, Tag>` type argument",
                 "Use `checkedBrand` only for nominal brands with an integer refinement range; plain brands have no runtime check.",
                 "Use `brand<MyBrand>(x)` for unranged brands, or declare `type Score = Brand<Ranged<0, 100>, \"Score\">`.",
             );
-            return err_expr(span);
+            return Expr::branded(Ty::Error, span, ExprKind::LitI32(0), target_brand);
         };
         if c.arguments.len() != 3 {
             if c.arguments.len() == 1 && c.span.end > c.span.start {
-                let insert_pos = c.span.end - 1;
+                let arg0_end = c.arguments[0].span().end;
+                let close_paren = c.span.end - 1;
+                let (ed_start, ed_end) = if arg0_end <= close_paren {
+                    (arg0_end, close_paren)
+                } else {
+                    (close_paren, close_paren)
+                };
                 self.diags.error_with_edit(
                     "IBX1046",
                     span,
@@ -366,8 +424,8 @@ impl Checker {
                     "Type arguments are erased when running directly under Node with `@ibex/prelude`, so explicit `(lo, hi)` bounds guarantee identical runtime trapping across C11, compiled JS, and Node.",
                     format!("Pass `checkedBrand<Target>(x, {lo}, {hi})` (or run `--fix` to insert `, {lo}, {hi}`)."),
                     crate::diag::TextEdit {
-                        start: insert_pos,
-                        end: insert_pos,
+                        start: ed_start,
+                        end: ed_end,
                         replacement: format!(", {lo}, {hi}"),
                     },
                 );
@@ -380,7 +438,7 @@ impl Checker {
                     format!("Call `checkedBrand<Target>(x, {lo}, {hi})`."),
                 );
             }
-            return err_expr(span);
+            return Expr::branded(Ty::Error, span, ExprKind::LitI32(0), Some(tag_sym));
         }
         let arg = self.check_arg(&c.arguments[0], Some(target_ty), ctx);
         self.expect_type(target_ty, arg.ty, arg.span, "`checkedBrand<...>` argument");
@@ -402,7 +460,9 @@ impl Checker {
             .as_expression()
             .and_then(extract_const_i128_value);
         if got_lo != Some(lo) || got_hi != Some(hi) {
-            self.diags.error(
+            let s1 = c.arguments[1].span().start;
+            let e2 = c.arguments[2].span().end;
+            self.diags.error_with_edit(
                 "IBX1046",
                 span,
                 format!(
@@ -410,6 +470,11 @@ impl Checker {
                 ),
                 "Explicit `(lo, hi)` arguments must exactly match the declared `Ranged` bounds so C11, compiled JS, and `@ibex/prelude` enforce the exact same interval.",
                 format!("Pass `checkedBrand<Target>(x, {lo}, {hi})`."),
+                crate::diag::TextEdit {
+                    start: s1,
+                    end: e2,
+                    replacement: format!("{lo}, {hi}"),
+                },
             );
         }
         Expr::branded(
@@ -732,8 +797,24 @@ impl Checker {
             }
             remaining = next;
             if !progressed {
+                let cycle_names: rustc_hash::FxHashSet<String> = remaining
+                    .iter()
+                    .map(|(s, _, _)| self.interner.resolve(*s).to_owned())
+                    .collect();
                 for (sym, ts_ty, alias_span) in remaining {
-                    self.resolve_one_alias(sym, ts_ty, alias_span);
+                    if ts_type_mentions_unresolved(ts_ty, &cycle_names) {
+                        let aname = self.interner.resolve(sym).to_owned();
+                        self.diags.error(
+                            "IBX1007",
+                            alias_span,
+                            format!("Cyclic type alias definition involving `{aname}`"),
+                            "Type aliases in Ibex TS must be acyclic so scalar, brand, and range resolution terminates.",
+                            format!("Break the cycle in `type {aname} = ...`."),
+                        );
+                        self.type_aliases.insert(sym, Ty::Error);
+                    } else {
+                        self.resolve_one_alias(sym, ts_ty, alias_span);
+                    }
                 }
                 break;
             }

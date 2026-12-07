@@ -227,7 +227,9 @@ impl<'a> FnCEmitter<'a> {
                     snap.clone()
                 } else {
                     let loc = &self.func.locals[l.0 as usize];
-                    if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                    if (loc.is_param && matches!(loc.ty, Ty::ValueArray(_)))
+                        || self.owned_va_ptrs.contains(l)
+                    {
                         format!("(*l_{})", l.0)
                     } else {
                         format!("l_{}", l.0)

@@ -81,6 +81,7 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
+            owned_va_ptrs: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -298,6 +299,7 @@ fn emit_fn_prototypes(
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
             old_param_snaps: Vec::new(),
+            owned_va_ptrs: Vec::new(),
             in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
@@ -334,6 +336,7 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) slab_aliases: Vec<(BufRef, String, String, String, String)>,
     pub(crate) old_snapshots: Vec<(usize, String)>,
     pub(crate) old_param_snaps: Vec<(LocalId, String)>,
+    pub(crate) owned_va_ptrs: Vec<LocalId>,
     pub(crate) in_old_eval: bool,
     pub(crate) cur_result_var: Option<String>,
     pub(crate) while_measures: Vec<(String, String)>,
@@ -386,12 +389,23 @@ impl<'a> FnCEmitter<'a> {
                 _ => break,
             }
         }
-        if self.opts.contracts == ContractMode::Check {
-            let targets = crate::emit_c_old::collect_old_snapshot_targets(self.func);
-            if !targets.is_empty() {
-                self.emit_impl_fn_with_old_snaps(&targets, req_prefix);
-                return;
-            }
+        let targets = if self.opts.contracts == ContractMode::Check {
+            crate::emit_c_old::collect_old_snapshot_targets(self.func)
+        } else {
+            crate::emit_c_old::OldSnapTargets::default()
+        };
+        let owned_vas: Vec<LocalId> = self
+            .func
+            .locals
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, l)| {
+                (!l.is_param && matches!(l.ty, Ty::ValueArray(_))).then_some(LocalId(idx as u32))
+            })
+            .collect();
+        if !targets.is_empty() || !owned_vas.is_empty() {
+            self.emit_impl_fn_with_old_snaps(&targets, &owned_vas, req_prefix);
+            return;
         }
         let is_rec = self.is_fn_recursive(self.func.id);
         emit_impl_signature(
@@ -708,7 +722,9 @@ impl<'a> FnCEmitter<'a> {
         match b {
             BufRef::Local(l) => {
                 let loc = &self.func.locals[l.0 as usize];
-                if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                if (loc.is_param && matches!(loc.ty, Ty::ValueArray(_)))
+                    || self.owned_va_ptrs.contains(&l)
+                {
                     format!("(*l_{})", l.0)
                 } else {
                     format!("l_{}", l.0)
@@ -736,9 +752,16 @@ impl<'a> FnCEmitter<'a> {
             Stmt::Let { local, init, .. } => {
                 let ty = self.func.locals[local.0 as usize].ty;
                 let rhs = self.eval_expr(init);
-                self.write_indent();
-                write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
-                let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
+                if self.owned_va_ptrs.contains(local) {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if ((*l_{0}).ptr) {{ free((*l_{0}).ptr); (*l_{0}).ptr = NULL; }}", local.0);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "(*l_{}) = {rhs};", local.0);
+                } else {
+                    self.write_indent();
+                    write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
+                    let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
+                }
             }
             Stmt::Assign { local, value, .. } => {
                 let rhs = self.eval_expr(value);

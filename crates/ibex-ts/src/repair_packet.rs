@@ -907,6 +907,7 @@ impl<'a> FnVerifier<'a> {
         } else {
             String::new()
         };
+        let cdbm = crate::repair_cti::build_overflow_counter_dbm(state, op, ty, left, right, self.vmap);
         self.push_repair_packet(
             kind,
             line,
@@ -914,7 +915,7 @@ impl<'a> FnVerifier<'a> {
             "exact integer arithmetic",
             &goal,
             state,
-            None,
+            cdbm.as_ref(),
             None,
             Some(GoalCheck::Overflow { op, ty, left, right }),
             is_dl,

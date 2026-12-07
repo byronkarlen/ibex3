@@ -576,7 +576,8 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
             check_ranged_in_contract(v, left, state);
             check_ranged_in_contract(v, right, state);
         }
@@ -586,8 +587,15 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
-        ExprKind::Ternary { cond, then_expr, else_expr } => {
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. } => {
             check_ranged_in_contract(v, cond, state);
             check_ranged_in_contract(v, then_expr, state);
             check_ranged_in_contract(v, else_expr, state);
@@ -597,16 +605,41 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
             check_ranged_in_contract(v, hi, state);
             check_ranged_in_contract(v, body, state);
         }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
+        ExprKind::Call { callee, args } => {
+            for a in args {
+                check_ranged_in_contract(v, a, state);
+            }
+            check_ranged_call_args(v, callee.0 as usize, args, state);
+            if let Some(s) = v.fn_summaries.get_mut(callee.0 as usize) {
+                s.call_count += 1;
+                s.all_callers_proved_requires = false;
+            }
+        }
+        ExprKind::StructLit { struct_id, fields }
+        | ExprKind::UnionLit { struct_id, fields, .. } => {
+            for a in fields {
+                check_ranged_in_contract(v, a, state);
+            }
+            check_ranged_struct_fields(v, *struct_id, fields, state);
+        }
+        ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::CallParam { args, .. } => {
             for a in args {
                 check_ranged_in_contract(v, a, state);
             }
         }
-        _ => {}
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => {}
     }
 }
 
