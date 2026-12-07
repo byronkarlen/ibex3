@@ -488,7 +488,7 @@
             uint32_t obj_off = (uint32_t)ov;
             uint8_t *obj = cage + obj_off;
             uint32_t meta; memcpy(&meta, obj, 4);
-            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
+            if (__builtin_expect((meta & (0xffu | FLAG_FROZEN)) == CELL_OBJECT, 1)) {
                 uint32_t sh; memcpy(&sh, obj + 4, 4);
                 uint32_t kptr = (uint32_t)kv;
                 const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
@@ -497,7 +497,7 @@
                     uint32_t slot = sk & 0x00ffffffu;
                     uint32_t bkind = sk >> 24;
                     uint32_t icap = meta >> 16;
-                    if (__builtin_expect(bkind != PIC_OWN_OVERFLOW && slot < icap, 1)) {
+                    if (__builtin_expect((bkind == PIC_OWN_INLINE || bkind == PIC_ADD_INLINE) && slot < icap, 1)) {
                         uint32_t new_sh = be->new_shape_id;
                         uint32_t sv = pack_sv(vm, fp, &cage, vv);
                         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
@@ -509,16 +509,17 @@
                         }
                         check_write_barrier(vm, cage, obj_off, sv);
                         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
-                    } else if (bkind == PIC_OWN_OVERFLOW) {
+                    } else if (bkind == PIC_OWN_INLINE && slot >= icap) {
                         uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+                        uint32_t ov_idx = slot - icap;
                         if (ov_off != 0u) {
                             uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-                            if (slot < ov_len) {
+                            if (ov_idx < ov_len) {
                                 uint32_t sv = pack_sv(vm, fp, &cage, vv);
                                 if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
                                 uint8_t *obj2 = cage + (uint32_t)regs[obj_r];
                                 memcpy(&ov_off, obj2 + 8, 4);
-                                memcpy(cage + ov_off + 16 + (size_t)slot * 4u, &sv, 4);
+                                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
                                 check_write_barrier(vm, cage, ov_off, sv);
                                 NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
                             }

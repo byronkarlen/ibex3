@@ -150,8 +150,8 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
         BigIntVal::from_u64(if b { 1 } else { 0 })
     } else if prim.is_string() {
         let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
-        BigIntVal::parse_str(&s)
-            .map_err(|_| vm.make_syntax_error("Cannot convert string to BigInt"))?
+        crate::coerce::parse_js_string_to_bigint(&s)
+            .ok_or_else(|| vm.make_syntax_error("Cannot convert string to BigInt"))?
     } else {
         return Err(vm.make_type_error("Cannot convert value to a BigInt"));
     };

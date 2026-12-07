@@ -197,7 +197,7 @@ fn to_bigint_val_and_u64(vm: &mut Vm, val: Value) -> Result<(Value, u64), Value>
     }
     if prim.is_string() {
         let s = unsafe { ibex_vm::string::heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
-        if let Ok(bi_val) = BigIntVal::parse_str(s.trim()) {
+        if let Some(bi_val) = ibex_vm::coerce::parse_js_string_to_bigint(&s) {
             let lo = bi_val.limbs.first().copied().unwrap_or(0) as u64;
             let hi = bi_val.limbs.get(1).copied().unwrap_or(0) as u64;
             let mag = lo | (hi << 32);

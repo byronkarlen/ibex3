@@ -88,7 +88,9 @@ fn js_f64_to_string(n: f64) -> String {
 pub(crate) fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.display().to_string()),
+        PropertyKey::StringLiteral(s) => {
+            core::str::from_utf8(s.value.as_bytes()).ok().map(str::to_owned)
+        }
         PropertyKey::NumericLiteral(n) => Some(js_f64_to_string(n.value)),
         _ => None,
     }

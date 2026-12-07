@@ -489,3 +489,33 @@ fn shared_float32_overflow_matches_ieee754_without_ub() {
     .unwrap();
     assert_eq!(res.as_bool(), Some(true));
 }
+
+#[test]
+fn atomics_bigint_store_rejects_non_js_bigint_strings() {
+    let mut vm = new_opt_in_vm(SharedMemPolicy::default());
+    let res = run_js(
+        &mut vm,
+        r#"
+        function throwsSyntax(fn) {
+            try { fn(); return false; } catch (e) { return e instanceof SyntaxError; }
+        }
+        const sab = new SharedArrayBuffer(16);
+        const i64 = new BigInt64Array(sab);
+        const u64 = new BigUint64Array(sab);
+        Atomics.store(i64, 0, 123n);
+        Atomics.store(u64, 1, 456n);
+        const ok = [
+            throwsSyntax(() => Atomics.store(i64, 0, "1_0")),
+            throwsSyntax(() => Atomics.store(i64, 0, "-0x1")),
+            throwsSyntax(() => Atomics.store(u64, 1, "1_0")),
+            throwsSyntax(() => Atomics.store(u64, 1, "+0b1")),
+            Atomics.load(i64, 0) === 123n,
+            Atomics.load(u64, 1) === 456n,
+        ];
+        Atomics.store(i64, 0, "  -77 ");
+        return ok.every(Boolean) && Atomics.load(i64, 0) === -77n;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.as_bool(), Some(true));
+}

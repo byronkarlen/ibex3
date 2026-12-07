@@ -493,7 +493,7 @@ pub(crate) fn to_bigint_u64(vm: &mut Vm, val: Value) -> Result<u64, Value> {
     }
     if prim.is_string() {
         let s = unsafe { heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
-        if let Ok(bi) = crate::bigint::BigIntVal::parse_str(s.trim()) {
+        if let Some(bi) = crate::coerce::parse_js_string_to_bigint(&s) {
             let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
             let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
             let mag = lo | (hi << 32);

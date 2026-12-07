@@ -481,8 +481,7 @@ impl Vm {
                 .iter()
                 .map(|&c| u16::from_le_bytes(c))
                 .collect();
-            let s = String::from_utf16_lossy(&units);
-            self.roots.atoms.try_intern(&mut self.heap, &s).ok()?
+            self.roots.atoms.try_intern_utf16(&mut self.heap, &units).ok()?
         };
         self.modules[mid].mod_str_atoms[idx] = atom;
         Some(atom)

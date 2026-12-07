@@ -222,7 +222,7 @@ pub struct Vm {
     pub(crate) obj_proto_desc_epoch: u32,
     pub(crate) obj_proto_desc_clean: bool,
     pub(crate) promise_then_epoch: u32,
-    pub(crate) promise_then_clean: bool,
+    pub(crate) promise_then_slot: u32,
     pub(crate) construct_targets: Vec<(usize, usize)>,
     pub(crate) prelude_cap_invoked: bool,
     pub(crate) fast_array_iter_ok: bool,
@@ -368,6 +368,7 @@ impl Vm {
             assign_cache: assign_cache.as_mut_ptr(),
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
             bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0,
+            join_active: 0, pad5: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -470,7 +471,7 @@ impl Vm {
             obj_proto_desc_epoch: u32::MAX,
             obj_proto_desc_clean: false,
             promise_then_epoch: u32::MAX,
-            promise_then_clean: false,
+            promise_then_slot: u32::MAX,
             construct_targets: Vec::new(),
             prelude_cap_invoked: false,
             fast_array_iter_ok: false,

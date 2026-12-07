@@ -1044,11 +1044,14 @@ int ibex_try_ta_fill_zero_fast(
         if (sv >= FIRST_TAG_BITS) return 0;
         double sd = u64_to_f64(sv);
         if (sd != sd) start = 0u;
-        else if (sd < 0.0) {
-            double k = (double)len + sd;
-            start = (k <= 0.0) ? 0u : (uint32_t)k;
-        } else {
-            start = (sd >= (double)len) ? len : (uint32_t)sd;
+        else {
+            double t = isfinite(sd) ? trunc(sd) : sd;
+            if (t < 0.0) {
+                double k = (double)len + t;
+                start = (k <= 0.0) ? 0u : (uint32_t)k;
+            } else {
+                start = (t >= (double)len) ? len : (uint32_t)t;
+            }
         }
     }
     uint32_t ab_off; memcpy(&ab_off, ta + 8, 4);

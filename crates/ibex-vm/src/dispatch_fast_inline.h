@@ -690,9 +690,10 @@ static inline int inline_by_val_put_apply(
 ) {
     uint32_t sk = be->slot_kind, slot = sk & 0x007fffffu, bkind = sk >> 24, sv;
     uint32_t icap = meta >> 16;
+    if (__builtin_expect((meta & FLAG_FROZEN) != 0u, 0)) return 0;
     if (__builtin_expect(bkind == PIC_OWN_INLINE, 1)) {
-        if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
         if (__builtin_expect(slot < icap, 1)) {
+            if (!try_pack_sv_fast(vm, cage, vv, &sv)) return 0;
             memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
             check_write_barrier(vm, cage, obj_off, sv);
             return 1;
@@ -701,7 +702,7 @@ static inline int inline_by_val_put_apply(
         if (ov_off != 0u) {
             uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
             uint32_t ov_idx = slot - icap;
-            if (ov_idx < ov_len) {
+            if (ov_idx < ov_len && try_pack_sv_fast(vm, cage, vv, &sv)) {
                 memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
                 check_write_barrier(vm, cage, ov_off, sv);
                 return 1;

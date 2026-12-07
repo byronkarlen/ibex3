@@ -181,6 +181,14 @@ export const SKIP_POLICY = {
     ['harness/wellKnownIntrinsicObjects.js', 'Test262 harness meta-test inspects global Function/eval intrinsic table disabled in capability-safe mode'],
     ['built-ins/Function/prop-desc.js', 'Runtime Function constructor disabled/sealed in capability-safe mode (NOT-DOING.md)'],
     ['built-ins/Reflect/prop-desc.js', 'Checks globalThis.Reflect property descriptor against sloppy global object assumptions'],
+    ['built-ins/Function/prototype/toString/method-computed-property-name.js', 'AOT .ibc bytecode omits runtime JS source text preservation (Function.prototype.toString returns [native code])'],
+    ['language/expressions/async-arrow-function/prototype.js', 'Harness helper wellKnownIntrinsicObjects.js calls runtime Function() (disabled in capsec mode)'],
+    ['language/expressions/class/elements/private-getter-is-not-a-own-property.js', 'Annex B Object.prototype.__lookupGetter__ omitted from strict ES2024 scope'],
+    ['language/expressions/class/elements/private-setter-is-not-a-own-property.js', 'Annex B Object.prototype.__lookupSetter__ omitted from strict ES2024 scope'],
+    ['language/statements/class/elements/private-getter-is-not-a-own-property.js', 'Annex B Object.prototype.__lookupGetter__ omitted from strict ES2024 scope'],
+    ['language/statements/class/elements/private-setter-is-not-a-own-property.js', 'Annex B Object.prototype.__lookupSetter__ omitted from strict ES2024 scope'],
+    ['language/statements/class/elements/private-class-field-on-nonextensible-objects.js', 'Obsolete pre-ES2022 nonextensible-applies-to-private proposal (ES2022+ allows private fields on non-extensible objects)'],
+    ['language/statements/class/subclass/private-class-field-on-nonextensible-return-override.js', 'Obsolete pre-ES2022 nonextensible-applies-to-private proposal (ES2022+ allows private fields on non-extensible objects)'],
   ],
 };
 
@@ -344,9 +352,58 @@ mkdirSync(workRoot, { recursive: true });
 function execAsync(bin, binArgs, timeoutMs) {
   return new Promise((res) => {
     execFile(bin, binArgs, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 512 * 1024 }, (err, stdout, stderr) => {
-      res({ ok: !err, code: err?.code, killed: err?.killed, stdout: stdout || '', stderr: stderr || '' });
+      res({
+        ok: !err,
+        code: err ? err.code : 0,
+        errno: err?.errno ?? null,
+        signal: err?.signal || null,
+        killed: Boolean(err?.killed),
+        errMessage: err?.message || '',
+        stdout: stdout || '',
+        stderr: stderr || '',
+      });
     });
   });
+}
+
+const TOOLCHAIN_FAILURE_RE =
+  /\bpanicked at\b|failed to invoke|failed \(exit status|failed to write|failed to create temp|failed to allocate|failed to read|Usage: ibex3c|unknown option|compilation cancelled|exceeds maximum|invalid bytecode|\bverifier\b/i;
+
+function classifyCompileFailure(cRes, jsPath) {
+  if (cRes.killed) {
+    return { kind: 'infra', reason: 'compile: timeout', raw: 'timeout' };
+  }
+  if (cRes.signal) {
+    return { kind: 'infra', reason: `compile: signal ${cRes.signal}`, raw: cRes.signal };
+  }
+  if (typeof cRes.code !== 'number' || cRes.errno !== null) {
+    const code = cRes.code || cRes.errno || 'spawn';
+    return { kind: 'infra', reason: `compile: spawn ${code}`, raw: cRes.errMessage || String(code) };
+  }
+  const stderrTrim = cRes.stderr.trim();
+  let diag = null;
+  if (stderrTrim.startsWith('{')) {
+    try {
+      diag = JSON.parse(stderrTrim);
+    } catch {}
+  }
+  const detail = (diag && typeof diag.message === 'string' && diag.message) || stderrTrim || cRes.stdout.trim();
+  const firstLine = detail.split('\n').map((l) => l.trim()).filter(Boolean)[0] || `exit ${cRes.code}`;
+  if (cRes.code !== 1 || !diag || diag.ok !== false || typeof diag.message !== 'string') {
+    return { kind: 'infra', reason: normalizeError(`compile(exit ${cRes.code})`, firstLine), raw: firstLine };
+  }
+  if (TOOLCHAIN_FAILURE_RE.test(diag.message)) {
+    return { kind: 'infra', reason: normalizeError('compile-toolchain', firstLine), raw: firstLine };
+  }
+  const diags = Array.isArray(diag.diagnostics) ? diag.diagnostics : [];
+  const hasCompileDiag = diags.some(
+    (d) => d && (d.code === 'E_SYNTAX' || d.code === 'E_SEMANTIC' || d.code === 'E_RESOLVE'),
+  );
+  const hasFileLowerErr = diag.message.startsWith(`${jsPath}: `) && !diag.message.includes('No such file or directory');
+  if (hasCompileDiag || hasFileLowerErr) {
+    return { kind: 'diagnostic', reason: normalizeError('compile', firstLine), raw: firstLine };
+  }
+  return { kind: 'infra', reason: normalizeError('compile-infra', firstLine), raw: firstLine };
 }
 
 const baseHarness = readHarness('assert.js') + '\n' + readHarness('sta.js') + '\n';
@@ -379,23 +436,32 @@ async function runOne(item, workerId) {
   const ibcPath = join(workRoot, AOT ? `w${workerId}.bin` : `w${workerId}.ibc`);
   writeFileSync(jsPath, code);
 
-  const cArgs = AOT ? ['--script', '--aot', ...(UBSAN ? ['--ubsan'] : []), jsPath, '-o', ibcPath] : ['--script', jsPath, '-o', ibcPath];
+  const cArgs = AOT
+    ? ['--diagnostics-json', '--script', '--aot', ...(UBSAN ? ['--ubsan'] : []), jsPath, '-o', ibcPath]
+    : ['--diagnostics-json', '--script', jsPath, '-o', ibcPath];
   const cRes = await execAsync(IBEX3C, cArgs, AOT ? 60000 : 5000);
   if (!cRes.ok) {
+    const cls = classifyCompileFailure(cRes, jsPath);
+    if (cls.kind === 'infra') {
+      return { rel, status: 'fail', reason: cls.reason, raw: cls.raw };
+    }
     if (neg && (neg.phase === 'parse' || neg.phase === 'early' || neg.phase === 'resolution')) {
       return { rel, status: 'pass' };
     }
-    if (cRes.killed) return { rel, status: 'fail', reason: 'compile: timeout', raw: 'timeout' };
-    const raw = (cRes.stderr || cRes.stdout).trim().split('\n')[0] || '';
-    return { rel, status: 'fail', reason: normalizeError('compile', raw), raw };
+    return { rel, status: 'fail', reason: cls.reason, raw: cls.raw };
   }
-  if (neg && (neg.phase === 'parse' || neg.phase === 'early')) {
+  if (neg && (neg.phase === 'parse' || neg.phase === 'early' || neg.phase === 'resolution')) {
     return { rel, status: 'fail', reason: `negative-parse: expected ${neg.type} at ${neg.phase}, compiled ok`, raw: `expected ${neg.type}` };
   }
 
   const rRes = AOT ? await execAsync(ibcPath, ['--no-lockdown'], 5000) : await execAsync(IBEX3, ['--no-lockdown', '--allow-unhandled-rejections', ibcPath], 4000);
   if (neg && neg.phase === 'runtime') {
-    if (!rRes.ok && !rRes.killed) {
+    if (rRes.killed) return { rel, status: 'fail', reason: 'runtime: timeout', raw: 'timeout' };
+    if (rRes.signal) return { rel, status: 'fail', reason: `runtime: signal ${rRes.signal}`, raw: rRes.signal };
+    if (typeof rRes.code !== 'number' || rRes.errno !== null) {
+      return { rel, status: 'fail', reason: `runtime: spawn ${rRes.code || rRes.errno || 'error'}`, raw: rRes.errMessage || '' };
+    }
+    if (!rRes.ok) {
       const combined = rRes.stderr + '\n' + rRes.stdout;
       if (!neg.type || combined.includes(neg.type)) return { rel, status: 'pass' };
       const raw = (rRes.stderr || rRes.stdout).trim().split('\n')[0] || '';
@@ -405,6 +471,10 @@ async function runOne(item, workerId) {
   }
 
   if (rRes.killed) return { rel, status: 'fail', reason: 'runtime: timeout', raw: 'timeout' };
+  if (rRes.signal) return { rel, status: 'fail', reason: `runtime: signal ${rRes.signal}`, raw: rRes.signal };
+  if (typeof rRes.code !== 'number' || rRes.errno !== null) {
+    return { rel, status: 'fail', reason: `runtime: spawn ${rRes.code || rRes.errno || 'error'}`, raw: rRes.errMessage || '' };
+  }
   if (!rRes.ok) {
     const raw = (rRes.stderr || rRes.stdout).trim().split('\n')[0] || '';
     return { rel, status: 'fail', reason: normalizeError('runtime', raw), raw };

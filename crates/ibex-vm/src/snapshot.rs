@@ -495,8 +495,13 @@ pub fn save_snapshot_with_prelude_caps(
     // 2. AtomTable (strings + cached cell pointers + namespace kinds)
     w.u32(vm.roots.atoms.names.len() as u32);
     for (i, (s, c)) in vm.roots.atoms.names.iter().zip(vm.roots.atoms.cells.iter()).enumerate() {
-        let (tag, sid) = AtomTable::encode_kind(vm.roots.atoms.kind(i as u32));
-        w.str(s); w.u32(c.raw()); w.u8(tag); w.u32(sid);
+        if let Some(u16s) = vm.roots.atoms.get_utf16(i as u32) {
+            w.str(s); w.u32(c.raw()); w.u8(4); w.u32(u16s.len() as u32);
+            for &u in u16s { w.u16(u); }
+        } else {
+            let (tag, sid) = AtomTable::encode_kind(vm.roots.atoms.kind(i as u32));
+            w.str(s); w.u32(c.raw()); w.u8(tag); w.u32(sid);
+        }
     }
 
     // 3. SymbolTable

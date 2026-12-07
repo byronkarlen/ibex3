@@ -638,10 +638,20 @@ pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
     if !is_builtin_fn(vm, iter_fn, BuiltinId::ArrayValues) {
         return false;
     }
+    let a_next = vm.roots.atoms.intern("next");
     let a_ret = vm.roots.atoms.intern("return");
+    if !vm.roots.intrinsics.array_iter_proto.is_null() {
+        let aip = Value::from_object(vm.roots.intrinsics.array_iter_proto);
+        let next_fn = get_prop_by_atom(vm, aip, a_next);
+        if !is_builtin_fn(vm, next_fn, BuiltinId::IteratorNext) {
+            return false;
+        }
+        if !get_prop_by_atom(vm, aip, a_ret).is_undefined() {
+            return false;
+        }
+    }
     if !vm.roots.iter_proto.is_null() {
         let ip = Value::from_object(vm.roots.iter_proto);
-        let a_next = vm.roots.atoms.intern("next");
         let next_fn = get_prop_by_atom(vm, ip, a_next);
         if !is_builtin_fn(vm, next_fn, BuiltinId::IteratorNext) {
             return false;
@@ -649,7 +659,7 @@ pub(crate) fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
         if !get_prop_by_atom(vm, ip, a_ret).is_undefined() {
             return false;
         }
-    } else {
+    } else if vm.roots.intrinsics.array_iter_proto.is_null() {
         let op = Value::from_object(vm.roots.intrinsics.object_proto);
         if !get_prop_by_atom(vm, op, a_ret).is_undefined() {
             return false;

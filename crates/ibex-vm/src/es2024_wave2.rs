@@ -18,14 +18,7 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
         return Ok(vm.roots.atoms.intern_symbol(sym));
     }
     if key.is_string() {
-        let (raw, is_two_byte, _, _) =
-            unsafe { string_parts(&vm.heap, key.as_ptr().unwrap()) };
-        if !is_two_byte && crate::string::is_all_ascii(raw) {
-            let s = unsafe { core::str::from_utf8_unchecked(raw) };
-            return Ok(vm.roots.atoms.intern(s));
-        }
-        let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, key.as_ptr().unwrap()) };
-        return Ok(vm.roots.atoms.intern(&s));
+        return Ok(unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, key.as_ptr().unwrap()) });
     }
     if !key.is_object() {
         if let Some(d) = key.as_f64() {
@@ -56,6 +49,9 @@ pub fn to_property_key_atom(vm: &mut Vm, key: Value) -> Result<u32, Value> {
     let prim = to_primitive(vm, key, PrimHint::String)?;
     if let Some(sym) = prim.as_symbol() {
         return Ok(vm.roots.atoms.intern_symbol(sym));
+    }
+    if prim.is_string() {
+        return Ok(unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, prim.as_ptr().unwrap()) });
     }
     let s = to_string_val(vm, prim)?;
     Ok(vm.roots.atoms.intern(&s))
@@ -1106,7 +1102,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
     let arr = crate::array::alloc_array(scope.vm(), 4, ibex_heap::ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
     let h_arr = scope.root(Value::from_object(arr));
-    let mut seen = std::collections::HashSet::<String>::new();
+    let mut seen = std::collections::HashSet::<u32>::new();
 
     for _ in 0..1024 {
         let cur = scope.get(h_cur);
@@ -1114,20 +1110,12 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             break;
         }
         if cur.is_string() {
-            let s = unsafe {
-                crate::string::heap_string_to_rust(
-                    &scope.vm_ref().heap,
-                    cur.as_ptr().unwrap(),
-                )
-            };
-            let len = s.encode_utf16().count();
-            for i in 0..len {
+            let (_, _, len, _) = unsafe { string_parts(&scope.vm_ref().heap, cur.as_ptr().unwrap()) };
+            for i in 0..(len as usize) {
                 let k = i.to_string();
-                if seen.insert(k.clone()) {
-                    let sp = scope
-                        .vm()
-                        .alloc_str(&k)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                let a = scope.vm().roots.atoms.intern(&k);
+                if seen.insert(a) {
+                    let sp = scope.vm().get_atom_str_cell(a).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                     let arr_p = scope.get_ptr(h_arr);
                     crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
                         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1151,13 +1139,11 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 if !kv.is_string() {
                     continue;
                 }
-                let kname = unsafe {
-                    crate::string::heap_string_to_rust(
-                        &scope.vm_ref().heap,
-                        kv.as_ptr().unwrap(),
-                    )
+                let ka = {
+                    let v = scope.vm();
+                    unsafe { v.roots.atoms.intern_heap_string(&v.heap, kv.as_ptr().unwrap()) }
                 };
-                if seen.contains(&kname) {
+                if seen.contains(&ka) {
                     continue;
                 }
                 let h_kv = scope.root(kv);
@@ -1168,7 +1154,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                     kv,
                 )?;
                 if !desc.is_undefined() {
-                    seen.insert(kname);
+                    seen.insert(ka);
                     let a_enum = scope.vm().roots.atoms.intern("enumerable");
                     let ev = crate::object::get_prop_by_atom(scope.vm(), desc, a_enum);
                     if unsafe {
@@ -1187,13 +1173,14 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             continue;
         }
 
-        // Ordinary / Array / TypedArray / etc.: collect own string keys + enum flags.
-        let own_entries: Vec<(String, bool)> = match hdr.kind() {
+        // Ordinary / Array / TypedArray / etc.: collect own string key atoms + enum flags.
+        let own_entries: Vec<(u32, bool)> = match hdr.kind() {
             Some(CellKind::Object) => {
                 let mut out = Vec::new();
                 if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(scope.vm_ref(), cur) {
                     for i in indices {
-                        out.push((i.to_string(), true));
+                        let a = scope.vm().roots.atoms.intern(&i.to_string());
+                        out.push((a, true));
                     }
                 }
                 let keys = crate::descriptor::order_own_prop_keys(
@@ -1202,8 +1189,7 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 );
                 for (atom, desc) in keys {
                     if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
-                        let name = scope.vm_ref().roots.atoms.get_str(atom);
-                        out.push((name.to_owned(), (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
+                        out.push((atom, (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0));
                     }
                 }
                 out
@@ -1217,8 +1203,9 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                 } else {
                     None
                 };
-                let mut idx_entries: Vec<(u32, String, bool)> = Vec::new();
-                for i in crate::array::array_dense_indices(scope.vm_ref(), ptr) {
+                let mut idx_entries: Vec<(u32, u32, bool)> = Vec::new();
+                let dense = crate::array::array_dense_indices(scope.vm_ref(), ptr);
+                for i in dense {
                     let name = i.to_string();
                     let overridden = props_shape.is_some_and(|sh| {
                         scope.vm_ref().roots.atoms.lookup(&name).is_some_and(|a| {
@@ -1226,10 +1213,11 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                         })
                     });
                     if !overridden {
-                        idx_entries.push((i as u32, name, true));
+                        let a = scope.vm().roots.atoms.intern(&name);
+                        idx_entries.push((i as u32, a, true));
                     }
                 }
-                let mut non_idx: Vec<(String, bool)> = Vec::new();
+                let mut non_idx: Vec<(u32, bool)> = Vec::new();
                 if let Some(sh) = props_shape {
                     let keys = crate::descriptor::order_own_prop_keys(
                         &scope.vm_ref().roots.atoms,
@@ -1237,33 +1225,37 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                     );
                     for (atom, desc) in keys {
                         if !scope.vm_ref().roots.atoms.is_hidden_atom(atom) {
-                            let name = scope.vm_ref().roots.atoms.get_str(atom);
                             let is_enum = (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0;
-                            if let Some(idx) = crate::descriptor::parse_array_index_str(name) {
-                                idx_entries.push((idx, name.to_owned(), is_enum));
+                            let name = scope.vm_ref().roots.atoms.get_str(atom);
+                            if scope.vm_ref().roots.atoms.get_utf16(atom).is_none()
+                                && let Some(idx) = crate::descriptor::parse_array_index_str(name)
+                            {
+                                idx_entries.push((idx, atom, is_enum));
                             } else {
-                                non_idx.push((name.to_owned(), is_enum));
+                                non_idx.push((atom, is_enum));
                             }
                         }
                     }
                 }
                 idx_entries.sort_by_key(|(idx, _, _)| *idx);
+                let a_len = scope.vm_ref().wk.length;
                 let mut out = Vec::with_capacity(idx_entries.len() + non_idx.len() + 1);
-                for (_, name, is_enum) in idx_entries {
-                    out.push((name, is_enum));
+                for (_, a, is_enum) in idx_entries {
+                    out.push((a, is_enum));
                 }
-                out.push(("length".to_owned(), false));
+                out.push((a_len, false));
                 out.extend(non_idx);
                 out
             }
             _ => {
                 let names = crate::descriptor::collect_own_property_names(scope.vm_ref(), cur);
                 let mut out = Vec::with_capacity(names.len());
-                for kname in names {
-                    let sp = scope
-                        .vm()
-                        .alloc_str(&kname)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                for key in names {
+                    let ka = match &key {
+                        crate::pic_cache::OwnPropKey::Atom(a) => *a,
+                        crate::pic_cache::OwnPropKey::Str(s) => scope.vm().roots.atoms.intern(s),
+                    };
+                    let sp = scope.vm().get_atom_str_cell(ka).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                     let cur_live = scope.get(h_cur);
                     let desc = crate::descriptor::builtin_get_own_property_descriptor(
                         scope.vm(),
@@ -1276,19 +1268,16 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
                         let is_en = unsafe {
                             crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), ev)
                         };
-                        out.push((kname, is_en));
+                        out.push((ka, is_en));
                     }
                 }
                 out
             }
         };
 
-        for (kname, enumerable) in own_entries {
-            if seen.insert(kname.clone()) && enumerable {
-                let sp = scope
-                    .vm()
-                    .alloc_str(&kname)
-                    .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        for (ka, enumerable) in own_entries {
+            if seen.insert(ka) && enumerable {
+                let sp = scope.vm().get_atom_str_cell(ka).map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                 let arr_p = scope.get_ptr(h_arr);
                 crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
                     .map_err(|_| scope.vm().make_range_error("Out of memory"))?;

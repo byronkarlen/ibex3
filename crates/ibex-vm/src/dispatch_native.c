@@ -631,7 +631,7 @@ int ibex_try_call_native_fast(
         memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8); memcpy(p + 16, &w2, 8); memcpy(p + 24, &w2, 8);
         *out_res = PTAG_OBJECT | (uint64_t)off;
         return 1;
-    } else if (bid == 36u && !vm->gc_stress && slow_argc <= 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
+    } else if (bid == 36u && !vm->gc_stress && vm->join_active == 0u && slow_argc <= 1u && (slow_this & PTAG_MASK) == PTAG_OBJECT) {
         /* Array.prototype.join(sep) C fast path for dense Latin-1 string/nullish arrays */
         const uint8_t *arr = cage + (uint32_t)slow_this;
         uint64_t ahdr; memcpy(&ahdr, arr, 8);

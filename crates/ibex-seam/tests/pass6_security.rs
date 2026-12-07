@@ -106,3 +106,47 @@ fn serde_from_js_rejects_oversized_non_ascii_string_within_budget() {
     let res: Result<String, _> = from_js_with_limits(&vm, utf16, limits);
     assert!(res.is_err(), "oversized non-ASCII string must fail byte budget");
 }
+
+#[test]
+fn frame_writer_zero_fill_clears_entire_exposed_backing_buffer() {
+    use ibex_heap::TypedArrayKind;
+    use ibex_seam::FrameBufferPool;
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let pool = FrameBufferPool::new(1, 4);
+
+    // 1. Acquire a 16-byte buffer, fill every byte with 0xAA, and publish + drop to recycle it.
+    let w1 = pool
+        .acquire_writer(&mut vm, TypedArrayKind::Uint8, 16, true)
+        .unwrap();
+    let ta1 = w1.js_typed_array(&vm).unwrap();
+    let a_buf = vm.roots.atoms.intern("__fb_ta");
+    let g = vm.roots.intrinsics.global_obj;
+    ibex_vm::object::put_own_prop_unchecked(&mut vm, g, a_buf, ta1).unwrap();
+    let _ = eval_js(&mut vm, "globalThis.__fb_ta.fill(0xaa); return true;");
+    let frame1 = pool.publish(&mut vm, w1, 16).unwrap();
+    drop(frame1);
+    assert_eq!(pool.idle_count(), 1);
+
+    // 2. Reacquire smaller (4-byte) and zero-length writers from the same 16-byte rounded pool slot.
+    for cap in [4usize, 0usize] {
+        let w = pool
+            .acquire_writer(&mut vm, TypedArrayKind::Uint8, cap, true)
+            .unwrap();
+        let ta = w.js_typed_array(&vm).unwrap();
+        ibex_vm::object::put_own_prop_unchecked(&mut vm, g, a_buf, ta).unwrap();
+        let all_zero = eval_js(
+            &mut vm,
+            "const full = new Uint8Array(globalThis.__fb_ta.buffer); return full.byteLength >= 16 && full.every(b => b === 0);",
+        );
+        assert_eq!(
+            all_zero.as_bool(),
+            Some(true),
+            "every JS-visible backing byte must be zero for recycled cap={cap}"
+        );
+        let f = pool.publish(&mut vm, w, 0).unwrap();
+        drop(f);
+    }
+    assert_eq!(pool.allocation_count(), 1);
+    assert!(pool.recycle_count() >= 2);
+}

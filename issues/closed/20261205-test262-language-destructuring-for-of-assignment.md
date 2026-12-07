@@ -1,6 +1,7 @@
 # test262: language destructuring, for-of, assignment, delete, and optional-chaining edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 80 ES2024 cases pass; moved capsec runtime-Function() wellKnownIntrinsicObjects case into SKIP_POLICY.
 **Systems:** ibex-compile, ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

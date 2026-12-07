@@ -65,6 +65,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub tdz_regs: FxHashMap<SymbolId, u8>,
     pub bindings: FxHashMap<SymbolId, u8>,
     pub numbers: FxHashSet<SymbolId>,
+    pub(crate) plain_object_bindings: FxHashMap<SymbolId, crate::facts::PlainDataShape>,
     pub(crate) upvalue_regs: FxHashMap<SymbolId, u8>,
     pub synth_locals: FxHashMap<SynthId, u8>,
     pub synth_upvalues: FxHashMap<SynthId, u8>,
@@ -133,6 +134,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             tdz_regs: FxHashMap::default(),
             bindings: FxHashMap::default(),
             numbers: analysis.numeric.clone(),
+            plain_object_bindings: FxHashMap::default(),
             upvalue_regs: FxHashMap::default(),
             synth_locals: FxHashMap::default(),
             synth_upvalues: FxHashMap::default(),
@@ -155,7 +157,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             type_shadows: Vec::new(),
             return_epilogue: None,
         };
-        result.ir.effectful_properties = analysis.effectful_properties;
         if unit.fixed_signature().is_some() {
             result.local_top = result.next_reg;
             return Ok(result);
@@ -538,6 +539,34 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.release(mark);
         }
         Ok(())
+    }
+
+    pub(crate) fn expr_plain_shape(
+        &self,
+        expr: &Expression<'a>,
+    ) -> Option<crate::facts::PlainDataShape> {
+        let e = expr.without_parentheses();
+        match e {
+            Expression::ObjectExpression(_) => crate::facts::plain_object_literal(e, self.analysis),
+            Expression::Identifier(id) => {
+                let sym = self.analysis.symbol(id)?;
+                if let Some(s) = self.plain_object_bindings.get(&sym) {
+                    return Some(s.clone());
+                }
+                self.analysis.facts.plain_objects.get(&sym).cloned()
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let Expression::Identifier(id) = m.object.without_parentheses() else {
+                    return None;
+                };
+                let sym = self.analysis.symbol(id)?;
+                if crate::opt::is_number(&m.expression, self.analysis, &self.numbers) {
+                    return self.analysis.facts.plain_object_arrays.get(&sym).cloned();
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     pub fn get_id(&mut self, dst: u8, obj: u8, name: &str) -> Result<()> {

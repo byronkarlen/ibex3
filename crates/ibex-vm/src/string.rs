@@ -235,6 +235,27 @@ pub unsafe fn string_parts(heap: &Heap, ptr: HeapPtr32) -> (&[u8], bool, u32, u3
     }
 }
 
+pub use crate::string_es2024::{
+    decode_utf16_strict, decode_wtf8_to_utf16, encode_utf16_to_wtf8, has_unpaired_surrogate,
+};
+
+/// Extract exact UTF-16 code units from any heap string cell without lossy replacement.
+///
+/// # Safety
+/// `ptr` must point to a valid string cell inside `heap`.
+pub unsafe fn heap_string_to_utf16_units(heap: &Heap, ptr: HeapPtr32) -> Vec<u16> {
+    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
+    if !is_two_byte {
+        raw.iter().map(|&b| b as u16).collect()
+    } else {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect()
+    }
+}
+
 /// Append a heap string cell onto `out` without an intermediate allocation.
 ///
 /// # Safety
@@ -746,8 +767,12 @@ pub enum AtomKind {
 pub struct AtomTable {
     pub(crate) names: Vec<String>,
     pub(crate) kinds: Vec<AtomKind>,
-    /// Public JS-visible string keys ONLY (`AtomKind::JsString`).
+    /// Public JS-visible string keys ONLY (`AtomKind::JsString`, valid UTF-8).
     pub(crate) by_name: HashMap<String, u32>,
+    /// Public JS-visible string keys containing unpaired UTF-16 surrogates (disjoint from `by_name`).
+    pub(crate) by_utf16: HashMap<Box<[u16]>, u32>,
+    /// Exact UTF-16 code units for atoms containing unpaired surrogates (`names[id]` holds lossy UTF-8 for diagnostics).
+    pub(crate) utf16_names: HashMap<u32, Box<[u16]>>,
     /// VM-internal named slot keys ONLY (`AtomKind::Internal`), unreachable from JS string lookup.
     pub(crate) by_internal: HashMap<String, u32>,
     /// JS `Symbol` property keys ONLY (`AtomKind::Symbol`), unreachable from JS string lookup.
@@ -782,6 +807,8 @@ impl AtomTable {
             names: Vec::with_capacity(cap),
             kinds: Vec::with_capacity(cap),
             by_name: HashMap::with_capacity(cap),
+            by_utf16: HashMap::new(),
+            utf16_names: HashMap::new(),
             by_internal: HashMap::with_capacity(32),
             by_symbol: HashMap::with_capacity(32),
             cells: Vec::with_capacity(cap),
@@ -813,6 +840,29 @@ impl AtomTable {
             3 => Some(AtomKind::Private),
             _ => None,
         }
+    }
+
+    /// Push a restored unpaired-surrogate JS string atom preserving exact UTF-16 identity.
+    pub(crate) fn push_restored_utf16(
+        &mut self,
+        units: Box<[u16]>,
+        cell: HeapPtr32,
+    ) -> Result<(), crate::vm::VmError> {
+        if self.by_utf16.contains_key(&units) {
+            return Err(crate::vm::VmError::Verify(
+                "duplicate IBS0 UTF-16 JsString atom key".into(),
+            ));
+        }
+        let id = self.names.len() as u32;
+        let lossy = String::from_utf16_lossy(&units);
+        let cost = Self::entry_cost(units.len().saturating_mul(2).saturating_add(lossy.len()));
+        self.by_utf16.insert(units.clone(), id);
+        self.utf16_names.insert(id, units);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(cost);
+        self.names.push(lossy);
+        self.kinds.push(AtomKind::JsString);
+        self.cells.push(cell);
+        Ok(())
     }
 
     /// Push an atom restored from a snapshot, preserving exact index, namespace kind, and accounting.
@@ -1060,6 +1110,94 @@ impl AtomTable {
         id
     }
 
+    /// Exact UTF-16 code units for an unpaired-surrogate atom, or `None` if `get_str(id)` is exact.
+    #[inline]
+    pub fn get_utf16(&self, id: u32) -> Option<&[u16]> {
+        self.utf16_names.get(&id).map(|b| b.as_ref())
+    }
+
+    /// Losslessly intern a UTF-16 code-unit slice (using `by_name` when valid UTF-8, else `by_utf16`).
+    pub fn intern_utf16(&mut self, units: &[u16]) -> u32 {
+        if let Some(s) = decode_utf16_strict(units) {
+            return self.intern(&s);
+        }
+        if let Some(&id) = self.by_utf16.get(units) {
+            return id;
+        }
+        let lossy = String::from_utf16_lossy(units);
+        let delta = Self::entry_cost(units.len().saturating_mul(2).saturating_add(lossy.len()));
+        if self.oom
+            || (self.max_bytes > 0 && self.allocated_bytes.saturating_add(delta) > self.max_bytes)
+        {
+            self.oom = true;
+            return 0;
+        }
+        let id = self.names.len() as u32;
+        let boxed: Box<[u16]> = units.into();
+        self.names.push(lossy);
+        self.kinds.push(AtomKind::JsString);
+        self.by_utf16.insert(boxed.clone(), id);
+        self.utf16_names.insert(id, boxed);
+        self.cells.push(HeapPtr32::NULL);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
+        id
+    }
+
+    /// Fallible, cap-checked UTF-16 property key interning charged to `heap.charge_aux(...)`.
+    pub fn try_intern_utf16(&mut self, heap: &mut Heap, units: &[u16]) -> Result<u32, OutOfMemory> {
+        if let Some(s) = decode_utf16_strict(units) {
+            return self.try_intern(heap, &s);
+        }
+        if let Some(&id) = self.by_utf16.get(units) {
+            self.sync_to_heap(heap)?;
+            return Ok(id);
+        }
+        if self.oom {
+            return Err(OutOfMemory);
+        }
+        let lossy = String::from_utf16_lossy(units);
+        let delta = Self::entry_cost(units.len().saturating_mul(2).saturating_add(lossy.len()));
+        let uncharged = self.allocated_bytes.saturating_sub(self.charged_bytes);
+        let total_charge = uncharged.saturating_add(delta);
+        if let Err(e) = heap.charge_aux(total_charge) {
+            self.oom = true;
+            return Err(e);
+        }
+        let id = self.names.len() as u32;
+        let boxed: Box<[u16]> = units.into();
+        self.names.push(lossy);
+        self.kinds.push(AtomKind::JsString);
+        self.by_utf16.insert(boxed.clone(), id);
+        self.utf16_names.insert(id, boxed);
+        self.cells.push(HeapPtr32::NULL);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(delta);
+        self.charged_bytes = self.allocated_bytes;
+        Ok(id)
+    }
+
+    /// Losslessly intern any heap string cell (`1-byte` ASCII/Latin-1 or `2-byte` UTF-16 with surrogates).
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid string cell inside `heap`.
+    pub unsafe fn intern_heap_string(&mut self, heap: &Heap, ptr: HeapPtr32) -> u32 {
+        let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
+        if !is_two_byte {
+            if is_all_ascii(raw) {
+                let s = unsafe { core::str::from_utf8_unchecked(raw) };
+                return self.intern(s);
+            }
+            let s: String = raw.iter().map(|&b| b as char).collect();
+            return self.intern(&s);
+        }
+        let units: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        self.intern_utf16(&units)
+    }
+
     #[inline]
     pub fn get_str(&self, id: u32) -> &str {
         &self.names[id as usize]
@@ -1073,10 +1211,15 @@ impl AtomTable {
     pub(crate) fn rewind_to(&mut self, tmpl: &AtomTable) {
         let target = tmpl.names.len();
         while self.names.len() > target {
+            let id = (self.names.len() - 1) as u32;
             if let (Some(name), Some(kind)) = (self.names.pop(), self.kinds.pop()) {
                 match kind {
                     AtomKind::JsString => {
-                        self.by_name.remove(&name);
+                        if let Some(u16s) = self.utf16_names.remove(&id) {
+                            self.by_utf16.remove(&u16s);
+                        } else {
+                            self.by_name.remove(&name);
+                        }
                     }
                     AtomKind::Internal => {
                         self.by_internal.remove(&name);

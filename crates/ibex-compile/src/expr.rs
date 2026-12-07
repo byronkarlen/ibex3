@@ -49,23 +49,29 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let saved_numbers = self.numbers.clone();
         let mut saved_bindings = Vec::new();
+        let mut saved_plain = Vec::new();
         for (index, param) in params.items.iter().enumerate() {
             let BindingPattern::BindingIdentifier(id) = &param.pattern else {
                 unreachable!()
             };
             let symbol = id.symbol_id.get().unwrap();
             let value = if let Some(&reg) = values.get(index) {
+                let arg_expr = arguments[index].to_expression();
                 if self.analysis.writes[&symbol].is_empty()
-                    && opt::is_number(
-                        arguments[index].to_expression(),
-                        self.analysis,
-                        &saved_numbers,
-                    )
+                    && opt::is_number(arg_expr, self.analysis, &saved_numbers)
                 {
                     self.numbers.insert(symbol);
                 }
+                if let Some(shape) = self.expr_plain_shape(arg_expr) {
+                    saved_plain.push((symbol, self.plain_object_bindings.insert(symbol, shape)));
+                } else if let Some(prev) = self.plain_object_bindings.remove(&symbol) {
+                    saved_plain.push((symbol, Some(prev)));
+                }
                 reg
             } else {
+                if let Some(prev) = self.plain_object_bindings.remove(&symbol) {
+                    saved_plain.push((symbol, Some(prev)));
+                }
                 let reg = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[reg]);
                 reg
@@ -114,6 +120,13 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             if !returned {
                 self.emit(Opcode::LoadUndef, &[dst]);
+            }
+        }
+        for (symbol, previous) in saved_plain.into_iter().rev() {
+            if let Some(shape) = previous {
+                self.plain_object_bindings.insert(symbol, shape);
+            } else {
+                self.plain_object_bindings.remove(&symbol);
             }
         }
         for (symbol, previous) in saved_bindings.into_iter().rev() {
@@ -291,8 +304,18 @@ impl<'a> Lower<'_, '_, 'a> {
                     )?;
                     self.emit_super_get_ref(dst, target, recv, &key)?;
                 } else {
+                    let pure_prim = self
+                        .expr_plain_shape(&e.object)
+                        .and_then(|s| s.props.get(e.property.name.as_str()).copied());
                     let obj = self.expr(&e.object)?;
                     self.get_id(dst, obj, e.property.name.as_str())?;
+                    if let Some(is_prim) = pure_prim
+                        && let Some(crate::ir::Instruction::Bytes(b)) = self.ir.instructions.last()
+                        && b.first() == Some(&(Opcode::GetById as u8))
+                    {
+                        let idx = self.ir.instructions.len() - 1;
+                        self.ir.pure_prop_reads.insert(idx, is_prim);
+                    }
                 }
             }
             Expression::ComputedMemberExpression(e) => {

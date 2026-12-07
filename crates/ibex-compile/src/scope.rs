@@ -337,7 +337,6 @@ pub(crate) struct Analysis<'a> {
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
     pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
     pub(crate) atoms: Vec<String>,
-    pub effectful_properties: bool,
 }
 
 impl<'a> Analysis<'a> {
@@ -564,18 +563,6 @@ impl<'a> Analysis<'a> {
             inline_leaves: FxHashMap::default(),
             immutable_upvalues: FxHashSet::default(),
             atoms: Vec::new(),
-            effectful_properties: nodes.iter().any(|n| match n.kind() {
-                AstKind::IdentifierName(id) => matches!(
-                    id.name.as_str(),
-                    "defineProperty" | "defineProperties" | "__defineGetter__" | "__defineSetter__"
-                ),
-                AstKind::IdentifierReference(id) => id.name == "Proxy",
-                AstKind::ObjectProperty(p) => p.kind != PropertyKind::Init,
-                AstKind::MethodDefinition(m) => {
-                    matches!(m.kind, MethodDefinitionKind::Get | MethodDefinitionKind::Set)
-                }
-                _ => false,
-            }),
         };
         result.register_static_blocks(&nodes)?;
         if !result.is_async_module

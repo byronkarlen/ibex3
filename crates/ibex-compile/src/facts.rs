@@ -12,6 +12,12 @@ use crate::{
     scope::{Analysis, Unit},
 };
 
+/// Proven own data properties on an unescaped plain object literal (name -> guaranteed primitive).
+#[derive(Clone, Default)]
+pub(crate) struct PlainDataShape {
+    pub props: FxHashMap<String, bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub by_value: FxHashSet<SymbolId>,
@@ -25,6 +31,8 @@ pub(crate) struct Facts<'a> {
     pub arrays: FxHashSet<SymbolId>,
     escaped_arrays: FxHashSet<SymbolId>,
     array_mutations: FxHashMap<SymbolId, Vec<(Span, u16)>>,
+    pub plain_objects: FxHashMap<SymbolId, PlainDataShape>,
+    pub plain_object_arrays: FxHashMap<SymbolId, PlainDataShape>,
     pub dynamic_globals: bool,
 }
 
@@ -259,6 +267,7 @@ impl<'a> Facts<'a> {
         }
         facts.immutable_captures(analysis, nodes, &declarations);
         facts.array_facts(analysis, nodes, &declarations);
+        facts.plain_object_facts(analysis, nodes, &declarations);
         facts.wrapped_callables(analysis, nodes, &declarations);
         facts
     }
@@ -743,6 +752,237 @@ impl<'a> Facts<'a> {
             && matches!(&last.right, Expression::NumericLiteral(n) if n.value == 1.0)
     }
 
+    fn plain_object_facts(
+        &mut self,
+        analysis: &Analysis<'a>,
+        nodes: &AstNodes<'a>,
+        declarations: &FxHashMap<SymbolId, usize>,
+    ) {
+        // 1. Unescaped local/root single-assignment plain object literals (`const o = { x: 1, ... }`).
+        for node in nodes.iter() {
+            let AstKind::VariableDeclarator(d) = node.kind() else {
+                continue;
+            };
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let (Some(symbol), Some(init)) = (id.symbol_id.get(), &d.init) else {
+                continue;
+            };
+            if declarations.get(&symbol) != Some(&1)
+                || !analysis.writes[&symbol].is_empty()
+                || analysis.captured.contains(&symbol)
+                || analysis.tdz.contains(&symbol)
+                || analysis.module_imports.contains_key(&symbol)
+            {
+                continue;
+            }
+            let Some(mut shape) = plain_object_literal(init, analysis) else {
+                continue;
+            };
+            let mut safe = true;
+            for r in analysis.scoping.get_resolved_references(symbol) {
+                let rnode = nodes.get_node(r.node_id());
+                let parent = nodes.parent_node(rnode.id());
+                let AstKind::StaticMemberExpression(m) = parent.kind() else {
+                    safe = false;
+                    break;
+                };
+                if m.object.span() != rnode.kind().span() {
+                    safe = false;
+                    break;
+                }
+                let gp = nodes.parent_node(parent.id());
+                match gp.kind() {
+                    AstKind::CallExpression(c) if c.callee.span() == m.span => {
+                        safe = false;
+                        break;
+                    }
+                    AstKind::UnaryExpression(u) if u.operator.as_str() == "delete" => {
+                        safe = false;
+                        break;
+                    }
+                    AstKind::ForInStatement(f) if contains(f.left.span(), m.span) => {
+                        safe = false;
+                        break;
+                    }
+                    AstKind::ForOfStatement(f) if contains(f.left.span(), m.span) => {
+                        safe = false;
+                        break;
+                    }
+                    AstKind::AssignmentExpression(a) if contains(a.left.span(), m.span) => {
+                        let prim = a.operator.as_str() == "=" && is_primitive_expr(&a.right, analysis);
+                        if let Some(p) = shape.props.get_mut(m.property.name.as_str()) {
+                            *p &= prim;
+                        }
+                    }
+                    AstKind::UpdateExpression(_) => {}
+                    _ => {}
+                }
+            }
+            if safe && !shape.props.is_empty() {
+                self.plain_objects.insert(symbol, shape);
+            }
+        }
+
+        // 2. Unescaped arrays whose elements are provably plain object literals (e.g. `ITEMS` in `j1-*`).
+        let ambient_proto_tamper = self.dynamic_globals
+            || nodes.iter().any(|n| match n.kind() {
+                AstKind::IdentifierReference(id) if analysis.symbol(id).is_none() => {
+                    matches!(id.name.as_str(), "Object" | "Reflect" | "Proxy")
+                        || (id.name == "Array"
+                            && !matches!(
+                                nodes.parent_kind(n.id()),
+                                AstKind::NewExpression(_)
+                            ))
+                }
+                _ => false,
+            });
+        if ambient_proto_tamper {
+            return;
+        }
+        let mut init_by_sym: FxHashMap<SymbolId, &'a Expression<'a>> = FxHashMap::default();
+        for node in nodes.iter() {
+            if let AstKind::VariableDeclarator(d) = node.kind()
+                && let BindingPattern::BindingIdentifier(id) = &d.id
+                && let (Some(sym), Some(init)) = (id.symbol_id.get(), &d.init)
+            {
+                init_by_sym.insert(sym, init);
+            }
+        }
+        for &symbol in &self.arrays {
+            if self.escaped_arrays.contains(&symbol)
+                || declarations.get(&symbol) != Some(&1)
+                || !analysis.writes[&symbol].is_empty()
+            {
+                continue;
+            }
+            // Verify elements read from `symbol[i]` never escape and are never mutated.
+            let mut reads_safe = true;
+            for r in analysis.scoping.get_resolved_references(symbol) {
+                let rnode = nodes.get_node(r.node_id());
+                let parent = nodes.parent_node(rnode.id());
+                match parent.kind() {
+                    AstKind::StaticMemberExpression(m) if m.property.name == "length" => {}
+                    AstKind::ComputedMemberExpression(m) if m.object.span() == rnode.kind().span() => {
+                        if !opt::is_number(&m.expression, analysis, &analysis.numeric) {
+                            reads_safe = false;
+                            break;
+                        }
+                        let gp = nodes.parent_node(parent.id());
+                        let ok = match gp.kind() {
+                            AstKind::StaticMemberExpression(sm) if sm.object.span() == m.span => {
+                                !matches!(nodes.parent_kind(gp.id()), AstKind::CallExpression(c) if c.callee.span() == sm.span)
+                                    && !matches!(nodes.parent_kind(gp.id()), AstKind::AssignmentExpression(a) if contains(a.left.span(), sm.span))
+                                    && !matches!(nodes.parent_kind(gp.id()), AstKind::UnaryExpression(u) if u.operator.as_str() == "delete")
+                            }
+                            AstKind::CallExpression(c) => {
+                                matches!(&c.callee, Expression::Identifier(cid)
+                                    if analysis.symbol(cid).is_some_and(|cs| self.inline.contains_key(&cs)))
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            reads_safe = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        reads_safe = false;
+                        break;
+                    }
+                }
+            }
+            if !reads_safe {
+                continue;
+            }
+            let Some(&init) = init_by_sym.get(&symbol) else {
+                continue;
+            };
+            let shape = match init.without_parentheses() {
+                Expression::ArrayExpression(arr) if !arr.elements.is_empty() => {
+                    let mut acc: Option<PlainDataShape> = None;
+                    let mut ok = true;
+                    for el in &arr.elements {
+                        let Some(e) = el.as_expression() else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(s) = plain_object_literal(e, analysis) else {
+                            ok = false;
+                            break;
+                        };
+                        acc = Some(match acc {
+                            None => s,
+                            Some(prev) => intersect_shapes(&prev, &s),
+                        });
+                    }
+                    if ok { acc } else { None }
+                }
+                Expression::CallExpression(c) => {
+                    self.helper_plain_object_array_shape(c, analysis, nodes)
+                }
+                _ => None,
+            };
+            if let Some(s) = shape
+                && !s.props.is_empty()
+            {
+                self.plain_object_arrays.insert(symbol, s);
+            }
+        }
+    }
+
+    fn helper_plain_object_array_shape(
+        &self,
+        c: &CallExpression<'a>,
+        analysis: &Analysis<'a>,
+        nodes: &AstNodes<'a>,
+    ) -> Option<PlainDataShape> {
+        let Expression::Identifier(id) = &c.callee else {
+            return None;
+        };
+        let &function = analysis.symbol(id).and_then(|s| self.callables.get(&s))?;
+        let mut returned_sym = None;
+        for node in nodes.iter().filter(|n| analysis.owner(n.scope_id()) == function) {
+            if let AstKind::ReturnStatement(r) = node.kind() {
+                let Some(Expression::Identifier(rid)) = &r.argument else {
+                    return None;
+                };
+                let s = analysis.symbol(rid)?;
+                if returned_sym.is_some_and(|prev| prev != s) {
+                    return None;
+                }
+                returned_sym = Some(s);
+            }
+        }
+        let arr_sym = returned_sym?;
+        let mut acc: Option<PlainDataShape> = None;
+        for r in analysis.scoping.get_resolved_references(arr_sym) {
+            let rnode = nodes.get_node(r.node_id());
+            let parent = nodes.parent_node(rnode.id());
+            match parent.kind() {
+                AstKind::ReturnStatement(_) => {}
+                AstKind::StaticMemberExpression(m) if m.property.name == "length" => {}
+                AstKind::ComputedMemberExpression(m) if m.object.span() == rnode.kind().span() => {
+                    let gp = nodes.parent_node(parent.id());
+                    let AstKind::AssignmentExpression(a) = gp.kind() else {
+                        return None;
+                    };
+                    if a.operator.as_str() != "=" || a.left.span() != m.span {
+                        return None;
+                    }
+                    let s = plain_object_literal(&a.right, analysis)?;
+                    acc = Some(match acc {
+                        None => s,
+                        Some(prev) => intersect_shapes(&prev, &s),
+                    });
+                }
+                _ => return None,
+            }
+        }
+        acc
+    }
+
     pub fn stable_length(&self, symbol: SymbolId, span: Span, owner: u16) -> bool {
         self.arrays.contains(&symbol)
             && !self.escaped_arrays.contains(&symbol)
@@ -753,6 +993,65 @@ impl<'a> Facts<'a> {
                 })
             })
     }
+}
+
+pub(crate) fn is_primitive_expr(e: &Expression<'_>, analysis: &Analysis<'_>) -> bool {
+    if opt::is_number(e, analysis, &analysis.numeric) {
+        return true;
+    }
+    match e.without_parentheses() {
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::TemplateLiteral(_) => true,
+        Expression::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::UnaryPlus
+                | UnaryOperator::UnaryNegation
+                | UnaryOperator::BitwiseNot
+                | UnaryOperator::LogicalNot
+                | UnaryOperator::Typeof
+                | UnaryOperator::Void
+        ),
+        Expression::BinaryExpression(_) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn plain_object_literal(
+    e: &Expression<'_>,
+    analysis: &Analysis<'_>,
+) -> Option<PlainDataShape> {
+    let Expression::ObjectExpression(obj) = e.without_parentheses() else {
+        return None;
+    };
+    let mut props = FxHashMap::default();
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            return None;
+        };
+        if p.kind != PropertyKind::Init || p.computed {
+            return None;
+        }
+        let name = crate::aggregate::static_key(&p.key)?;
+        if name == "__proto__" {
+            return None;
+        }
+        props.insert(name, is_primitive_expr(&p.value, analysis));
+    }
+    Some(PlainDataShape { props })
+}
+
+fn intersect_shapes(a: &PlainDataShape, b: &PlainDataShape) -> PlainDataShape {
+    let mut props = FxHashMap::default();
+    for (k, &pa) in &a.props {
+        if let Some(&pb) = b.props.get(k) {
+            props.insert(k.clone(), pa && pb);
+        }
+    }
+    PlainDataShape { props }
 }
 
 pub(crate) fn contains(outer: Span, inner: Span) -> bool {

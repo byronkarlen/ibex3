@@ -69,35 +69,36 @@ pub(crate) fn is_obj_proto_desc_clean(vm: &mut Vm) -> bool {
     clean
 }
 
-/// Cached per-`proto_epoch` check: `Promise.prototype.then` is the unmodified native `PromiseThen`.
+/// Cached per-`proto_epoch` check: `Promise.prototype.then` is the unmodified native `PromiseThen`
+/// (live-verified via `read_own_slot` so direct assignment `Promise.prototype.then = fn` is caught).
 #[inline]
 pub(crate) fn is_promise_then_clean(vm: &mut Vm) -> bool {
     let ep = vm.shapes.proto_epoch;
-    if vm.promise_then_epoch == ep {
-        return vm.promise_then_clean;
-    }
     let pp = vm.roots.intrinsics.promise_proto;
-    let clean = if !pp.is_null() {
-        let psh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ObjectCell)).header.extra };
-        if let Some(d) = vm.shapes.lookup(psh, vm.wk.then)
-            && (d.attrs & PROP_ACCESSOR) == 0
-        {
-            let v = read_own_slot(vm, pp, d.slot);
-            v.is_object()
-                && unsafe {
-                    let hdr = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
-                    hdr.kind() == Some(CellKind::NativeFn)
-                        && hdr.extra == BuiltinId::PromiseThen as u32
-                }
-        } else {
-            false
-        }
+    if pp.is_null() {
+        return false;
+    }
+    let slot = if vm.promise_then_epoch == ep {
+        vm.promise_then_slot
     } else {
-        false
+        let psh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ObjectCell)).header.extra };
+        let sl = match vm.shapes.lookup(psh, vm.wk.then) {
+            Some(d) if (d.attrs & PROP_ACCESSOR) == 0 => d.slot,
+            _ => u32::MAX,
+        };
+        vm.promise_then_epoch = ep;
+        vm.promise_then_slot = sl;
+        sl
     };
-    vm.promise_then_epoch = ep;
-    vm.promise_then_clean = clean;
-    clean
+    if slot == u32::MAX {
+        return false;
+    }
+    let v = read_own_slot(vm, pp, slot);
+    v.is_object()
+        && unsafe {
+            let hdr = *(vm.heap.ptr_to_raw(v.as_ptr().unwrap()) as *const CellHeader);
+            hdr.kind() == Some(CellKind::NativeFn) && hdr.extra == BuiltinId::PromiseThen as u32
+        }
 }
 
 /// Cached per-`proto_epoch` check: `RegExp.prototype` has unmodified `exec`, `[Symbol.replace]`,
@@ -218,18 +219,25 @@ pub(crate) fn is_promise_combinator_clean(vm: &mut Vm) -> bool {
         return false;
     }
     let pcsh = unsafe { (*(vm.heap.ptr_to_raw(pc_props) as *const ObjectCell)).header.extra };
-    let (cached_ep, proto_ok, cached_pcsh, res_slot, spec_slot) = vm.shapes.promise_comb_clean;
-    let (res_sl, spec_sl) = if cached_ep == ep && cached_pcsh == pcsh && pcsh != 0 {
+    let (cached_ep, proto_ok, cached_pcsh, res_slot, spec_slot, pp_ctor_slot) = vm.shapes.promise_comb_clean;
+    let (res_sl, spec_sl, ctor_sl) = if cached_ep == ep && cached_pcsh == pcsh && pcsh != 0 {
         if !proto_ok {
             return false;
         }
-        (res_slot, spec_slot)
+        (res_slot, spec_slot, pp_ctor_slot)
     } else {
         match check_promise_comb_clean_slow(vm, ep, pc_props, pcsh) {
-            Some((r, s)) => (r, s),
+            Some((r, s, c)) => (r, s, c),
             None => return false,
         }
     };
+    if !is_promise_then_clean(vm) {
+        return false;
+    }
+    let pp = vm.roots.intrinsics.promise_proto;
+    if pp.is_null() || read_own_slot(vm, pp, ctor_sl) != Value::from_object(pc) {
+        return false;
+    }
     // Live slot-value verification (2 loads, zero SipHash, catches `Promise.resolve = fn` & species overrides).
     let is_nf = |vm: &Vm, v: Value, bid: BuiltinId| -> bool {
         v.is_object()
@@ -255,39 +263,43 @@ fn check_promise_comb_clean_slow(
     ep: u32,
     pc_props: HeapPtr32,
     pcsh: u32,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, u32)> {
     let mut proto_ok = is_promise_then_clean(vm) && crate::iter_ops::check_array_iterator_unmodified(vm);
-    let pc = vm.roots.intrinsics.promise_ctor;
     let pp = vm.roots.intrinsics.promise_proto;
     let ap = vm.roots.intrinsics.array_proto;
+    let mut pp_ctor_slot = u32::MAX;
     if proto_ok && !pp.is_null() && !ap.is_null() {
         let ppsh = unsafe { (*(vm.heap.ptr_to_raw(pp) as *const ObjectCell)).header.extra };
         let a_ctor = vm.roots.atoms.intern("constructor");
         let a_then = vm.roots.atoms.intern("then");
-        proto_ok = matches!(
-            vm.shapes.lookup(ppsh, a_ctor),
-            Some(dc) if (dc.attrs & PROP_ACCESSOR) == 0 && read_own_slot(vm, pp, dc.slot) == Value::from_object(pc)
-        ) && !crate::object::has_prop_by_atom(vm, Value::from_object(ap), a_then);
+        if let Some(dc) = vm.shapes.lookup(ppsh, a_ctor)
+            && (dc.attrs & PROP_ACCESSOR) == 0
+            && !crate::object::has_prop_by_atom(vm, Value::from_object(ap), a_then)
+        {
+            pp_ctor_slot = dc.slot;
+        } else {
+            proto_ok = false;
+        }
     } else {
         proto_ok = false;
     }
     if !proto_ok || pcsh == 0 {
-        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0, u32::MAX);
         return None;
     }
     let a_res = vm.roots.atoms.intern("resolve");
     let a_spec = vm.roots.atoms.intern_symbol(crate::collections::SYM_SPECIES);
     let (Some(dr), Some(ds)) = (vm.shapes.lookup(pcsh, a_res), vm.shapes.lookup(pcsh, a_spec)) else {
-        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0, u32::MAX);
         return None;
     };
     if (dr.attrs & PROP_ACCESSOR) != 0 || (ds.attrs & PROP_ACCESSOR) == 0 {
-        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0);
+        vm.shapes.promise_comb_clean = (ep, false, pcsh, 0, 0, u32::MAX);
         return None;
     }
     let _ = pc_props;
-    vm.shapes.promise_comb_clean = (ep, true, pcsh, dr.slot, ds.slot);
-    Some((dr.slot, ds.slot))
+    vm.shapes.promise_comb_clean = (ep, true, pcsh, dr.slot, ds.slot, pp_ctor_slot);
+    Some((dr.slot, ds.slot, pp_ctor_slot))
 }
 
 /// Direct own-slot descriptor parser for plain non-accessor descriptor objects with clean `Object.prototype`.
@@ -1220,17 +1232,17 @@ pub fn builtin_object_keys_values_entries(
     let arr_r = h_arr.index();
     let target_live = scope.get(h_target);
     if target_live.is_string() {
-        let s = unsafe {
-            crate::string::heap_string_to_rust(&scope.vm_ref().heap, target_live.as_ptr().unwrap())
+        let units = unsafe {
+            crate::string::heap_string_to_utf16_units(&scope.vm_ref().heap, target_live.as_ptr().unwrap())
         };
-        let units: Vec<u16> = s.encode_utf16().collect();
         for (i, u) in units.into_iter().enumerate() {
             let v = if mode != 0 {
-                let ch = String::from_utf16_lossy(&[u]);
-                let p = scope
-                    .vm()
-                    .alloc_str(&ch)
-                    .map_err(|_| scope.vm().make_range_error("oom"))?;
+                let p = if u < 128 {
+                    scope.vm().alloc_ascii(&[u as u8])
+                } else {
+                    scope.vm().alloc_utf16(&[u])
+                }
+                .map_err(|_| scope.vm().make_range_error("oom"))?;
                 Value::from_string(p)
             } else {
                 Value::UNDEFINED

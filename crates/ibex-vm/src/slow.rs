@@ -530,35 +530,30 @@ pub unsafe extern "C" fn ibex_slow_get_by_id(
         vm.state.status = DISPATCH_OOM;
         return Value::UNDEFINED.raw();
     };
-    let pic_ref = if pic.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *pic })
-    };
-    vm.slow_stats
-        .record_get_by_id(Value(obj_raw), atom, pic_ref.as_deref());
+    let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
+    vm.slow_stats.record_get_by_id(Value(obj_raw), atom, pic_ref.as_deref());
+    let saved = vm.push_root(Value(obj_raw));
     let was_proxy = Value(obj_raw).is_object()
         && unsafe { (*(vm.heap.ptr_to_raw(Value(obj_raw).as_ptr().unwrap()) as *const CellHeader)).kind() == Some(CellKind::Proxy) };
-    let was_full = pic_ref.as_ref().is_some_and(|p| p.entries[3].shape_id != 0);
-    if was_full {
+    let was_full = pic_ref.as_ref().is_some_and(|p| p.entries[3].shape_id != 0 && (p.entries[3].shape_id != crate::fast_paths::PIC_DICT_SENTINEL_SHAPE || p.entries[2].shape_id != 0));
+    let res = if was_full {
         let mut tmp_pic = Pic4::default();
-        let res = get_prop_with_ic(vm, Value(obj_raw), atom, Some(&mut tmp_pic));
+        let r = get_prop_with_ic(vm, Value(obj_raw), atom, Some(&mut tmp_pic));
         crate::pic_cache::refresh_full_pic_and_mega_get(vm, pic_ref, mod_str_id, tmp_pic.entries[0]);
-        if was_proxy { crate::object_fast::sync_proxy_mod_str_cached(vm, mod_str_id, atom); }
-        return res.raw();
-    }
-    let res = get_prop_with_ic(vm, Value(obj_raw), atom, pic_ref);
-    if !was_proxy { crate::fast_paths::record_dict_get_by_id(vm, obj_raw, mod_str_id, atom, pic); }
+        r
+    } else {
+        get_prop_with_ic(vm, Value(obj_raw), atom, pic_ref)
+    };
+    let live_obj = vm.root_at(saved).raw();
+    vm.pop_roots(saved);
+    if !was_proxy && vm.state.status == DISPATCH_OK { crate::fast_paths::record_dict_get_by_id(vm, live_obj, mod_str_id, atom, pic); }
     if was_proxy { crate::object_fast::sync_proxy_mod_str_cached(vm, mod_str_id, atom); }
     res.raw()
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_get_global_by_id(
-    state: *mut VmState,
-    obj_raw: u64,
-    mod_str_id: u32,
-    pic: *mut Pic4,
+    state: *mut VmState, obj_raw: u64, mod_str_id: u32, pic: *mut Pic4,
 ) -> u64 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_get_by_id_cnt += 1;
@@ -568,24 +563,13 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
     };
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
-        let name = vm
-            .roots
-            .atoms
-            .names
-            .get(atom as usize)
-            .cloned()
-            .unwrap_or_default();
+        let name = vm.roots.atoms.names.get(atom as usize).cloned().unwrap_or_default();
         let proto = vm.roots.intrinsics.reference_error_proto;
-        let err =
-            vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
+        let err = vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
         set_throw(vm, err);
         return Value::UNDEFINED.raw();
     }
-    let pic_ref = if pic.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *pic })
-    };
+    let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
     get_prop_with_ic(vm, global_val, atom, pic_ref).raw()
 }
 
@@ -639,15 +623,19 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     };
     vm.slow_stats.record_put_by_id(atom);
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
-    let is_full = pic_ref.as_ref().is_some_and(|p| p.entries[3].shape_id != 0);
+    let saved = vm.push_root(Value(obj_raw));
+    let is_full = pic_ref.as_ref().is_some_and(|p| {
+        p.entries[3].shape_id != 0
+            && (p.entries[3].shape_id != crate::fast_paths::PIC_DICT_SENTINEL_SHAPE || p.entries[2].shape_id != 0)
+    });
     let mut tmp_pic = Pic4::default();
     let res = put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref });
+    let live_obj = vm.root_at(saved).raw();
+    vm.pop_roots(saved);
     match res {
         Ok(()) => {
-            if is_full {
-                crate::pic_cache::refresh_full_pic_and_mega_put(vm, pic, mod_str_id, tmp_pic.entries[0]);
-            }
-            crate::fast_paths::record_dict_put_by_id(vm, obj_raw, mod_str_id, atom, pic);
+            if is_full { crate::pic_cache::refresh_full_pic_and_mega_put(vm, pic, mod_str_id, tmp_pic.entries[0]); }
+            if vm.state.status == DISPATCH_OK { crate::fast_paths::record_dict_put_by_id(vm, live_obj, mod_str_id, atom, pic); }
             0
         }
         Err(exc) => { if vm.state.status != DISPATCH_OOM { set_throw(vm, exc); } 1 }

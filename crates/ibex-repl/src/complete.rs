@@ -203,9 +203,10 @@ pub fn complete(repl: &Repl, line: &str, cursor: usize) -> CompletionResult {
 
     // All own property names on `globalThis` (built-ins + user REPL bindings)
     let global_val = Value::from_object(repl.vm.roots.intrinsics.global_obj);
-    for name in collect_own_property_names(&repl.vm, global_val) {
+    for key in collect_own_property_names(&repl.vm, global_val) {
+        let name = key.as_str(&repl.vm.roots.atoms);
         if !name.starts_with("__ibex_repl_") && name.starts_with(prefix) {
-            set.insert(name);
+            set.insert(name.to_owned());
         }
     }
     for name in repl.declared_bindings() {
@@ -384,13 +385,14 @@ fn complete_member_properties(repl: &Repl, chain: &[&str], prefix: &str) -> Vec<
     let mut hops = 0;
     while walker.is_object() && hops < 16 {
         hops += 1;
-        for name in collect_own_property_names(&repl.vm, walker) {
+        for key in collect_own_property_names(&repl.vm, walker) {
+            let name = key.as_str(&repl.vm.roots.atoms);
             if !name.starts_with("__ibex_repl_")
                 && name != "__proto__"
                 && name.starts_with(prefix)
-                && is_dot_accessible(&name)
+                && is_dot_accessible(name)
             {
-                set.insert(name);
+                set.insert(name.to_owned());
             }
         }
         let proto = prototype_of(&repl.vm, walker);

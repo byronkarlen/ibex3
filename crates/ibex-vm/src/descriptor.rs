@@ -474,8 +474,7 @@ pub fn builtin_define_property(
         let k_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
             Value::from_symbol(sid)
         } else {
-            let s = vm.roots.atoms.get_str(atom).to_owned();
-            let sp = vm.alloc_str(&s).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("oom") })?;
+            let sp = vm.get_atom_str_cell(atom).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("oom") })?;
             Value::from_string(sp)
         };
         let p_ptr = vm.root_at(saved).as_ptr().unwrap();
@@ -1234,7 +1233,7 @@ pub fn order_own_prop_keys(
 pub use crate::object_fast::builtin_object_keys_values_entries;
 
 /// Shared own property names list (including non-enumerable) for `Object.getOwnPropertyNames`.
-pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<String> {
+pub fn collect_own_property_names(vm: &Vm, target: Value) -> Vec<crate::pic_cache::OwnPropKey> {
     crate::object_es2024::collect_own_property_names_impl(vm, target)
 }
 

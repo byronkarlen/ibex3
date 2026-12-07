@@ -271,13 +271,13 @@ int ibex_try_call_coll_obj_fast(
 }
 
 static inline uint32_t clamp_slice_rel(double d, uint32_t len) {
-    if (d != d || d == 0.0) return 0u;
-    if (d < 0.0) {
-        double t = trunc(d);
+    if (d != d) return 0u;
+    double t = trunc(d);
+    if (t == 0.0) return 0u;
+    if (t < 0.0) {
         double s = (double)len + t;
         return (s <= 0.0) ? 0u : (uint32_t)s;
     }
-    double t = trunc(d);
     return (t >= (double)len) ? len : (uint32_t)t;
 }
 
@@ -372,8 +372,8 @@ static int ibex_try_object_assign_fast(
         }
         uint32_t *ds = (uint32_t *)(dst + 16);
         uint32_t *ov_s = (dov != 0u) ? (uint32_t *)(cage + dov + 16) : NULL;
-        int need_wb = (dst_off < vm->nursery_start);
-        int need_ov_wb = (dov != 0u && dov < vm->nursery_start);
+        int need_wb = ((dst_off - vm->nursery_start) >= vm->nursery_size);
+        int need_ov_wb = (dov != 0u && (dov - vm->nursery_start) >= vm->nursery_size);
         for (uint32_t k = 0u; k < n_apply; k++) {
             const ObjectAssignEntry *ae = aes[k];
             const uint32_t *ss = (const uint32_t *)(srcs[k] + 16);
@@ -705,7 +705,7 @@ int ibex_try_array_append_dense_array(
             if (nlen <= dcap && dst_slen >= dlen) {
                 uint32_t *ds = (uint32_t *)(dst_s + 16) + dlen;
                 memcpy(ds, ss, (size_t)slen * 4u);
-                if (dst_st < vm->nursery_start) {
+                if ((dst_st - vm->nursery_start) >= vm->nursery_size) {
                     for (uint32_t i = 0u; i < slen; i++) check_write_barrier(vm, cage, dst_st, ss[i]);
                 }
                 memcpy(dst_s + 8, &nlen, 4);
@@ -741,7 +741,7 @@ int ibex_try_array_append_dense_array(
                 for (uint32_t i = nlen; i < ncap; i++) nds[i] = SV_EMPTY;
                 memcpy(dst + 12, &np, 4);
                 memcpy(dst + 4, &nlen, 4);
-                if (dst_off < vm->nursery_start) check_write_barrier(vm, cage, dst_off, np);
+                check_write_barrier(vm, cage, dst_off, np);
                 *out_len = nlen;
                 return 1;
             }

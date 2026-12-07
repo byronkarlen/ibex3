@@ -186,7 +186,7 @@ pub fn call_builtin_extra(
             })?;
             let ar = vm.push_root(Value::from_object(arr));
             for name in names {
-                let sp = vm.alloc_str(&name).map_err(|_| {
+                let sp = name.to_str_cell(vm).map_err(|_| {
                     vm.pop_roots(saved);
                     vm.make_range_error("Out of memory")
                 })?;

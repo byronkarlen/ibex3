@@ -797,8 +797,13 @@ pub(crate) fn get_atom_str_cell_impl(
     {
         return Ok(p);
     }
-    let s = vm.roots.atoms.get_str(atom).to_owned();
-    let p = vm.alloc_str(&s)?;
+    let p = if let Some(u16s) = vm.roots.atoms.get_utf16(atom) {
+        let units = u16s.to_vec();
+        vm.alloc_utf16(&units)?
+    } else {
+        let s = vm.roots.atoms.get_str(atom).to_owned();
+        vm.alloc_str(&s)?
+    };
     if idx < vm.roots.atoms.cells.len() {
         vm.roots.atoms.cells[idx] = p;
     }
@@ -995,16 +1000,59 @@ pub fn to_int32(n: f64) -> i32 {
     crate::simd::to_int32(n)
 }
 
+/// Lossless own property key representation preserving unpaired UTF-16 surrogates via `Atom(u32)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnPropKey {
+    Atom(u32),
+    Str(String),
+}
+
+impl OwnPropKey {
+    #[inline]
+    pub fn to_str_cell(&self, vm: &mut Vm) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+        match self {
+            Self::Atom(a) => vm.get_atom_str_cell(*a),
+            Self::Str(s) => vm.alloc_str(s),
+        }
+    }
+
+    #[inline]
+    pub fn to_atom(&self, atoms: &mut crate::string::AtomTable) -> u32 {
+        match self {
+            Self::Atom(a) => *a,
+            Self::Str(s) => atoms.intern(s),
+        }
+    }
+
+    #[inline]
+    pub fn as_str<'a>(&'a self, atoms: &'a crate::string::AtomTable) -> &'a str {
+        match self {
+            Self::Atom(a) => atoms.get_str(*a),
+            Self::Str(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    fn matches_key(&self, atoms: &crate::string::AtomTable, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Atom(a), Self::Atom(b)) => a == b,
+            (Self::Str(a), Self::Str(b)) => a == b,
+            (Self::Atom(a), Self::Str(s)) | (Self::Str(s), Self::Atom(a)) => {
+                atoms.get_utf16(*a).is_none() && atoms.get_str(*a) == s
+            }
+        }
+    }
+}
+
 /// Shared own property names list (including non-enumerable) for `Object.getOwnPropertyNames`.
-pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
+pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<OwnPropKey> {
     let mut out = Vec::new();
     if target.is_string() {
-        let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, target.as_ptr().unwrap()) };
-        let n = s.encode_utf16().count();
-        for i in 0..n {
-            out.push(i.to_string());
+        let (_, _, n, _) = unsafe { crate::string::string_parts(&vm.heap, target.as_ptr().unwrap()) };
+        for i in 0..(n as usize) {
+            out.push(OwnPropKey::Str(i.to_string()));
         }
-        out.push("length".to_owned());
+        out.push(OwnPropKey::Str("length".to_owned()));
         return out;
     }
     if !target.is_object() {
@@ -1012,11 +1060,17 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
     }
     let ptr = target.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+    let push_atom_dedup = |out: &mut Vec<OwnPropKey>, atom: u32| {
+        let k = OwnPropKey::Atom(atom);
+        if !out.iter().any(|e| e.matches_key(&vm.roots.atoms, &k)) {
+            out.push(k);
+        }
+    };
     match hdr.kind() {
         Some(CellKind::Object) => {
             if let Some((_, indices)) = crate::es2024_ops::boxed_string_indices(vm, target) {
                 for i in indices {
-                    out.push(i.to_string());
+                    out.push(OwnPropKey::Str(i.to_string()));
                 }
             }
             let keys = crate::descriptor::order_own_prop_keys(
@@ -1025,7 +1079,7 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             );
             for (atom, _) in keys {
                 if !vm.roots.atoms.is_hidden_atom(atom) {
-                    out.push(vm.roots.atoms.get_str(atom).to_owned());
+                    out.push(OwnPropKey::Atom(atom));
                 }
             }
         }
@@ -1033,77 +1087,37 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             let len = crate::array::array_len(vm, ptr);
             for i in 0..len {
                 if crate::array::array_has(vm, ptr, i) {
-                    out.push(i.to_string());
+                    out.push(OwnPropKey::Str(i.to_string()));
                 }
             }
-            out.push("length".to_owned());
+            out.push(OwnPropKey::Str("length".to_owned()));
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
             if !props.is_null() {
-                let ps = unsafe {
-                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
-                        .header
-                        .extra
-                };
-                let keys = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(ps),
-                );
-                for (atom, _) in keys {
-                    if !vm.roots.atoms.is_hidden_atom(atom) {
-                        let name = vm.roots.atoms.get_str(atom);
-                        if !out.iter().any(|k| k == name) {
-                            out.push(name.to_owned());
-                        }
-                    }
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, _) in crate::descriptor::order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps)) {
+                    if !vm.roots.atoms.is_hidden_atom(atom) { push_atom_dedup(&mut out, atom); }
                 }
             }
         }
         Some(CellKind::TypedArray) => {
             let ta = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::TypedArrayCell) };
-            let len = crate::typed_array::typed_array_effective_len(vm, ta);
-            for i in 0..len {
-                out.push(i.to_string());
+            for i in 0..crate::typed_array::typed_array_effective_len(vm, ta) {
+                out.push(OwnPropKey::Str(i.to_string()));
             }
             if !ta.props.is_null() {
-                let ps = unsafe {
-                    (*(vm.heap.ptr_to_raw(ta.props) as *const ObjectCell))
-                        .header
-                        .extra
-                };
-                let keys = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(ps),
-                );
-                for (atom, _) in keys {
-                    if !vm.roots.atoms.is_hidden_atom(atom) {
-                        let name = vm.roots.atoms.get_str(atom);
-                        if !out.iter().any(|k| k == name) {
-                            out.push(name.to_owned());
-                        }
-                    }
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(ta.props) as *const ObjectCell)).header.extra };
+                for (atom, _) in crate::descriptor::order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps)) {
+                    if !vm.roots.atoms.is_hidden_atom(atom) { push_atom_dedup(&mut out, atom); }
                 }
             }
         }
         Some(CellKind::RegExp) => {
-            out.push("lastIndex".to_owned());
+            out.push(OwnPropKey::Str("lastIndex".to_owned()));
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
             if !props.is_null() {
-                let ps = unsafe {
-                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
-                        .header
-                        .extra
-                };
-                let keys = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(ps),
-                );
-                for (atom, _) in keys {
-                    if !vm.roots.atoms.is_hidden_atom(atom) {
-                        let name = vm.roots.atoms.get_str(atom);
-                        if !out.iter().any(|k| k == name) {
-                            out.push(name.to_owned());
-                        }
-                    }
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, _) in crate::descriptor::order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps)) {
+                    if !vm.roots.atoms.is_hidden_atom(atom) { push_atom_dedup(&mut out, atom); }
                 }
             }
         }
@@ -1111,38 +1125,33 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
             let props = crate::object_es2024::aux_props_of(vm, ptr);
             let mut rest = Vec::new();
             if !props.is_null() {
-                let ps = unsafe {
-                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
-                        .header
-                        .extra
-                };
-                let keys = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(ps),
-                );
-                for (atom, _) in keys {
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, _) in crate::descriptor::order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps)) {
                     if !vm.roots.atoms.is_hidden_atom(atom) {
-                        let name = vm.roots.atoms.get_str(atom);
-                        if crate::descriptor::parse_array_index_str(name).is_some() {
-                            out.push(name.to_owned());
+                        if vm.roots.atoms.get_utf16(atom).is_none()
+                            && crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)).is_some()
+                        {
+                            out.push(OwnPropKey::Atom(atom));
                         } else {
-                            rest.push(name.to_owned());
+                            rest.push(OwnPropKey::Atom(atom));
                         }
                     }
                 }
             }
+            let k_len = OwnPropKey::Str("length".to_owned());
             if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.length)
-                && !rest.iter().any(|k| k == "length")
+                && !rest.iter().any(|k| k.matches_key(&vm.roots.atoms, &k_len))
             {
-                out.push("length".to_owned());
+                out.push(k_len);
             }
+            let k_name = OwnPropKey::Str("name".to_owned());
             if crate::descriptor::fn_implicit_is_present(vm, ptr, vm.wk.name)
-                && !rest.iter().any(|k| k == "name")
+                && !rest.iter().any(|k| k.matches_key(&vm.roots.atoms, &k_name))
             {
-                out.push("name".to_owned());
+                out.push(k_name);
             }
             for k in rest {
-                if !out.iter().any(|e| e == &k) {
+                if !out.iter().any(|e| e.matches_key(&vm.roots.atoms, &k)) {
                     out.push(k);
                 }
             }
@@ -1150,19 +1159,9 @@ pub fn collect_own_property_names_impl(vm: &Vm, target: Value) -> Vec<String> {
         Some(CellKind::Promise | CellKind::ArrayBuffer) => {
             let props = crate::object_es2024::aux_props_of(vm, ptr);
             if !props.is_null() {
-                let ps = unsafe {
-                    (*(vm.heap.ptr_to_raw(props) as *const ObjectCell))
-                        .header
-                        .extra
-                };
-                let keys = crate::descriptor::order_own_prop_keys(
-                    &vm.roots.atoms,
-                    vm.shapes.own_keys_in_order(ps),
-                );
-                for (atom, _) in keys {
-                    if !vm.roots.atoms.is_hidden_atom(atom) {
-                        out.push(vm.roots.atoms.get_str(atom).to_owned());
-                    }
+                let ps = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                for (atom, _) in crate::descriptor::order_own_prop_keys(&vm.roots.atoms, vm.shapes.own_keys_in_order(ps)) {
+                    if !vm.roots.atoms.is_hidden_atom(atom) { out.push(OwnPropKey::Atom(atom)); }
                 }
             }
         }
@@ -1330,6 +1329,7 @@ pub(crate) fn record_by_val_put_from_pic(
     if vm.shapes.is_dict(sh) {
         if atom != vm.wk.proto_key
             && !vm.shapes.is_frozen(sh)
+            && !vm.shapes.is_proto(sh)
             && let Some(desc) = vm.shapes.lookup(sh, atom)
             && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
             && (desc.attrs & crate::shape::PROP_WRITABLE) != 0
@@ -1342,9 +1342,13 @@ pub(crate) fn record_by_val_put_from_pic(
     let kind = e.kind_epoch & 0xff;
     if e.shape_id == sh {
         if kind == crate::abi::PIC_OWN_INLINE || kind == crate::abi::PIC_OWN_OVERFLOW {
-            let rsl = if kind == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
-            if rsl <= 0x007f_ffff {
-                record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | rsl, 0);
+            let real_slot = if kind == crate::abi::PIC_OWN_INLINE {
+                e.slot
+            } else {
+                e.aux_u32.wrapping_add(e.slot)
+            };
+            if real_slot <= 0x007f_ffff {
+                record_by_val_put(vm, sh, key_ptr, (crate::abi::PIC_OWN_INLINE << 24) | real_slot, 0);
             }
         } else if (kind == crate::abi::PIC_ADD_INLINE || kind == crate::abi::PIC_ADD_OVERFLOW)
             && e.slot <= 0x007f_ffff

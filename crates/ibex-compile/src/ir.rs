@@ -28,7 +28,8 @@ pub(crate) struct Ir {
     pub(crate) current_span: Option<u32>,
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
-    pub(crate) effectful_properties: bool,
+    /// Instruction index of proven-pure `GetById` -> whether the own data property value is provably primitive.
+    pub(crate) pure_prop_reads: crate::pool::FxHashMap<usize, bool>,
     pub(crate) private_cells: Registers,
 }
 
@@ -104,7 +105,7 @@ impl Ir {
         max_regs: &mut u16,
         line_index: &LineIndex<'_>,
     ) -> Result<(Vec<u8>, Vec<ExceptionHandler>, Vec<LineEntry>)> {
-        if !self.effectful_properties {
+        if self.pure_prop_reads.len() >= 2 {
             crate::opt::property_cse(&mut self, max_regs);
         }
         let private_cells = self.private_cells;

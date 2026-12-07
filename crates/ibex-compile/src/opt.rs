@@ -11,47 +11,100 @@ use crate::scope::Analysis;
 
 // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — local data-property CSE
 pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
+    let pure_reads = std::mem::take(&mut ir.pure_prop_reads);
+    if pure_reads.len() < 2 {
+        return;
+    }
     let original = std::mem::take(&mut ir.instructions);
     let orig_spans = std::mem::take(&mut ir.spans);
     let mut output = Vec::with_capacity(original.len());
     let mut out_spans = Vec::with_capacity(orig_spans.len());
     let base = *max_regs;
-    let mut block: Vec<(Instruction, Option<u32>)> = Vec::new();
+    let mut block: Vec<(Instruction, Option<u32>, Option<bool>)> = Vec::new();
+    let mut is_prim = [false; 256];
     for (index, instruction) in original.into_iter().enumerate() {
         let span = orig_spans.get(index).copied().flatten();
-        let barrier = match &instruction {
-            Instruction::Bytes(b) if !b.is_empty() => matches!(
-                Opcode::from_u8(b[0]).unwrap(),
-                Opcode::Call
-                    | Opcode::Call0
-                    | Opcode::Call1
-                    | Opcode::Call2
-                    | Opcode::Call3
-                    | Opcode::CallProp0
-                    | Opcode::Construct
-                    | Opcode::CallBuiltin
-                    | Opcode::PutById
-                    | Opcode::PutByVal
-                    | Opcode::PutOwnBySlot
-                    | Opcode::PutGlobalById
-                    | Opcode::StoreCell
-                    | Opcode::ArrayPush
-                    | Opcode::DeleteById
-                    | Opcode::DeleteByVal
-                    | Opcode::SetClosureUpval
-                    | Opcode::Ret
-                    | Opcode::RetUndef
-                    | Opcode::Throw
-            ),
-            Instruction::Bytes(_) => false,
-            _ => true,
+        let pure_res_prim = pure_reads.get(&index).copied();
+        let step: Option<Option<(u8, bool)>> = match &instruction {
+            Instruction::Bytes(b) if !b.is_empty() => {
+                let op = Opcode::from_u8(b[0]).unwrap();
+                match op {
+                    Opcode::Mov => Some(Some((b[1], is_prim[b[2] as usize]))),
+                    Opcode::LoadUndef
+                    | Opcode::LoadNull
+                    | Opcode::LoadTrue
+                    | Opcode::LoadFalse
+                    | Opcode::LoadZero
+                    | Opcode::LoadI8
+                    | Opcode::LoadI32
+                    | Opcode::LoadConstF64
+                    | Opcode::LoadStr
+                    | Opcode::Not
+                    | Opcode::TypeOf
+                    | Opcode::StrictEq
+                    | Opcode::StrictNeq => Some(Some((b[1], true))),
+                    Opcode::LoadGlobal
+                    | Opcode::LoadThis
+                    | Opcode::NewObject
+                    | Opcode::NewObjectWithBuffer
+                    | Opcode::NewArray
+                    | Opcode::NewArrayWithBuffer
+                    | Opcode::NewObjectWithProto
+                    | Opcode::NewClosure
+                    | Opcode::NewClosure1
+                    | Opcode::NewCell
+                    | Opcode::LoadCell
+                    | Opcode::GetUpval
+                    | Opcode::NewRestArray => Some(Some((b[1], false))),
+                    Opcode::GetById => pure_res_prim.map(|p| Some((b[1], p))),
+                    Opcode::Add
+                    | Opcode::AddN
+                    | Opcode::Sub
+                    | Opcode::SubN
+                    | Opcode::Mul
+                    | Opcode::MulN
+                    | Opcode::Div
+                    | Opcode::DivN
+                    | Opcode::Mod
+                    | Opcode::Neg
+                    | Opcode::BitAnd
+                    | Opcode::BitOr
+                    | Opcode::BitXor
+                    | Opcode::BitNot
+                    | Opcode::Shl
+                    | Opcode::Shr
+                    | Opcode::UShr
+                    | Opcode::AddI8N
+                    | Opcode::BitAndI8N
+                    | Opcode::Eq
+                    | Opcode::Neq
+                    | Opcode::Lt
+                    | Opcode::Le
+                    | Opcode::Gt
+                    | Opcode::Ge => {
+                        let (reads, write) = operands(b);
+                        if reads.iter().all(|&p| is_prim[b[p] as usize]) {
+                            Some(write.map(|w| (b[w], true)))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            Instruction::Bytes(_) => Some(None),
+            _ => None,
         };
-        if barrier {
+        if let Some(write_prim) = step {
+            if let Some((dst, p)) = write_prim {
+                is_prim[dst as usize] = p;
+            }
+            block.push((instruction, span, pure_res_prim));
+        } else {
             cse_block(&mut block, &mut output, &mut out_spans, base, max_regs);
+            is_prim = [false; 256];
             output.push(instruction);
             out_spans.push(span);
-        } else {
-            block.push((instruction, span));
         }
     }
     cse_block(&mut block, &mut output, &mut out_spans, base, max_regs);
@@ -60,7 +113,7 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
 }
 
 fn cse_block(
-    block: &mut Vec<(Instruction, Option<u32>)>,
+    block: &mut Vec<(Instruction, Option<u32>, Option<bool>)>,
     output: &mut Vec<Instruction>,
     out_spans: &mut Vec<Option<u32>>,
     base: u16,
@@ -69,23 +122,17 @@ fn cse_block(
     if block.is_empty() {
         return;
     }
-    // Fast-skip blocks with fewer than 2 `GetById` instructions (zero stack-array init or map alloc).
-    //
-    // @ref LLP 0007.014#23-zero-dep-fxhashmap--block-fast-skips-in-ibex-compile-poolrs-optrs-peepholers-factsrs-scopers-lowerrs — fast-skip cse_block with < 2 GetById
-    let mut get_by_id_count = 0usize;
-    for (instruction, _) in block.iter() {
-        if let Instruction::Bytes(b) = instruction
-            && !b.is_empty()
-            && b[0] == Opcode::GetById as u8
-        {
-            get_by_id_count += 1;
-            if get_by_id_count >= 2 {
+    let mut pure_get_count = 0usize;
+    for (_, _, pure) in block.iter() {
+        if pure.is_some() {
+            pure_get_count += 1;
+            if pure_get_count >= 2 {
                 break;
             }
         }
     }
-    if get_by_id_count < 2 {
-        for (instruction, span) in block.drain(..) {
+    if pure_get_count < 2 {
+        for (instruction, span, _) in block.drain(..) {
             output.push(instruction);
             out_spans.push(span);
         }
@@ -93,7 +140,7 @@ fn cse_block(
     }
     let mut values: [usize; 256] = std::array::from_fn(|i| i);
     let mut properties = FxHashMap::<(usize, u16), Vec<usize>>::default();
-    for (index, (instruction, _)) in block.iter().enumerate() {
+    for (index, (instruction, _, pure)) in block.iter().enumerate() {
         let Instruction::Bytes(b) = instruction else {
             unreachable!()
         };
@@ -101,7 +148,7 @@ fn cse_block(
             continue;
         }
         let op = Opcode::from_u8(b[0]).unwrap();
-        if op == Opcode::GetById {
+        if op == Opcode::GetById && pure.is_some() {
             properties
                 .entry((values[b[2] as usize], u16::from_le_bytes([b[3], b[4]])))
                 .or_default()
@@ -129,7 +176,7 @@ fn cse_block(
             replacements.insert(index, (reg, nth == 0));
         }
     }
-    for (index, (mut instruction, span)) in block.drain(..).enumerate() {
+    for (index, (mut instruction, span, _)) in block.drain(..).enumerate() {
         if let Some(&(reg, first)) = replacements.get(&index) {
             let Instruction::Bytes(b) = &mut instruction else {
                 unreachable!()

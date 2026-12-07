@@ -237,7 +237,7 @@ pub struct ShapeTable {
     /// Cached `(proto_epoch, clean)` for unmodified `RegExp.prototype` fast paths.
     pub(crate) regexp_proto_clean: (u32, bool),
     /// Cached `(proto_epoch, proto_ok, pc_props_shape, resolve_slot, species_slot)` for Promise fast paths.
-    pub(crate) promise_comb_clean: (u32, bool, u32, u32, u32),
+    pub(crate) promise_comb_clean: (u32, bool, u32, u32, u32, u32),
 }
 
 impl ShapeTable {
@@ -264,7 +264,7 @@ impl ShapeTable {
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
-            promise_comb_clean: (u32::MAX, false, 0, 0, 0),
+            promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
         }
     }
 
@@ -327,7 +327,7 @@ impl ShapeTable {
         self.rewind_base_len = tmpl.shapes.len() as u32;
         self.rewind_tainted = false;
         self.regexp_proto_clean = (u32::MAX, false);
-        self.promise_comb_clean = (u32::MAX, false, 0, 0, 0);
+        self.promise_comb_clean = (u32::MAX, false, 0, 0, 0, 0);
     }
 
     pub fn new() -> Self {
@@ -372,7 +372,7 @@ impl ShapeTable {
             rewind_trans_log: Vec::new(),
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
-            promise_comb_clean: (u32::MAX, false, 0, 0, 0),
+            promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
         }
     }
 
@@ -892,8 +892,13 @@ impl ShapeTable {
             // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — skip proto_epoch bump for pure IS_PROTO tagging
             if clear_attr_mask != 0
                 || (extra_flags
-                    & (SHAPE_FLAG_FROZEN | SHAPE_FLAG_SEALED | SHAPE_FLAG_NON_EXTENSIBLE))
+                    & (SHAPE_FLAG_FROZEN
+                        | SHAPE_FLAG_SEALED
+                        | SHAPE_FLAG_NON_EXTENSIBLE
+                        | SHAPE_FLAG_IMMUTABLE_PROTO
+                        | SHAPE_FLAG_HAS_ACCESSOR))
                     != 0
+                || ((old_flags & SHAPE_FLAG_IS_PROTO) == 0 && (extra_flags & SHAPE_FLAG_IS_PROTO) != 0)
             {
                 self.bump_proto_epoch();
             } else {

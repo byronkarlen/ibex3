@@ -1,6 +1,7 @@
 # test262: class elements, computed property names, and super/new.target edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 117 ES2024 class cases pass; moved remaining 4 Annex B __lookupGetter__/__lookupSetter__ and 2 obsolete pre-ES2022 nonextensible-private cases into SKIP_POLICY.
 **Systems:** ibex-compile, ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

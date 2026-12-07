@@ -880,7 +880,7 @@ fn emit_inst(
                 for i in 0..argc {
                     let _ = write!(arg_init, "r{}, ", base + i);
                 }
-                let _ = writeln!(out, "    {{ uint64_t _ba[3] = {{ {arg_init}ETAG_UNDEFINED }}; uint64_t _br = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "    {{ uint64_t _ba[4] = {{ {arg_init}ETAG_UNDEFINED }}; uint64_t _br = ETAG_UNDEFINED;");
                 let _ = writeln!(out, "      if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, {bid}u, _ba, {argc}u, &_br), 1)) {{ r{dst} = _br; }}");
                 let _ = write!(out, "      else {{ ");
                 ctx.spill(out, live_in, pc);

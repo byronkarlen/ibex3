@@ -282,6 +282,9 @@ pub fn ensure_aux_props(vm: &mut Vm, fn_ptr: HeapPtr32) -> Result<HeapPtr32, Out
         }
     }
     vm.heap.write_barrier_ptr(fn_live, props_live);
+    if (hdr.meta & ibex_heap::FLAG_CELL_IS_PROTO) != 0 {
+        crate::fast_paths::mark_as_prototype_chain_impl(scope.vm(), props_live);
+    }
     if let Some(kind @ (CellKind::Closure | CellKind::NativeFn)) = hdr.kind() {
         let wk_len = scope.vm_ref().wk.length;
         let wk_name = scope.vm_ref().wk.name;
@@ -914,7 +917,8 @@ pub fn put_prop_with_ic(
                     return Err(vm.make_type_error("cannot assign to read-only property"));
                 }
                 let inline_cap = hdr.aux() as u32;
-                if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
+                let is_proto = vm.shapes.is_proto(shape_id);
+                if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && !is_proto && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
                         (PIC_OWN_INLINE, desc.slot, 0)
                     } else {
@@ -924,9 +928,12 @@ pub fn put_prop_with_ic(
                 }
                 write_own_slot(vm, ptr, desc.slot, val)
                     .map_err(|_| vm.make_range_error("out of memory"))?;
-                if vm.shapes.is_proto(shape_id)
+                if is_proto
                     && (vm.roots.atoms.symbol_for_atom(atom).is_some()
-                        || vm.roots.atoms.get_str(atom) == "next")
+                        || matches!(
+                            vm.roots.atoms.get_str(atom),
+                            "next" | "return" | "then" | "constructor" | "valueOf" | "toString" | "exec"
+                        ))
                 {
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();

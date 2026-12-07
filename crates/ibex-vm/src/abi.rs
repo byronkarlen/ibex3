@@ -599,6 +599,9 @@ pub struct VmState {
     pub bound_fn_fast: *const BoundFnFast,
     pub num_bound_fn_fast: u32,
     pub set_add_slot: u32,
+    /// Non-zero while inside `Array.prototype.join` / `toLocaleString` cycle tracking.
+    pub join_active: u32,
+    pub pad5: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).

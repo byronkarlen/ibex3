@@ -806,3 +806,117 @@ pub fn builtin_string_iterator(vm: &mut Vm, this_val: Value) -> Result<Value, Va
     crate::iter_ops::make_iterator_obj(vm, crate::vm::IterKind::StringChars, sp)
         .map_err(|_| vm.make_range_error("Out of memory"))
 }
+
+/// Returns `true` iff `units` contains at least one unpaired UTF-16 surrogate (`0xD800..=0xDFFF`).
+#[inline]
+pub fn has_unpaired_surrogate(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xDC00..=0xDFFF).contains(&u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Strictly decode UTF-16 code units into a Rust `String`, returning `None` if any unpaired surrogate exists.
+#[inline]
+pub fn decode_utf16_strict(units: &[u16]) -> Option<String> {
+    if has_unpaired_surrogate(units) {
+        return None;
+    }
+    let mut out = String::with_capacity(units.len());
+    for res in char::decode_utf16(units.iter().copied()) {
+        out.push(res.ok()?);
+    }
+    Some(out)
+}
+
+/// Encode arbitrary UTF-16 code units into lossless WTF-8 bytes (preserving lone surrogates).
+pub fn encode_utf16_to_wtf8(units: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(units.len() * 2);
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes());
+            i += 2;
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            out.push(0xE0 | ((u >> 12) as u8));
+            out.push(0x80 | (((u >> 6) & 0x3F) as u8));
+            out.push(0x80 | ((u & 0x3F) as u8));
+            i += 1;
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(char::from_u32(u as u32).unwrap().encode_utf8(&mut buf).as_bytes());
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Strictly decode WTF-8 bytes (UTF-8 + 3-byte lone surrogates) into UTF-16 code units.
+pub fn decode_wtf8_to_utf16(bytes: &[u8]) -> Option<Vec<u16>> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            out.push(b0 as u16);
+            i += 1;
+        } else if (0xC2..=0xDF).contains(&b0) && i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            if (b1 & 0xC0) != 0x80 {
+                return None;
+            }
+            out.push((((b0 & 0x1F) as u16) << 6) | ((b1 & 0x3F) as u16));
+            i += 2;
+        } else if (0xE0..=0xEF).contains(&b0) && i + 2 < bytes.len() {
+            let (b1, b2) = (bytes[i + 1], bytes[i + 2]);
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                return None;
+            }
+            let cp = (((b0 & 0x0F) as u32) << 12)
+                | (((b1 & 0x3F) as u32) << 6)
+                | ((b2 & 0x3F) as u32);
+            if cp < 0x800 {
+                return None;
+            }
+            out.push(cp as u16);
+            i += 3;
+        } else if (0xF0..=0xF4).contains(&b0) && i + 3 < bytes.len() {
+            let (b1, b2, b3) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                return None;
+            }
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((b1 & 0x3F) as u32) << 12)
+                | (((b2 & 0x3F) as u32) << 6)
+                | ((b3 & 0x3F) as u32);
+            if !(0x1_0000..=0x10_FFFF).contains(&cp) {
+                return None;
+            }
+            let u = cp - 0x1_0000;
+            out.push((0xD800 + (u >> 10)) as u16);
+            out.push((0xDC00 + (u & 0x3FF)) as u16);
+            i += 4;
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}

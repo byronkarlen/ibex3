@@ -561,12 +561,13 @@ fn encode_js_dynamic(
             }
             _ => {
                 let saved = vm.push_root(val);
-                let keys: Vec<String> =
+                let keys =
                     ibex_vm::descriptor::collect_own_property_names(vm, vm.root_at(saved));
                 writer.write_u8(DYN_OBJECT).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                 writer.write_u32(keys.len() as u32).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
-                for kname in keys {
-                    let atom = vm.roots.atoms.intern(&kname);
+                for key in keys {
+                    let atom = key.to_atom(&mut vm.roots.atoms);
+                    let kname = vm.roots.atoms.get_str(atom).to_owned();
                     writer.write_str(&kname).map_err(|e| { vm.pop_roots(saved); wire_err_to_js(vm, e) })?;
                     let fv = get_prop_result(vm, vm.root_at(saved), atom, None)
                         .inspect_err(|_| vm.pop_roots(saved))?;

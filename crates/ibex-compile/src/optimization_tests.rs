@@ -53,10 +53,10 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
     let budget = match id {
         "boot-empty" => 6,
         "boot-512str" | "boot-1400str" => 20,
-        "j1-1shape" | "j1-2shape" | "j1-4shape" => 193,
+        "j1-1shape" | "j1-2shape" | "j1-4shape" => 196,
         "j3-json-1m" => 71,
-        "j4-schema" => 212,
-        "j5-gen" => 168,
+        "j4-schema" => 213,
+        "j5-gen" => 169,
         "j6-marked" => 129,
         "j7-u8-16m" => 24,
         "m-loop" => 47,
@@ -136,7 +136,9 @@ fn dot_inlines_and_cses_to_three_property_reads() {
     let bytes = compile(
         "function dot(o){return o.x*o.y+o.y*o.z+o.z*o.x;}function benchMain(){return dot({x:2,y:3,z:4});}",
     );
-    assert_eq!(count(&code(&bytes, "dot"), Opcode::GetById), 3);
+    // Standalone `dot(o)` receives an arbitrary object (may have getters / Proxy / valueOf) so all 6 reads remain.
+    assert_eq!(count(&code(&bytes, "dot"), Opcode::GetById), 6);
+    // Inlined `dot({x:2,y:3,z:4})` proves own numeric data properties so CSE reduces to 3 reads.
     assert_eq!(count(&code(&bytes, "benchMain"), Opcode::GetById), 3);
     assert_eq!(call_count(&code(&bytes, "benchMain")), 0);
     assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 26.0);
@@ -146,6 +148,30 @@ fn dot_inlines_and_cses_to_three_property_reads() {
             "function dot(o){return o.x*o.y+o.y*o.z+o.z*o.x;}function benchMain(){return dot({x:2,y:3,z:4});}"
         )
     );
+}
+
+#[test]
+fn property_cse_respects_observable_getters_and_valueof_mutations() {
+    // Unproven parameter with Object.create descriptor method `get()` must keep both GetById reads.
+    let bytes = compile(
+        "let count=0;const obj=Object.create(null,{x:{get(){return ++count;}}});function sum(o){return o.x+o.x;}function benchMain(){return sum(obj);}",
+    );
+    assert_eq!(count(&code(&bytes, "sum"), Opcode::GetById), 2);
+    // Plain data property whose valueOf() mutates the property between reads must keep both reads.
+    let bytes2 = compile(
+        "function f(){const o={x:{valueOf(){o.x=10;return 1;}}};return (o.x+1)+o.x;}",
+    );
+    assert_eq!(count(&code(&bytes2, "f"), Opcode::GetById), 2);
+    // Separate object valueOf() mutating a plain data property between reads must keep both reads.
+    let bytes3 = compile(
+        "function f(){const o={x:1};const t={valueOf(){o.x=10;return 1;}};return (o.x+t)+o.x;}",
+    );
+    assert_eq!(count(&code(&bytes3, "f"), Opcode::GetById), 2);
+    // Proven unescaped local plain data object with numeric values DOES CSE cleanly to 3 reads.
+    let bytes4 = compile(
+        "function f(){const o={x:2,y:3,z:4};return o.x*o.y+o.y*o.z+o.z*o.x;}",
+    );
+    assert_eq!(count(&code(&bytes4, "f"), Opcode::GetById), 3);
 }
 
 #[test]

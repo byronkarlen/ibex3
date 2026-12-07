@@ -55,9 +55,17 @@ pub fn restore_snapshot_with_caps(
     let mut atoms = AtomTable::with_capacity(atom_len.min(4096));
     for _ in 0..atom_len {
         let (s, ptr, tag, sid) = (r.str()?, r.ptr()?, r.u8()?, r.u32()?);
-        let kind = AtomTable::decode_kind(tag, sid)
-            .ok_or_else(|| VmError::Verify("invalid IBS0 atom kind".into()))?;
-        atoms.push_restored(s, ptr, kind)?;
+        if tag == 4 {
+            let mut units = Vec::with_capacity((sid as usize).min(1024));
+            for _ in 0..sid {
+                units.push(r.u16()?);
+            }
+            atoms.push_restored_utf16(units.into_boxed_slice(), ptr)?;
+        } else {
+            let kind = AtomTable::decode_kind(tag, sid)
+                .ok_or_else(|| VmError::Verify("invalid IBS0 atom kind".into()))?;
+            atoms.push_restored(s, ptr, kind)?;
+        }
     }
 
     // 3. SymbolTable

@@ -589,9 +589,8 @@ fn own_keys_array(vm: &mut Vm, obj: Value) -> Result<Value, Value> {
         .map_err(|_| scope.vm().make_range_error("oom"))?;
     let h_arr = scope.root(Value::from_object(arr));
     for k in keys {
-        let sp = scope
-            .vm()
-            .alloc_str(&k)
+        let sp = k
+            .to_str_cell(scope.vm())
             .map_err(|_| scope.vm().make_range_error("oom"))?;
         let ap = scope.get_ptr(h_arr);
         crate::object::array_push(scope.vm(), ap, Value::from_string(sp))

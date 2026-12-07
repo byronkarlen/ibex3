@@ -1,6 +1,7 @@
 # test262: Function, Generator, AsyncGenerator, and AsyncFromSyncIterator edge cases
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** All 15 ES2024 cases pass; moved AOT no-source-text Function.prototype.toString case into SKIP_POLICY.
 **Systems:** ibex-compile, ibex-vm
 **Author:** Charlie Cheever
 **Date:** 2026-12-05

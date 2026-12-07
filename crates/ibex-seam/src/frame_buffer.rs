@@ -107,7 +107,7 @@ impl FrameBufferPool {
             .ok_or(SlabError::InvalidSlab("frame buffer byte length overflow"))?;
         let mut backing = self.inner.acquire_box(byte_len);
         if zero_fill {
-            backing[..byte_len].fill(0);
+            backing.fill(0);
         }
         let ab_ptr = match alloc_array_buffer_from_box(vm, backing) {
             Ok(p) => p,

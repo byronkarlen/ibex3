@@ -471,8 +471,7 @@ pub fn builtin_property_is_enumerable(
     let key_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
         Value::from_symbol(sid)
     } else {
-        let s = vm.roots.atoms.get_str(atom).to_owned();
-        let sp = vm.alloc_str(&s).map_err(|_| {
+        let sp = vm.get_atom_str_cell(atom).map_err(|_| {
             vm.pop_roots(saved);
             vm.make_range_error("oom")
         })?;

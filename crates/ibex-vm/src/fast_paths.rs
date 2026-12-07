@@ -150,6 +150,7 @@ pub(crate) fn record_dict_put_by_id(
         || hdr.is_frozen_cell()
         || !vm.shapes.is_dict(hdr.extra)
         || vm.shapes.is_frozen(hdr.extra)
+        || vm.shapes.is_proto(hdr.extra)
     {
         return;
     }
@@ -255,7 +256,7 @@ pub(crate) fn fast_put_by_val_obj_num(
     if idx >= 0x7FFF_FFF0 {
         return None;
     }
-    let (sh, icap, epoch_before) = (hdr.extra, hdr.aux() as u32, vm.shapes.proto_epoch);
+    let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
     let mut buf = [0u8; 16];
     let s = fmt_u32_stack(idx, &mut buf);
     let atom = vm.roots.atoms.intern(s);
@@ -269,26 +270,30 @@ pub(crate) fn fast_put_by_val_obj_num(
         let ktag = 0x8000_0000u32 | idx;
         if vm.shapes.is_dict(sh) {
             if !vm.shapes.is_frozen(sh)
+                && !vm.shapes.is_proto(sh)
                 && let Some(desc) = vm.shapes.lookup(sh, atom)
                 && (desc.attrs & PROP_ACCESSOR) == 0
                 && (desc.attrs & PROP_WRITABLE) != 0
+                && desc.slot <= 0x00FF_FFFF
             {
-                if desc.slot < icap {
-                    record_by_val_put_raw(vm, sh, ktag, (PIC_OWN_INLINE << 24) | desc.slot, 0);
-                } else {
-                    let ov = desc.slot - icap;
-                    if ov <= 0x00FF_FFFF {
-                        record_by_val_put_raw(vm, sh, ktag, (PIC_OWN_OVERFLOW << 24) | ov, 0);
-                    }
-                }
+                record_by_val_put_raw(vm, sh, ktag, (PIC_OWN_INLINE << 24) | desc.slot, 0);
             }
         } else {
             let e = tmp.entries[0];
             let kind = e.kind_epoch & 0xff;
-            if e.shape_id == sh
-                && (kind == PIC_OWN_INLINE || kind == PIC_ADD_INLINE || kind == PIC_OWN_OVERFLOW)
-            {
-                record_by_val_put_raw(vm, sh, ktag, (kind << 24) | (e.slot & 0x00FF_FFFF), e.aux_u32);
+            if e.shape_id == sh {
+                if kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW {
+                    let real_slot = if kind == PIC_OWN_INLINE {
+                        e.slot
+                    } else {
+                        e.aux_u32.wrapping_add(e.slot)
+                    };
+                    if real_slot <= 0x00FF_FFFF {
+                        record_by_val_put_raw(vm, sh, ktag, (PIC_OWN_INLINE << 24) | real_slot, 0);
+                    }
+                } else if kind == PIC_ADD_INLINE && e.slot <= 0x00FF_FFFF {
+                    record_by_val_put_raw(vm, sh, ktag, (PIC_ADD_INLINE << 24) | e.slot, e.aux_u32);
+                }
             }
         }
     }
@@ -323,6 +328,7 @@ pub(crate) fn fast_put_by_val_symbol(
         let mkey = sym.0 | 0x8000_0000;
         if vm.shapes.is_dict(sh) {
             if !vm.shapes.is_frozen(sh)
+                && !vm.shapes.is_proto(sh)
                 && let Some(desc) = vm.shapes.lookup(sh, atom)
                 && (desc.attrs & PROP_ACCESSOR) == 0
                 && (desc.attrs & PROP_WRITABLE) != 0
@@ -409,7 +415,8 @@ pub(crate) fn mark_as_prototype_chain_impl(vm: &mut Vm, mut cur: HeapPtr32) {
                 | CellKind::WeakSet
                 | CellKind::RegExp
                 | CellKind::Promise
-                | CellKind::TypedArray,
+                | CellKind::TypedArray
+                | CellKind::ArrayBuffer,
             ) => {
                 unsafe {
                     (*(raw as *mut CellHeader)).meta |= ibex_heap::FLAG_CELL_IS_PROTO;
@@ -438,6 +445,10 @@ pub(crate) fn mark_as_prototype_chain_impl(vm: &mut Vm, mut cur: HeapPtr32) {
                         }
                         CellKind::TypedArray => {
                             let c = &*(raw as *const ibex_heap::TypedArrayCell);
+                            (c.props, c.proto)
+                        }
+                        CellKind::ArrayBuffer => {
+                            let c = &*(raw as *const ibex_heap::ArrayBufferCell);
                             (c.props, c.proto)
                         }
                         _ => {
@@ -719,6 +730,7 @@ pub(crate) fn try_fast_array_iter(
     let hdr = unsafe { *(raw as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Array)
         || (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) != 0
+        || hdr.aux() > ibex_heap::ElementsKind::HoleyValues as u16
     {
         return Ok(None);
     }
@@ -750,30 +762,35 @@ pub(crate) fn try_fast_array_iter(
     let h_this_arg = scope.root(this_arg);
     let h_arr = scope.root(this_val);
     let h_out = if matches!(op, IterOp::Map) {
+        let prefix_len = len.min(65536);
         let out = crate::array::alloc_array(
             scope.vm(),
-            len.min(65536),
+            prefix_len,
             ibex_heap::ElementsKind::HoleyValues,
         )
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+        let h_o = scope.root(Value::from_object(out));
         if len > 0 {
             let vm = scope.vm();
-            if len <= 65536 {
-                unsafe {
-                    let st = (*(vm.heap.ptr_to_raw(out) as *const ibex_heap::ArrayCell)).storage;
-                    if !st.is_null() {
-                        (*(vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell)).len =
-                            len as u32;
-                    }
-                    (*(vm.heap.ptr_to_raw(out) as *mut ibex_heap::ArrayCell)).header.extra =
-                        len as u32;
-                }
-            } else {
+            if len > 65536 {
                 crate::array::array_set_length(vm, out, len as u32)
                     .map_err(|_| vm.make_range_error("Out of memory"))?;
             }
+            let out_live = scope.get_ptr(h_o);
+            let vm = scope.vm();
+            unsafe {
+                let ac = vm.heap.ptr_to_raw(out_live) as *mut ibex_heap::ArrayCell;
+                let st = (*ac).storage;
+                if !st.is_null() {
+                    let sva = vm.heap.ptr_to_raw(st) as *mut ibex_heap::SmallValueArrayCell;
+                    if ((*sva).header.extra as usize) >= prefix_len {
+                        (*sva).len = prefix_len as u32;
+                    }
+                }
+                (*ac).header.extra = len as u32;
+            }
         }
-        Some(scope.root(Value::from_object(out)))
+        Some(h_o)
     } else if matches!(op, IterOp::Filter) {
         let out = crate::array::alloc_array(
             scope.vm(),
@@ -966,7 +983,7 @@ pub(crate) fn try_fast_array_join(
     this_val: Value,
     sep_val: Value,
 ) -> Result<Option<Value>, Value> {
-    if !this_val.is_object() {
+    if !this_val.is_object() || !vm.join.receivers.is_empty() {
         return Ok(None);
     }
     let ptr = this_val.as_ptr().unwrap();
@@ -974,6 +991,7 @@ pub(crate) fn try_fast_array_join(
     let hdr = unsafe { *(raw as *const CellHeader) };
     if hdr.kind() != Some(CellKind::Array)
         || (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) != 0
+        || hdr.aux() > ibex_heap::ElementsKind::HoleyValues as u16
     {
         return Ok(None);
     }
@@ -1041,6 +1059,15 @@ pub(crate) fn try_fast_array_join(
         }
         return Ok(None);
     }
+    if len >= 1024 {
+        vm.charge_runtime_fuel((len as u64) / 4)
+            .map_err(|_| Value::UNDEFINED)?;
+    }
+    let max_join_bytes = vm
+        .heap
+        .max_heap_bytes
+        .saturating_sub(vm.heap.charged_bytes())
+        .min(16 * 1024 * 1024);
     let sep_len = match sep_ptr {
         None => 1usize,
         Some(sp) => unsafe { crate::string::string_parts(&vm.heap, sp).0.len() },
@@ -1049,7 +1076,7 @@ pub(crate) fn try_fast_array_join(
     for (i, &sv) in slots.iter().enumerate() {
         if i > 0 {
             total_bytes = match total_bytes.checked_add(sep_len) {
-                Some(t) if t <= 16 * 1024 * 1024 => t,
+                Some(t) if t <= max_join_bytes => t,
                 _ => return Ok(None),
             };
         }
@@ -1068,13 +1095,9 @@ pub(crate) fn try_fast_array_join(
             return Ok(None);
         }
         total_bytes = match total_bytes.checked_add(raw_b.len()) {
-            Some(t) if t <= 16 * 1024 * 1024 => t,
+            Some(t) if t <= max_join_bytes => t,
             _ => return Ok(None),
         };
-    }
-    if len >= 1024 {
-        vm.charge_runtime_fuel((len as u64) / 4)
-            .map_err(|_| Value::UNDEFINED)?;
     }
     let mut buf = Vec::with_capacity(total_bytes);
     let sep_bytes: &[u8] = match sep_ptr {

@@ -1,10 +1,1 @@
-{
-  "built-ins/Function/prototype/toString/method-computed-property-name.js": "issues/20261205-test262-function-generator-asyncgenerator-and-asyncfromsynciterator.md",
-  "language/expressions/async-arrow-function/prototype.js": "issues/20261205-test262-language-destructuring-for-of-assignment.md",
-  "language/expressions/class/elements/private-getter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/expressions/class/elements/private-setter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/class/elements/private-class-field-on-nonextensible-objects.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/class/elements/private-getter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/class/elements/private-setter-is-not-a-own-property.js": "issues/20261205-test262-class-elements-computed-property-names.md",
-  "language/statements/class/subclass/private-class-field-on-nonextensible-return-override.js": "issues/20261205-test262-class-elements-computed-property-names.md"
-}
+{}

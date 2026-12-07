@@ -999,7 +999,8 @@ impl NativeModuleHost {
 
                 if status != 0 {
                     // Synchronous launch failure -> remove pending entry & settle newly allocated promise directly.
-                    if let Some(p) = self.state.borrow_mut().pending_async.remove(&token.op_id) {
+                    let pending = self.state.borrow_mut().pending_async.remove(&token.op_id);
+                    if let Some(p) = pending {
                         self.release_pending_resources(vm, &p);
                         let p_root = p.promise.host_root();
                         let hr = HostRoot {

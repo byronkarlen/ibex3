@@ -1160,12 +1160,7 @@ pub fn prop_key_to_atom(vm: &mut Vm, key: Value) -> u32 {
         return vm.roots.atoms.intern_symbol(sym);
     }
     if key.is_string() {
-        let (raw, is_two_byte, _, _) =
-            unsafe { crate::string::string_parts(&vm.heap, key.as_ptr().unwrap()) };
-        if !is_two_byte && crate::string::is_all_ascii(raw) {
-            let s = unsafe { core::str::from_utf8_unchecked(raw) };
-            return vm.roots.atoms.intern(s);
-        }
+        return unsafe { vm.roots.atoms.intern_heap_string(&vm.heap, key.as_ptr().unwrap()) };
     }
     let s = vm.format_value(key);
     vm.roots.atoms.intern(&s)
@@ -1458,9 +1453,8 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             let h_arr = scope.root(Value::from_object(arr));
             for name in names {
-                let sp = scope
-                    .vm()
-                    .alloc_str(&name)
+                let sp = name
+                    .to_str_cell(scope.vm())
                     .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
                 let a = scope.get_ptr(h_arr);
                 array_push(scope.vm(), a, Value::from_string(sp))

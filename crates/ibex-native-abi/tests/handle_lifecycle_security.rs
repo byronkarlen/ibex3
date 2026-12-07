@@ -334,3 +334,106 @@ fn multi_listener_handle_refcounting_deferred_active_op_destroy_and_cross_princi
 
     host.teardown(&mut vm);
 }
+
+unsafe extern "C" fn decline_then_succeed_async(
+    userdata: *mut c_void,
+    op_id: u16,
+    _ctx: *const IbexCallContextC,
+    token: IbexAsyncTokenC,
+    _cancel: u64,
+    _inbox: *mut IbexNativeInbox,
+    _args: *const IbexWireSliceC,
+) -> i32 {
+    let st = unsafe { &*(userdata as *const LifecycleState) };
+    if op_id == 3 && st.ping_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        return -7; // Decline to launch synchronously
+    }
+    st.pending_tokens.lock().unwrap().push(token);
+    0
+}
+
+#[test]
+fn async_launch_error_rejects_cleanly_without_double_borrow_abort() {
+    let state = Arc::new(LifecycleState {
+        next_handle: AtomicU32::new(500),
+        destroyed: Mutex::new(Vec::new()),
+        cancelled: Mutex::new(Vec::new()),
+        pending_tokens: Mutex::new(Vec::new()),
+        ping_calls: AtomicUsize::new(0),
+    });
+    let schema = lifecycle_schema();
+    let vtable = IbexNativeVTable {
+        abi_version: IBEX_NATIVE_ABI_VERSION,
+        reserved: 0,
+        schema_hash: schema.schema_hash(),
+        module_name_ptr: schema.module_name.as_ptr(),
+        module_name_len: schema.module_name.len(),
+        userdata: Arc::as_ptr(&state) as *mut c_void,
+        invoke_sync: Some(life_sync),
+        invoke_async: Some(decline_then_succeed_async),
+        cancel_async: Some(life_cancel),
+        destroy_handle: Some(life_destroy),
+        observe_event: None,
+    };
+    let host = NativeModuleHost::new(1, 1, 1);
+    let _mid = host
+        .register_module(NativeModuleBinding::new(schema, vtable).unwrap())
+        .unwrap();
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let ns = host
+        .build_module_namespace_for_principal(&mut vm, "life", "pkg-err")
+        .unwrap();
+    let r_ns = vm.push_root(ns);
+    let g = vm.roots.intrinsics.global_obj;
+    let a_pkg = vm.roots.atoms.intern("pkgErr");
+    let v_ns = vm.root_at(r_ns);
+    put_own_prop_unchecked(&mut vm, g, a_pkg, v_ns).unwrap();
+    vm.pop_roots(r_ns);
+
+    // First call declines to launch (status == -7): MUST reject promise without RefCell abort!
+    let step1 = eval_global(
+        &mut vm,
+        r#"
+        globalThis.h1 = new pkgErr.Res();
+        globalThis.launchErr = "none";
+        globalThis.h1.slowWork().catch(e => { globalThis.launchErr = e.name + ":" + e.message; });
+        globalThis.s1 = "ran";
+        "#,
+        "s1",
+    );
+    assert_eq!(step1, "ran");
+    let _ = vm.drain_microtasks();
+    let err_msg = eval_global(&mut vm, "globalThis.launchErr;", "launchErr");
+    assert!(
+        err_msg.contains("invoke_async launch failed") && err_msg.contains("-7"),
+        "expected async launch rejection, got {err_msg}"
+    );
+    assert_eq!(
+        host.pending_async_count(),
+        0,
+        "pending async count MUST return to 0 after synchronous launch failure"
+    );
+
+    // Same VM & handle can cleanly run a second async operation and settle it.
+    let step2 = eval_global(
+        &mut vm,
+        r#"
+        globalThis.okVal = "pending";
+        globalThis.h1.slowWork().then(v => { globalThis.okVal = "ok:" + v; });
+        globalThis.s2 = "launched2";
+        "#,
+        "s2",
+    );
+    assert_eq!(step2, "launched2");
+    assert_eq!(host.pending_async_count(), 1);
+    let tok = state.pending_tokens.lock().unwrap().pop().unwrap();
+    let mut rw = WireWriter::new();
+    rw.write_f64(99.0).unwrap();
+    assert!(host.inbox().resolve_async(tok, rw.finish()));
+    host.drain_turn(&mut vm).unwrap();
+    let _ = vm.drain_microtasks();
+    assert_eq!(host.pending_async_count(), 0);
+    assert_eq!(eval_global(&mut vm, "globalThis.okVal;", "okVal"), "ok:99");
+    host.teardown(&mut vm);
+}

@@ -481,10 +481,25 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         let mut saved_bindings = Vec::with_capacity(param_regs.len());
-        for &(psym, reg) in &param_regs {
+        let mut saved_plain = Vec::with_capacity(param_regs.len());
+        for (i, &(psym, reg)) in param_regs.iter().enumerate() {
+            if let Some(arg) = call.arguments.get(i).and_then(Argument::as_expression)
+                && let Some(shape) = self.expr_plain_shape(arg)
+            {
+                saved_plain.push((psym, self.plain_object_bindings.insert(psym, shape)));
+            } else if let Some(prev) = self.plain_object_bindings.remove(&psym) {
+                saved_plain.push((psym, Some(prev)));
+            }
             saved_bindings.push((psym, self.bindings.insert(psym, reg)));
         }
         self.emit_inlined_expr(leaf.expr, dst, &const_nums)?;
+        for (psym, prev) in saved_plain.into_iter().rev() {
+            if let Some(shape) = prev {
+                self.plain_object_bindings.insert(psym, shape);
+            } else {
+                self.plain_object_bindings.remove(&psym);
+            }
+        }
         for (psym, prev) in saved_bindings {
             if let Some(r) = prev {
                 self.bindings.insert(psym, r);

@@ -22,7 +22,7 @@ pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 /// What the joins open on one VM share (`Vm::join`), cleared when its realm is reset.
 #[derive(Default)]
 pub(crate) struct JoinState {
-    receivers: Vec<usize>,
+    pub(crate) receivers: Vec<usize>,
     calls: usize,
     live_units: usize,
 }
@@ -664,10 +664,12 @@ fn join_counted(vm: &mut Vm, this_val: Value, arg0: Value, locale: bool) -> Resu
     }
     let r_this = vm.push_root(receiver);
     vm.join.receivers.push(r_this);
+    vm.state.join_active = vm.join.receivers.len() as u32;
     let mut units = 0;
     let joined = join_elements(vm, r_this, len, &sep, locale, &mut units);
     vm.join.live_units -= units;
     vm.join.receivers.pop();
+    vm.state.join_active = vm.join.receivers.len() as u32;
     joined
 }
 
@@ -786,11 +788,14 @@ pub fn builtin_array_index_of_or_includes(
             } else {
                 Value::from_f64(-1.0)
             });
-        } else if n < 0.0 {
-            let k = (len as f64) + n.trunc();
-            if k < 0.0 { 0 } else { k as u64 }
         } else {
-            n.trunc() as u64
+            let t = n.trunc();
+            if t < 0.0 {
+                let k = (len as f64) + t;
+                if k < 0.0 { 0 } else { k as u64 }
+            } else {
+                t as u64
+            }
         }
     };
     for i in start..len {

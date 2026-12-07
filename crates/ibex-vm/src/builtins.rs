@@ -542,13 +542,28 @@ pub fn call_builtin(
         // JSON
         BuiltinId::JsonParse => {
             let r_rev = vm.push_root(arg1);
-            let parsed = if arg0.is_string() {
-                let ptr = arg0.as_ptr().unwrap();
+            let src_val = if arg0.is_string() {
+                arg0
+            } else {
+                let prim = if arg0.is_object() {
+                    crate::coerce::to_primitive(vm, arg0, crate::coerce::PrimHint::String)
+                        .inspect_err(|_| vm.pop_roots(r_rev))?
+                } else {
+                    arg0
+                };
+                if prim.is_symbol() {
+                    vm.pop_roots(r_rev);
+                    return Err(vm.make_type_error("Cannot convert a Symbol value to a string"));
+                }
+                prim
+            };
+            let parsed = if src_val.is_string() {
+                let ptr = src_val.as_ptr().unwrap();
                 let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
                 if hdr.kind() == Some(CellKind::StringExternal)
                     && (hdr.flags() & (ibex_heap::FLAG_TWO_BYTE | ibex_heap::FLAG_HOST_ARENA)) == 0
                 {
-                    let r_s = vm.push_root(arg0);
+                    let r_s = vm.push_root(src_val);
                     let (ept_handle, byte_len) = unsafe {
                         let s = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::StringExternalCell);
                         (s.ept_handle, s.byte_len as usize)
@@ -567,13 +582,20 @@ pub fn call_builtin(
                     && (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) == 0
                 {
                     parse_inline_ascii_json(vm, ptr)
+                } else if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0 {
+                    let units = unsafe { crate::string::heap_string_to_utf16_units(&vm.heap, ptr) };
+                    if crate::string::has_unpaired_surrogate(&units) {
+                        crate::json::json_parse_utf16(vm, &units)
+                    } else {
+                        let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
+                        json_parse(vm, &s)
+                    }
                 } else {
                     let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
                     json_parse(vm, &s)
                 }
             } else {
-                let s =
-                    crate::coerce::to_string_val(vm, arg0).inspect_err(|_| vm.pop_roots(r_rev))?;
+                let s = vm.format_value(src_val);
                 json_parse(vm, &s)
             };
             let rev_live = vm.root_at(r_rev);

@@ -436,7 +436,8 @@ fn to_bigint_val(vm: &mut Vm, v: Value) -> Result<BigIntVal, Value> {
     }
     if prim.is_string() {
         let s = unsafe { crate::string::heap_string_to_rust(&vm.heap, prim.as_ptr().unwrap()) };
-        return BigIntVal::parse_str(&s).map_err(|e| vm.make_syntax_error(&e));
+        return crate::coerce::parse_js_string_to_bigint(&s)
+            .ok_or_else(|| vm.make_syntax_error("Cannot convert string to a BigInt"));
     }
     Err(vm.make_type_error("Cannot convert value to a BigInt"))
 }

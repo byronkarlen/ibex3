@@ -42,6 +42,7 @@ impl JsonReplacer {
 enum KeyArg<'a> {
     Str(&'a str),
     Index(usize),
+    Atom(u32),
 }
 
 #[derive(Copy, Clone)]
@@ -251,13 +252,8 @@ impl FastStringifyCtx {
             if vm.roots.atoms.is_hidden_atom(atom) {
                 continue;
             }
-            let key_str = vm.roots.atoms.get_str(atom);
-            let raw = key_str.as_bytes();
-            if all_ascii_keys && !crate::simd::is_ascii_simd(raw) {
-                all_ascii_keys = false;
-            }
             let prefix_off = self.key_bytes.len();
-            write_escaped_ascii(&mut self.key_bytes, raw);
+            write_escaped_atom(vm, atom, &mut self.key_bytes, &mut all_ascii_keys);
             self.key_bytes.push(b':');
             let prefix_len = self.key_bytes.len() - prefix_off;
             self.entries.push(CachedProp {
@@ -325,26 +321,31 @@ pub fn json_stringify_full(
                 let a_i = scope.vm().roots.atoms.intern(&i.to_string());
                 let rep_cur = scope.get_local(h_rep).value();
                 let item = crate::object::get_prop_result(scope.vm(), rep_cur, a_i, None)?;
-                let k_str = if item.is_string() {
-                    Some(unsafe {
-                        heap_string_to_rust(&scope.vm_ref().heap, item.as_ptr().unwrap())
-                    })
+                let atom_opt = if item.is_string() {
+                    let v = scope.vm();
+                    Some(unsafe { v.roots.atoms.intern_heap_string(&v.heap, item.as_ptr().unwrap()) })
                 } else if let Some(n) = item.as_f64() {
-                    Some(js_f64_to_string(n))
+                    Some(scope.vm().roots.atoms.intern(&js_f64_to_string(n)))
                 } else if let Some(prim) =
                     crate::es2024_ops::unbox_primitive(scope.vm_ref(), item)
                     && (prim.is_string() || prim.is_number())
                 {
-                    Some(crate::coerce::to_string_val(scope.vm(), item)?)
+                    let p = crate::coerce::to_primitive(scope.vm(), item, crate::coerce::PrimHint::String)?;
+                    if p.is_string() {
+                        let v = scope.vm();
+                        Some(unsafe { v.roots.atoms.intern_heap_string(&v.heap, p.as_ptr().unwrap()) })
+                    } else {
+                        let s = crate::coerce::to_string_val(scope.vm(), p)?;
+                        Some(scope.vm().roots.atoms.intern(&s))
+                    }
                 } else {
                     None
                 };
-                if let Some(s) = k_str {
-                    let atom = scope.vm().roots.atoms.intern(&s);
-                    if !list.contains(&atom) {
-                        list.try_push(&mut scope.vm().heap, atom)
-                            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
-                    }
+                if let Some(atom) = atom_opt
+                    && !list.contains(&atom)
+                {
+                    list.try_push(&mut scope.vm().heap, atom)
+                        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                 }
             }
             Ok(())
@@ -478,7 +479,7 @@ pub fn json_stringify_full(
         let ok = stringify_prop_general(
             scope.vm(),
             h_wrap.index(),
-            "",
+            KeyArg::Str(""),
             v0_live,
             &mut ctx,
             &mut buf,
@@ -524,6 +525,7 @@ fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json: u32) -> Re
         let h_fn = scope.root(to_json);
         let key_s = match key {
             KeyArg::Str(s) => scope.vm().alloc_str(s),
+            KeyArg::Atom(a) => scope.vm().get_atom_str_cell(a),
             KeyArg::Index(i) => {
                 let mut tmp = Vec::with_capacity(20);
                 write_i64(&mut tmp, i as i64);
@@ -553,13 +555,12 @@ fn write_number_fast(out: &mut Vec<u8>, n: f64) {
     }
 }
 
-fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
+fn write_escaped_utf16_units(out: &mut Vec<u8>, units: &[u16]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
-    let chunks = raw.as_chunks::<2>().0;
     let mut i = 0;
-    while i < chunks.len() {
-        let u = u16::from_le_bytes(chunks[i]);
+    while i < units.len() {
+        let u = units[i];
         match u {
             0x22 => out.extend_from_slice(b"\\\""),
             0x5c => out.extend_from_slice(b"\\\\"),
@@ -570,43 +571,27 @@ fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
             0x0d => out.extend_from_slice(b"\\r"),
             0x00..=0x1f => {
                 out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(u >> 4) as usize & 0xf],
-                    HEX[u as usize & 0xf],
+                    b'\\', b'u', b'0', b'0', HEX[(u >> 4) as usize & 0xf], HEX[u as usize & 0xf],
                 ]);
             }
             0x20..=0x7f => out.push(u as u8),
             0xD800..=0xDBFF => {
-                if i + 1 < chunks.len() {
-                    let lo = u16::from_le_bytes(chunks[i + 1]);
-                    if (0xDC00..=0xDFFF).contains(&lo) {
-                        let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes());
-                        i += 2;
-                        continue;
-                    }
+                if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                    let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(char::from_u32(cp).unwrap().encode_utf8(&mut buf).as_bytes());
+                    i += 2;
+                    continue;
                 }
                 out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    HEX[(u >> 12) as usize & 0xf],
-                    HEX[(u >> 8) as usize & 0xf],
-                    HEX[(u >> 4) as usize & 0xf],
-                    HEX[u as usize & 0xf],
+                    b'\\', b'u', HEX[(u >> 12) as usize & 0xf], HEX[(u >> 8) as usize & 0xf],
+                    HEX[(u >> 4) as usize & 0xf], HEX[u as usize & 0xf],
                 ]);
             }
             0xDC00..=0xDFFF => {
                 out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    HEX[(u >> 12) as usize & 0xf],
-                    HEX[(u >> 8) as usize & 0xf],
-                    HEX[(u >> 4) as usize & 0xf],
-                    HEX[u as usize & 0xf],
+                    b'\\', b'u', HEX[(u >> 12) as usize & 0xf], HEX[(u >> 8) as usize & 0xf],
+                    HEX[(u >> 4) as usize & 0xf], HEX[u as usize & 0xf],
                 ]);
             }
             _ => {
@@ -617,6 +602,25 @@ fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
         i += 1;
     }
     out.push(b'"');
+}
+
+fn write_escaped_utf16(out: &mut Vec<u8>, raw: &[u8]) {
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    write_escaped_utf16_units(out, &units);
+}
+
+#[inline]
+fn write_escaped_atom(vm: &Vm, atom: u32, out: &mut Vec<u8>, all_ascii: &mut bool) {
+    if let Some(u16s) = vm.roots.atoms.get_utf16(atom) {
+        *all_ascii = false;
+        write_escaped_utf16_units(out, u16s);
+    } else {
+        let raw = vm.roots.atoms.get_str(atom).as_bytes();
+        if *all_ascii && !crate::simd::is_ascii_simd(raw) {
+            *all_ascii = false;
+        }
+        write_escaped_ascii(out, raw);
+    }
 }
 
 #[inline(always)]
@@ -1004,19 +1008,7 @@ fn stringify_object_fast(
                             let ps = prop.prefix_off;
                             let pl = prop.prefix_len;
                             out.extend_from_slice(&ctx.key_bytes[ps..ps + pl]);
-                            // Pass raw key string only for `toJSON` (borrowed from `AtomTable` -> small stack copy if needed)
-                            let key_slice = scope.vm_ref().roots.atoms.get_str(prop.atom);
-                            let mut key_stack = [0u8; 64];
-                            let wrote = if key_slice.len() <= key_stack.len() {
-                                let klen = key_slice.len();
-                                key_stack[..klen].copy_from_slice(key_slice.as_bytes());
-                                let kstr =
-                                    unsafe { core::str::from_utf8_unchecked(&key_stack[..klen]) };
-                                stringify_val_fast(scope.vm(), v, KeyArg::Str(kstr), out, ctx)?
-                            } else {
-                                let owned = key_slice.to_owned();
-                                stringify_val_fast(scope.vm(), v, KeyArg::Str(&owned), out, ctx)?
-                            };
+                            let wrote = stringify_val_fast(scope.vm(), v, KeyArg::Atom(prop.atom), out, ctx)?;
                             if wrote {
                                 first = false;
                             } else {
@@ -1070,14 +1062,9 @@ fn stringify_object_fast(
                                 if !first {
                                     out.push(b',');
                                 }
-                                let kstr = scope.vm_ref().roots.atoms.get_str(atom).to_owned();
-                                if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
-                                    ctx.all_ascii = false;
-                                }
-                                write_escaped_ascii(out, kstr.as_bytes());
+                                write_escaped_atom(scope.vm_ref(), atom, out, &mut ctx.all_ascii);
                                 out.push(b':');
-                                if stringify_val_fast(scope.vm(), v, KeyArg::Str(&kstr), out, ctx)?
-                                {
+                                if stringify_val_fast(scope.vm(), v, KeyArg::Atom(atom), out, ctx)? {
                                     first = false;
                                 } else {
                                     out.truncate(prefix_len);
@@ -1144,22 +1131,19 @@ fn stringify_object_fast(
                         if !kv.is_string() {
                             continue;
                         }
-                        let kstr = unsafe {
-                            heap_string_to_rust(&scope.vm_ref().heap, kv.as_ptr().unwrap())
+                        let atom = {
+                            let vm_m = scope.vm();
+                            unsafe { vm_m.roots.atoms.intern_heap_string(&vm_m.heap, kv.as_ptr().unwrap()) }
                         };
-                        let atom = scope.vm().roots.atoms.intern(&kstr);
                         let p_v = scope.get_local(h_p).value();
                         let v = crate::object::get_prop_result(scope.vm(), p_v, atom, None)?;
                         let prefix_len = out.len();
                         if !first {
                             out.push(b',');
                         }
-                        if !crate::simd::is_ascii_simd(kstr.as_bytes()) {
-                            ctx.all_ascii = false;
-                        }
-                        write_escaped_ascii(out, kstr.as_bytes());
+                        write_escaped_atom(scope.vm_ref(), atom, out, &mut ctx.all_ascii);
                         out.push(b':');
-                        if stringify_val_fast(scope.vm(), v, KeyArg::Str(&kstr), out, ctx)? {
+                        if stringify_val_fast(scope.vm(), v, KeyArg::Atom(atom), out, ctx)? {
                             first = false;
                         } else {
                             out.truncate(prefix_len);
@@ -1200,7 +1184,7 @@ fn read_packed_sv_elem(vm: &Vm, arr_ptr: HeapPtr32, idx: usize) -> Value {
 fn stringify_prop_general(
     vm: &mut Vm,
     r_holder: usize,
-    key: &str,
+    key: KeyArg<'_>,
     raw_val: Value,
     ctx: &mut PrettyCtx<'_>,
     out: &mut Vec<u8>,
@@ -1208,14 +1192,20 @@ fn stringify_prop_general(
     if ctx.visiting_roots.len() > 512 {
         return Err(vm.make_range_error("JSON.stringify: maximum nesting depth exceeded"));
     }
-    let mut val = apply_to_json(vm, raw_val, KeyArg::Str(key), ctx.a_to_json)?;
+    let mut val = apply_to_json(vm, raw_val, key, ctx.a_to_json)?;
     if let JsonReplacer::Fn(r_rep) = *ctx.rep {
         let mut scope = vm.root_scope();
         let h_val = scope.root(val);
-        let key_s = scope
-            .vm()
-            .alloc_str(key)
-            .map_err(|_| scope.vm().make_range_error("out of memory"))?;
+        let key_s = match key {
+            KeyArg::Str(s) => scope.vm().alloc_str(s),
+            KeyArg::Atom(a) => scope.vm().get_atom_str_cell(a),
+            KeyArg::Index(i) => {
+                let mut tmp = Vec::with_capacity(20);
+                write_i64(&mut tmp, i as i64);
+                scope.vm().alloc_ascii_fast(&tmp)
+            }
+        }
+        .map_err(|_| scope.vm().make_range_error("out of memory"))?;
         let rep_fn = scope.vm_ref().root_at(r_rep);
         let holder_live = scope.vm_ref().root_at(r_holder);
         let val_live = scope.get_local(h_val).value();
@@ -1258,8 +1248,14 @@ fn stringify_prop_general(
             return Ok(true);
         }
         if prim.is_string() {
-            let s = crate::coerce::to_string_val(vm, val)?;
-            write_escaped_ascii(out, s.as_bytes());
+            let p = crate::coerce::to_primitive(vm, val, crate::coerce::PrimHint::String)?;
+            if p.is_string() {
+                let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, p.as_ptr().unwrap()) };
+                if !is_tb { write_escaped_ascii(out, raw); } else { write_escaped_utf16(out, raw); }
+            } else {
+                let s = crate::coerce::to_string_val(vm, p)?;
+                write_escaped_ascii(out, s.as_bytes());
+            }
             return Ok(true);
         }
         if let Some(b) = prim.as_bool() {
@@ -1286,7 +1282,7 @@ fn stringify_prop_general(
     if !ctx.gap.is_empty() {
         ctx.indent.push_str(&ctx.gap);
     }
-    let mut keys: VmScratch<(u32, String)> = VmScratch::new();
+    let mut keys: VmScratch<u32> = VmScratch::new();
     let res: Result<bool, Value> = (|| {
         if is_arr {
             let cur_live = scope.get_local(h_cur).value();
@@ -1308,7 +1304,7 @@ fn stringify_prop_general(
                     let a_i = scope.vm().roots.atoms.intern(&k_str);
                     let cur_live = scope.get_local(h_cur).value();
                     let elem = crate::object::get_prop_result(scope.vm(), cur_live, a_i, None)?;
-                    if !stringify_prop_general(scope.vm(), r_cur, &k_str, elem, ctx, out)? {
+                    if !stringify_prop_general(scope.vm(), r_cur, KeyArg::Str(&k_str), elem, ctx, out)? {
                         out.extend_from_slice(b"null");
                     }
                 }
@@ -1324,8 +1320,7 @@ fn stringify_prop_general(
             match ctx.rep {
                 JsonReplacer::AllowList(list) => {
                     for &a in list.as_slice() {
-                        let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
-                        keys.try_push(&mut scope.vm().heap, (a, s))
+                        keys.try_push(&mut scope.vm().heap, a)
                             .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                     }
                 }
@@ -1337,11 +1332,11 @@ fn stringify_prop_general(
                     for i in 0..klen {
                         let kv = crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_ka), i);
                         if kv.is_string() {
-                            let s = unsafe {
-                                heap_string_to_rust(&scope.vm_ref().heap, kv.as_ptr().unwrap())
+                            let a = {
+                                let v = scope.vm();
+                                unsafe { v.roots.atoms.intern_heap_string(&v.heap, kv.as_ptr().unwrap()) }
                             };
-                            let a = scope.vm().roots.atoms.intern(&s);
-                            keys.try_push(&mut scope.vm().heap, (a, s))
+                            keys.try_push(&mut scope.vm().heap, a)
                                 .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                         }
                     }
@@ -1360,8 +1355,7 @@ fn stringify_prop_general(
                             if (d.attrs & PROP_ENUMERABLE) != 0
                                 && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
                             {
-                                let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
-                                keys.try_push(&mut scope.vm().heap, (a, s))
+                                keys.try_push(&mut scope.vm().heap, a)
                                     .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                             }
                         }
@@ -1369,13 +1363,14 @@ fn stringify_prop_general(
                 }
             }
             let mut partial: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
-            for (atom, k_str) in keys.as_slice() {
+            for &atom in keys.as_slice() {
                 let obj_live = scope.get_local(h_cur).value();
-                let v = crate::object::get_prop_result(scope.vm(), obj_live, *atom, None)?;
+                let v = crate::object::get_prop_result(scope.vm(), obj_live, atom, None)?;
                 let mut val_buf = Vec::new();
-                if stringify_prop_general(scope.vm(), r_cur, k_str, v, ctx, &mut val_buf)? {
-                    let mut entry = Vec::with_capacity(k_str.len() + val_buf.len() + 4);
-                    write_escaped_ascii(&mut entry, k_str.as_bytes());
+                if stringify_prop_general(scope.vm(), r_cur, KeyArg::Atom(atom), v, ctx, &mut val_buf)? {
+                    let mut entry = Vec::with_capacity(val_buf.len() + 16);
+                    let mut dummy_ascii = false;
+                    write_escaped_atom(scope.vm_ref(), atom, &mut entry, &mut dummy_ascii);
                     entry.push(b':');
                     if !ctx.gap.is_empty() {
                         entry.push(b' ');

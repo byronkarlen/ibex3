@@ -25,6 +25,12 @@ pub fn json_parse(vm: &mut Vm, input: &str) -> Result<Value, Value> {
     json_parse_bytes(vm, input.as_bytes())
 }
 
+/// Parse JSON from arbitrary UTF-16 code units (preserving unescaped lone surrogates per ES2024).
+pub fn json_parse_utf16(vm: &mut Vm, units: &[u16]) -> Result<Value, Value> {
+    let wtf8 = crate::string::encode_utf16_to_wtf8(units);
+    json_parse_bytes_inner(vm, &wtf8, true)
+}
+
 /// Full ECMA-262 `JSON.parse(text, reviver?)` with optional bottom-up `reviver(key, value)`.
 ///
 /// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — Local<'a> + VmScratch 3-file pilot (json)
@@ -44,13 +50,13 @@ pub fn json_parse_with_reviver(vm: &mut Vm, parsed: Value, reviver: Value) -> Re
     let holder_ptr = scope.get_ptr(h_holder);
     put_own_prop_unchecked(scope.vm(), holder_ptr, a_empty, parsed_live)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
-    internalize_json_property(&mut scope, h_rev, h_holder, "", a_empty, 0)
+    internalize_json_property(&mut scope, h_rev, h_holder, a_empty, 0)
 }
 
 fn create_data_prop_best_effort(
     vm: &mut Vm,
     target: Value,
-    key_str: &str,
+    key_atom: u32,
     val: Value,
 ) -> Result<(), Value> {
     let mut scope = vm.root_scope();
@@ -75,7 +81,7 @@ fn create_data_prop_best_effort(
     let _ = put_own_prop_unchecked(scope.vm(), dp, a_c, Value::TRUE);
     let key_s = scope
         .vm()
-        .alloc_str(key_str)
+        .get_atom_str_cell(key_atom)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     let h_k = scope.root(Value::from_string(key_s));
     let tv = scope.get(h_t);
@@ -104,7 +110,6 @@ fn internalize_json_property<'s>(
     parent: &mut crate::root::RootScope<'s>,
     h_rev: crate::root::Handle<'s>,
     h_holder: crate::root::Handle<'s>,
-    name: &str,
     name_atom: u32,
     depth: usize,
 ) -> Result<Value, Value> {
@@ -126,17 +131,17 @@ fn internalize_json_property<'s>(
                 let key_s = i.to_string();
                 let k_atom = scope.vm().roots.atoms.intern(&key_s);
                 let new_el =
-                    internalize_json_property(&mut scope, h_rev, h_val, &key_s, k_atom, depth + 1)?;
+                    internalize_json_property(&mut scope, h_rev, h_val, k_atom, depth + 1)?;
                 let v_live = scope.get_local(h_val).value();
                 if new_el.is_undefined() {
                     delete_prop_best_effort(scope.vm(), v_live, k_atom)?;
                 } else {
-                    create_data_prop_best_effort(scope.vm(), v_live, &key_s, new_el)?;
+                    create_data_prop_best_effort(scope.vm(), v_live, k_atom, new_el)?;
                 }
             }
         } else {
             let v_live = scope.get_local(h_val).value();
-            let mut keys: crate::root::VmScratch<(u32, String)> = crate::root::VmScratch::new();
+            let mut keys: crate::root::VmScratch<u32> = crate::root::VmScratch::new();
             let collect_res: Result<(), Value> = (|| {
                 if crate::proxy::is_proxy(scope.vm_ref(), v_live) {
                     let ka = crate::es2024_ops::builtin_object_keys_proxy(scope.vm(), v_live, 0)?;
@@ -145,14 +150,11 @@ fn internalize_json_property<'s>(
                     for i in 0..klen {
                         let kv = crate::array::array_get(scope.vm_ref(), kp, i);
                         if kv.is_string() {
-                            let s = unsafe {
-                                crate::string::heap_string_to_rust(
-                                    &scope.vm_ref().heap,
-                                    kv.as_ptr().unwrap(),
-                                )
+                            let a = {
+                                let v = scope.vm();
+                                unsafe { v.roots.atoms.intern_heap_string(&v.heap, kv.as_ptr().unwrap()) }
                             };
-                            let a = scope.vm().roots.atoms.intern(&s);
-                            keys.try_push(&mut scope.vm().heap, (a, s))
+                            keys.try_push(&mut scope.vm().heap, a)
                                 .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                         }
                     }
@@ -168,8 +170,7 @@ fn internalize_json_property<'s>(
                             if (d.attrs & PROP_ENUMERABLE) != 0
                                 && !scope.vm_ref().roots.atoms.is_hidden_atom(a)
                             {
-                                let s = scope.vm_ref().roots.atoms.get_str(a).to_owned();
-                                keys.try_push(&mut scope.vm().heap, (a, s))
+                                keys.try_push(&mut scope.vm().heap, a)
                                     .map_err(|_| scope.vm().make_range_error("out of memory"))?;
                             }
                         }
@@ -181,21 +182,21 @@ fn internalize_json_property<'s>(
                 keys.release(&mut scope.vm().heap);
                 return Err(e);
             }
-            for (k_atom, k_str) in keys.into_iter_releasing(&mut scope.vm().heap) {
+            for k_atom in keys.into_iter_releasing(&mut scope.vm().heap) {
                 let new_el =
-                    internalize_json_property(&mut scope, h_rev, h_val, &k_str, k_atom, depth + 1)?;
+                    internalize_json_property(&mut scope, h_rev, h_val, k_atom, depth + 1)?;
                 let obj_live = scope.get_local(h_val).value();
                 if new_el.is_undefined() {
                     delete_prop_best_effort(scope.vm(), obj_live, k_atom)?;
                 } else {
-                    create_data_prop_best_effort(scope.vm(), obj_live, &k_str, new_el)?;
+                    create_data_prop_best_effort(scope.vm(), obj_live, k_atom, new_el)?;
                 }
             }
         }
     }
     let key_ptr = scope
         .vm()
-        .alloc_str(name)
+        .get_atom_str_cell(name_atom)
         .map_err(|_| scope.vm().make_range_error("out of memory"))?;
     let rev_fn = scope.get_local(h_rev).value();
     let holder_live = scope.get_local(h_holder).value();
@@ -209,10 +210,15 @@ fn internalize_json_property<'s>(
 
 /// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — compact stack-zeroed JSON parser caches
 pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
+    json_parse_bytes_inner(vm, bytes, false)
+}
+
+fn json_parse_bytes_inner(vm: &mut Vm, bytes: &[u8], allow_wtf8: bool) -> Result<Value, Value> {
     let mut p = Parser {
         bytes,
         pos: 0,
         depth: 0,
+        allow_wtf8,
         key_cache: [(0, 0, 0); 32],
         trans_cache: [(0, 0, 0, 0); 32],
         key_pred: [KeyPred::EMPTY; 64],
@@ -227,6 +233,49 @@ pub fn json_parse_bytes(vm: &mut Vm, bytes: &[u8]) -> Result<Value, Value> {
         ));
     }
     Ok(val)
+}
+
+enum JsonDecodedStr {
+    Utf8(String),
+    Utf16(Vec<u16>),
+}
+
+impl JsonDecodedStr {
+    #[inline]
+    fn ensure_utf16(&mut self) -> &mut Vec<u16> {
+        if let Self::Utf8(s) = self {
+            *self = Self::Utf16(s.encode_utf16().collect());
+        }
+        match self {
+            Self::Utf16(v) => v,
+            Self::Utf8(_) => unreachable!(),
+        }
+    }
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        match self {
+            Self::Utf8(out) => out.push_str(s),
+            Self::Utf16(out) => out.extend(s.encode_utf16()),
+        }
+    }
+    #[inline]
+    fn push_char(&mut self, c: char) {
+        match self {
+            Self::Utf8(out) => out.push(c),
+            Self::Utf16(out) => {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(c.encode_utf16(&mut buf));
+            }
+        }
+    }
+    #[inline]
+    fn push_u16(&mut self, u: u16) {
+        self.ensure_utf16().push(u);
+    }
+    #[inline]
+    fn push_u16_slice(&mut self, units: &[u16]) {
+        self.ensure_utf16().extend_from_slice(units);
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -252,6 +301,7 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
+    allow_wtf8: bool,
     /// Open-addressed cache mapping `(start, len)` of a previously seen JSON key slice -> `atom_id`.
     key_cache: [(u32, u16, u32); 32],
     /// Open-addressed shape transition cache `(cur_shape, atom) -> (next_shape, slot)`.
@@ -617,9 +667,15 @@ impl<'a> Parser<'a> {
                 if cl == len && cl > 0 && bytes_eq_short(&self.bytes[cs..cs + cl], slice) {
                     return Ok((catom, false));
                 }
-                let s = core::str::from_utf8(slice)
-                    .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key"))?;
-                let atom = vm.roots.atoms.intern(s);
+                let atom = match core::str::from_utf8(slice) {
+                    Ok(s) => vm.roots.atoms.intern(s),
+                    Err(_) if self.allow_wtf8 => {
+                        let units = crate::string::decode_wtf8_to_utf16(slice)
+                            .ok_or_else(|| self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key"))?;
+                        vm.roots.atoms.intern_utf16(&units)
+                    }
+                    Err(_) => return Err(self.syntax_err(vm, "JSON.parse: invalid UTF-8 in key")),
+                };
                 if start <= u32::MAX as usize && len <= u16::MAX as usize {
                     self.key_cache[slot] = (start as u32, len as u16, atom);
                 }
@@ -627,8 +683,11 @@ impl<'a> Parser<'a> {
             }
             if b == b'\\' || b < 0x20 {
                 self.pos = start - 1;
-                let unescaped = self.parse_escaped_string(vm)?;
-                return Ok((vm.roots.atoms.intern(&unescaped), true));
+                let atom = match self.parse_escaped_string(vm)? {
+                    JsonDecodedStr::Utf8(s) => vm.roots.atoms.intern(&s),
+                    JsonDecodedStr::Utf16(u) => vm.roots.atoms.intern_utf16(&u),
+                };
+                return Ok((atom, true));
             }
             h ^= b as u32;
             h = h.wrapping_mul(0x0100_0193);
@@ -654,17 +713,30 @@ impl<'a> Parser<'a> {
                     alloc_ascii_nursery_json(vm, slice)
                         .map_err(|_| vm.make_range_error("out of memory"))
                 } else {
-                    let s = core::str::from_utf8(slice)
-                        .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid UTF-8"))?;
-                    vm.alloc_str(s)
-                        .map_err(|_| vm.make_range_error("out of memory"))
+                    match core::str::from_utf8(slice) {
+                        Ok(s) => vm
+                            .alloc_str(s)
+                            .map_err(|_| vm.make_range_error("out of memory")),
+                        Err(_) if self.allow_wtf8 => {
+                            let units = crate::string::decode_wtf8_to_utf16(slice)
+                                .ok_or_else(|| self.syntax_err(vm, "JSON.parse: invalid UTF-8"))?;
+                            vm.alloc_utf16(&units)
+                                .map_err(|_| vm.make_range_error("out of memory"))
+                        }
+                        Err(_) => Err(self.syntax_err(vm, "JSON.parse: invalid UTF-8")),
+                    }
                 }
             }
             b'\\' => {
                 self.pos = start - 1;
-                let unescaped = self.parse_escaped_string(vm)?;
-                vm.alloc_str(&unescaped)
-                    .map_err(|_| vm.make_range_error("out of memory"))
+                match self.parse_escaped_string(vm)? {
+                    JsonDecodedStr::Utf8(s) => vm
+                        .alloc_str(&s)
+                        .map_err(|_| vm.make_range_error("out of memory")),
+                    JsonDecodedStr::Utf16(u) => vm
+                        .alloc_utf16(&u)
+                        .map_err(|_| vm.make_range_error("out of memory")),
+                }
             }
             _ => {
                 self.pos = end;
@@ -673,16 +745,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_escaped_string(&mut self, vm: &mut Vm) -> Result<String, Value> {
+    fn parse_escaped_string(&mut self, vm: &mut Vm) -> Result<JsonDecodedStr, Value> {
         self.pos += 1; // opening '"'
-        let mut out = String::new();
+        let mut out = JsonDecodedStr::Utf8(String::new());
         while self.pos < self.bytes.len() {
             let rel = crate::simd::find_json_special(&self.bytes[self.pos..]);
             if rel > 0 {
                 let chunk = &self.bytes[self.pos..self.pos + rel];
-                let s = core::str::from_utf8(chunk)
-                    .map_err(|_| self.syntax_err(vm, "JSON.parse: bad UTF-8"))?;
-                out.push_str(s);
+                match core::str::from_utf8(chunk) {
+                    Ok(s) => out.push_str(s),
+                    Err(_) if self.allow_wtf8 => {
+                        let units = crate::string::decode_wtf8_to_utf16(chunk)
+                            .ok_or_else(|| self.syntax_err(vm, "JSON.parse: bad UTF-8"))?;
+                        out.push_u16_slice(&units);
+                    }
+                    Err(_) => return Err(self.syntax_err(vm, "JSON.parse: bad UTF-8")),
+                }
                 self.pos += rel;
             }
             if self.pos >= self.bytes.len() {
@@ -700,14 +778,14 @@ impl<'a> Parser<'a> {
                 let esc = self.bytes[self.pos];
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.push_char('"'),
+                    b'\\' => out.push_char('\\'),
+                    b'/' => out.push_char('/'),
+                    b'b' => out.push_char('\u{0008}'),
+                    b'f' => out.push_char('\u{000c}'),
+                    b'n' => out.push_char('\n'),
+                    b'r' => out.push_char('\r'),
+                    b't' => out.push_char('\t'),
                     b'u' => {
                         if self.pos + 4 > self.bytes.len() {
                             return Err(self.syntax_err(vm, "JSON.parse: bad \\u escape"));
@@ -735,15 +813,15 @@ impl<'a> Parser<'a> {
                                 self.pos += 6;
                                 let combined = 0x10000 + ((code - 0xD800) << 10) + (lo - 0xDC00);
                                 if let Some(ch) = char::from_u32(combined) {
-                                    out.push(ch);
+                                    out.push_char(ch);
                                 }
                                 continue;
                             }
                         }
                         if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                            out.push_char(ch);
                         } else {
-                            out.push('\u{FFFD}');
+                            out.push_u16(code as u16);
                         }
                     }
                     _ => return Err(self.syntax_err(vm, "JSON.parse: invalid escape")),
