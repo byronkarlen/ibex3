@@ -1097,8 +1097,21 @@ impl Checker {
             return err_expr(span);
         }
 
-        // Forbid `===` / `!==` on `Value<T>` structs & unions (LLP 0020 §1.1)!
+        // Forbid `===` / `!==` on `Value<T>` structs, unions, and `FixedArray<T, N>`!
         if matches!(op, BinOp::Eq | BinOp::Neq) {
+            if matches!(left.ty, Ty::FixedArray(_, _)) || matches!(right.ty, Ty::FixedArray(_, _)) {
+                self.diags.error(
+                    "IBX1083",
+                    span,
+                    format!(
+                        "Reference equality (`===`/`!==`) is forbidden on immutable value array `{}`",
+                        left.ty.display(&self.types)
+                    ),
+                    "`FixedArray<T, N>` is passed by value in native/Wasm and has no object identity (`LLP 0020.014 §2.3`).",
+                    "Compare individual elements explicitly in a loop.",
+                );
+                return err_expr(span);
+            }
             if matches!(left.ty, Ty::Struct(_) | Ty::Union(_))
                 || matches!(right.ty, Ty::Struct(_) | Ty::Union(_))
             {

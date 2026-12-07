@@ -321,6 +321,9 @@ fn yes_no(b: bool) -> &'static str {
 /// Analyze and annotate a `TypedIR` module in place, enforcing `@ibx:require(...)` and optional `--certify-strict`.
 pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertReport {
     let mut diags = DiagBag::new(&module.filename, src);
+    // Step 0 (`LLP 0020.014`): Promote eligible non-escaping constant-size `new TypedArray(N)`
+    // declarations to stack storage and validate `FixedArray<T, N>` frame/call-DAG stack caps.
+    crate::stack_promote::promote_stack_arrays_and_check_budgets(module, &mut diags);
     let nf = module.functions.len();
 
     // Step 1: Compute direct allocation, call graph, and transitive written buffer parameters.
@@ -592,16 +595,11 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         &recursive_fns,
         &alias_effects.unproved_export_alias_spans,
     );
-    let fn_writes_any: Vec<bool> = written_params
-        .iter()
-        .enumerate()
-        .map(|(i, wp)| alias_effects.wrote_global[i] || wp.iter().any(|&w| w))
-        .collect();
     let fn_violates_atomic = compute_fn_violates_trap_atomic(
         module,
         &alias_effects.fn_roots,
         &fn_may_trap,
-        &fn_writes_any,
+        &alias_effects.wrote_global,
         &alias_effects.unproved_export_alias_spans,
         &t1.obligations,
         &diags,
@@ -609,10 +607,11 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     for (fi, func) in module.functions.iter().enumerate() {
         if func.req.trap_atomic {
             let violations = check_trap_atomic_fn(
+                module,
                 func,
                 &alias_effects.fn_roots[fi],
                 &fn_may_trap,
-                &fn_writes_any,
+                &alias_effects.wrote_global,
                 &fn_violates_atomic,
                 &alias_effects.unproved_export_alias_spans[fi],
                 &t1.obligations,

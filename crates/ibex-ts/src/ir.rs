@@ -6,7 +6,7 @@
 //!
 //! @ref LLP 0020#4-architecture--implementation-plan-cratesibex-ts — TypedIR design
 
-use crate::types::{FnId, Interner, ParamMode, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
+use crate::types::{FixedArrayId, FnId, Interner, ParamMode, StructId, SymId, TaKind, Ty, TypeArena, UnionId, ValueElem};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct LocalId(pub u32);
@@ -641,6 +641,24 @@ pub enum ExprKind {
     NewTypedArray {
         kind: TaKind,
         len: Box<Expr>,
+        /// Set to `true` by `stack_promote.rs` when eligible for zero-alloc stack promotion (`LLP 0020.014`).
+        stack_promoted: bool,
+    },
+    /// Immutable inline `FixedArray<T, N>` from `fixedArrayOf(e0, e1, ...)` (`LLP 0020.014`).
+    FixedArrayLit {
+        fa_id: FixedArrayId,
+        elems: Vec<Expr>,
+    },
+    /// Immutable inline `FixedArray<T, N>` from `fixedArray<T, N>(N, fill)` (`LLP 0020.014`).
+    FixedArrayRepeat {
+        fa_id: FixedArrayId,
+        fill: Box<Expr>,
+    },
+    /// Immutable inline `FixedArray<T, N>` from `fixedArrayInit<T, N>(N, (i) => expr)` (`LLP 0020.014`).
+    FixedArrayInit {
+        fa_id: FixedArrayId,
+        iv: LocalId,
+        body: Box<Expr>,
     },
     NewValueArray {
         elem: ValueElem,

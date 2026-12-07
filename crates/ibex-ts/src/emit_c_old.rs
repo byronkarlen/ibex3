@@ -930,6 +930,8 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => collect_va_temps_expr(arg, false, out),
         ExprKind::Bin { left, right, .. }
@@ -1014,7 +1016,9 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
                 collect_va_temps_expr(a, false, out);
             }
         }
-        ExprKind::StructLit { fields, .. } | ExprKind::UnionLit { fields, .. } => {
+        ExprKind::StructLit { fields, .. }
+        | ExprKind::UnionLit { fields, .. }
+        | ExprKind::FixedArrayLit { elems: fields, .. } => {
             for f in fields {
                 collect_va_temps_expr(f, false, out);
             }

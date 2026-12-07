@@ -81,6 +81,12 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             }
         }
         ExprKind::LengthGet { buf } => {
+            if let Ty::FixedArray(_, n) = buf.ty {
+                return Some(LinVal {
+                    var: 0,
+                    off: n as i128,
+                });
+            }
             let bref = match buf.kind {
                 ExprKind::Local(l) => BufRef::Local(l),
                 ExprKind::Global(g) => BufRef::Global(g),
@@ -310,6 +316,9 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             type_bounds(e.ty)
         }
         ExprKind::LengthGet { buf } => {
+            if let Ty::FixedArray(_, n) = buf.ty {
+                return Some((n as i128, n as i128));
+            }
             let bref = match buf.kind {
                 ExprKind::Local(l) => BufRef::Local(l),
                 ExprKind::Global(g) => BufRef::Global(g),

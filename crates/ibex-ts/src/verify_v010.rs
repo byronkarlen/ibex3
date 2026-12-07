@@ -932,6 +932,8 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => reset_runtime_unchecked_expr(arg),
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
@@ -952,6 +954,7 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
                 reset_runtime_unchecked_expr(a);
@@ -1061,6 +1064,8 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => taint_callees_in_expr(arg, summaries),
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
@@ -1076,6 +1081,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
                 taint_callees_in_expr(a, summaries);
@@ -1231,9 +1237,33 @@ fn subst_expr_checked_inner(
             struct_id: *struct_id,
             bytes: Box::new(subst_expr_checked_inner(bytes, map)?),
         },
-        ExprKind::NewTypedArray { kind, len } => ExprKind::NewTypedArray {
+        ExprKind::NewTypedArray {
+            kind,
+            len,
+            stack_promoted,
+        } => ExprKind::NewTypedArray {
             kind: *kind,
             len: Box::new(subst_expr_checked_inner(len, map)?),
+            stack_promoted: *stack_promoted,
+        },
+        ExprKind::FixedArrayLit { fa_id, elems } => {
+            let mut out = Vec::with_capacity(elems.len());
+            for a in elems {
+                out.push(subst_expr_checked_inner(a, map)?);
+            }
+            ExprKind::FixedArrayLit {
+                fa_id: *fa_id,
+                elems: out,
+            }
+        }
+        ExprKind::FixedArrayRepeat { fa_id, fill } => ExprKind::FixedArrayRepeat {
+            fa_id: *fa_id,
+            fill: Box::new(subst_expr_checked_inner(fill, map)?),
+        },
+        ExprKind::FixedArrayInit { fa_id, iv, body } => ExprKind::FixedArrayInit {
+            fa_id: *fa_id,
+            iv: *iv,
+            body: Box::new(subst_expr_checked_inner(body, map)?),
         },
         ExprKind::NewValueArray { elem, initial_cap } => ExprKind::NewValueArray {
             elem: *elem,

@@ -199,11 +199,14 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::OpenSlab { bytes: arg, .. }
             | ExprKind::NewTypedArray { len: arg, .. }
             | ExprKind::NewValueArray { initial_cap: arg, .. }
+            | ExprKind::FixedArrayRepeat { fill: arg, .. }
+            | ExprKind::FixedArrayInit { body: arg, .. }
             | ExprKind::RangedCheck { expr: arg, .. } => self.scan_expr(arg),
             ExprKind::Math { args, .. }
             | ExprKind::StrOp { args, .. }
             | ExprKind::StructLit { fields: args, .. }
-            | ExprKind::UnionLit { fields: args, .. } => {
+            | ExprKind::UnionLit { fields: args, .. }
+            | ExprKind::FixedArrayLit { elems: args, .. } => {
                 for a in args {
                     self.scan_expr(a);
                 }
@@ -303,6 +306,8 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg } => collect_spec_calls_expr(arg, out),
         ExprKind::Clamp { val, lo, hi, .. } => {
@@ -335,7 +340,8 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. } => {
             for a in args {
                 collect_spec_calls_expr(a, out);
             }

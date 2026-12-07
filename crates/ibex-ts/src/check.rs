@@ -819,8 +819,20 @@ impl Checker {
                     (Ty::Error, ParamMode::In, None, None)
                 }
             };
+            let has_fixed = self.types.contains_fixed_array(pty);
             let slab_internal = matches!(pty, Ty::SlabView(sid) if self.types.struct_def(sid).is_internal_only);
-            if exported
+            if exported && has_fixed {
+                self.diags.error(
+                    "IBX1084",
+                    p.span.start,
+                    format!(
+                        "Exported kernel parameter `{pname}` of `{name}` cannot contain `FixedArray` (`{}`)",
+                        pty.display(&self.types)
+                    ),
+                    "`FixedArray<T, N>` is internal-only in v0.12 (`LLP 0020.014 §2.3`); pass flat `TypedArray` buffers across FFI and load into `FixedArray` inside the kernel.",
+                    "Accept a caller-owned `TypedArray` parameter at the export boundary.",
+                );
+            } else if exported
                 && (slab_internal || (!pty.is_export_param() && !pty.is_flat_pod_struct(&self.types)))
             {
                 self.diags.error(
@@ -864,7 +876,18 @@ impl Checker {
                 "Pass callbacks downward as direct call arguments instead of returning functions.",
             );
         }
-        if exported && !ret_ty.is_export_return() && !ret_ty.is_flat_pod_struct(&self.types) {
+        if exported && self.types.contains_fixed_array(ret_ty) {
+            self.diags.error(
+                "IBX1084",
+                f.span.start,
+                format!(
+                    "Exported kernel `{name}` cannot return a type containing `FixedArray` (`{}`)",
+                    ret_ty.display(&self.types)
+                ),
+                "`FixedArray<T, N>` is internal-only in v0.12 (`LLP 0020.014 §2.3`).",
+                "Write results into a caller-owned `TypedArray` parameter or return a scalar / flat scalar POD struct.",
+            );
+        } else if exported && !ret_ty.is_export_return() && !ret_ty.is_flat_pod_struct(&self.types) {
             self.diags.error(
                 "IBX1014",
                 f.span.start,

@@ -622,6 +622,7 @@ pub(crate) fn ty_contains_view(ty: Ty, types: &TypeArena) -> bool {
             .arms
             .iter()
             .any(|a| ty_contains_view(Ty::Struct(a.struct_id), types)),
+        Ty::FixedArray(fid, _) => ty_contains_view(types.fixed_array_def(fid).elem, types),
         _ => false,
     }
 }

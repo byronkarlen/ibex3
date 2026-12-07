@@ -7,6 +7,13 @@ use crate::verify_t1_eval::{eval_interval, eval_lin_expr};
 
 /// Prove `0 <= index < buf.length` from the closed DBM state!
 pub(crate) fn prove_buf_index(state: &Dbm, buf: &Expr, index: &Expr, vmap: &FnVarMap) -> Option<String> {
+    if let crate::types::Ty::FixedArray(_, n) = buf.ty {
+        let (idx_lo, idx_hi) = eval_interval(index, state, vmap)?;
+        if idx_lo >= 0 && idx_hi < n as i128 {
+            return Some(format!("0 <= {idx_hi} < {n} (FixedArray)"));
+        }
+        return None;
+    }
     let bref = match buf.kind {
         ExprKind::Local(l) => BufRef::Local(l),
         ExprKind::Global(g) => BufRef::Global(g),

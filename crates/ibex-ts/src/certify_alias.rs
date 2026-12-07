@@ -34,7 +34,7 @@ pub(crate) fn slice_pt_of(e: &Expr, mutated: &BTreeSet<LocalId>) -> Option<Slice
     }
 }
 
-fn collect_mutated_and_subview_locals(
+pub(crate) fn collect_mutated_and_subview_locals(
     stmts: &[Stmt],
     in_loop: bool,
     mutated: &mut BTreeSet<LocalId>,
@@ -418,7 +418,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
     let mut fn_roots: Vec<BTreeMap<LocalId, BufRoot>> = Vec::with_capacity(nf);
     let mut fn_written_targets: Vec<Vec<WrittenTarget>> = Vec::with_capacity(nf);
     let mut non_bit_exact = vec![false; nf];
-    let mut impure = vec![false; nf];
+    let mut intrinsic_impure = vec![false; nf];
     let mut wrote_global = vec![false; nf];
     let mut written_mglobals: Vec<BTreeSet<GlobalId>> = vec![BTreeSet::new(); nf];
     let mut spec_calls: Vec<Vec<(FnId, u32)>> = vec![Vec::new(); nf];
@@ -440,7 +440,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
             &mut written_targets,
         );
         if wrote_global_or_unknown {
-            impure[i] = true;
+            intrinsic_impure[i] = true;
             wrote_global[i] = true;
         }
         fn_written_targets.push(written_targets);
@@ -470,17 +470,13 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                 );
             }
         }
-        crate::verify_trap::scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut impure[i]);
+        crate::verify_trap::scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut intrinsic_impure[i]);
         collect_spec_calls_stmts(&f.body, &mut spec_calls[i]);
         crate::certify_scan::check_out_param_reads(module, f, &root_sets, diags);
     }
 
-    // Re-run fixed-point for `written_params`, `non_bit_exact`, `impure`, `wrote_global`, and `written_mglobals`.
-    for (i, wp) in written_params.iter().enumerate() {
-        if wp.iter().any(|&w| w) {
-            impure[i] = true;
-        }
-    }
+    // Re-run fixed-point for `written_params`, `non_bit_exact`, parameter-relative `intrinsic_impure`,
+    // `wrote_global`, and `written_mglobals` (`LLP 0020.014 §3.2(4)`).
     loop {
         let mut changed = false;
         for i in 0..nf {
@@ -490,8 +486,34 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                     && !written_params[i][p_idx]
                 {
                     written_params[i][p_idx] = true;
-                    impure[i] = true;
                     changed = true;
+                }
+            }
+            for site in &call_sites[i] {
+                let ci = site.callee.0 as usize;
+                for (k, (rs, _)) in site.args.iter().enumerate() {
+                    if !written_params[ci].get(k).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let writes_global_or_unk = rs.unknown
+                        || rs.roots.iter().any(|r| matches!(r, BufRoot::MutGlobal(_)));
+                    if writes_global_or_unk {
+                        if !intrinsic_impure[i] {
+                            intrinsic_impure[i] = true;
+                            changed = true;
+                        }
+                        if !wrote_global[i] {
+                            wrote_global[i] = true;
+                            changed = true;
+                        }
+                    }
+                    for &r in &rs.roots {
+                        if let BufRoot::MutGlobal(g) = r
+                            && written_mglobals[i].insert(g)
+                        {
+                            changed = true;
+                        }
+                    }
                 }
             }
             for &callee in &direct_calls[i] {
@@ -500,8 +522,8 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                     non_bit_exact[i] = true;
                     changed = true;
                 }
-                if impure[ci] && !impure[i] {
-                    impure[i] = true;
+                if intrinsic_impure[ci] && !intrinsic_impure[i] {
+                    intrinsic_impure[i] = true;
                     changed = true;
                 }
                 if wrote_global[ci] && !wrote_global[i] {
@@ -520,6 +542,9 @@ pub(crate) fn analyze_module_aliasing_and_effects(
             break;
         }
     }
+    let impure: Vec<bool> = (0..nf)
+        .map(|i| intrinsic_impure[i] || written_params[i].iter().any(|&w| w))
+        .collect();
 
     // Collect incoming call sites and compute which functions can receive a mutable global via params.
     let mut sites_by_callee: Vec<Vec<(usize, &CallSiteArgs)>> = vec![Vec::new(); nf];
@@ -861,7 +886,7 @@ fn root_sets_disjoint_in_caller(
     true
 }
 
-fn compute_fn_local_roots(
+pub(crate) fn compute_fn_local_roots(
     func: &Function,
     global_roots: &[RootSet],
     mutated: &BTreeSet<LocalId>,

@@ -507,8 +507,15 @@ fn verify_global_expr_ranged(
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => {
             verify_global_expr_ranged(types, gname, arg, state, facts, vmap, fn_summaries, diags);
+        }
+        ExprKind::FixedArrayLit { elems, .. } => {
+            for a in elems.iter_mut() {
+                verify_global_expr_ranged(types, gname, a, state, facts, vmap, fn_summaries, diags);
+            }
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
@@ -618,7 +625,14 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Bit64Un { arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
+        ExprKind::FixedArrayLit { elems, .. } => {
+            for a in elems {
+                check_ranged_in_contract(v, a, state);
+            }
+        }
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }

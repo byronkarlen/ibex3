@@ -511,6 +511,13 @@ impl<'a> RewriteCtx<'a> {
             }
             ExprKind::OpenSlab { bytes, .. } => self.rewrite_expr(bytes),
             ExprKind::NewTypedArray { len, .. } => self.rewrite_expr(len),
+            ExprKind::FixedArrayLit { elems, .. } => {
+                for a in elems {
+                    self.rewrite_expr(a);
+                }
+            }
+            ExprKind::FixedArrayRepeat { fill, .. } => self.rewrite_expr(fill),
+            ExprKind::FixedArrayInit { body, .. } => self.rewrite_expr(body),
             ExprKind::NewValueArray { initial_cap, .. } => self.rewrite_expr(initial_cap),
             ExprKind::ValueArrayPush { arr, value } => {
                 self.rewrite_expr(arr);
@@ -703,6 +710,13 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         }
         ExprKind::OpenSlab { bytes, .. } => remap_expr(bytes, map),
         ExprKind::NewTypedArray { len, .. } => remap_expr(len, map),
+        ExprKind::FixedArrayLit { elems, .. } => {
+            for a in elems {
+                remap_expr(a, map);
+            }
+        }
+        ExprKind::FixedArrayRepeat { fill, .. } => remap_expr(fill, map),
+        ExprKind::FixedArrayInit { body, .. } => remap_expr(body, map),
         ExprKind::NewValueArray { initial_cap, .. } => remap_expr(initial_cap, map),
         ExprKind::ValueArrayPush { arr, value } => {
             remap_expr(arr, map);

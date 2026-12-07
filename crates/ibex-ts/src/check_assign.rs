@@ -208,6 +208,16 @@ impl Checker {
                 let elem_ty = match buf.ty {
                     Ty::TypedArray(k) => k.elem_ty(),
                     Ty::ValueArray(elem) => elem.ty(),
+                    Ty::FixedArray(_, _) => {
+                        self.diags.error(
+                            "IBX1082",
+                            m.span.start,
+                            format!("Cannot mutate immutable `{}` element", buf.ty.display(&self.types)),
+                            "`FixedArray<T, N>` is strictly immutable by value (`LLP 0020.014 §2.3`).",
+                            "Use a stack-promoted `const scratch = new TypedArray(N)` for local mutable fixed-size scratch arrays.",
+                        );
+                        return;
+                    }
                     Ty::SlabView(_) | Ty::BytesView => {
                         self.diags.error(
                             "IBX1008",

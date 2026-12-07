@@ -606,6 +606,20 @@ export function i32Table(values) { return new Int32Array(values); }
 export function u32Table(values) { return new Uint32Array(values); }
 export function u8Table(values) { return new Uint8Array(values); }
 
+export function fixedArray(len, fill) {
+  const a = new Array(len);
+  for (let i = 0; i < len; i++) a[i] = fill;
+  return a;
+}
+export function fixedArrayOf(...elems) {
+  return elems;
+}
+export function fixedArrayInit(len, init) {
+  const a = new Array(len);
+  for (let i = 0; i < len; i++) a[i] = init(i);
+  return a;
+}
+
 function _clonePod(v) {
   return v !== null && typeof v === "object" ? Object.freeze({ ...v }) : v;
 }

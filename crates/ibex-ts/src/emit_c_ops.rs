@@ -2,10 +2,10 @@
 
 use std::fmt::Write as _;
 
-use crate::emit_c::FnCEmitter;
+use crate::emit_c::{FnCEmitter, c_type};
 use crate::emit_c_expr::expr_may_trap_or_call;
 use crate::ir::*;
-use crate::types::Ty;
+use crate::types::{FixedArrayId, Ty};
 
 impl<'a> FnCEmitter<'a> {
     pub(crate) fn eval_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) -> String {
@@ -289,4 +289,132 @@ pub(crate) fn i64_offset_str(ty: Ty, expr: &str) -> String {
         format!("(int64_t)({expr})")
     }
 }
+
+impl<'a> FnCEmitter<'a> {
+    pub(crate) fn emit_fixed_index_get(
+        &mut self,
+        buf: &Expr,
+        index: &Expr,
+        elem_ty: Ty,
+        fa_len: u16,
+        unchecked: bool,
+    ) -> String {
+        let eff_unchecked = unchecked && self.allow_unchecked();
+        let bv = self.eval_expr_for_lhs(buf, &[index]);
+        let iv_raw = self.eval_expr(index);
+        if eff_unchecked {
+            let iv = self.emit_narrow_spec_i128(index, &iv_raw);
+            return format!("({bv}).v[(uint32_t)({iv})]");
+        }
+        let idx_tmp = self.fresh("i");
+        let res_tmp = self.fresh("el");
+        let is_spec_idx = is_spec_i128(index);
+        let ity = if is_spec_idx {
+            "IbxI128".to_owned()
+        } else {
+            c_type(&self.module.types, index.ty, &self.opts.symbol_prefix)
+        };
+        let rty = c_type(&self.module.types, elem_ty, &self.opts.symbol_prefix);
+        self.write_indent();
+        let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv_raw};");
+        self.write_indent();
+        if is_spec_idx {
+            let _ = writeln!(
+                self.out,
+                "if (ibx_i128_cmp({idx_tmp}, ibx_i128_i64(0)) < 0 || ibx_i128_cmp({idx_tmp}, ibx_i128_u64({fa_len}u)) >= 0) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+            );
+        } else if index.ty == Ty::I32 {
+            let _ = writeln!(
+                self.out,
+                "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {fa_len}u) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+            );
+        } else if index.ty == Ty::I53 {
+            let _ = writeln!(
+                self.out,
+                "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= {fa_len}u) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "if ({idx_tmp} >= {fa_len}u) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+            );
+        }
+        self.write_indent();
+        let u32_idx = if is_spec_idx {
+            format!("(uint32_t)({idx_tmp}.lo)")
+        } else {
+            format!("(uint32_t){idx_tmp}")
+        };
+        let _ = writeln!(self.out, "{rty} {res_tmp} = ({bv}).v[{u32_idx}];");
+        res_tmp
+    }
+
+    pub(crate) fn emit_fixed_array_lit(&mut self, fa_id: FixedArrayId, elems: &[Expr]) -> String {
+        let cname = crate::emit_c_contracts::c_fixed_array_name(fa_id, &self.opts.symbol_prefix);
+        let mut vals = Vec::with_capacity(elems.len());
+        for (idx, el) in elems.iter().enumerate() {
+            let later: Vec<&Expr> = elems[idx + 1..].iter().collect();
+            let v = if !later.is_empty() {
+                self.eval_expr_for_lhs(el, &later)
+            } else {
+                self.eval_expr(el)
+            };
+            vals.push(v);
+        }
+        let res = self.fresh("fa");
+        self.write_indent();
+        let _ = writeln!(self.out, "{cname} {res};");
+        for (idx, v) in vals.into_iter().enumerate() {
+            self.write_indent();
+            let _ = writeln!(self.out, "{res}.v[{idx}] = {v};");
+        }
+        res
+    }
+
+    pub(crate) fn emit_fixed_array_repeat(&mut self, fa_id: FixedArrayId, fill: &Expr) -> String {
+        let fa = self.module.types.fixed_array_def(fa_id);
+        let n = fa.len;
+        let cname = crate::emit_c_contracts::c_fixed_array_name(fa_id, &self.opts.symbol_prefix);
+        let elem_c = c_type(&self.module.types, fa.elem, &self.opts.symbol_prefix);
+        let fv = self.eval_expr(fill);
+        let ftmp = self.fresh("fv");
+        let res = self.fresh("fa");
+        let idx_v = self.fresh("fi");
+        self.write_indent();
+        let _ = writeln!(self.out, "{elem_c} {ftmp} = {fv};");
+        self.write_indent();
+        let _ = writeln!(self.out, "{cname} {res};");
+        self.write_indent();
+        let _ = writeln!(
+            self.out,
+            "for (uint32_t {idx_v} = 0u; {idx_v} < {n}u; {idx_v}++) {{ {res}.v[{idx_v}] = {ftmp}; }}"
+        );
+        res
+    }
+
+    pub(crate) fn emit_fixed_array_init(
+        &mut self,
+        fa_id: FixedArrayId,
+        iv: LocalId,
+        body: &Expr,
+    ) -> String {
+        let fa = self.module.types.fixed_array_def(fa_id);
+        let n = fa.len;
+        let cname = crate::emit_c_contracts::c_fixed_array_name(fa_id, &self.opts.symbol_prefix);
+        let res = self.fresh("fa");
+        self.write_indent();
+        let _ = writeln!(self.out, "{cname} {res};");
+        self.write_indent();
+        let _ = writeln!(self.out, "for (int32_t l_{0} = 0; l_{0} < {n}; l_{0}++) {{", iv.0);
+        self.indent += 1;
+        let v = self.eval_expr(body);
+        self.write_indent();
+        let _ = writeln!(self.out, "{res}.v[(uint32_t)l_{}] = {v};", iv.0);
+        self.indent -= 1;
+        self.write_indent();
+        self.out.push_str("}\n");
+        res
+    }
+}
+
 

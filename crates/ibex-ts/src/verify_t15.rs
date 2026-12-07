@@ -708,6 +708,8 @@ fn eval_finite_expr(
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Bit64Un { arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => {
             let _ = eval_finite_expr(arg, env, violations, false);
             FloatInterval::TOP
@@ -726,7 +728,8 @@ fn eval_finite_expr(
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::FloatBits { args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. } => {
             for a in args {
                 let _ = eval_finite_expr(a, env, violations, false);
             }

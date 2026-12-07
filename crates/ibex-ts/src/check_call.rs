@@ -515,6 +515,11 @@ impl Checker {
             };
         }
 
+        // v0.12 FixedArray<T, N> constructors (`fixedArray`, `fixedArrayOf`, `fixedArrayInit`).
+        if let Some(fa) = self.try_check_fixed_array_call(cname, c, expected, ctx) {
+            return fa;
+        }
+
         // v0.2 byte-string, binary LE codec, and constant table intrinsics.
         if let Some(v02) = self.try_check_v02_call(cname, c, ctx) {
             return v02;
@@ -817,6 +822,7 @@ impl Checker {
                 kind: ExprKind::NewTypedArray {
                     kind,
                     len: Box::new(len),
+                    stack_promoted: false,
                 },
             };
         }

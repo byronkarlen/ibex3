@@ -480,6 +480,13 @@ pub(crate) fn c_pod_union_name(name: &str, prefix: &str) -> String {
     }
 }
 
+pub(crate) fn c_fixed_array_name(id: crate::types::FixedArrayId, prefix: &str) -> String {
+    match c_type_tag(prefix) {
+        None => format!("IbxFA_{}", id.0),
+        Some(tag) => format!("IbxFA_{tag}__{}", id.0),
+    }
+}
+
 pub(crate) fn c_pod_va_name(name: &str, prefix: &str) -> String {
     match c_type_tag(prefix) {
         None => format!("IbxVA_{name}"),
@@ -580,9 +587,28 @@ pub(crate) fn emit_type_defs(
 ) {
     let mut emitted_s = vec![false; module.types.structs.len()];
     let mut emitted_u = vec![false; module.types.unions.len()];
-    let total = emitted_s.len() + emitted_u.len();
+    let mut emitted_fa = vec![false; module.types.fixed_arrays.len()];
+    let total = emitted_s.len() + emitted_u.len() + emitted_fa.len();
     for _ in 0..=total {
         let mut progress = false;
+        for (idx, fa) in module.types.fixed_arrays.iter().enumerate() {
+            if emitted_fa[idx] {
+                continue;
+            }
+            let ready = match fa.elem {
+                Ty::Struct(d) => emitted_s[d.0 as usize],
+                Ty::Union(d) => emitted_u[d.0 as usize],
+                Ty::FixedArray(d, _) => emitted_fa[d.0 as usize],
+                _ => true,
+            };
+            if ready {
+                let cname = c_fixed_array_name(fa.id, prefix);
+                let elem_c = c_type(&module.types, fa.elem, prefix);
+                let _ = writeln!(out, "typedef struct {{ {elem_c} v[{}]; }} {cname};\n", fa.len);
+                emitted_fa[idx] = true;
+                progress = true;
+            }
+        }
         for (idx, s) in module.types.structs.iter().enumerate() {
             if emitted_s[idx] {
                 continue;
@@ -590,6 +616,7 @@ pub(crate) fn emit_type_defs(
             let ready = s.fields.iter().all(|f| match f.ty {
                 Ty::Struct(d) => emitted_s[d.0 as usize],
                 Ty::Union(d) => emitted_u[d.0 as usize],
+                Ty::FixedArray(d, _) => emitted_fa[d.0 as usize],
                 _ => true,
             });
             if ready {

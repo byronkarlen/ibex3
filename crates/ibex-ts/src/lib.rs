@@ -17,6 +17,7 @@ mod check_assign;
 mod check_call;
 mod check_const;
 mod check_expr;
+mod check_fixed;
 mod check_i64;
 mod check_member;
 mod check_refine;
@@ -60,6 +61,7 @@ pub mod repair_packet;
 pub mod self_audit;
 pub mod spec_guard;
 mod spec_guard_mut;
+mod stack_promote;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
@@ -266,3 +268,5 @@ mod v01010_tests;
 mod v011_tests;
 #[cfg(test)]
 mod v012_i64_tests;
+#[cfg(test)]
+mod v012_fixed_tests;

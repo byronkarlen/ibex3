@@ -75,7 +75,10 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
+        ExprKind::FixedArrayLit { elems, .. } => elems.iter().any(expr_may_trap_or_call),
         ExprKind::RangedCheck {
             expr: arg,
             runtime_checked,
@@ -682,6 +685,9 @@ impl<'a> FnCEmitter<'a> {
                 index,
                 unchecked,
             } => {
+                if let Ty::FixedArray(_, fa_len) = buf.ty {
+                    return self.emit_fixed_index_get(buf, index, e.ty, fa_len, *unchecked);
+                }
                 let bref = match buf.kind {
                     ExprKind::Local(l) => Some(BufRef::Local(l)),
                     ExprKind::Global(g) => Some(BufRef::Global(g)),
@@ -756,8 +762,17 @@ impl<'a> FnCEmitter<'a> {
                 res_tmp
             }
             ExprKind::LengthGet { buf } => {
-                let b = self.eval_expr(buf);
-                format!("(int32_t)(({b}).len)")
+                if let Ty::FixedArray(_, n) = buf.ty {
+                    if expr_may_trap_or_call(buf) {
+                        let b = self.eval_expr(buf);
+                        self.write_indent();
+                        let _ = writeln!(self.out, "(void)({b});");
+                    }
+                    format!("{n}")
+                } else {
+                    let b = self.eval_expr(buf);
+                    format!("(int32_t)(({b}).len)")
+                }
             }
             ExprKind::SlabAtField {
                 slab,
@@ -993,7 +1008,7 @@ impl<'a> FnCEmitter<'a> {
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
                 res
             }
-            ExprKind::NewTypedArray { kind, len } => {
+            ExprKind::NewTypedArray { kind, len, .. } => {
                 let ctor = match kind {
                     TaKind::F64 => "ibx_new_f64_arr",
                     TaKind::F32 => "ibx_new_f32_arr",
@@ -1020,6 +1035,11 @@ impl<'a> FnCEmitter<'a> {
                 self.write_indent();
                 let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
                 res
+            }
+            ExprKind::FixedArrayLit { fa_id, elems } => self.emit_fixed_array_lit(*fa_id, elems),
+            ExprKind::FixedArrayRepeat { fa_id, fill } => self.emit_fixed_array_repeat(*fa_id, fill),
+            ExprKind::FixedArrayInit { fa_id, iv, body } => {
+                self.emit_fixed_array_init(*fa_id, *iv, body)
             }
             ExprKind::NewValueArray {
                 elem,

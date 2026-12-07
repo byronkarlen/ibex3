@@ -11,8 +11,8 @@
 use std::fmt::Write as _;
 
 use crate::emit_c_contracts::{
-    c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name, emit_globals,
-    emit_type_defs,
+    c_fixed_array_name, c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name,
+    emit_globals, emit_type_defs,
 };
 use crate::emit_c_old::{count_body_ops, impl_buf_ptr_bytes, stmts_may_trap_or_break};
 use crate::emit_c_rt::{
@@ -184,6 +184,7 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, prefix: &str, out: &mut St
         Ty::F64 => out.push_str("double"),
         Ty::Struct(id) => out.push_str(&c_pod_struct_name(&types.struct_def(id).name, prefix)),
         Ty::Union(id) => out.push_str(&c_pod_union_name(&types.union_def(id).name, prefix)),
+        Ty::FixedArray(id, _) => out.push_str(&c_fixed_array_name(id, prefix)),
         Ty::TypedArray(k) => out.push_str(k.c_arr_type()),
         Ty::ValueArray(ValueElem::Struct(id)) => {
             out.push_str(&c_pod_va_name(&types.struct_def(id).name, prefix));
@@ -561,6 +562,28 @@ impl<'a> FnCEmitter<'a> {
                 let ty = self.func.locals[local.0 as usize].ty;
                 if self.owned_va_ptrs.contains(local) {
                     self.emit_assign_owned_va(*local, init);
+                } else if let ExprKind::NewTypedArray {
+                    kind,
+                    len,
+                    stack_promoted: true,
+                } = &init.kind
+                {
+                    let n = match len.kind {
+                        ExprKind::LitI32(v) => v as u32,
+                        ExprKind::LitU32(v) => v,
+                        ExprKind::LitI53(v) => v as u32,
+                        _ => 1,
+                    };
+                    let celem = kind.c_elem();
+                    let carr = kind.c_arr_type();
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{celem} _ibx_stk_l_{}[{n}] = {{0}};", local.0);
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "{carr} l_{} = {{ _ibx_stk_l_{}, {n}u }};",
+                        local.0, local.0
+                    );
                 } else {
                     let rhs = self.eval_expr(init);
                     self.write_indent();

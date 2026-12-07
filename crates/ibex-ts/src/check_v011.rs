@@ -197,6 +197,10 @@ pub(crate) fn nom_ty_mangle_part(nom: NomTy, types: &TypeArena, interner: &Inter
         Ty::StrSlice => "StrSlice".into(),
         Ty::Struct(sid) => types.struct_def(sid).name.clone(),
         Ty::Union(uid) => types.union_def(uid).name.clone(),
+        Ty::FixedArray(fid, n) => format!(
+            "FA{n}_{}",
+            nom_ty_mangle_part(NomTy::plain(types.fixed_array_def(fid).elem), types, interner)
+        ),
         Ty::TypedArray(k) => k.js_name().into(),
         Ty::ValueArray(e) => format!("VA{}", e.display(types)),
         Ty::SlabView(sid) => format!("Slab{}", types.struct_def(sid).name),
@@ -1017,6 +1021,7 @@ const PRELUDE_PURE_TYPES: &[&str] = &[
     "Out",
     "InOut",
     "Value",
+    "FixedArray",
     "SlabView",
     "Bytes",
     "BytesView",
@@ -1136,6 +1141,9 @@ const PRELUDE_VALUE_EXPORTS: &[&str] = &[
     "u32Table",
     "u8Table",
     "ValueArray",
+    "fixedArray",
+    "fixedArrayOf",
+    "fixedArrayInit",
     "writeBytes",
     "writeI32Dec",
     "writeF64Dec",

@@ -536,7 +536,7 @@ impl Checker {
             }
 
         let base = self.check_expr(&m.object, None, ctx);
-        if prop == "length" && base.ty.is_buffer() {
+        if prop == "length" && (base.ty.is_buffer() || matches!(base.ty, Ty::FixedArray(_, _))) {
             return Expr::unbranded(Ty::I32, span, ExprKind::LengthGet { buf: Box::new(base) });
         }
 
@@ -636,6 +636,7 @@ impl Checker {
         let elem_ty = match buf.ty {
             Ty::TypedArray(k) => k.elem_ty(),
             Ty::ValueArray(elem) => elem.ty(),
+            Ty::FixedArray(fid, _) => self.types.fixed_array_def(fid).elem,
             Ty::BytesView | Ty::StrSlice => Ty::I32,
             Ty::Error => return err_expr(span),
             other => {

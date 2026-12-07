@@ -438,7 +438,24 @@ impl<'a> FnVerifier<'a> {
             | ExprKind::NewValueArray {
                 initial_cap: arg, ..
             }
+            | ExprKind::FixedArrayRepeat { fill: arg, .. }
             | ExprKind::Old(arg) => self.check_expr(arg, state),
+            ExprKind::FixedArrayLit { elems, .. } => {
+                for a in elems.iter_mut() {
+                    self.check_expr(a, state);
+                }
+            }
+            ExprKind::FixedArrayInit { iv, body, .. } => {
+                let mut inner = state.clone();
+                if let Ty::FixedArray(_, n) = e.ty
+                    && let Some(&v) = self.vmap.local_var.get(iv)
+                {
+                    inner.forget(v);
+                    inner.add_diff(0, v, 0);
+                    inner.add_diff(v, 0, (n as i128) - 1);
+                }
+                self.check_expr(body, &mut inner);
+            }
             ExprKind::Call { callee, args } => {
                 for a in args.iter_mut() {
                     self.check_expr(a, state);

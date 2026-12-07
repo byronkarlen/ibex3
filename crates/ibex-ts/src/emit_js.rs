@@ -893,10 +893,33 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(bytes);
                 let _ = write!(self.out, ", {stride})");
             }
-            ExprKind::NewTypedArray { kind, len } => {
+            ExprKind::NewTypedArray { kind, len, .. } => {
                 let _ = write!(self.out, "new {}(", kind.js_name());
                 self.emit_expr(len);
                 self.out.push(')');
+            }
+            ExprKind::FixedArrayLit { elems, .. } => {
+                self.out.push('[');
+                for (i, el) in elems.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_expr(el);
+                }
+                self.out.push(']');
+            }
+            ExprKind::FixedArrayRepeat { fa_id, fill } => {
+                let n = self.module.types.fixed_array_def(*fa_id).len;
+                self.out.push_str("(() => { const __fv = ");
+                self.emit_expr(fill);
+                let _ = write!(self.out, ", __fa = new Array({n}); for (let __i = 0; __i < {n}; __i++) __fa[__i] = __fv; return __fa; }})()");
+            }
+            ExprKind::FixedArrayInit { fa_id, iv, body } => {
+                let n = self.module.types.fixed_array_def(*fa_id).len;
+                let iv_name = js_local_name(self.func, *iv);
+                let _ = write!(self.out, "(() => {{ const __fa = new Array({n}); for (let {iv_name} = 0; {iv_name} < {n}; {iv_name}++) __fa[{iv_name}] = ");
+                self.emit_expr(body);
+                let _ = write!(self.out, "; return __fa; }})()");
             }
             ExprKind::NewValueArray { .. } => {
                 self.out.push_str("[]");

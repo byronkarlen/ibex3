@@ -20,6 +20,9 @@ pub struct FnId(pub u32);
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct FnSigId(pub u32);
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct FixedArrayId(pub u32);
+
 /// Fast flat string interner.
 #[derive(Default, Clone, Debug)]
 pub struct Interner {
@@ -223,6 +226,8 @@ pub enum Ty {
     Struct(StructId),
     /// Flat acyclic tagged discriminated union of POD `Value<T>` arms.
     Union(UnionId),
+    /// Strictly immutable fixed-length inline value array (`FixedArray<T, N>`, `LLP 0020.014`).
+    FixedArray(FixedArrayId, u16),
     /// Mutable contiguous `TypedArray`.
     TypedArray(TaKind),
     /// Contiguous AoS array of flat POD `Value<T>` structs or discriminated unions (`ValueArray<T>`).
@@ -284,6 +289,7 @@ impl Ty {
                 | Self::F64
                 | Self::Struct(_)
                 | Self::Union(_)
+                | Self::FixedArray(_, _)
         )
     }
 
@@ -375,6 +381,9 @@ impl Ty {
             Self::F64 => "f64".into(),
             Self::Struct(id) => arena.struct_def(id).name.clone(),
             Self::Union(id) => arena.union_def(id).name.clone(),
+            Self::FixedArray(id, n) => {
+                format!("FixedArray<{}, {n}>", arena.fixed_array_def(id).elem.display(arena))
+            }
             Self::TypedArray(k) => k.js_name().into(),
             Self::ValueArray(elem) => format!("ValueArray<{}>", elem.display(arena)),
             Self::SlabView(id) => format!("SlabView<{}>", arena.struct_def(id).name),
@@ -544,10 +553,20 @@ pub struct BrandDef {
     pub span: u32,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedArrayDef {
+    pub id: FixedArrayId,
+    pub elem: Ty,
+    pub len: u16,
+    pub c_size: u32,
+    pub c_align: u32,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct TypeArena {
     pub structs: Vec<StructDef>,
     pub unions: Vec<UnionDef>,
+    pub fixed_arrays: Vec<FixedArrayDef>,
     pub fn_sigs: Vec<FnSigDef>,
     pub brand_defs: Vec<BrandDef>,
     struct_by_sym: HashMap<SymId, StructId>,
@@ -601,25 +620,78 @@ impl TypeArena {
         id
     }
 
+    pub fn intern_fixed_array(&mut self, elem: Ty, len: u16) -> FixedArrayId {
+        if let Some(pos) = self
+            .fixed_arrays
+            .iter()
+            .position(|fa| fa.elem == elem && fa.len == len)
+        {
+            return FixedArrayId(pos as u32);
+        }
+        let id = FixedArrayId(self.fixed_arrays.len() as u32);
+        let (esz, eal) = self.c_size_align(elem);
+        let stride = align_up(esz.max(1), eal);
+        self.fixed_arrays.push(FixedArrayDef {
+            id,
+            elem,
+            len,
+            c_size: stride.saturating_mul(len as u32),
+            c_align: eal,
+        });
+        id
+    }
+
+    #[inline]
+    pub fn fixed_array_def(&self, id: FixedArrayId) -> &FixedArrayDef {
+        &self.fixed_arrays[id.0 as usize]
+    }
+
+    pub fn contains_fixed_array(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::FixedArray(_, _) => true,
+            Ty::Struct(sid) => self
+                .struct_def(sid)
+                .fields
+                .iter()
+                .any(|f| self.contains_fixed_array(f.ty)),
+            Ty::Union(uid) => self
+                .union_def(uid)
+                .arms
+                .iter()
+                .any(|a| self.contains_fixed_array(Ty::Struct(a.struct_id))),
+            _ => false,
+        }
+    }
+
+    pub fn fixed_array_bytes(&self, ty: Ty) -> u32 {
+        if self.contains_fixed_array(ty) {
+            self.c_size_align(ty).0
+        } else {
+            0
+        }
+    }
+
     /// Snapshot current `TypeArena` lengths for reversible Skolemized checking (`LLP 0020.009 M2.1`).
-    pub fn snapshot(&self) -> (usize, usize, usize, usize) {
+    pub fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.structs.len(),
             self.unions.len(),
+            self.fixed_arrays.len(),
             self.fn_sigs.len(),
             self.brand_defs.len(),
         )
     }
 
     /// Restore `TypeArena` to a previous `snapshot()` cleanly without leaving dangling Skolem entries.
-    pub fn restore_snapshot(&mut self, snap: (usize, usize, usize, usize)) {
-        let (ns, nu, nf, nb) = snap;
+    pub fn restore_snapshot(&mut self, snap: (usize, usize, usize, usize, usize)) {
+        let (ns, nu, nfa, nf, nb) = snap;
         for s in self.structs.drain(ns..) {
             self.struct_by_sym.remove(&s.sym);
         }
         for u in self.unions.drain(nu..) {
             self.union_by_sym.remove(&u.sym);
         }
+        self.fixed_arrays.truncate(nfa);
         self.fn_sigs.truncate(nf);
         self.brand_defs.truncate(nb);
     }
@@ -663,6 +735,10 @@ impl TypeArena {
                 let u = self.union_def(id);
                 (u.c_size, u.c_align)
             }
+            Ty::FixedArray(id, _) => {
+                let fa = self.fixed_array_def(id);
+                (fa.c_size, fa.c_align)
+            }
             Ty::TypedArray(_) | Ty::ValueArray(_) | Ty::BytesView | Ty::StrSlice => (16, 8),
             Ty::SlabView(_) => (40, 8),
             Ty::Fn(_) => (8, 8),
@@ -689,7 +765,54 @@ impl TypeArena {
                 self.visit_union(UnionId(i as u32), &mut s_state, &mut u_state, &mut cycles);
             }
         }
+        for i in 0..self.fixed_arrays.len() {
+            self.update_fixed_array_layout(FixedArrayId(i as u32));
+        }
         cycles
+    }
+
+    fn update_fixed_array_layout(&mut self, id: FixedArrayId) {
+        let (elem, len) = {
+            let fa = &self.fixed_arrays[id.0 as usize];
+            (fa.elem, fa.len)
+        };
+        if let Ty::FixedArray(inner, _) = elem {
+            self.update_fixed_array_layout(inner);
+        }
+        let (esz, eal) = self.c_size_align(elem);
+        let stride = align_up(esz.max(1), eal);
+        let fa = &mut self.fixed_arrays[id.0 as usize];
+        fa.c_size = stride.saturating_mul(len as u32);
+        fa.c_align = eal;
+    }
+
+    fn visit_ty_deps(
+        &mut self,
+        owner_name: &str,
+        owner_span: u32,
+        ty: Ty,
+        s_state: &mut [u8],
+        u_state: &mut [u8],
+        cycles: &mut Vec<(String, u32)>,
+    ) {
+        match ty {
+            Ty::Struct(dep) => match s_state[dep.0 as usize] {
+                0 => self.visit_struct(dep, s_state, u_state, cycles),
+                1 => cycles.push((owner_name.to_owned(), owner_span)),
+                _ => {}
+            },
+            Ty::Union(dep) => match u_state[dep.0 as usize] {
+                0 => self.visit_union(dep, s_state, u_state, cycles),
+                1 => cycles.push((owner_name.to_owned(), owner_span)),
+                _ => {}
+            },
+            Ty::FixedArray(fid, _) => {
+                let elem = self.fixed_arrays[fid.0 as usize].elem;
+                self.visit_ty_deps(owner_name, owner_span, elem, s_state, u_state, cycles);
+                self.update_fixed_array_layout(fid);
+            }
+            _ => {}
+        }
     }
 
     fn visit_struct(
@@ -705,26 +828,10 @@ impl TypeArena {
             .iter()
             .map(|f| f.ty)
             .collect();
+        let owner_name = self.structs[id.0 as usize].name.clone();
+        let owner_span = self.structs[id.0 as usize].span_start;
         for ty in field_tys {
-            match ty {
-                Ty::Struct(dep) => match s_state[dep.0 as usize] {
-                    0 => self.visit_struct(dep, s_state, u_state, cycles),
-                    1 => {
-                        let s = &self.structs[id.0 as usize];
-                        cycles.push((s.name.clone(), s.span_start));
-                    }
-                    _ => {}
-                },
-                Ty::Union(dep) => match u_state[dep.0 as usize] {
-                    0 => self.visit_union(dep, s_state, u_state, cycles),
-                    1 => {
-                        let s = &self.structs[id.0 as usize];
-                        cycles.push((s.name.clone(), s.span_start));
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
+            self.visit_ty_deps(&owner_name, owner_span, ty, s_state, u_state, cycles);
         }
 
         // Compute #[repr(C)] offsets and IBSL v1 slab offsets (matching crates/ibex-seam/src/slab.rs).
@@ -909,6 +1016,12 @@ declare function asBytes(u8: Uint8Array | Bytes): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
 type Value<T extends Record<string, unknown>> = Readonly<T>;
+
+/** Strictly immutable fixed-length inline value array (`1 <= N <= 256`, `LLP 0020.014`). */
+type FixedArray<T, N extends number> = readonly T[] & { readonly length: N };
+declare function fixedArray<T, N extends number>(len: N, fill: T): FixedArray<T, N>;
+declare function fixedArrayOf<T, const A extends readonly [T, ...T[]]>(...elems: A): FixedArray<T, A["length"]>;
+declare function fixedArrayInit<T, N extends number>(len: N, init: (i: i32) => T): FixedArray<T, N>;
 
 /** Contiguous array of flat POD Value<T> structs (AoS in native, dense array in JS). */
 interface ValueArray<T> {

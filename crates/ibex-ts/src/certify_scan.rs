@@ -145,10 +145,23 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
 
 pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<FnId>) {
     match &e.kind {
-        ExprKind::NewTypedArray { len, .. } => {
-            *alloc = true;
+        ExprKind::NewTypedArray {
+            len,
+            stack_promoted,
+            ..
+        } => {
+            if !*stack_promoted {
+                *alloc = true;
+            }
             scan_expr_alloc_calls(len, alloc, calls);
         }
+        ExprKind::FixedArrayLit { elems, .. } => {
+            for a in elems {
+                scan_expr_alloc_calls(a, alloc, calls);
+            }
+        }
+        ExprKind::FixedArrayRepeat { fill, .. } => scan_expr_alloc_calls(fill, alloc, calls),
+        ExprKind::FixedArrayInit { body, .. } => scan_expr_alloc_calls(body, alloc, calls),
         ExprKind::NewValueArray { initial_cap, .. } => {
             *alloc = true;
             scan_expr_alloc_calls(initial_cap, alloc, calls);
@@ -489,12 +502,16 @@ pub(crate) fn scan_loop_expr(
         | ExprKind::SlabRowRev {
             slab: buf, index, ..
         } => {
-            if let Some(bref) = expr_buf_ref(buf) {
-                read_bufs.insert(bref);
-                if let Some(off) = extract_iv_plus_const(index, iv) {
-                    let entry = iv_indexed_bufs.entry(bref).or_insert(0);
-                    if off > *entry {
-                        *entry = off;
+            if !matches!(buf.ty, Ty::FixedArray(_, _)) {
+                if let Some(bref) = expr_buf_ref(buf) {
+                    read_bufs.insert(bref);
+                    if let Some(off) = extract_iv_plus_const(index, iv) {
+                        let entry = iv_indexed_bufs.entry(bref).or_insert(0);
+                        if off > *entry {
+                            *entry = off;
+                        }
+                    } else {
+                        *non_iv_indexed = true;
                     }
                 } else {
                     *non_iv_indexed = true;
@@ -1138,6 +1155,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::ValueArrayPop { arr: arg }
             | ExprKind::ValueArrayClear { arr: arg }
             | ExprKind::Bit64Un { arg, .. }
+            | ExprKind::FixedArrayRepeat { fill: arg, .. }
+            | ExprKind::FixedArrayInit { body: arg, .. }
             | ExprKind::RangedCheck { expr: arg, .. }
             | ExprKind::Old(arg) => expr_uses(arg, target),
             ExprKind::Ternary { cond, then_expr, else_expr } => {
@@ -1153,7 +1172,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             ExprKind::Math { args, .. }
             | ExprKind::FloatBits { args, .. }
             | ExprKind::StructLit { fields: args, .. }
-            | ExprKind::UnionLit { fields: args, .. } => args.iter().any(|a| expr_uses(a, target)),
+            | ExprKind::UnionLit { fields: args, .. }
+            | ExprKind::FixedArrayLit { elems: args, .. } => args.iter().any(|a| expr_uses(a, target)),
             ExprKind::Wrap64Bin { left, right, .. } => {
                 expr_uses(left, target) || expr_uses(right, target)
             }

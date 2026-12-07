@@ -842,10 +842,23 @@ fn canonical_expr_rec(
             ty_lock_sig(Ty::Struct(*struct_id), module),
             canonical_expr_rec(bytes, func, module, visited)
         ),
-        ExprKind::NewTypedArray { kind, len } => format!(
+        ExprKind::NewTypedArray { kind, len, .. } => format!(
             "new_{kind:?}({})",
             canonical_expr_rec(len, func, module, visited)
         ),
+        ExprKind::FixedArrayLit { elems, .. } => {
+            let ps: Vec<String> = elems
+                .iter()
+                .map(|a| canonical_expr_rec(a, func, module, visited))
+                .collect();
+            format!("fixedArrayOf({})", ps.join(","))
+        }
+        ExprKind::FixedArrayRepeat { fill, .. } => {
+            format!("fixedArray({})", canonical_expr_rec(fill, func, module, visited))
+        }
+        ExprKind::FixedArrayInit { body, .. } => {
+            format!("fixedArrayInit({})", canonical_expr_rec(body, func, module, visited))
+        }
         ExprKind::NewValueArray { elem, initial_cap } => format!(
             "new_va<{}>({})",
             ty_lock_sig(elem.ty(), module),

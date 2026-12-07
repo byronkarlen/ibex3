@@ -8,14 +8,15 @@ use crate::certify_alias::BufRoot;
 use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::types::{ParamMode, Ty};
-use crate::verify_summary::{collect_direct_callees_expr, collect_direct_callees_stmts};
+use crate::verify_summary::collect_direct_callees_stmts;
 use crate::verify_t1::{ObligationRecord, ObligationStatus};
 
 struct AtomicCtx<'a> {
+    module: &'a Module,
     func: &'a Function,
     fn_roots: &'a BTreeMap<LocalId, BufRoot>,
     fn_may_trap: &'a [bool],
-    fn_writes_any: &'a [bool],
+    fn_wrote_global: &'a [bool],
     fn_violates_atomic: &'a [bool],
     unproved_export_alias_spans: &'a BTreeSet<u32>,
     unproved_contract_locs: &'a BTreeSet<(u32, u32)>,
@@ -68,7 +69,7 @@ pub(crate) fn compute_fn_violates_trap_atomic(
     module: &Module,
     fn_roots: &[BTreeMap<LocalId, BufRoot>],
     fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
+    fn_wrote_global: &[bool],
     unproved_export_alias_spans: &[BTreeSet<u32>],
     obligations: &[ObligationRecord],
     diags: &DiagBag,
@@ -88,10 +89,11 @@ pub(crate) fn compute_fn_violates_trap_atomic(
             }
             let u = &unproved_by_fn[i];
             let ctx = AtomicCtx {
+                module,
                 func,
                 fn_roots: &fn_roots[i],
                 fn_may_trap,
-                fn_writes_any,
+                fn_wrote_global,
                 fn_violates_atomic: &violates,
                 unproved_export_alias_spans: &unproved_export_alias_spans[i],
                 unproved_contract_locs: &u.contract_locs,
@@ -121,10 +123,11 @@ pub(crate) fn compute_fn_violates_trap_atomic(
 /// Returns spans of any post-write trap sites found.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_trap_atomic_fn(
+    module: &Module,
     func: &Function,
     fn_roots: &BTreeMap<LocalId, BufRoot>,
     fn_may_trap: &[bool],
-    fn_writes_any: &[bool],
+    fn_wrote_global: &[bool],
     fn_violates_atomic: &[bool],
     unproved_export_alias_spans: &BTreeSet<u32>,
     obligations: &[ObligationRecord],
@@ -132,10 +135,11 @@ pub(crate) fn check_trap_atomic_fn(
 ) -> Vec<(u32, &'static str)> {
     let u = collect_unproved_fn_obligations(&func.name, obligations);
     let ctx = AtomicCtx {
+        module,
         func,
         fn_roots,
         fn_may_trap,
-        fn_writes_any,
+        fn_wrote_global,
         fn_violates_atomic,
         unproved_export_alias_spans,
         unproved_contract_locs: &u.contract_locs,
@@ -324,10 +328,15 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::OpenSlab { .. }
         | ExprKind::StrSlice { .. }
-        | ExprKind::NewTypedArray { .. }
         | ExprKind::NewValueArray { .. }
         | ExprKind::ValueArrayPush { .. }
         | ExprKind::ValueArrayPop { .. } => true,
+        ExprKind::NewTypedArray { len, stack_promoted, .. } => {
+            !*stack_promoted || expr_has_direct_trap(len)
+        }
+        ExprKind::FixedArrayLit { elems, .. } => elems.iter().any(expr_has_direct_trap),
+        ExprKind::FixedArrayRepeat { fill, .. } => expr_has_direct_trap(fill),
+        ExprKind::FixedArrayInit { body, .. } => expr_has_direct_trap(body),
         ExprKind::ValueArrayClear { arr } => expr_has_direct_trap(arr),
         ExprKind::Clamp {
             val,
@@ -517,8 +526,15 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
             }
             false
         }
+        ExprKind::NewTypedArray { len: arg, stack_promoted, .. } => {
+            scan_expr_atomic(arg, ctx, written) || (!*stack_promoted && *written)
+        }
+        ExprKind::FixedArrayLit { elems, .. } => {
+            elems.iter().any(|a| scan_expr_atomic(a, ctx, written))
+        }
+        ExprKind::FixedArrayRepeat { fill, .. } => scan_expr_atomic(fill, ctx, written),
+        ExprKind::FixedArrayInit { body, .. } => scan_expr_atomic(body, ctx, written),
         ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         } => scan_expr_atomic(arg, ctx, written) || *written,
@@ -679,7 +695,15 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
                 }
             }
             let ci = callee.0 as usize;
-            if ctx.fn_violates_atomic.get(ci).copied().unwrap_or(false) {
+            let writes_ext = call_writes_external(
+                ctx.module,
+                ci,
+                args,
+                ctx.func,
+                ctx.fn_roots,
+                ctx.fn_wrote_global,
+            );
+            if writes_ext && ctx.fn_violates_atomic.get(ci).copied().unwrap_or(false) {
                 return true;
             }
             let call_loc = ctx.diags.line_col(e.span);
@@ -690,7 +714,7 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
             {
                 return true;
             }
-            if ctx.fn_writes_any.get(ci).copied().unwrap_or(false) {
+            if writes_ext {
                 *written = true;
             }
             false
@@ -812,7 +836,7 @@ fn scan_atomic_stmts(
                 written_so_far = wt || we;
             }
             Stmt::While { cond, body, span, .. } => {
-                let body_writes = stmts_write_param(body, ctx.func, ctx.fn_roots, ctx.fn_writes_any);
+                let body_writes = stmts_write_param(body, ctx);
                 let mut cond_w = written_so_far || body_writes;
                 if scan_expr_atomic(cond, ctx, &mut cond_w) {
                     violations.push((*span, "trapping loop condition reachable after output write"));
@@ -821,7 +845,7 @@ fn scan_atomic_stmts(
                 written_so_far |= w || cond_w;
             }
             Stmt::ForCounted(cf) => {
-                let body_writes = stmts_write_param(&cf.body, ctx.func, ctx.fn_roots, ctx.fn_writes_any);
+                let body_writes = stmts_write_param(&cf.body, ctx);
                 if scan_expr_atomic(&cf.init, ctx, &mut written_so_far)
                     || scan_expr_atomic(&cf.limit, ctx, &mut written_so_far)
                     || (written_so_far && for_has_unproved_hoisted_guard(cf))
@@ -886,9 +910,34 @@ fn scan_atomic_stmts(
     written_so_far
 }
 
+fn call_writes_external(
+    module: &Module,
+    ci: usize,
+    args: &[Expr],
+    func: &Function,
+    fn_roots: &BTreeMap<LocalId, BufRoot>,
+    fn_wrote_global: &[bool],
+) -> bool {
+    if fn_wrote_global.get(ci).copied().unwrap_or(false) {
+        return true;
+    }
+    let Some(callee_fn) = module.functions.get(ci) else {
+        return true;
+    };
+    for (k, arg) in args.iter().enumerate() {
+        if callee_fn.written_params.get(k).copied().unwrap_or(false)
+            && is_param_buf(arg, func, fn_roots)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_param_buf(e: &Expr, func: &Function, fn_roots: &BTreeMap<LocalId, BufRoot>) -> bool {
-    match e.kind {
+    match &e.kind {
         ExprKind::Global(_) => true,
+        ExprKind::Subarray { base, .. } => is_param_buf(base, func, fn_roots),
         ExprKind::Local(l) => {
             let d = &func.locals[l.0 as usize];
             if !d.ty.is_buffer() {
@@ -897,7 +946,7 @@ fn is_param_buf(e: &Expr, func: &Function, fn_roots: &BTreeMap<LocalId, BufRoot>
             if d.is_param {
                 return d.param_mode != ParamMode::In;
             }
-            match fn_roots.get(&l) {
+            match fn_roots.get(l) {
                 Some(BufRoot::Fresh(_) | BufRoot::ConstTable | BufRoot::ConstGlobal(_)) => false,
                 Some(BufRoot::Param(p)) => func.locals[p.0 as usize].param_mode != ParamMode::In,
                 Some(BufRoot::MutGlobal(_)) | None => true,
@@ -907,87 +956,77 @@ fn is_param_buf(e: &Expr, func: &Function, fn_roots: &BTreeMap<LocalId, BufRoot>
     }
 }
 
-fn expr_writes_buf(
-    e: &Expr,
-    func: &Function,
-    fn_roots: &BTreeMap<LocalId, BufRoot>,
-    fn_writes_any: &[bool],
-) -> bool {
-    if expr_calls_writer(e, fn_writes_any) {
-        return true;
-    }
+fn expr_writes_buf(e: &Expr, ctx: &AtomicCtx<'_>) -> bool {
     match &e.kind {
+        ExprKind::Call { callee, args } => {
+            call_writes_external(
+                ctx.module,
+                callee.0 as usize,
+                args,
+                ctx.func,
+                ctx.fn_roots,
+                ctx.fn_wrote_global,
+            ) || args.iter().any(|a| expr_writes_buf(a, ctx))
+        }
         ExprKind::ValueArrayClear { arr } | ExprKind::ValueArrayPop { arr } => {
-            is_param_buf(arr, func, fn_roots) || expr_writes_buf(arr, func, fn_roots, fn_writes_any)
+            is_param_buf(arr, ctx.func, ctx.fn_roots) || expr_writes_buf(arr, ctx)
         }
         ExprKind::ValueArrayPush { arr, value } => {
-            is_param_buf(arr, func, fn_roots)
-                || expr_writes_buf(arr, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+            is_param_buf(arr, ctx.func, ctx.fn_roots)
+                || expr_writes_buf(arr, ctx)
+                || expr_writes_buf(value, ctx)
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
         } => {
-            is_param_buf(buf, func, fn_roots)
-                || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(offset, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+            is_param_buf(buf, ctx.func, ctx.fn_roots)
+                || expr_writes_buf(buf, ctx)
+                || expr_writes_buf(offset, ctx)
+                || expr_writes_buf(value, ctx)
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            expr_writes_buf(left, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(right, func, fn_roots, fn_writes_any)
+            expr_writes_buf(left, ctx) || expr_writes_buf(right, ctx)
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
-            expr_writes_buf(cond, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(then_expr, func, fn_roots, fn_writes_any)
-                || expr_writes_buf(else_expr, func, fn_roots, fn_writes_any)
+            expr_writes_buf(cond, ctx)
+                || expr_writes_buf(then_expr, ctx)
+                || expr_writes_buf(else_expr, ctx)
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
-        | ExprKind::RangedCheck { expr: arg, .. } => {
-            expr_writes_buf(arg, func, fn_roots, fn_writes_any)
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::CallParam { args, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. } => expr_writes_buf(arg, ctx),
+        ExprKind::CallParam { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            args.iter().any(|a| expr_writes_buf(a, func, fn_roots, fn_writes_any))
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. } => {
+            args.iter().any(|a| expr_writes_buf(a, ctx))
         }
         _ => false,
     }
 }
 
-fn expr_calls_writer(e: &Expr, fn_writes_any: &[bool]) -> bool {
-    let mut callees = BTreeSet::new();
-    collect_direct_callees_expr(e, &mut callees);
-    callees
-        .into_iter()
-        .any(|ci| fn_writes_any.get(ci).copied().unwrap_or(false))
-}
-
-fn stmts_write_param(
-    stmts: &[Stmt],
-    func: &Function,
-    fn_roots: &BTreeMap<LocalId, BufRoot>,
-    fn_writes_any: &[bool],
-) -> bool {
+fn stmts_write_param(stmts: &[Stmt], ctx: &AtomicCtx<'_>) -> bool {
     for s in stmts {
         match s {
             Stmt::IndexAssign {
                 buf, index, value, ..
             } => {
-                if is_param_buf(buf, func, fn_roots)
-                    || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
-                    || expr_writes_buf(index, func, fn_roots, fn_writes_any)
-                    || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+                if is_param_buf(buf, ctx.func, ctx.fn_roots)
+                    || expr_writes_buf(buf, ctx)
+                    || expr_writes_buf(index, ctx)
+                    || expr_writes_buf(value, ctx)
                 {
                     return true;
                 }
@@ -995,10 +1034,10 @@ fn stmts_write_param(
             Stmt::BinaryWrite {
                 buf, offset, value, ..
             } => {
-                if is_param_buf(buf, func, fn_roots)
-                    || expr_writes_buf(buf, func, fn_roots, fn_writes_any)
-                    || expr_writes_buf(offset, func, fn_roots, fn_writes_any)
-                    || expr_writes_buf(value, func, fn_roots, fn_writes_any)
+                if is_param_buf(buf, ctx.func, ctx.fn_roots)
+                    || expr_writes_buf(buf, ctx)
+                    || expr_writes_buf(offset, ctx)
+                    || expr_writes_buf(value, ctx)
                 {
                     return true;
                 }
@@ -1006,12 +1045,12 @@ fn stmts_write_param(
             Stmt::Let { init, .. }
             | Stmt::Assign { value: init, .. }
             | Stmt::ExprStmt { expr: init, .. } => {
-                if expr_writes_buf(init, func, fn_roots, fn_writes_any) {
+                if expr_writes_buf(init, ctx) {
                     return true;
                 }
             }
             Stmt::Print { args, .. } => {
-                if args.iter().any(|a| expr_writes_buf(a, func, fn_roots, fn_writes_any)) {
+                if args.iter().any(|a| expr_writes_buf(a, ctx)) {
                     return true;
                 }
             }
@@ -1021,24 +1060,22 @@ fn stmts_write_param(
                 else_body,
                 ..
             } => {
-                if expr_writes_buf(cond, func, fn_roots, fn_writes_any)
-                    || stmts_write_param(then_body, func, fn_roots, fn_writes_any)
-                    || stmts_write_param(else_body, func, fn_roots, fn_writes_any)
+                if expr_writes_buf(cond, ctx)
+                    || stmts_write_param(then_body, ctx)
+                    || stmts_write_param(else_body, ctx)
                 {
                     return true;
                 }
             }
             Stmt::While { cond, body, .. } => {
-                if expr_writes_buf(cond, func, fn_roots, fn_writes_any)
-                    || stmts_write_param(body, func, fn_roots, fn_writes_any)
-                {
+                if expr_writes_buf(cond, ctx) || stmts_write_param(body, ctx) {
                     return true;
                 }
             }
             Stmt::ForCounted(cf) => {
-                if expr_writes_buf(&cf.init, func, fn_roots, fn_writes_any)
-                    || expr_writes_buf(&cf.limit, func, fn_roots, fn_writes_any)
-                    || stmts_write_param(&cf.body, func, fn_roots, fn_writes_any)
+                if expr_writes_buf(&cf.init, ctx)
+                    || expr_writes_buf(&cf.limit, ctx)
+                    || stmts_write_param(&cf.body, ctx)
                 {
                     return true;
                 }
@@ -1046,10 +1083,8 @@ fn stmts_write_param(
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
-                if arms
-                    .iter()
-                    .any(|a| stmts_write_param(&a.body, func, fn_roots, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_roots, fn_writes_any)
+                if arms.iter().any(|a| stmts_write_param(&a.body, ctx))
+                    || stmts_write_param(default_body, ctx)
                 {
                     return true;
                 }
@@ -1060,17 +1095,15 @@ fn stmts_write_param(
                 default_body,
                 ..
             } => {
-                if expr_writes_buf(scrutinee, func, fn_roots, fn_writes_any)
-                    || arms
-                        .iter()
-                        .any(|(_, b)| stmts_write_param(b, func, fn_roots, fn_writes_any))
-                    || stmts_write_param(default_body, func, fn_roots, fn_writes_any)
+                if expr_writes_buf(scrutinee, ctx)
+                    || arms.iter().any(|(_, b)| stmts_write_param(b, ctx))
+                    || stmts_write_param(default_body, ctx)
                 {
                     return true;
                 }
             }
             Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
-                if expr_writes_buf(v, func, fn_roots, fn_writes_any) {
+                if expr_writes_buf(v, ctx) {
                     return true;
                 }
             }
