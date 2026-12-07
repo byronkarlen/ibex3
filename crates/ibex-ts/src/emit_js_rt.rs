@@ -823,6 +823,15 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
 }
 
 pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
+    let push_f64 = |v: f64, buf: &mut String| {
+        if v.is_nan() {
+            buf.push_str("NaN");
+        } else if v.is_infinite() {
+            buf.push_str(if v < 0.0 { "-Infinity" } else { "Infinity" });
+        } else {
+            let _ = write!(buf, "{v:?}");
+        }
+    };
     let _ = write!(out, "new {}([", data.ta_kind().js_name());
     match data {
         ConstTableData::F64(vals) => {
@@ -830,7 +839,7 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{v:?}");
+                push_f64(*v, out);
             }
         }
         ConstTableData::F32(vals) => {
@@ -838,7 +847,7 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{:?}", *v as f64);
+                push_f64(*v as f64, out);
             }
         }
         ConstTableData::I32(vals) => {

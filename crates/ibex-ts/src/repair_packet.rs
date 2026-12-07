@@ -675,7 +675,7 @@ pub(crate) fn build_repair_packet(
         );
         let suppress_trapping_guard = ctx.fn_no_trap && early_ret.starts_with("fail(");
         let guard_patch = format!("if (!({missing_bridge})) {early_ret}");
-        if !suppress_trapping_guard && is_valid_ts_patch(&guard_patch) {
+        if kind != "invariant" && !suppress_trapping_guard && is_valid_ts_patch(&guard_patch) {
             suggested_patches.push(RepairPatch {
                 edit_class: "add_guard",
                 patch: guard_patch,
@@ -813,8 +813,7 @@ impl<'a> FnVerifier<'a> {
             .map_or((None, false), |o| {
                 (Some(o.id.as_str()), o.status == crate::verify_t1::ObligationStatus::Refuted)
             });
-        let path_is_opaque =
-            kind == "ensures" && !is_refuted && self.has_opaque_branch;
+        let path_is_opaque = !is_refuted && self.has_opaque_branch;
         let ctx = PacketBuildCtx {
             file: self.diags.file(),
             fn_name: self.fn_name,

@@ -1343,6 +1343,12 @@ fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
 }
 
 pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
+    fn is_dbm_const(e: &Expr) -> bool {
+        matches!(
+            e.kind,
+            ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+        )
+    }
     fn is_dbm_atom(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::LitI32(_)
@@ -1350,9 +1356,14 @@ pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
             | ExprKind::LitI53(_)
             | ExprKind::Local(_)
             | ExprKind::LengthGet { .. } => true,
-            ExprKind::Bin { op: BinOp::Add | BinOp::Sub, left, right }
-            | ExprKind::I53Bin { op: BinOp::Add | BinOp::Sub, left, right, .. } => {
-                is_dbm_atom(left) && is_dbm_atom(right)
+            ExprKind::Bin { op: BinOp::Add, left, right }
+            | ExprKind::I53Bin { op: BinOp::Add, left, right, .. } => {
+                (is_dbm_atom(left) && is_dbm_const(right))
+                    || (is_dbm_const(left) && is_dbm_atom(right))
+            }
+            ExprKind::Bin { op: BinOp::Sub, left, right }
+            | ExprKind::I53Bin { op: BinOp::Sub, left, right, .. } => {
+                is_dbm_atom(left) && is_dbm_const(right)
             }
             ExprKind::Bin { op: BinOp::BitOr, left, right }
                 if matches!(right.kind, ExprKind::LitI32(0)) =>
@@ -1379,14 +1390,12 @@ pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
         }
     }
     fn expr_is_opaque_assign(e: &Expr) -> bool {
-        match &e.kind {
-            ExprKind::Ternary { .. } | ExprKind::Global(_) => true,
-            ExprKind::Bin { op, left, right } => match op {
-                BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr | BinOp::Mul | BinOp::Div | BinOp::Mod => true,
-                BinOp::BitOr if !matches!(right.kind, ExprKind::LitI32(0)) => true,
-                _ => expr_is_opaque_assign(left) || expr_is_opaque_assign(right),
-            },
-            _ => false,
+        if e.ty.is_int() {
+            !is_dbm_atom(e)
+        } else if e.ty == Ty::Bool {
+            !is_dbm_exact_cond(e)
+        } else {
+            false
         }
     }
     for s in stmts {

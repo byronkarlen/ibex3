@@ -239,3 +239,5 @@ mod v0101_tests;
 mod v0105_tests;
 #[cfg(test)]
 mod v0107_tests;
+#[cfg(test)]
+mod v01010_tests;

@@ -520,7 +520,7 @@ function bumpPt(p: Pt): Pt {
 export function pureNoTrapCalc(a: i32, b: i32): i32 {
     certify("no-alloc", "terminates", "no-trap", "pure");
     requires(a >= 0 && a <= 1000 && b >= 1 && b <= 1000);
-    ensures((r) => r >= 0 && r <= 2000);
+    ensures((r) => r >= 0 && r <= 3000);
     return idiv(a + b, b) + a;
 }
 

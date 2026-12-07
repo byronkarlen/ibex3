@@ -378,7 +378,6 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     // Step 2: Analyze every function and every counted loop, mutating `TypedIR` to mark
     // proven-safe `unchecked = true` indexing, entry exclusivity checks, and `LoopCert` guards.
     let global_tys: Vec<Ty> = module.globals.iter().map(|g| g.ty).collect();
-    let global_is_const: Vec<bool> = module.globals.iter().map(|g| g.is_const).collect();
     let mut fn_entries = Vec::with_capacity(nf);
 
     for i in 0..nf {
@@ -404,7 +403,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             &mut func.body,
             &local_tys,
             &global_tys,
-            &global_is_const,
+            &alias_effects.global_roots,
             &may_alloc,
             &alias_effects.impure,
             &disjoint_set,
@@ -586,16 +585,23 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
 
     // Step 5: Verify `@ibx:require(trap-atomic)` (compositional: zero trap sites reachable after
     // first `Out`/`InOut`/view/VA/global mutation, directly or via any non-atomic callee).
-    let fn_may_trap = compute_fn_may_trap(module, &t1.obligations, &recursive_fns);
+    let fn_may_trap = compute_fn_may_trap(
+        module,
+        &t1.obligations,
+        &recursive_fns,
+        &alias_effects.unproved_export_alias_spans,
+    );
     let fn_writes_any: Vec<bool> = written_params
         .iter()
-        .map(|wp| wp.iter().any(|&w| w))
+        .enumerate()
+        .map(|(i, wp)| alias_effects.wrote_global[i] || wp.iter().any(|&w| w))
         .collect();
     let fn_violates_atomic = compute_fn_violates_trap_atomic(
         module,
         &alias_effects.fn_roots,
         &fn_may_trap,
         &fn_writes_any,
+        &alias_effects.unproved_export_alias_spans,
         &t1.obligations,
         &diags,
     );
@@ -607,6 +613,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 &fn_may_trap,
                 &fn_writes_any,
                 &fn_violates_atomic,
+                &alias_effects.unproved_export_alias_spans[fi],
                 &t1.obligations,
                 &diags,
             );
@@ -773,7 +780,7 @@ fn certify_stmts(
     stmts: &mut [Stmt],
     local_tys: &[Ty],
     global_tys: &[Ty],
-    global_is_const: &[bool],
+    global_roots: &[Option<BufRoot>],
     may_alloc: &[bool],
     impure_fns: &[bool],
     disjoint_set: &BTreeSet<(LocalId, LocalId)>,
@@ -789,7 +796,7 @@ fn certify_stmts(
                     cf,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -809,7 +816,7 @@ fn certify_stmts(
                     body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -858,7 +865,7 @@ fn certify_stmts(
                     then_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -871,7 +878,7 @@ fn certify_stmts(
                     else_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -889,7 +896,7 @@ fn certify_stmts(
                         &mut a.body,
                         local_tys,
                         global_tys,
-                        global_is_const,
+                        global_roots,
                         may_alloc,
                         impure_fns,
                         disjoint_set,
@@ -903,7 +910,7 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -921,7 +928,7 @@ fn certify_stmts(
                         b,
                         local_tys,
                         global_tys,
-                        global_is_const,
+                        global_roots,
                         may_alloc,
                         impure_fns,
                         disjoint_set,
@@ -935,7 +942,7 @@ fn certify_stmts(
                     default_body,
                     local_tys,
                     global_tys,
-                    global_is_const,
+                    global_roots,
                     may_alloc,
                     impure_fns,
                     disjoint_set,
@@ -955,7 +962,7 @@ fn certify_counted_for(
     cf: &mut CountedFor,
     local_tys: &[Ty],
     global_tys: &[Ty],
-    global_is_const: &[bool],
+    global_roots: &[Option<BufRoot>],
     may_alloc: &[bool],
     impure_fns: &[bool],
     disjoint_set: &BTreeSet<(LocalId, LocalId)>,
@@ -978,6 +985,7 @@ fn certify_counted_for(
 
     // 2. Check iv & buffer invariance + gather all indexed buffers.
     let mut mutated_locals = BTreeSet::new();
+    let mut declared_in_loop = BTreeSet::new();
     let mut pushed_bufs = BTreeSet::new();
     let mut read_bufs = BTreeSet::new();
     let mut written_bufs = BTreeSet::new();
@@ -988,6 +996,7 @@ fn certify_counted_for(
         &cf.body,
         cf.iv,
         &mut mutated_locals,
+        &mut declared_in_loop,
         &mut pushed_bufs,
         &mut read_bufs,
         &mut written_bufs,
@@ -1039,7 +1048,10 @@ fn certify_counted_for(
         });
     if direction_safe && iv_clean {
         for (&bref, &max_off) in &iv_indexed_bufs {
-            let reassigned = matches!(bref, BufRef::Local(l) if mutated_locals.contains(&l));
+            let reassigned = matches!(
+                bref,
+                BufRef::Local(l) if mutated_locals.contains(&l) || declared_in_loop.contains(&l)
+            );
             let is_va_buf = match bref {
                 BufRef::Local(l) => matches!(local_tys.get(l.0 as usize), Some(Ty::ValueArray(_))),
                 BufRef::Global(g) => matches!(global_tys.get(g.0 as usize), Some(Ty::ValueArray(_))),
@@ -1076,7 +1088,7 @@ fn certify_counted_for(
         &mut cf.body,
         local_tys,
         global_tys,
-        global_is_const,
+        global_roots,
         may_alloc,
         impure_fns,
         disjoint_set,
@@ -1100,7 +1112,12 @@ fn certify_counted_for(
     let mut restrict_bufs = Vec::new();
     let all_bufs: BTreeSet<BufRef> = read_bufs.union(&written_bufs).copied().collect();
     let all_loop_invariant = all_bufs.iter().all(|b| match b {
-        BufRef::Local(l) => !mutated_locals.contains(l) && !pushed_bufs.contains(b),
+        BufRef::Local(l) => {
+            !mutated_locals.contains(l)
+                && !pushed_bufs.contains(b)
+                && (!declared_in_loop.contains(l)
+                    || (!written_bufs.contains(b) && fn_roots.contains_key(l)))
+        }
         BufRef::Global(_) => !pushed_bufs.contains(b),
     });
 
@@ -1110,7 +1127,9 @@ fn certify_counted_for(
     } else if all_loop_invariant && calls_all_pure {
         for &w in &written_bufs {
             let w_ty = buf_ty(w, local_tys, global_tys);
-            if matches!(w_ty, Ty::TypedArray(_))
+            let w_loop_local = matches!(w, BufRef::Local(l) if declared_in_loop.contains(&l));
+            if !w_loop_local
+                && matches!(w_ty, Ty::TypedArray(_))
                 && !loop_body_has_non_hoisted_buf_use(&cf.body, w)
             {
                 restrict_bufs.push(w);
@@ -1123,13 +1142,7 @@ fn certify_counted_for(
                 let buf_root = |br: BufRef| -> Option<BufRoot> {
                     match br {
                         BufRef::Local(l) => fn_roots.get(&l).copied(),
-                        BufRef::Global(g) => {
-                            if global_is_const[g.0 as usize] {
-                                Some(BufRoot::ConstGlobal(g))
-                            } else {
-                                Some(BufRoot::MutGlobal(g))
-                            }
-                        }
+                        BufRef::Global(g) => global_roots.get(g.0 as usize).copied().flatten(),
                     }
                 };
                 let already_entry_guarded =
@@ -1143,7 +1156,9 @@ fn certify_counted_for(
             }
         }
         for &r in &read_bufs {
-            if !restrict_bufs.contains(&r)
+            let r_loop_local = matches!(r, BufRef::Local(l) if declared_in_loop.contains(&l));
+            if !r_loop_local
+                && !restrict_bufs.contains(&r)
                 && matches!(buf_ty(r, local_tys, global_tys), Ty::TypedArray(_) | Ty::BytesView)
                 && !loop_body_has_non_hoisted_buf_use(&cf.body, r)
             {

@@ -17,35 +17,67 @@ struct AtomicCtx<'a> {
     fn_may_trap: &'a [bool],
     fn_writes_any: &'a [bool],
     fn_violates_atomic: &'a [bool],
-    unproved_contract_lines: &'a BTreeSet<u32>,
+    unproved_export_alias_spans: &'a BTreeSet<u32>,
+    unproved_contract_locs: &'a BTreeSet<(u32, u32)>,
+    unproved_call_req_locs: &'a BTreeSet<(u32, u32)>,
+    has_unproved_ensures: bool,
     diags: &'a DiagBag,
+}
+
+struct UnprovedFnObligations {
+    contract_locs: BTreeSet<(u32, u32)>,
+    call_req_locs: BTreeSet<(u32, u32)>,
+    has_ensures: bool,
+}
+
+fn collect_unproved_fn_obligations(
+    fn_name: &str,
+    obligations: &[ObligationRecord],
+) -> UnprovedFnObligations {
+    let mut contract_locs = BTreeSet::new();
+    let mut call_req_locs = BTreeSet::new();
+    let mut has_ensures = false;
+    for o in obligations {
+        if o.fn_name != fn_name || o.status == ObligationStatus::Proved {
+            continue;
+        }
+        match o.kind {
+            "assert" | "invariant" | "decreases" => {
+                contract_locs.insert((o.line, o.col));
+            }
+            "call-requires" => {
+                call_req_locs.insert((o.line, o.col));
+            }
+            "ensures" => {
+                has_ensures = true;
+            }
+            _ => {}
+        }
+    }
+    UnprovedFnObligations {
+        contract_locs,
+        call_req_locs,
+        has_ensures,
+    }
 }
 
 /// Bottom-up fixed point computing which functions violate `trap-atomic` (either directly or by
 /// calling a helper that mutates outputs and may trap before returning).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_fn_violates_trap_atomic(
     module: &Module,
     fn_roots: &[BTreeMap<LocalId, BufRoot>],
     fn_may_trap: &[bool],
     fn_writes_any: &[bool],
+    unproved_export_alias_spans: &[BTreeSet<u32>],
     obligations: &[ObligationRecord],
     diags: &DiagBag,
 ) -> Vec<bool> {
     let nf = module.functions.len();
-    let unproved_by_fn: Vec<BTreeSet<u32>> = module
+    let unproved_by_fn: Vec<UnprovedFnObligations> = module
         .functions
         .iter()
-        .map(|f| {
-            obligations
-                .iter()
-                .filter(|o| {
-                    o.fn_name == f.name
-                        && matches!(o.kind, "assert" | "invariant")
-                        && o.status != ObligationStatus::Proved
-                })
-                .map(|o| o.line)
-                .collect()
-        })
+        .map(|f| collect_unproved_fn_obligations(&f.name, obligations))
         .collect();
     let mut violates = vec![false; nf];
     loop {
@@ -54,17 +86,24 @@ pub(crate) fn compute_fn_violates_trap_atomic(
             if violates[i] {
                 continue;
             }
+            let u = &unproved_by_fn[i];
             let ctx = AtomicCtx {
                 func,
                 fn_roots: &fn_roots[i],
                 fn_may_trap,
                 fn_writes_any,
                 fn_violates_atomic: &violates,
-                unproved_contract_lines: &unproved_by_fn[i],
+                unproved_export_alias_spans: &unproved_export_alias_spans[i],
+                unproved_contract_locs: &u.contract_locs,
+                unproved_call_req_locs: &u.call_req_locs,
+                has_unproved_ensures: u.has_ensures,
                 diags,
             };
             let mut v = Vec::new();
-            let _ = scan_atomic_stmts(&func.body, &ctx, false, &mut v);
+            let wrote_exit = scan_atomic_stmts(&func.body, &ctx, false, &mut v);
+            if wrote_exit && u.has_ensures {
+                v.push((func.span, "unproved `ensures` postcondition after output write"));
+            }
             if !v.is_empty() {
                 violates[i] = true;
                 changed = true;
@@ -87,49 +126,56 @@ pub(crate) fn check_trap_atomic_fn(
     fn_may_trap: &[bool],
     fn_writes_any: &[bool],
     fn_violates_atomic: &[bool],
+    unproved_export_alias_spans: &BTreeSet<u32>,
     obligations: &[ObligationRecord],
     diags: &DiagBag,
 ) -> Vec<(u32, &'static str)> {
-    let unproved_contract_lines: BTreeSet<u32> = obligations
-        .iter()
-        .filter(|o| {
-            o.fn_name == func.name
-                && matches!(o.kind, "assert" | "invariant")
-                && o.status != ObligationStatus::Proved
-        })
-        .map(|o| o.line)
-        .collect();
+    let u = collect_unproved_fn_obligations(&func.name, obligations);
     let ctx = AtomicCtx {
         func,
         fn_roots,
         fn_may_trap,
         fn_writes_any,
         fn_violates_atomic,
-        unproved_contract_lines: &unproved_contract_lines,
+        unproved_export_alias_spans,
+        unproved_contract_locs: &u.contract_locs,
+        unproved_call_req_locs: &u.call_req_locs,
+        has_unproved_ensures: u.has_ensures,
         diags,
     };
     let mut violations = Vec::new();
-    let _ = scan_atomic_stmts(&func.body, &ctx, false, &mut violations);
+    let wrote_exit = scan_atomic_stmts(&func.body, &ctx, false, &mut violations);
+    if wrote_exit && u.has_ensures {
+        violations.push((func.span, "unproved `ensures` postcondition after output write"));
+    }
     violations
 }
 
 /// True if `func` has any remaining checked trap site (after Tier 1 discharge), unproved
-/// `call-requires` / `assert` obligation, or belongs to a recursive cycle (`IBX_TRAP_STACK`).
+/// contract/call-requires/export-alias check, or belongs to a recursive cycle (`IBX_TRAP_STACK`).
 pub(crate) fn compute_fn_may_trap(
     module: &Module,
     obligations: &[ObligationRecord],
     recursive_fns: &[bool],
+    unproved_export_alias_spans: &[BTreeSet<u32>],
 ) -> Vec<bool> {
     let nf = module.functions.len();
     let mut may_trap = vec![false; nf];
     for (i, f) in module.functions.iter().enumerate() {
-        let has_unproved_call_or_assert = obligations.iter().any(|o| {
+        let has_unproved_contract = obligations.iter().any(|o| {
             o.fn_name == f.name
-                && matches!(o.kind, "call-requires" | "assert")
+                && matches!(
+                    o.kind,
+                    "call-requires" | "assert" | "invariant" | "ensures" | "decreases"
+                )
                 && o.status != ObligationStatus::Proved
         });
+        let has_unproved_export_alias = unproved_export_alias_spans
+            .get(i)
+            .is_some_and(|s| !s.is_empty());
         may_trap[i] = recursive_fns.get(i).copied().unwrap_or(false)
-            || has_unproved_call_or_assert
+            || has_unproved_contract
+            || has_unproved_export_alias
             || stmts_have_direct_trap(&f.body);
     }
     let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nf];
@@ -598,7 +644,12 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
             if ctx.fn_violates_atomic.get(ci).copied().unwrap_or(false) {
                 return true;
             }
-            if *written && ctx.fn_may_trap.get(ci).copied().unwrap_or(false) {
+            let call_loc = ctx.diags.line_col(e.span);
+            if *written
+                && (ctx.fn_may_trap.get(ci).copied().unwrap_or(false)
+                    || ctx.unproved_call_req_locs.contains(&call_loc)
+                    || ctx.unproved_export_alias_spans.contains(&e.span))
+            {
                 return true;
             }
             if ctx.fn_writes_any.get(ci).copied().unwrap_or(false) {
@@ -759,27 +810,33 @@ fn scan_atomic_stmts(
             Stmt::Return { value: Some(v), span } => {
                 if scan_expr_atomic(v, ctx, &mut written_so_far) {
                     violations.push((*span, "trapping return expression or non-atomic helper after output write"));
+                } else if written_so_far && ctx.has_unproved_ensures {
+                    violations.push((*span, "unproved `ensures` postcondition after output write"));
                 }
-                return written_so_far;
+                return false;
             }
             Stmt::Fail { code, span, .. } => {
-                let _ = scan_expr_atomic(code, ctx, &mut written_so_far);
-                if written_so_far {
+                if scan_expr_atomic(code, ctx, &mut written_so_far) || written_so_far {
                     violations.push((*span, "`fail(...)` trap after output write"));
                 }
-                return written_so_far;
+                return false;
             }
             Stmt::Contract {
-                kind: ContractKind::Assert | ContractKind::Invariant,
+                kind: ContractKind::Assert | ContractKind::Invariant | ContractKind::Decreases,
                 span,
                 ..
             } => {
-                let line = ctx.diags.line_col(*span).0;
-                if written_so_far && ctx.unproved_contract_lines.contains(&line) {
-                    violations.push((*span, "unproved `assert`/`invariant` after output write"));
+                let loc = ctx.diags.line_col(*span);
+                if written_so_far && ctx.unproved_contract_locs.contains(&loc) {
+                    violations.push((*span, "unproved `assert`/`invariant`/`decreases` after output write"));
                 }
             }
-            Stmt::Return { value: None, .. } => return written_so_far,
+            Stmt::Return { value: None, span } => {
+                if written_so_far && ctx.has_unproved_ensures {
+                    violations.push((*span, "unproved `ensures` postcondition after output write"));
+                }
+                return false;
+            }
             Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Contract { .. } => {}
         }
     }

@@ -440,8 +440,29 @@ impl Checker {
         if !val.ty.is_numeric() && val.ty != Ty::Error {
             self.expect_type(ty, val.ty, val.span, "`clamp` value");
         }
-        let lo = pre_lo.unwrap_or_else(|| self.check_arg(&c.arguments[1], Some(ty), ctx));
-        let hi = pre_hi.unwrap_or_else(|| self.check_arg(&c.arguments[2], Some(ty), ctx));
+        let check_clamp_bound = |this: &mut Self,
+                                 arg: &Argument<'_>,
+                                 pre: Option<Expr>,
+                                 label: &str,
+                                 ctx: &mut FnCtx|
+         -> Expr {
+            if let Some(e) = pre {
+                return e;
+            }
+            if ty == Ty::U32 && is_neg_num_lit(arg) {
+                this.diags.error(
+                    "IBX1003",
+                    arg.span().start,
+                    format!("Type mismatch in {label}: expected `u32`, found negative literal"),
+                    "Unsigned `u32` values cannot hold negative numbers.",
+                    "Use a non-negative `u32` literal (e.g. `u32(0)`) or `i32` bounds.",
+                );
+                return Expr::unbranded(Ty::U32, arg.span().start, ExprKind::LitU32(0));
+            }
+            this.check_arg(arg, Some(ty), ctx)
+        };
+        let lo = check_clamp_bound(self, &c.arguments[1], pre_lo, "`clamp` lower bound", ctx);
+        let hi = check_clamp_bound(self, &c.arguments[2], pre_hi, "`clamp` upper bound", ctx);
         self.expect_type(ty, lo.ty, lo.span, "`clamp` lower bound");
         self.expect_type(ty, hi.ty, hi.span, "`clamp` upper bound");
         for (arg, label) in [(&val, "`clamp` value"), (&lo, "`clamp` lower bound"), (&hi, "`clamp` upper bound")] {

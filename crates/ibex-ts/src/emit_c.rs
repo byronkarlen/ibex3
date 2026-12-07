@@ -1134,10 +1134,14 @@ impl<'a> FnCEmitter<'a> {
             self.write_indent();
             self.out.push_str("}\n");
         } else {
-            // Soundness (C11 §6.7.3.1p4): only qualify hoisted pointers as `restrict` when every
-            // access inside the loop is bounds-eliminated (so checked fallback reads via `l_k.ptr`
-            // never mix with a `restrict`-qualified pointer to the same buffer!).
-            let use_restrict = cf.cert.disjoint_buffers && cf.cert.bounds_eliminated && self.allow_unchecked();
+            // Soundness (C11 §6.7.3.1p4): only qualify hoisted pointers as `restrict` when zero
+            // unguarded alias pairs remain, at least one buffer is restrict-eligible, and every
+            // access inside the loop is bounds-eliminated.
+            let use_restrict = cf.cert.disjoint_buffers
+                && cf.cert.alias_guard_pairs.is_empty()
+                && !cf.cert.restrict_bufs.is_empty()
+                && cf.cert.bounds_eliminated
+                && self.allow_unchecked();
             self.emit_counted_for_inner(cf, &init_var, &lim_var, use_restrict);
         }
 
@@ -1189,7 +1193,11 @@ impl<'a> FnCEmitter<'a> {
 
         for &bref in &cf.cert.hoisted_bufs {
             let be = self.buf_c_expr(bref);
-            let restr = if use_restrict { " restrict" } else { "" };
+            let restr = if use_restrict && cf.cert.restrict_bufs.contains(&bref) {
+                " restrict"
+            } else {
+                ""
+            };
             match self.buf_ty(bref) {
                 Ty::TypedArray(k) => {
                     let pname = self.fresh("p");

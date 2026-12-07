@@ -19,6 +19,62 @@ use ibex_ts::{
     ibex_ts_prelude, sanitize_c_stem, self_audit_module,
 };
 
+#[derive(Clone, Debug)]
+struct PathKey {
+    norm: PathBuf,
+    fold: String,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+impl PathKey {
+    fn of(p: &Path) -> Self {
+        let norm = if let Ok(c) = std::fs::canonicalize(p) {
+            c
+        } else {
+            let parent = p
+                .parent()
+                .filter(|par| !par.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            match p.file_name() {
+                Some(name) => base.join(name),
+                None => base,
+            }
+        };
+        let s = norm.to_string_lossy().into_owned();
+        let fold = if cfg!(any(target_os = "macos", windows)) {
+            s.to_lowercase()
+        } else {
+            s
+        };
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+        };
+        Self {
+            norm,
+            fold,
+            #[cfg(unix)]
+            dev_ino,
+        }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        if self.norm == other.norm || self.fold == other.fold {
+            return true;
+        }
+        #[cfg(unix)]
+        if let (Some(a), Some(b)) = (self.dev_ino, other.dev_ino)
+            && a == b
+        {
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum Target {
     Native,
@@ -423,30 +479,21 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             || run_falsify
             || run_self_audit
             || run_spec_strength
+            || spec_lock_baseline.is_some()
             || facts_at_spec.is_some())
     {
         return fail_early(
             2,
-            "cannot combine `--fix-dry-run` with `--certify`/`--verify`/`--explain`/`--falsify`/`--self-audit`/`--spec-strength`/`--facts-at`".into(),
+            "cannot combine `--fix-dry-run` with `--certify`/`--verify`/`--explain`/`--falsify`/`--self-audit`/`--spec-strength`/`--spec-lock`/`--facts-at`".into(),
         );
     }
-    let norm_out = |p: &Path| -> PathBuf {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return c;
-        }
-        let parent = p.parent().filter(|par| !par.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        match p.file_name() {
-            Some(name) => base.join(name),
-            None => base,
-        }
-    };
-    let canon_input = if input_path != Path::new("-") {
-        Some(norm_out(&input_path))
+    let input_key = if input_path != Path::new("-") {
+        Some(PathKey::of(&input_path))
     } else {
         None
     };
-    let mut seen_outputs: Vec<(&str, PathBuf)> = Vec::new();
+    let spec_lock_key = spec_lock_baseline.as_deref().map(PathKey::of);
+    let mut seen_outputs: Vec<(&str, PathBuf, PathKey)> = Vec::new();
     let all_file_outputs: [(&str, Option<&Path>); 12] = [
         ("-o", output.as_deref().filter(|p| *p != Path::new("-"))),
         ("--emit-c", emit_c_path.as_deref()),
@@ -463,14 +510,23 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     ];
     for (flag, opt_p) in all_file_outputs {
         let Some(p) = opt_p else { continue };
-        let np = norm_out(p);
-        if canon_input.as_ref() == Some(&np) {
+        let pk = PathKey::of(p);
+        if input_key.as_ref().is_some_and(|ik| ik.same_as(&pk)) {
             return fail_early(
                 2,
                 format!("`{flag}` output `{}` would overwrite the input file", p.display()),
             );
         }
-        if let Some((prev_flag, _)) = seen_outputs.iter().find(|(_, prev)| *prev == np) {
+        if spec_lock_key.as_ref().is_some_and(|sk| sk.same_as(&pk)) {
+            return fail_early(
+                2,
+                format!(
+                    "`{flag}` output `{}` would overwrite the `--spec-lock` baseline file",
+                    p.display()
+                ),
+            );
+        }
+        if let Some((prev_flag, _, _)) = seen_outputs.iter().find(|(_, _, prev)| prev.same_as(&pk)) {
             return fail_early(
                 2,
                 format!(
@@ -479,7 +535,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 ),
             );
         }
-        seen_outputs.push((flag, np));
+        seen_outputs.push((flag, p.to_path_buf(), pk));
     }
 
     if auto_fix {
@@ -818,6 +874,33 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             eprintln!("ibex3c --ibx: {e}");
         }
         return ExitCode::from(1);
+    }
+
+    // Prevent any output path from overwriting a transitively imported `.ibx.ts` source file!
+    if !seen_outputs.is_empty() {
+        let mut imported_keys: Vec<(String, PathKey)> = Vec::new();
+        for f in &checked.report.functions {
+            if !f.file.is_empty() && !f.file.starts_with('<') {
+                let p = Path::new(&f.file);
+                if p.exists() && !imported_keys.iter().any(|(prev, _)| prev == &f.file) {
+                    imported_keys.push((f.file.clone(), PathKey::of(p)));
+                }
+            }
+        }
+        for (flag, out_p, out_k) in &seen_outputs {
+            if let Some((src_f, _)) = imported_keys.iter().find(|(_, ik)| ik.same_as(out_k)) {
+                let msg = format!(
+                    "`{flag}` output `{}` would overwrite imported source file `{src_f}`",
+                    out_p.display()
+                );
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, &top_diags, &msg);
+                } else {
+                    eprintln!("ibex3c --ibx: {msg}");
+                }
+                return ExitCode::from(2);
+            }
+        }
     }
 
     let mut write_emit = |path: &Path, content: String| -> Result<(), ExitCode> {
