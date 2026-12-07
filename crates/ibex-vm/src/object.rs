@@ -719,7 +719,9 @@ pub fn get_prop_result(
             {
                 if let Some(p) = pic {
                     if (0x8000_0000..0xFFFF_FF00).contains(&synth) { vm.ephemeral_pic_dirty = true; }
-                    insert_pic(p, PicEntry { shape_id: synth, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_COLL_SIZE, vm.shapes.proto_epoch) });
+                    let entry = PicEntry { shape_id: synth, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(crate::abi::PIC_COLL_SIZE, vm.shapes.proto_epoch) };
+                    crate::fast_paths_w18::note_pic_entry(vm, entry);
+                    insert_pic(p, entry);
                 }
                 return Ok(Value::from_f64(crate::collections::collection_size(vm, ptr) as f64));
             }
@@ -798,7 +800,9 @@ pub(crate) fn lookup_proto_chain(
                     if vm.heap.is_nursery(cur) || (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) {
                         vm.ephemeral_pic_dirty = true;
                     }
-                    insert_pic(p, PicEntry { shape_id: receiver_shape, aux_u32: cur.raw(), slot, kind_epoch: PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch) });
+                    let entry = PicEntry { shape_id: receiver_shape, aux_u32: cur.raw(), slot, kind_epoch: PicEntry::pack_kind_epoch(pk, vm.shapes.proto_epoch) };
+                    crate::fast_paths_w18::note_pic_entry(vm, entry);
+                    insert_pic(p, entry);
                 }
                 return Ok(read_own_slot(vm, cur, desc.slot));
             }
@@ -876,7 +880,9 @@ pub(crate) fn lookup_proto_chain(
     }
     if atom != vm.wk.proto_key && all_objects && let Some(p) = pic && receiver_shape != 0 {
         if (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) { vm.ephemeral_pic_dirty = true; }
-        insert_pic(p, PicEntry { shape_id: receiver_shape, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(PIC_ABSENT, vm.shapes.proto_epoch) });
+        let entry = PicEntry { shape_id: receiver_shape, aux_u32: 0, slot: 0, kind_epoch: PicEntry::pack_kind_epoch(PIC_ABSENT, vm.shapes.proto_epoch) };
+        crate::fast_paths_w18::note_pic_entry(vm, entry);
+        insert_pic(p, entry);
     }
     Ok(Value::UNDEFINED)
 }

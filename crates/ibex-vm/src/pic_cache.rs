@@ -621,6 +621,7 @@ pub(crate) fn refresh_full_pic_and_mega_get(
 ) {
     if ne.shape_id != 0 {
         if let Some(p) = pic {
+            crate::fast_paths_w18::note_pic_entry(vm, ne);
             for slot in &mut p.entries {
                 if slot.shape_id == ne.shape_id {
                     *slot = ne;
@@ -642,6 +643,7 @@ pub(crate) fn refresh_full_pic_and_mega_put(
 ) {
     if ne.shape_id != 0 {
         if !pic.is_null() {
+            crate::fast_paths_w18::note_pic_entry(vm, ne);
             let p = unsafe { &mut *pic };
             for slot in &mut p.entries {
                 if slot.shape_id == ne.shape_id {

@@ -169,6 +169,7 @@ int ibex_try_call_coll_obj_fast(
                     if (ins_is_empty) { uint32_t nu = hused + 1u; memcpy(ht + 12, &nu, 4); }
                     uint32_t ep = vm->proto_epoch;
                     memcpy(col + 28, &ep, 4);
+                    if (kptr >= vm->nursery_start && kptr < vm->nursery_ptr) vm->nursery_epoch_refs = 1u;
                     check_write_barrier(vm, cage, ent_off, ksv);
                     if (is_map) check_write_barrier(vm, cage, ent_off, val_sv);
                     if (is_weak) {

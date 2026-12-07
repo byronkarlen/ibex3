@@ -660,7 +660,8 @@ pub struct VmState {
     pub set_add_slot: u32,
     /// Non-zero while inside `Array.prototype.join` / `toLocaleString` cycle tracking.
     pub join_active: u32,
-    pub pad5: u32,
+    /// Non-zero if a C fast path inserted a nursery object key into a `proto_epoch`-stamped collection hash table.
+    pub nursery_epoch_refs: u32,
     /// Pure-C microtask staging queue for fulfilled/primitive `AwaitPromiseThen(572)` (`LLP 0007.021` §2.5).
     pub c_microtasks: *mut CMicrotaskJob,
     pub c_microtasks_len: u32,

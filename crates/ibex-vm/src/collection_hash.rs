@@ -361,6 +361,11 @@ pub fn hash_insert_after_append(
                 }
             }
             if key.is_object() {
+                if let Some(p) = key.as_ptr()
+                    && vm.heap.is_nursery(p)
+                {
+                    vm.has_nursery_pic_holders.set(true);
+                }
                 unsafe {
                     (*(vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell)).pad =
                         vm.shapes.proto_epoch;
@@ -475,6 +480,11 @@ fn rebuild_hash_table(
             let k = vm.unpack_small_value(sv_k);
             if k.is_object() {
                 has_obj_key = true;
+                if let Some(p) = k.as_ptr()
+                    && vm.heap.is_nursery(p)
+                {
+                    vm.has_nursery_pic_holders.set(true);
+                }
             }
             let Some(h) = hash_collection_key(vm, k) else {
                 disable_hash_table(vm, col_live);

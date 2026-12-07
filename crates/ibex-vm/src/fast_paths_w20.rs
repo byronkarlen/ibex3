@@ -290,4 +290,115 @@ mod tests {
             assert_eq!(vm.format_value(val), expected, "w22 gc_stress={gc_stress}");
         }
     }
+
+    #[test]
+    fn wave23_minor_gc_tenured_cache_and_pic_survival() {
+        let src = r#"
+            const dict = Object.create(null);
+            dict.alpha = 11;
+            dict.beta = 22;
+            class MyMap extends Map {}
+            const mm = new MyMap([["x", 3], ["y", 7]]);
+            const objMap = new Map();
+            const objSet = new Set();
+            const objKeys = [];
+            for (let i = 0; i < 12; i++) {
+                const k = { id: i };
+                objKeys.push(k);
+                objMap.set(k, i * 10);
+                objSet.add(k);
+            }
+            function* g(n) { yield n; yield n + 1; }
+            const freshProto = { tag: 5 };
+            const child = Object.create(freshProto);
+            child.own = 2;
+
+            function churnNursery(n) {
+                let s = 0;
+                for (let i = 0; i < n; i++) {
+                    const tmp = { a: i, b: i + 1, c: i + 2, d: i + 3 };
+                    s += tmp.a;
+                }
+                return s;
+            }
+
+            // Phase 1: warm caches and promote prototypes + object keys via initial minor GC.
+            let total = 0;
+            for (let i = 0; i < 40; i++) {
+                total += (dict["alpha"] || 0) + (dict["missing_key"] || 0) + child.tag + child.own;
+                const dynKey = "dyn_" + (i & 3);
+                dict[dynKey] = i;
+                total += dict[dynKey];
+                total += objMap.get(objKeys[i % objKeys.length]) || 0;
+                total += objSet.has(objKeys[i % objKeys.length]) ? 1 : 0;
+                for (const [, v] of mm) total += v;
+                for (const v of g(i & 3)) total += v;
+                const { a, ...rest } = { a: 1, b: 2, c: 3 };
+                total += a + rest.b + rest.c;
+            }
+            churnNursery(10000);
+
+            // Phase 2: re-warm tenured entries and force multiple minor GCs while verifying
+            // tenured caches + object-key collections stay valid and nursery entries never dangle.
+            for (let r = 0; r < 6; r++) {
+                churnNursery(10000);
+                for (let i = 0; i < 30; i++) {
+                    total += (dict["alpha"] || 0) + (dict["beta"] || 0) + (dict["missing_key"] || 0);
+                    total += child.tag + child.own;
+                    const dynKey = "dyn_" + (i & 3);
+                    total += dict[dynKey];
+                    total += objMap.get(objKeys[i % objKeys.length]) || 0;
+                    total += objSet.has(objKeys[i % objKeys.length]) ? 1 : 0;
+                    for (const [, v] of mm) total += v;
+                    for (const v of g(2)) total += v;
+                    const { a, ...rest } = { a: 1, b: 4, c: 5 };
+                    total += a + rest.b + rest.c;
+                }
+            }
+            // Mutate prototype after minor GCs to confirm epoch invalidation still works.
+            freshProto.tag = 99;
+            total += child.tag;
+            globalThis.__out = String(total);
+        "#;
+        let run_small_nursery = |gc_stress: bool| {
+            let ibc = compile_source(src, &CompileOptions::default()).expect("compile");
+            let cfg = VmConfig {
+                lockdown: false,
+                max_heap_bytes: 2 * 1024 * 1024, // 256 KiB nursery -> deterministic minor GCs
+                ..VmConfig::default()
+            };
+            let mut vm = Vm::new(cfg).expect("vm");
+            vm.heap.gc_stress = gc_stress;
+            vm.state.gc_stress = u32::from(gc_stress);
+            vm.run_module(ibc).expect("run");
+            let a = vm.roots.atoms.intern("__out");
+            let g = Value::from_object(vm.roots.intrinsics.global_obj);
+            let val = crate::object::get_prop_by_atom(&mut vm, g, a);
+            (vm, val)
+        };
+        let (mut vm0, val0) = run_small_nursery(false);
+        let out0 = vm0.format_value(val0);
+        assert!(vm0.heap.minor_gcs >= 3, "expected >= 3 minor GCs, got {}", vm0.heap.minor_gcs);
+        // Verify that tenured-only minor GCs do NOT bump proto_epoch:
+        // record proto_epoch after promotion, then churn nursery again.
+        let epoch_before = vm0.shapes.proto_epoch;
+        let minors_before = vm0.heap.minor_gcs;
+        let majors_before = vm0.heap.major_gcs;
+        let churn = compile_source(
+            "let s = 0; for (let i = 0; i < 12000; i++) { const o = { x: i, y: i + 1 }; s += o.x; } globalThis.__c = s;",
+            &CompileOptions::default(),
+        )
+        .expect("compile churn");
+        vm0.run_module(churn).expect("run churn");
+        assert!(vm0.heap.minor_gcs > minors_before, "churn must trigger >= 1 minor GC");
+        if vm0.heap.major_gcs == majors_before {
+            assert_eq!(
+                vm0.shapes.proto_epoch, epoch_before,
+                "tenured-only minor GC must not bump proto_epoch"
+            );
+        }
+        let (mut vm1, val1) = run_small_nursery(true);
+        let out1 = vm1.format_value(val1);
+        assert_eq!(out0, out1, "gc_stress=true must match gc_stress=false");
+    }
 }

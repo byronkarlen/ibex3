@@ -490,11 +490,10 @@ fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuar
 }
 
 fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
-    // Normal AOT builds compile at -O3; UBSan verification builds compile at -O0 so
-    // every Clang frontend UB trap check stays intact without quadratic RAGreedy/UBSan
-    // compile-time blowup on large async/generator state machines.
+    // @ref LLP 0007.024#22--o2-default-aot-optimization-level-cratesibex-aotsrclibrs — -O2 beats -O3 on speed, .text size, and compile time
+    // UBSan verification builds compile at -O0 to avoid quadratic RAGreedy/UBSan compile blowup.
     cmd.arg("-std=gnu11")
-        .arg(if opts.ubsan { "-O0" } else { "-O3" })
+        .arg(if opts.ubsan { "-O0" } else { "-O2" })
         .arg("-ffp-contract=off")
         .arg("-fno-fast-math")
         .arg("-ffunction-sections")

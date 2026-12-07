@@ -49,15 +49,14 @@ pub(crate) fn try_record_setter_pic(
         None => (PIC_OWN_SETTER, 0, 0),
     };
     if (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) { vm.ephemeral_pic_dirty = true; }
-    crate::object::insert_pic(
-        p,
-        PicEntry {
-            shape_id: receiver_shape,
-            aux_u32,
-            slot,
-            kind_epoch: PicEntry::pack_kind_epoch(kind, epoch),
-        },
-    );
+    let entry = PicEntry {
+        shape_id: receiver_shape,
+        aux_u32,
+        slot,
+        kind_epoch: PicEntry::pack_kind_epoch(kind, epoch),
+    };
+    note_pic_entry(vm, entry);
+    crate::object::insert_pic(p, entry);
 }
 
 /// Single-bump nursery allocation of `(PromiseCell, resolveFn, rejectFn)` for `new Promise(exec)`.
@@ -319,6 +318,134 @@ pub(crate) fn record_gen_proto_cache(
         proto_epoch: vm.shapes.proto_epoch,
     };
     vm.caches_dirty |= 1024;
+}
+
+/// Record whether a persistent `Pic4` entry carries any nursery heap pointer (`LLP 0007.024` §2.1).
+///
+/// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — track nursery Pic4 holders
+#[inline]
+pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
+    let ns = vm.heap.nursery_start;
+    let ne = vm.heap.nursery_end;
+    let is_n = |off: u32| off >= ns && off < ne;
+    let k = e.kind_epoch & 0xff;
+    let holder_n = matches!(
+        k,
+        crate::abi::PIC_PROTO_INLINE
+            | crate::abi::PIC_PROTO_OVERFLOW
+            | crate::abi::PIC_PROTO_GETTER
+            | PIC_PROTO_SETTER
+    ) && is_n(e.aux_u32);
+    let shape_n = e.shape_id >= 0xC000_0000
+        && e.shape_id < 0xFFFF_FF00
+        && is_n(e.shape_id & 0x3FFF_FFFF);
+    if holder_n || shape_n {
+        vm.has_nursery_pic_holders.set(true);
+    }
+}
+
+/// Evict only nursery-pointing entries from dynamic C caches after a minor GC while keeping
+/// tenured entries and `proto_epoch` intact (`LLP 0007.024` §2.1).
+///
+/// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — selective minor-GC cache sweep
+pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
+    let ns = vm.heap.nursery_start;
+    let ne = vm.heap.nursery_end;
+    let is_n = |off: u32| off >= ns && off < ne;
+    let dirty = vm.caches_dirty;
+    if (dirty & 1) != 0 {
+        for e in vm.by_val_get.iter_mut() {
+            if e.shape_id == 0 {
+                continue;
+            }
+            let key_n = e.key_str < 0x8000_0000 && is_n(e.key_str);
+            let bk = e.slot_kind >> 24;
+            let holder_n = (bk == crate::abi::PIC_PROTO_INLINE || bk == crate::abi::PIC_PROTO_OVERFLOW)
+                && is_n(e.new_shape_id);
+            if key_n || holder_n {
+                *e = crate::abi::ByValEntry::default();
+            }
+        }
+    }
+    if (dirty & 2) != 0 {
+        for e in vm.by_val_put.iter_mut() {
+            if e.shape_id != 0 && e.key_str < 0x8000_0000 && is_n(e.key_str) {
+                *e = crate::abi::ByValEntry::default();
+            }
+        }
+    }
+    if (dirty & 4) != 0 {
+        for e in vm.mega_get.iter_mut() {
+            if e.shape_id == 0 {
+                continue;
+            }
+            let shape_n = e.shape_id >= 0x8000_0000
+                && e.shape_id < 0xFFFF_FF00
+                && is_n(e.shape_id & 0x3FFF_FFFF);
+            let k = e.kind_epoch & 0xff;
+            let holder_n = matches!(
+                k,
+                crate::abi::PIC_PROTO_INLINE
+                    | crate::abi::PIC_PROTO_OVERFLOW
+                    | crate::abi::PIC_PROTO_GETTER
+            ) && is_n(e.aux_u32);
+            if shape_n || holder_n {
+                *e = crate::abi::MegaGetEntry::default();
+            }
+        }
+    }
+    if (dirty & 8) != 0 {
+        for e in vm.mega_put.iter_mut() {
+            if e.shape_id != 0 && (e.kind_epoch & 0xff) == PIC_PROTO_SETTER && is_n(e.aux_u32) {
+                *e = crate::abi::MegaGetEntry::default();
+            }
+        }
+    }
+    if (dirty & 16) != 0 {
+        for e in vm.regexp_ctor_cache.iter_mut() {
+            if e.pat_str != 0 && (is_n(e.pat_str) || is_n(e.flags_str) || is_n(e.src_str)) {
+                *e = crate::abi::RegExpCtorEntry::default();
+            }
+        }
+    }
+    if (dirty & 128) != 0 {
+        for e in vm.for_in_cache.iter_mut() {
+            if e.shape_id != 0 {
+                let n = (e.count as usize).min(16);
+                if e.keys[..n].iter().any(|&k| is_n(k)) {
+                    *e = crate::abi::ForInCacheEntry::default();
+                }
+            }
+        }
+    }
+    if (dirty & 512) != 0 {
+        for e in vm.rest_cache.iter_mut() {
+            if e.src_shape != 0 {
+                let n = (e.excl_cnt as usize).min(3);
+                if e.excl[..n].iter().any(|&k| is_n(k)) {
+                    *e = crate::abi::ObjectRestEntry::default();
+                }
+            }
+        }
+    }
+    if (dirty & 1024) != 0 {
+        for e in vm.gen_proto_cache.iter_mut() {
+            if e.props_shape != 0 && is_n(e.target_proto) {
+                *e = crate::abi::GenProtoEntry::default();
+            }
+        }
+    }
+    if vm.state.args_cache_epoch != 0 {
+        let iter_n = ibex_value::SmallValue(vm.state.args_iter_sv)
+            .as_ptr()
+            .is_some_and(|p| is_n(p.raw()));
+        let callee_n = ibex_value::SmallValue(vm.state.args_callee_sv)
+            .as_ptr()
+            .is_some_and(|p| is_n(p.raw()));
+        if iter_n || callee_n {
+            vm.state.args_cache_epoch = 0;
+        }
+    }
 }
 
 #[cfg(test)]

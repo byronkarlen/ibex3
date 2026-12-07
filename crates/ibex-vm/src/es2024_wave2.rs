@@ -1411,15 +1411,14 @@ pub(crate) fn try_record_getter_pic(
         None => (crate::abi::PIC_OWN_GETTER, 0, 0),
     };
     if (0x8000_0000..0xFFFF_FF00).contains(&receiver_shape) { vm.ephemeral_pic_dirty = true; }
-    crate::object::insert_pic(
-        p,
-        crate::abi::PicEntry {
-            shape_id: receiver_shape,
-            aux_u32,
-            slot,
-            kind_epoch: crate::abi::PicEntry::pack_kind_epoch(kind, epoch),
-        },
-    );
+    let entry = crate::abi::PicEntry {
+        shape_id: receiver_shape,
+        aux_u32,
+        slot,
+        kind_epoch: crate::abi::PicEntry::pack_kind_epoch(kind, epoch),
+    };
+    crate::fast_paths_w18::note_pic_entry(vm, entry);
+    crate::object::insert_pic(p, entry);
 }
 
 /// Cache `(shape_id, inline_slot)` for own non-accessor `.length` on `ObjectCell` (e.g. `arguments`).

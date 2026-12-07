@@ -1156,6 +1156,7 @@ impl Vm {
                 gen_proto_cache,
                 priv_brand_cache,
                 caches_dirty,
+                has_nursery_pic_holders,
                 obj_to_str_atoms,
                 modules: _modules_restored,
                 active_module: _active_module_reset_below,
@@ -1339,6 +1340,7 @@ impl Vm {
                 if (dirty & 1024) != 0 { gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
                 *caches_dirty = 0;
             }
+            has_nursery_pic_holders.set(false); self.state.nursery_epoch_refs = 0;
             *obj_to_str_atoms = [0; 8];
             *locked_down = tmpl.locked_down;
             *resolver_active = false;
@@ -1483,5 +1485,6 @@ impl Vm {
             if (dirty & 1024) != 0 { self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
             self.caches_dirty = 0;
         }
+        self.has_nursery_pic_holders.set(false); self.state.nursery_epoch_refs = 0;
     }
 }
