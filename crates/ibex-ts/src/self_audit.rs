@@ -171,7 +171,25 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray { initial_cap: arg, .. }
-        | ExprKind::RangedCheck { expr: arg, .. } => count_discharged_in_expr(arg),
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg } => count_discharged_in_expr(arg),
+        ExprKind::RangedCheck {
+            expr: arg,
+            runtime_checked,
+            unchecked,
+            ..
+        } => usize::from(*runtime_checked && *unchecked) + count_discharged_in_expr(arg),
+        ExprKind::Clamp {
+            val,
+            lo,
+            hi,
+            unchecked,
+        } => {
+            usize::from(*unchecked)
+                + count_discharged_in_expr(val)
+                + count_discharged_in_expr(lo)
+                + count_discharged_in_expr(hi)
+        }
         ExprKind::Ternary { cond, then_expr, else_expr } => {
             count_discharged_in_expr(cond)
                 + count_discharged_in_expr(then_expr)

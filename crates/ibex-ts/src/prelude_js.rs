@@ -4,7 +4,7 @@
 //! Vitest / browsers with semantics matching Option A exact-or-trap Ibex TS C11 and JS codegen.
 
 /// Runnable ESM runtime shim matching `IBEX_TS_PRELUDE_DTS`.
-pub const IBEX_TS_PRELUDE_JS: &str = r#"// Ibex TS v0.7.0 runnable JavaScript runtime shim (`@ibex/prelude`)
+pub const IBEX_TS_PRELUDE_JS: &str = r#"// Ibex TS v0.10.0 runnable JavaScript runtime shim (`@ibex/prelude`)
 const _enc = new TextEncoder();
 const _convBuf = new ArrayBuffer(8);
 const _convU8 = new Uint8Array(_convBuf);
@@ -48,8 +48,15 @@ export function u32Wrap(x) {
   return x >>> 0;
 }
 
-// --- Zero-cost nominal brand constructors/unwrappers ---
+// --- Zero-cost nominal brand constructors/unwrappers & clamp ---
 export function brand(x) {
+  return x;
+}
+
+export function checkedBrand(x, lo, hi) {
+  if (lo !== undefined && hi !== undefined) {
+    if (!Number.isFinite(x) || x < lo || x > hi) _trap("ranged brand out of bounds");
+  }
   return x;
 }
 
@@ -57,17 +64,40 @@ export function unbrand(x) {
   return x;
 }
 
+export function clamp(x, lo, hi) {
+  if (!(lo <= hi)) _trap("clamp: invalid bounds");
+  return x < lo ? lo : (x > hi ? hi : x);
+}
+
 // --- Checked integer division / modulo & IEEE-754 totalOrder ---
 export function idiv(a, b) {
-  const ai = i32(a), bi = i32(b);
-  if (bi === 0 || (ai === -2147483648 && bi === -1)) _trap("idiv: trap");
-  return Math.trunc(ai / bi) | 0;
+  const ai = i53(a), bi = i53(b);
+  if (bi === 0) _trap("idiv: trap");
+  if (ai === -2147483648 && bi === -1) _trap("idiv: trap");
+  const q = Math.trunc(ai / bi);
+  return q === 0 ? 0 : q;
 }
 
 export function imod(a, b) {
-  const ai = i32(a), bi = i32(b);
-  if (bi === 0 || (ai === -2147483648 && bi === -1)) _trap("imod: trap");
-  return (ai % bi) | 0;
+  const ai = i53(a), bi = i53(b);
+  if (bi === 0) _trap("imod: trap");
+  if (ai === -2147483648 && bi === -1) _trap("imod: trap");
+  const r = ai % bi;
+  return r === 0 ? 0 : r;
+}
+
+export function idiv53(a, b) {
+  const ai = i53(a), bi = i53(b);
+  if (bi === 0) _trap("idiv53: div by zero");
+  const q = Math.trunc(ai / bi);
+  return q === 0 ? 0 : q;
+}
+
+export function imod53(a, b) {
+  const ai = i53(a), bi = i53(b);
+  if (bi === 0) _trap("imod53: mod by zero");
+  const r = ai % bi;
+  return r === 0 ? 0 : r;
 }
 
 export function udiv(a, b) {
@@ -427,7 +457,7 @@ export class ValueArray {
     return new Proxy(this, {
       get(target, prop) {
         const idx = _parseArrayIdx(prop, target._items.length, "ValueArray");
-        if (idx !== null) return target._items[idx];
+        if (idx !== null) return _clonePod(target._items[idx]);
         const val = Reflect.get(target, prop, target);
         return typeof val === "function" ? val.bind(target) : val;
       },
@@ -469,7 +499,7 @@ export class ValueArray {
   get length() { return this._items.length; }
   get(i) {
     if (!Number.isInteger(i) || i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");
-    return this._items[i];
+    return _clonePod(this._items[i]);
   }
   set(i, v) {
     if (!Number.isInteger(i) || i < 0 || i >= this._items.length) _trap("ValueArray index out of bounds");

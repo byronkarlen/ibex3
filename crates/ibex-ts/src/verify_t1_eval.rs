@@ -1,7 +1,5 @@
 //! Pure expression, interval, linear-transfer, and condition evaluation helpers for `verify_t1.rs`.
 
-use std::collections::BTreeSet;
-
 use crate::ir::*;
 use crate::types::{TaKind, Ty};
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
@@ -239,7 +237,23 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         (None, None) => None,
     };
     match &e.kind {
-        ExprKind::RangedCheck { expr, .. } => eval_interval(expr, state, vmap),
+        ExprKind::RangedCheck {
+            expr,
+            lo,
+            hi,
+            runtime_checked,
+            ..
+        } => {
+            let inner = eval_interval(expr, state, vmap);
+            if *runtime_checked {
+                intersect(inner, Some((*lo, *hi)))
+            } else {
+                inner
+            }
+        }
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            crate::verify_v010::eval_clamp_interval(val, lo, hi, state, vmap)
+        }
         ExprKind::LitI32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitU32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitI53(v) => Some((*v as i128, *v as i128)),
@@ -249,6 +263,7 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             let (tlo, thi) = type_bounds(e.ty)?;
             Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)))
         }
+        ExprKind::Global(g) => intersect(type_bounds(e.ty), vmap.global_ranges.get(g).copied()),
         ExprKind::ResultVal => {
             let v = vmap.result_var?;
             let (lo, hi) = state.bounds(v);
@@ -717,6 +732,12 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
             }
         }
         *state = joined;
+        return;
+    }
+
+    // Pure numeric `clamp(val, lo, hi)` assignment: sound interval + relational `lo <= dst <= hi` for DBM `LinVal`s.
+    if let ExprKind::Clamp { val, lo, hi, .. } = &rhs.kind {
+        crate::verify_v010::apply_clamp_assign(state, dv, val, lo, hi, vmap);
         return;
     }
 
@@ -1233,233 +1254,9 @@ pub(crate) fn expr_is_domain_limit(e: &Expr) -> bool {
     }
 }
 
-pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
-    match &e.kind {
-        ExprKind::ValueArrayPush { arr, value } => {
-            havoc_push_effects(state, arr, vmap);
-            havoc_push_effects(state, value, vmap);
-            if let ExprKind::Local(l) = arr.kind
-                && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
-            {
-                state.assign_interval(lv, Some(0), Some(I32_MAX_128));
-            }
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        } => {
-            havoc_push_effects(state, left, vmap);
-            havoc_push_effects(state, right, vmap);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
-        | ExprKind::RangedCheck { expr: arg, .. } => havoc_push_effects(state, arg, vmap),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            havoc_push_effects(state, cond, vmap);
-            havoc_push_effects(state, then_expr, vmap);
-            havoc_push_effects(state, else_expr, vmap);
-        }
-        ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray {
-            base, start, end, ..
-        } => {
-            havoc_push_effects(state, base, vmap);
-            havoc_push_effects(state, start, vmap);
-            havoc_push_effects(state, end, vmap);
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                havoc_push_effects(state, a, vmap);
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId>) {
-    for s in stmts {
-        match s {
-            Stmt::Assign { local, value, .. } => {
-                out.insert(*local);
-                collect_pushed_locals_expr(value, out);
-            }
-            Stmt::Let { local, init, .. } => {
-                out.insert(*local);
-                collect_pushed_locals_expr(init, out);
-            }
-            Stmt::ExprStmt { expr, .. } => collect_pushed_locals_expr(expr, out),
-            Stmt::IndexAssign {
-                buf, index, value, ..
-            } => {
-                collect_pushed_locals_expr(buf, out);
-                collect_pushed_locals_expr(index, out);
-                collect_pushed_locals_expr(value, out);
-            }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
-                collect_pushed_locals_expr(buf, out);
-                collect_pushed_locals_expr(offset, out);
-                collect_pushed_locals_expr(value, out);
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                collect_pushed_locals_expr(cond, out);
-                collect_assigned_locals(then_body, out);
-                collect_assigned_locals(else_body, out);
-            }
-            Stmt::While { cond, body, .. } => {
-                collect_pushed_locals_expr(cond, out);
-                collect_assigned_locals(body, out);
-            }
-            Stmt::ForCounted(cf) => {
-                out.insert(cf.iv);
-                collect_pushed_locals_expr(&cf.init, out);
-                collect_pushed_locals_expr(&cf.limit, out);
-                collect_assigned_locals(&cf.body, out);
-            }
-            Stmt::SwitchUnion {
-                arms, default_body, ..
-            } => {
-                for a in arms {
-                    collect_assigned_locals(&a.body, out);
-                }
-                collect_assigned_locals(default_body, out);
-            }
-            Stmt::SwitchInt {
-                scrutinee,
-                arms,
-                default_body,
-                ..
-            } => {
-                collect_pushed_locals_expr(scrutinee, out);
-                for (_, b) in arms {
-                    collect_assigned_locals(b, out);
-                }
-                collect_assigned_locals(default_body, out);
-            }
-            Stmt::Return { value: Some(v), .. } => collect_pushed_locals_expr(v, out),
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
-    match &e.kind {
-        ExprKind::ValueArrayPush { arr, value } => {
-            if let ExprKind::Local(l) = arr.kind {
-                out.insert(l);
-            }
-            collect_pushed_locals_expr(arr, out);
-            collect_pushed_locals_expr(value, out);
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        } => {
-            collect_pushed_locals_expr(left, out);
-            collect_pushed_locals_expr(right, out);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
-        | ExprKind::RangedCheck { expr: arg, .. } => collect_pushed_locals_expr(arg, out),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_pushed_locals_expr(cond, out);
-            collect_pushed_locals_expr(then_expr, out);
-            collect_pushed_locals_expr(else_expr, out);
-        }
-        ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray {
-            base, start, end, ..
-        } => {
-            collect_pushed_locals_expr(base, out);
-            collect_pushed_locals_expr(start, out);
-            collect_pushed_locals_expr(end, out);
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
-            for a in args {
-                collect_pushed_locals_expr(a, out);
-            }
-        }
-        _ => {}
-    }
-}
+pub(crate) use crate::verify_v010::{
+    collect_assigned_locals, collect_pushed_locals_expr, havoc_push_effects,
+};
 
 pub(crate) fn collect_counted_for_spans(stmts: &[Stmt], out: &mut Vec<u32>) {
     for s in stmts {

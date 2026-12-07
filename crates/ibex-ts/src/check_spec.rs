@@ -303,9 +303,11 @@ impl Checker {
                     .as_expression()
                     .map(|e| self.check_expr(e, expected, ctx))
                     .unwrap_or_else(|| err_expr(span));
+                let inner_brand = inner.brand;
                 Some(Expr {
                     ty: inner.ty,
                     span,
+                    brand: inner_brand,
                     kind: ExprKind::Old(Box::new(inner)),
                 })
             }
@@ -343,6 +345,7 @@ impl Checker {
                 Some(Expr {
                     ty: ctx.ret_ty,
                     span,
+                    brand: ctx.ret_brand,
                     kind: ExprKind::ResultVal,
                 })
             }
@@ -447,6 +450,7 @@ impl Checker {
                 Some(Expr {
                     ty: Ty::Bool,
                     span,
+                    brand: None,
                     kind: ExprKind::Quantifier {
                         is_forall,
                         var,
@@ -611,7 +615,9 @@ impl Checker {
             }
             ExprKind::NewTypedArray { .. }
             | ExprKind::NewValueArray { .. }
-            | ExprKind::ValueArrayPush { .. } => {
+            | ExprKind::ValueArrayPush { .. }
+            | ExprKind::ValueArrayPop { .. }
+            | ExprKind::ValueArrayClear { .. } => {
                 self.diags.error(
                     "IBX1042",
                     e.span,
@@ -677,6 +683,12 @@ impl Checker {
             ExprKind::StrSlice { base, start, end }
             | ExprKind::Subarray {
                 base, start, end, ..
+            }
+            | ExprKind::Clamp {
+                val: base,
+                lo: start,
+                hi: end,
+                ..
             } => {
                 self.validate_spec_expr(base, locals, inside_old, binders);
                 self.validate_spec_expr(start, locals, inside_old, binders);

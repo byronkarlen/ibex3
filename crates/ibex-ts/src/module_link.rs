@@ -16,6 +16,7 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
+use crate::certify::CertReport;
 use crate::diag::{DiagBag, Diagnostic};
 
 #[derive(Clone, Debug)]
@@ -23,8 +24,48 @@ struct FileSegment {
     display_path: String,
     /// 1-based inclusive starting line in `combined`.
     start_line: u32,
-    /// Number of lines occupied by this file in `combined`.
+    /// Number of lines occupied by this file in `combined` (excluding appended aliases).
     line_count: u32,
+    /// Byte start of this segment inside `combined`.
+    combined_byte_start: u32,
+    /// Byte end of the transformed original source (excluding appended aliases) inside `combined`.
+    combined_orig_byte_end: u32,
+    /// Untouched byte spans `(comb_local_off, orig_off, len)` preserving exact byte-to-byte correspondence.
+    chunks: Vec<(u32, u32, u32)>,
+    /// 0-based byte offset of the start of each 1-based line in the original file.
+    orig_line_starts: Vec<u32>,
+    /// 0-based byte offset of the start of each 1-based line in the transformed segment (relative to `combined_byte_start`).
+    comb_line_starts: Vec<u32>,
+}
+
+impl FileSegment {
+    fn map_combined_byte(&self, comb_off: u32) -> Option<(u32, u32, u32)> {
+        if comb_off < self.combined_byte_start || comb_off > self.combined_orig_byte_end {
+            return None;
+        }
+        let local = comb_off - self.combined_byte_start;
+        for &(c_off, o_off, len) in &self.chunks {
+            if local >= c_off && local <= c_off + len {
+                let orig_byte = o_off + (local - c_off);
+                let line_idx = self.orig_line_starts.partition_point(|&s| s <= orig_byte).saturating_sub(1);
+                let line = (line_idx as u32) + 1;
+                let col = orig_byte.saturating_sub(self.orig_line_starts[line_idx]) + 1;
+                return Some((orig_byte, line, col));
+            }
+        }
+        None
+    }
+
+    fn remap_line_col(&self, local_line: u32, comb_col: u32) -> (u32, u32) {
+        let idx = local_line.saturating_sub(1) as usize;
+        if let Some(&ls) = self.comb_line_starts.get(idx) {
+            let comb_byte = self.combined_byte_start + ls + comb_col.saturating_sub(1);
+            if let Some((_, ol, oc)) = self.map_combined_byte(comb_byte) {
+                return (ol, oc);
+            }
+        }
+        (local_line, comb_col)
+    }
 }
 
 /// Combined single-compilation-unit source linked from one or more `.ibx.ts` files.
@@ -36,14 +77,74 @@ pub struct LinkedSource {
 }
 
 impl LinkedSource {
-    /// Remap diagnostics produced on `self.combined` back to original file paths and 1-based lines.
+    /// Remap diagnostics produced on `self.combined` back to original file paths, 1-based lines, and exact columns.
     pub fn remap_diagnostics(&self, diags: &mut [Diagnostic]) {
         for d in diags {
             for seg in &self.segments {
                 let end_line = seg.start_line + seg.line_count;
                 if d.line >= seg.start_line && d.line < end_line {
+                    let local_line = d.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, d.col);
                     d.file = seg.display_path.clone();
-                    d.line = d.line - seg.start_line + 1;
+                    d.line = ol;
+                    d.col = oc;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Remap every `RepairPacket`, `PatchAnchor` (`insertAt`), and `LineFacts` snapshot in `report`
+    /// back to its originating `.ibx.ts` file and byte-exact offsets (LLP 0017.007 §4.2).
+    pub fn remap_report(&self, report: &mut CertReport) {
+        self.remap_diagnostics(&mut report.diagnostics);
+        for pkt in &mut report.repair_packets {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if pkt.line >= seg.start_line && pkt.line < end_line {
+                    let local_line = pkt.line - seg.start_line + 1;
+                    let (ol, oc) = seg.remap_line_col(local_line, pkt.col);
+                    pkt.file = seg.display_path.clone();
+                    pkt.line = ol;
+                    pkt.col = oc;
+                    break;
+                }
+            }
+            for patch in &mut pkt.suggested_patches {
+                if let Some(a) = patch.insert_at {
+                    let mut mapped = None;
+                    for seg in &self.segments {
+                        if let (Some((os, sl, sc)), Some((oe, _, _))) =
+                            (seg.map_combined_byte(a.start), seg.map_combined_byte(a.end))
+                        {
+                            mapped = Some((
+                                seg.display_path.clone(),
+                                crate::repair_packet::PatchAnchor {
+                                    start: os,
+                                    end: oe,
+                                    line: sl,
+                                    col: sc,
+                                },
+                            ));
+                            break;
+                        }
+                    }
+                    if let Some((f, na)) = mapped {
+                        patch.insert_at = Some(na);
+                        patch.insert_file = Some(f);
+                    } else {
+                        patch.insert_at = None;
+                        patch.insert_file = None;
+                    }
+                }
+            }
+        }
+        for lf in &mut report.line_facts {
+            for seg in &self.segments {
+                let end_line = seg.start_line + seg.line_count;
+                if lf.line >= seg.start_line && lf.line < end_line {
+                    lf.file = seg.display_path.clone();
+                    lf.line = lf.line - seg.start_line + 1;
                     break;
                 }
             }
@@ -99,21 +200,35 @@ pub fn link_module_path(entry_path: &Path) -> Result<LinkedSource, Vec<Diagnosti
     let mut segments = Vec::with_capacity(state.order.len());
     let mut cur_line: u32 = 1;
     for unit in &state.order {
-        let transformed = apply_line_preserving_edits(&unit.src, &unit.edits, &unit.aliases);
-        let mut line_count = transformed.bytes().filter(|&b| b == b'\n').count() as u32;
+        let combined_byte_start = combined.len() as u32;
+        let (transformed, chunks, orig_transformed_len) =
+            apply_line_preserving_edits(&unit.src, &unit.edits, &unit.aliases);
+        let mut total_lines = transformed.bytes().filter(|&b| b == b'\n').count() as u32;
         if !transformed.ends_with('\n') {
-            line_count += 1;
+            total_lines += 1;
         }
+        let orig_line_count = {
+            let mut lc = unit.src.bytes().filter(|&b| b == b'\n').count() as u32;
+            if !unit.src.ends_with('\n') {
+                lc += 1;
+            }
+            lc
+        };
         segments.push(FileSegment {
             display_path: unit.display.clone(),
             start_line: cur_line,
-            line_count,
+            line_count: orig_line_count,
+            combined_byte_start,
+            combined_orig_byte_end: combined_byte_start + orig_transformed_len,
+            chunks,
+            orig_line_starts: compute_line_starts(&unit.src),
+            comb_line_starts: compute_line_starts(&transformed[..orig_transformed_len as usize]),
         });
         combined.push_str(&transformed);
         if !transformed.ends_with('\n') {
             combined.push('\n');
         }
-        cur_line += line_count;
+        cur_line += total_lines;
     }
 
     Ok(LinkedSource {
@@ -351,19 +466,34 @@ fn resolve_relative_ibx(from_file: &Path, spec: &str) -> Option<PathBuf> {
     None
 }
 
-/// Apply non-overlapping byte-range edits while preserving every newline character in removed spans.
+fn compute_line_starts(s: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}
+
+/// Apply non-overlapping byte-range edits while preserving every newline character in removed spans,
+/// returning `(transformed_text, untouched_chunks, transformed_len_before_aliases)`.
 fn apply_line_preserving_edits(
     src: &str,
     edits: &[(usize, usize, String)],
     aliases: &[String],
-) -> String {
+) -> (String, Vec<(u32, u32, u32)>, u32) {
     let mut sorted = edits.to_vec();
     sorted.sort_by_key(|(s, _, _)| *s);
     let mut out = String::with_capacity(src.len() + aliases.len() * 24);
+    let mut chunks = Vec::with_capacity(sorted.len() + 1);
     let mut cursor = 0usize;
     for (start, end, repl) in sorted {
         if start < cursor || end > src.len() || start > end {
             continue;
+        }
+        if start > cursor {
+            chunks.push((out.len() as u32, cursor as u32, (start - cursor) as u32));
         }
         out.push_str(&src[cursor..start]);
         out.push_str(&repl);
@@ -375,7 +505,11 @@ fn apply_line_preserving_edits(
         }
         cursor = end;
     }
+    if src.len() >= cursor {
+        chunks.push((out.len() as u32, cursor as u32, (src.len() - cursor) as u32));
+    }
     out.push_str(&src[cursor..]);
+    let orig_transformed_len = out.len() as u32;
     if !aliases.is_empty() {
         if !out.ends_with('\n') {
             out.push('\n');
@@ -385,5 +519,5 @@ fn apply_line_preserving_edits(
             out.push('\n');
         }
     }
-    out
+    (out, chunks, orig_transformed_len)
 }

@@ -461,7 +461,7 @@ export function combine(rawSlab: Uint8Array, id: RowId, m: Metric): SafeScore {
     assert!(!rs_src.contains("Default)]\npub struct Metric"), "Metric with ranged-brand fields must not derive Default");
     // `.d.ts` uses shared phantom `__ibx_brand__` and parses cleanly via Oxc!
     assert!(dts_src.contains("readonly __ibx_brand__: { readonly tag: Tag; readonly base: T };"), "dts must emit shared phantom Brand:\n{dts_src}");
-    assert!(dts_src.contains("export type SafeScore = Brand<number, \"Score\">;"), "dts must emit SafeScore brand alias:\n{dts_src}");
+    assert!(dts_src.contains("export type SafeScore = Brand<i32, \"Score\"> & Ranged<i32, 0, 100>;"), "dts must emit SafeScore brand+range alias:\n{dts_src}");
     let alloc = oxc_allocator::Allocator::default();
     let combined_dts = format!("{IBEX_TS_PRELUDE_DTS}\n{dts_src}");
     let parsed = oxc_parser::Parser::new(&alloc, &combined_dts, oxc_span::SourceType::d_ts()).parse();

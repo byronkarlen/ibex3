@@ -124,11 +124,7 @@ impl Checker {
             }
             if let Some(Expression::StringLiteral(lit)) = c.arguments[0].as_expression() {
                 let bytes = lit.value.as_str().unwrap_or("").as_bytes().to_vec();
-                return Some(Expr {
-                    ty: Ty::StrSlice,
-                    span,
-                    kind: ExprKind::BytesLit(bytes),
-                });
+                return Some(Expr::unbranded(Ty::StrSlice, span, ExprKind::BytesLit(bytes)));
             }
             self.diags.error(
                 "IBX1005",
@@ -176,6 +172,7 @@ impl Checker {
             return Some(Expr {
                 ty: Ty::StrSlice,
                 span,
+                brand: None,
                 kind: ExprKind::StrSlice {
                     base: Box::new(base),
                     start: Box::new(start),
@@ -209,6 +206,7 @@ impl Checker {
                 Ty::TypedArray(k) => Some(Expr {
                     ty: Ty::TypedArray(k),
                     span,
+                    brand: None,
                     kind: ExprKind::Subarray {
                         base: Box::new(base),
                         start: Box::new(start),
@@ -219,6 +217,7 @@ impl Checker {
                 Ty::BytesView | Ty::StrSlice => Some(Expr {
                     ty: Ty::StrSlice,
                     span,
+                    brand: None,
                     kind: ExprKind::StrSlice {
                         base: Box::new(base),
                         start: Box::new(start),
@@ -277,11 +276,7 @@ impl Checker {
                 }
                 args.push(e);
             }
-            return Some(Expr {
-                ty: op.ret_ty(),
-                span,
-                kind: ExprKind::StrOp { op, args },
-            });
+            return Some(Expr::unbranded(op.ret_ty(), span, ExprKind::StrOp { op, args }));
         }
 
         // 4. Little- and big-endian binary reads (`read*LE` / `read*BE`)
@@ -330,6 +325,7 @@ impl Checker {
             return Some(Expr {
                 ty: kind.val_ty(),
                 span,
+                brand: None,
                 kind: ExprKind::BinaryRead {
                     kind,
                     buf: Box::new(buf),
@@ -465,11 +461,7 @@ impl Checker {
             }
             _ => ConstTableData::F64(nums),
         };
-        Expr {
-            ty: Ty::TypedArray(kind),
-            span,
-            kind: ExprKind::ConstTable(data),
-        }
+        Expr::unbranded(Ty::TypedArray(kind), span, ExprKind::ConstTable(data))
     }
 
     /// Lower a non-capturing arrow function passed to a `Ty::Fn(sig_id)` parameter into a private
@@ -591,11 +583,7 @@ impl Checker {
             unchecked_depends_on_requires: false,
             span,
         });
-        Expr {
-            ty: Ty::Fn(actual_sig_id),
-            span,
-            kind: ExprKind::FnRef(fn_id),
-        }
+        Expr::unbranded(Ty::Fn(actual_sig_id), span, ExprKind::FnRef(fn_id))
     }
 
     fn check_arg_v02(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {

@@ -24,6 +24,8 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::NewTypedArray { .. }
         | ExprKind::NewValueArray { .. }
         | ExprKind::ValueArrayPush { .. }
+        | ExprKind::ValueArrayPop { .. }
+        | ExprKind::ValueArrayClear { .. }
         | ExprKind::StrSlice { .. }
         | ExprKind::StrOp { .. }
         | ExprKind::BinaryRead { .. } => true,
@@ -71,8 +73,24 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
-        | ExprKind::Old(arg)
-        | ExprKind::RangedCheck { expr: arg, .. } => expr_may_trap_or_call(arg),
+        | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
+        ExprKind::RangedCheck {
+            expr: arg,
+            runtime_checked,
+            unchecked,
+            ..
+        } => (*runtime_checked && !*unchecked) || expr_may_trap_or_call(arg),
+        ExprKind::Clamp {
+            val,
+            lo,
+            hi,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_may_trap_or_call(val)
+                || expr_may_trap_or_call(lo)
+                || expr_may_trap_or_call(hi)
+        }
         ExprKind::Cast { to, arg, mode } => {
             matches!(mode, CastMode::Checked { unchecked: false } if *to != arg.ty)
                 || (*to == Ty::I53 && arg.ty == Ty::F64)
@@ -202,7 +220,15 @@ impl<'a> FnCEmitter<'a> {
             ExprKind::LitBool(b) => {
                 if *b { "1u".to_owned() } else { "0u".to_owned() }
             }
-            ExprKind::Local(l) => format!("l_{}", l.0),
+            ExprKind::Local(l) => {
+                if self.in_old_eval
+                    && let Some((_, snap)) = self.old_param_snaps.iter().find(|(id, _)| id == l)
+                {
+                    snap.clone()
+                } else {
+                    format!("l_{}", l.0)
+                }
+            }
             ExprKind::Global(g) => format!("g_{}", self.module.globals[g.0 as usize].name),
             ExprKind::Un { op, arg } => {
                 let a_raw = self.eval_expr(arg);
@@ -899,6 +925,14 @@ impl<'a> FnCEmitter<'a> {
                     "0".to_owned()
                 }
             }
+            ExprKind::ValueArrayPop { arr } => self.eval_va_pop_expr(arr),
+            ExprKind::ValueArrayClear { arr } => self.eval_va_clear_expr(arr),
+            ExprKind::Clamp {
+                val,
+                lo,
+                hi,
+                unchecked,
+            } => self.eval_clamp_expr(e.ty, val, lo, hi, *unchecked),
             ExprKind::BytesLit(bytes) => {
                 let mut s = String::from("((IbxBytesView){ (const uint8_t *)");
                 write_c_byte_string(bytes, &mut s);
@@ -1046,7 +1080,11 @@ impl<'a> FnCEmitter<'a> {
                 if let Some((_, snap)) = self.old_snapshots.iter().find(|(k, _)| *k == ptr) {
                     snap.clone()
                 } else {
-                    self.eval_expr(inner)
+                    let prev = self.in_old_eval;
+                    self.in_old_eval = true;
+                    let v = self.eval_expr(inner);
+                    self.in_old_eval = prev;
+                    v
                 }
             }
             ExprKind::ResultVal => self
@@ -1097,7 +1135,13 @@ impl<'a> FnCEmitter<'a> {
                 self.out.push_str("}\n");
                 res
             }
-            ExprKind::RangedCheck { expr, .. } => self.eval_expr(expr),
+            ExprKind::RangedCheck {
+                expr,
+                lo,
+                hi,
+                runtime_checked,
+                unchecked,
+            } => self.eval_ranged_check_expr(e.ty, expr, *lo, *hi, *runtime_checked, *unchecked),
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => "0".to_owned(),
         }
     }
@@ -1268,7 +1312,7 @@ impl<'a> FnCEmitter<'a> {
         }
     }
 
-    fn emit_narrow_spec_i128(&mut self, e: &Expr, val: &str) -> String {
+    pub(crate) fn emit_narrow_spec_i128(&mut self, e: &Expr, val: &str) -> String {
         if !is_spec_i128(e) {
             return val.to_owned();
         }
@@ -1285,7 +1329,11 @@ impl<'a> FnCEmitter<'a> {
             Ty::I32 => (-2_147_483_648i128, 2_147_483_647i128, format!("(int32_t)({lo}LL)"), format!("(int32_t)({hi}LL)")),
             Ty::U32 => (0i128, 4_294_967_295i128, format!("(uint32_t)({lo}ULL)"), format!("(uint32_t)({hi}ULL)")),
             Ty::I53 => (-9_007_199_254_740_991i128, 9_007_199_254_740_991i128, format!("INT64_C({lo})"), format!("INT64_C({hi})")),
-            _ => return,
+            _ => {
+                self.write_indent();
+                self.out.push_str("IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"invalid ranged slab field type\");\n");
+                return;
+            }
         };
         let mut conds = Vec::with_capacity(2);
         if lo > tlo {
@@ -1327,7 +1375,13 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
 pub(crate) fn is_spec_i128(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::I53Bin { spec_exact: true, .. } => true,
-        ExprKind::Old(inner) | ExprKind::RangedCheck { expr: inner, .. } => is_spec_i128(inner),
+        ExprKind::Old(inner) => is_spec_i128(inner),
+        ExprKind::RangedCheck {
+            expr: inner,
+            runtime_checked,
+            unchecked,
+            ..
+        } => (!*runtime_checked || *unchecked) && is_spec_i128(inner),
         ExprKind::Ternary {
             then_expr,
             else_expr,
@@ -1355,102 +1409,4 @@ fn i64_offset_str(ty: Ty, expr: &str) -> String {
     }
 }
 
-pub(crate) fn write_c_byte_string(bytes: &[u8], out: &mut String) {
-    out.push('"');
-    for &b in bytes {
-        let _ = write!(out, "\\x{b:02x}");
-    }
-    out.push('"');
-}
-
-pub(crate) fn write_const_table_elems(data: &ConstTableData, out: &mut String) {
-    match data {
-        ConstTableData::F64(vals) => {
-            if vals.is_empty() {
-                out.push_str("0.0");
-                return;
-            }
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                if v.is_nan() {
-                    out.push_str("NAN");
-                } else if v.is_infinite() {
-                    out.push_str(if *v < 0.0 { "(-INFINITY)" } else { "INFINITY" });
-                } else {
-                    let s = format!("{v:?}");
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        out.push_str(&s);
-                    } else {
-                        let _ = write!(out, "{s}.0");
-                    }
-                }
-            }
-        }
-        ConstTableData::F32(vals) => {
-            if vals.is_empty() {
-                out.push_str("0.0f");
-                return;
-            }
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let d = *v as f64;
-                if d.is_nan() {
-                    out.push_str("NAN");
-                } else if d.is_infinite() {
-                    out.push_str(if d < 0.0 { "(-INFINITY)" } else { "INFINITY" });
-                } else {
-                    let s = format!("{d:?}");
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        let _ = write!(out, "(float){s}");
-                    } else {
-                        let _ = write!(out, "(float){s}.0");
-                    }
-                }
-            }
-        }
-        ConstTableData::I32(vals) => {
-            if vals.is_empty() {
-                out.push('0');
-                return;
-            }
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                if *v == i32::MIN {
-                    out.push_str("(-2147483647 - 1)");
-                } else {
-                    let _ = write!(out, "{v}");
-                }
-            }
-        }
-        ConstTableData::U32(vals) => {
-            if vals.is_empty() {
-                out.push_str("0u");
-                return;
-            }
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(out, "{v}u");
-            }
-        }
-        ConstTableData::U8(vals) => {
-            if vals.is_empty() {
-                out.push_str("0u");
-                return;
-            }
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                let _ = write!(out, "{v}u");
-            }
-        }
-    }
-}
+pub(crate) use crate::emit_c_contracts::{write_c_byte_string, write_const_table_elems};

@@ -231,17 +231,18 @@ impl Checker {
         if base_ty != Ty::Error {
             let tag_sym = self.interner.intern(&tag_str);
             let range = self.extract_type_range(inner_ast);
-            self.register_brand_def(tag_sym, None, base_ty, range, span);
+            self.register_brand_def(tag_sym, None, false, base_ty, range, span);
         }
         base_ty
     }
 
     /// Register or validate a module-wide `BrandDef` for `tag_sym`, enforcing consistent `(ty, range)`
-    /// across the entire linked module and recording the declaring TypeScript alias name.
+    /// across the entire linked module and rejecting duplicate direct `type` aliases (`IBX1046`).
     pub(crate) fn register_brand_def(
         &mut self,
         tag_sym: SymId,
         alias_name: Option<&str>,
+        is_direct_alias: bool,
         ty: Ty,
         range: Option<(i128, i128)>,
         span: u32,
@@ -266,10 +267,23 @@ impl Checker {
                 return;
             }
             if let Some(aname) = alias_name {
-                let tag_s = self.interner.resolve(tag_sym);
-                let default_name = to_pascal_case(tag_s);
-                if self.types.brand_defs[pos].alias_name == default_name {
+                if self.types.brand_defs[pos].has_declared_alias {
+                    if is_direct_alias && self.types.brand_defs[pos].alias_name != aname {
+                        let tag_s = self.interner.resolve(tag_sym).to_owned();
+                        let prev = self.types.brand_defs[pos].alias_name.clone();
+                        self.diags.error(
+                            "IBX1046",
+                            span,
+                            format!(
+                                "Duplicate `Brand` alias `{aname}` for tag `\"{tag_s}\"` (already declared as `{prev}`)"
+                            ),
+                            "Each nominal brand tag must have a single canonical `type` alias per linked module so exported Rust/Swift/TS wrapper names are deterministic.",
+                            format!("Reuse `{prev}` or give `{aname}` a distinct brand tag."),
+                        );
+                    }
+                } else {
                     self.types.brand_defs[pos].alias_name = aname.to_owned();
+                    self.types.brand_defs[pos].has_declared_alias = true;
                 }
             }
             return;
@@ -278,6 +292,7 @@ impl Checker {
         self.types.brand_defs.push(BrandDef {
             tag: tag_sym,
             alias_name: alias_name.map(str::to_owned).unwrap_or(default_name),
+            has_declared_alias: alias_name.is_some(),
             ty,
             range,
             span,
@@ -346,52 +361,10 @@ impl Checker {
         }
     }
 
-    /// Derive the nominal brand tag of a checked `TypedIR` expression (zero IR overhead).
-    pub(crate) fn infer_expr_brand(&self, e: &Expr, ctx: &FnCtx) -> Option<SymId> {
-        if let Some(&explicit) = ctx.explicit_brand_spans.get(&e.span) {
-            return explicit;
-        }
-        match &e.kind {
-            ExprKind::Local(l) => ctx.local_brands.get(l).copied(),
-            ExprKind::Global(g) => self.global_brands.get(g).copied(),
-            ExprKind::FieldGet {
-                struct_id,
-                field_idx,
-                ..
-            }
-            | ExprKind::SlabAtField {
-                struct_id,
-                field_idx,
-                ..
-            }
-            | ExprKind::UnionFieldGet {
-                struct_id,
-                field_idx,
-                ..
-            } => self
-                .types
-                .struct_def(*struct_id)
-                .fields
-                .get(*field_idx)
-                .and_then(|f| f.brand),
-            ExprKind::Call { callee, .. } => self
-                .fn_sigs
-                .get(callee.0 as usize)
-                .and_then(|s| s.ret_brand),
-            ExprKind::Old(inner) => self.infer_expr_brand(inner, ctx),
-            ExprKind::RangedCheck { expr, .. } => self.infer_expr_brand(expr, ctx),
-            ExprKind::ResultVal => ctx.ret_brand,
-            ExprKind::Ternary {
-                then_expr,
-                else_expr,
-                ..
-            } => {
-                let tb = self.infer_expr_brand(then_expr, ctx);
-                let eb = self.infer_expr_brand(else_expr, ctx);
-                if tb == eb { tb } else { None }
-            }
-            _ => None,
-        }
+    /// Read the first-class nominal brand tag directly from `Expr.brand` (`LLP 0017.007 §2.1`).
+    #[inline]
+    pub(crate) fn infer_expr_brand(&self, e: &Expr, _ctx: &FnCtx) -> Option<SymId> {
+        e.brand
     }
 
     /// Enforce nominal brand compatibility (`IBX1045`).
@@ -489,23 +462,24 @@ impl Checker {
                     "`brand<...>` argument",
                 );
             }
-            ctx.explicit_brand_spans.insert(span, Some(tag_sym));
             if let Some((lo, hi)) = target_range {
-                return Some(Expr {
-                    ty: arg.ty,
+                return Some(Expr::branded(
+                    arg.ty,
                     span,
-                    kind: ExprKind::RangedCheck {
+                    ExprKind::RangedCheck {
                         expr: Box::new(arg),
                         lo,
                         hi,
+                        runtime_checked: false,
+                        unchecked: false,
                     },
-                });
+                    Some(tag_sym),
+                ));
             }
-            return Some(Expr {
-                ty: arg.ty,
-                span,
-                kind: arg.kind,
-            });
+            return Some(Expr::branded(arg.ty, span, arg.kind, Some(tag_sym)));
+        }
+        if cname == "checkedBrand" {
+            return Some(self.check_checked_brand_call(c, ctx));
         }
         if cname == "unbrand" {
             if c.arguments.len() != 1 {
@@ -519,12 +493,7 @@ impl Checker {
                 return Some(err_expr(span));
             }
             let arg = self.check_arg(&c.arguments[0], None, ctx);
-            ctx.explicit_brand_spans.insert(span, None);
-            return Some(Expr {
-                ty: arg.ty,
-                span,
-                kind: arg.kind,
-            });
+            return Some(Expr::unbranded(arg.ty, span, arg.kind));
         }
         None
     }
@@ -596,7 +565,7 @@ pub(crate) fn extract_int_literal_type(ty: &TSType<'_>) -> Option<i32> {
     }
 }
 
-fn extract_const_i128_value(expr: &Expression<'_>) -> Option<i128> {
+pub(crate) fn extract_const_i128_value(expr: &Expression<'_>) -> Option<i128> {
     match expr {
         Expression::ParenthesizedExpression(p) => extract_const_i128_value(&p.expression),
         Expression::NumericLiteral(n)
@@ -613,7 +582,7 @@ fn extract_const_i128_value(expr: &Expression<'_>) -> Option<i128> {
     }
 }
 
-fn unwrap_const_assertion<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+pub(crate) fn unwrap_const_assertion<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
     loop {
         match expr {
             Expression::ParenthesizedExpression(p) => expr = &p.expression,
@@ -698,139 +667,44 @@ fn jni_scalar_slots(ty: Ty) -> u32 {
 }
 
 impl Checker {
-    /// Validate optional 2nd `layout` argument on `openSlab<Row>(buf, layout)` (LLP 0017.006 §2.4.2)
+    /// Validate optional 2nd `layout` argument on `openSlab<Row>(buf, layout)` (LLP 0017.006 §2.4.2, LLP 0017.007 §2.5)
     /// against `Row`'s exact field names, IBSL kinds, and any `Ranged<lo, hi>` bounds.
+    /// Supports both inline `[...] as const` literals and named `const LAYOUT = [...] as const` bindings.
     pub(crate) fn validate_open_slab_layout(
         &mut self,
         sid: StructId,
         arg: &Argument<'_>,
         span: u32,
+        ctx: &FnCtx,
     ) {
         let Some(raw_expr) = arg.as_expression() else {
             self.diags.error(
                 "IBX1006",
                 span,
-                "`openSlab` layout argument must be a constant tuple array literal",
+                "`openSlab` layout argument must be a constant tuple array literal or named `const` layout",
                 "Optional `@ibex/prelude` layout descriptors are verified statically against `Row` and erased in native codegen.",
-                "Pass `[[fieldName, kind], ...]` matching `Row`.",
+                "Pass `[[fieldName, kind], ...]` or a `const LAYOUT = [...] as const` binding matching `Row`.",
             );
             return;
         };
-        let Expression::ArrayExpression(arr) = unwrap_const_assertion(raw_expr) else {
-            self.diags.error(
-                "IBX1006",
-                raw_expr.span().start,
-                "`openSlab` layout argument must be a constant array literal of `[name, kind, lo?, hi?]` tuples",
-                "Optional `@ibex/prelude` layout descriptors must match `Row` statically so JS and native cannot drift.",
-                "Write `openSlab<Row>(buf, [[\"field\", \"i32\"]])`.",
-            );
-            return;
-        };
-        let sdef = self.types.struct_def(sid).clone();
-        if arr.elements.len() != sdef.fields.len() {
-            self.diags.error(
-                "IBX1006",
-                arr.span.start,
-                format!(
-                    "`openSlab<{}>` layout has {} field(s), but `{}` declares {} field(s)",
-                    sdef.name,
-                    arr.elements.len(),
-                    sdef.name,
-                    sdef.fields.len()
-                ),
-                "Every field of the `SlabView` row must appear in exact declaration order.",
-                "Update the layout tuple list to match every field of the row type.",
-            );
+        if let Expression::Identifier(id) = unwrap_const_assertion(raw_expr)
+            && let Some(sym) = self.interner.get(id.name.as_str())
+            && let Some(entries) = self.lookup_slab_layout(sym, ctx).map(|s| s.to_vec())
+        {
+            self.validate_slab_layout_entries(sid, &entries, id.span.start);
             return;
         }
-        for (idx, (elem, fld)) in arr.elements.iter().zip(sdef.fields.iter()).enumerate() {
-            let Some(el_expr) = elem.as_expression() else {
-                self.diags.error("IBX1006", span, "`openSlab` layout entry must be a tuple literal", "Static layout verification forbids spread elements.", "Use `[name, kind]` tuples.");
-                return;
-            };
-            let Expression::ArrayExpression(tup) = unwrap_const_assertion(el_expr) else {
-                self.diags.error("IBX1006", el_expr.span().start, format!("`openSlab` layout entry #{idx} must be a `[name, kind]` tuple"), "Each entry declares one row field.", "Write `[\"field\", \"f64\"]`.");
-                return;
-            };
-            let expected_kind = match fld.ty {
-                Ty::F64 => "f64",
-                Ty::I32 => "i32",
-                Ty::U32 => "u32",
-                Ty::Bool => "bool",
-                Ty::StrSlice | Ty::BytesView => "bytes",
-                _ => "unknown",
-            };
-            let name_lit = tup.elements.first().and_then(|e| e.as_expression()).and_then(|e| {
-                if let Expression::StringLiteral(s) = unwrap_const_assertion(e) {
-                    s.value.as_str()
-                } else {
-                    None
-                }
-            });
-            let kind_lit = tup.elements.get(1).and_then(|e| e.as_expression()).and_then(|e| {
-                if let Expression::StringLiteral(s) = unwrap_const_assertion(e) {
-                    s.value.as_str()
-                } else {
-                    None
-                }
-            });
-            if name_lit != Some(fld.name.as_str()) || kind_lit != Some(expected_kind) {
-                self.diags.error(
-                    "IBX1006",
-                    tup.span.start,
-                    format!(
-                        "`openSlab<{}>` layout entry #{idx} mismatch: expected `[\"{}\", \"{}\"]`",
-                        sdef.name, fld.name, expected_kind
-                    ),
-                    "The `@ibex/prelude` layout descriptor must match `Row`'s exact field names and kinds in order.",
-                    format!("Use `[\"{}\", \"{}\"]` at index {idx}.", fld.name, expected_kind),
-                );
-                return;
-            }
-            match (fld.range, tup.elements.len()) {
-                (None, 2) => {}
-                (Some((lo, hi)), 4) => {
-                    let got_lo = tup.elements.get(2).and_then(|e| e.as_expression()).and_then(extract_const_i128_value);
-                    let got_hi = tup.elements.get(3).and_then(|e| e.as_expression()).and_then(extract_const_i128_value);
-                    if got_lo != Some(lo) || got_hi != Some(hi) {
-                        self.diags.error(
-                            "IBX1006",
-                            tup.span.start,
-                            format!(
-                                "`openSlab<{}>` field `{}` range mismatch: expected `[{lo}, {hi}]`",
-                                sdef.name, fld.name
-                            ),
-                            "Ranged slab fields must pass exact `[lo, hi]` bounds so `@ibex/prelude` matches native/JS traps.",
-                            format!("Write `[\"{}\", \"{expected_kind}\", {lo}, {hi}]`.", fld.name),
-                        );
-                    }
-                }
-                (Some((lo, hi)), _) => {
-                    self.diags.error(
-                        "IBX1006",
-                        tup.span.start,
-                        format!(
-                            "`openSlab<{}>` ranged field `{}` requires `[name, kind, {lo}, {hi}]` bounds in layout descriptor",
-                            sdef.name, fld.name
-                        ),
-                        "Ranged slab fields enforce `[lo, hi]` at runtime in C11, compiled JS, and `@ibex/prelude`.",
-                        format!("Write `[\"{}\", \"{expected_kind}\", {lo}, {hi}]`.", fld.name),
-                    );
-                }
-                (None, _) => {
-                    self.diags.error(
-                        "IBX1006",
-                        tup.span.start,
-                        format!(
-                            "`openSlab<{}>` non-ranged field `{}` expects 2-element tuple `[\"{}\", \"{expected_kind}\"]`",
-                            sdef.name, fld.name, fld.name
-                        ),
-                        "Only `Ranged<Lo, Hi>` fields carry `[lo, hi]` bounds in the layout descriptor.",
-                        format!("Write `[\"{}\", \"{expected_kind}\"]`.", fld.name),
-                    );
-                }
-            }
+        if let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(raw_expr) {
+            self.validate_slab_layout_entries(sid, &entries, raw_expr.span().start);
+            return;
         }
+        self.diags.error(
+            "IBX1006",
+            raw_expr.span().start,
+            "`openSlab` layout argument must be a constant array literal (or `const` binding) of `[name, kind, lo?, hi?]` tuples",
+            "Optional `@ibex/prelude` layout descriptors must match `Row` statically so JS and native cannot drift.",
+            "Write `openSlab<Row>(buf, [[\"field\", \"i32\"]])`.",
+        );
     }
 
     /// Enforce cross-target identifier hygiene, reserved names, `to_snake_case`/`to_pascal_case`

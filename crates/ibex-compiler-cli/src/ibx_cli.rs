@@ -10,10 +10,11 @@ use std::process::ExitCode;
 use ibex_ts::{
     CEmitOptions, ContractMode, FalsifyOptions, JsEmitOptions, ModuleTheoremLock, SelfAuditOptions,
     analyze_spec_strength, apply_diagnostic_fixes, check_and_certify, check_and_certify_path,
+    check_and_certify_path_with_report, check_and_certify_with_report,
     check_embeddable_module, check_theorem_lock, compile_c_to_binary, compile_to_ibc,
     emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
     emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
-    format_diagnostics_human, format_diagnostics_json, format_facts_at_line,
+    format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
     format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem, self_audit_module,
 };
 
@@ -69,7 +70,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut run_self_audit = false;
     let mut run_spec_strength = false;
     let mut spec_lock_baseline: Option<PathBuf> = None;
-    let mut facts_at_line: Option<u32> = None;
+    let mut facts_at_spec: Option<(Option<String>, u32)> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -96,11 +97,21 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "--facts-at" => {
                 i += 1;
-                let Some(v) = args.get(i).and_then(|x| x.to_str()).and_then(|s| s.parse::<u32>().ok()) else {
-                    eprintln!("ibex3c --ibx: --facts-at requires a 1-based line number");
+                let Some(raw) = args.get(i).and_then(|x| x.to_str()) else {
+                    eprintln!("ibex3c --ibx: --facts-at requires `<line>` or `<file>:<line>`");
                     return ExitCode::from(2);
                 };
-                facts_at_line = Some(v);
+                if let Ok(line) = raw.parse::<u32>() {
+                    facts_at_spec = Some((None, line));
+                } else if let Some((file_part, line_part)) = raw.rsplit_once(':')
+                    && !file_part.is_empty()
+                    && let Ok(line) = line_part.parse::<u32>()
+                {
+                    facts_at_spec = Some((Some(file_part.to_owned()), line));
+                } else {
+                    eprintln!("ibex3c --ibx: --facts-at requires `<line>` or `<file>:<line>`");
+                    return ExitCode::from(2);
+                }
             }
             "--contracts" => {
                 i += 1;
@@ -354,17 +365,43 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             return ExitCode::from(2);
         }
         let vname = filename.unwrap_or_else(|| "<stdin>.ibx.ts".into());
-        check_and_certify(&vname, &buf, certify_strict)
+        check_and_certify_with_report(&vname, &buf, certify_strict)
     } else {
-        check_and_certify_path(&input_path, certify_strict)
+        check_and_certify_path_with_report(&input_path, certify_strict)
     };
     let checked = match checked {
         Ok(c) => c,
-        Err(diags) => {
-            if diagnostics_json || certify_json {
+        Err((diags, maybe_report)) => {
+            if run_explain {
+                let packets_json = match &maybe_report {
+                    Some(rep) => format_repair_packets_json(&rep.repair_packets),
+                    None => "{\"repairPackets\":[]}".to_owned(),
+                };
+                if diagnostics_json || certify_json {
+                    let dj = format_diagnostics_json(&diags);
+                    // Merge into one valid JSON object on stdout when both JSON modes are requested.
+                    let dj_inner = dj
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .unwrap_or("\"ok\":false,\"diagnostics\":[]");
+                    let packets_inner = packets_json
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .unwrap_or("\"repairPackets\":[]");
+                    println!("{{{dj_inner},{packets_inner}}}");
+                } else {
+                    eprintln!("{}", format_diagnostics_human(&diags));
+                    println!("{packets_json}");
+                }
+            } else if diagnostics_json || certify_json {
                 println!("{}", format_diagnostics_json(&diags));
             } else {
                 eprintln!("{}", format_diagnostics_human(&diags));
+            }
+            if let Some((ref ff, line)) = facts_at_spec
+                && let Some(ref rep) = maybe_report
+            {
+                print!("{}", format_facts_at_file_line(&rep.line_facts, ff.as_deref(), line));
             }
             return ExitCode::from(1);
         }
@@ -382,8 +419,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         println!("{}", format_repair_packets_json(&checked.report.repair_packets));
     }
 
-    if let Some(line) = facts_at_line {
-        print!("{}", format_facts_at_line(&checked.report.line_facts, line));
+    if let Some((ref ff, line)) = facts_at_spec {
+        print!("{}", format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line));
     }
 
     if run_self_audit {

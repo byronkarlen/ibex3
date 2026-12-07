@@ -870,6 +870,10 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(arr);
                 self.scan_expr(value);
             }
+            ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+                self.check_write(arr, e.span);
+                self.scan_expr(arr);
+            }
             ExprKind::Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
@@ -899,7 +903,8 @@ impl<'a> AliasScanCtx<'a> {
                 }
             }
             ExprKind::StrSlice { base, start, end }
-            | ExprKind::Subarray { base, start, end, .. } => {
+            | ExprKind::Subarray { base, start, end, .. }
+            | ExprKind::Clamp { val: base, lo: start, hi: end, .. } => {
                 self.scan_expr(base);
                 self.scan_expr(start);
                 self.scan_expr(end);
@@ -991,7 +996,14 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::Old(arg)
-        | ExprKind::RangedCheck { expr: arg, .. } => collect_spec_calls_expr(arg, out),
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg } => collect_spec_calls_expr(arg, out),
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            collect_spec_calls_expr(val, out);
+            collect_spec_calls_expr(lo, out);
+            collect_spec_calls_expr(hi, out);
+        }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_spec_calls_expr(lo, out);
             collect_spec_calls_expr(hi, out);
@@ -1176,6 +1188,8 @@ fn scan_expr_effects(
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_expr_effects(module, arg, has_non_bit_exact, has_impure_io_or_global)
         }
@@ -1190,6 +1204,12 @@ fn scan_expr_effects(
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             scan_expr_effects(module, base, has_non_bit_exact, has_impure_io_or_global);
             scan_expr_effects(module, start, has_non_bit_exact, has_impure_io_or_global);
@@ -1349,10 +1369,13 @@ fn check_out_expr(
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
         | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => {
             check_out_expr(module, arg, out_params, roots, diags, func);
         }
-        ExprKind::Subarray { base, start, end, .. } => {
+        ExprKind::Subarray { base, start, end, .. }
+        | ExprKind::Clamp { val: base, lo: start, hi: end, .. } => {
             check_out_expr(module, base, out_params, roots, diags, func);
             check_out_expr(module, start, out_params, roots, diags, func);
             check_out_expr(module, end, out_params, roots, diags, func);

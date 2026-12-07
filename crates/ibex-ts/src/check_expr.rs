@@ -48,6 +48,9 @@ impl Checker {
                 if self.try_check_binary_write_stmt(c, ctx, out) {
                     return;
                 }
+                if self.try_check_va_set_stmt(expr, ctx, out) {
+                    return;
+                }
                 let e = self.check_call_expr(c, None, ctx);
                 out.push(Stmt::ExprStmt {
                     expr: e,
@@ -145,11 +148,7 @@ impl Checker {
                     self.expect_brand(None, rhs_brand, lhs_ty, a.span.start, "compound assignment");
                     self.check_bin_op(
                         op,
-                        Expr {
-                            ty: lhs_ty,
-                            span: id.span.start,
-                            kind: ExprKind::Local(lid),
-                        },
+                        Expr::branded(lhs_ty, id.span.start, ExprKind::Local(lid), lhs_brand),
                         rhs,
                         a.span.start,
                         ctx.in_spec,
@@ -209,6 +208,7 @@ impl Checker {
                     let cur = Expr {
                         ty: elem_ty,
                         span: m.span.start,
+                        brand: None,
                         kind: ExprKind::IndexGet {
                             buf: Box::new(buf.clone()),
                             index: Box::new(idx.clone()),
@@ -327,11 +327,13 @@ impl Checker {
         let lhs = Box::new(Expr {
             ty,
             span: id.span.start,
+            brand: None,
             kind: ExprKind::Local(lid),
         });
         let rhs = Box::new(Expr {
             ty,
             span: u.span.start,
+            brand: None,
             kind: one,
         });
         let kind = if ty.is_int() {
@@ -354,6 +356,7 @@ impl Checker {
             value: Expr {
                 ty,
                 span: u.span.start,
+                brand: None,
                 kind,
             },
             span: u.span.start,
@@ -380,12 +383,14 @@ impl Checker {
                         Expr {
                             ty: Ty::I32,
                             span,
+                            brand: None,
                             kind: ExprKind::LitI32(v as i32),
                         }
                     }
                     Some(Ty::U32) if v.fract() == 0.0 && v >= 0.0 && v <= u32::MAX as f64 => Expr {
                         ty: Ty::U32,
                         span,
+                        brand: None,
                         kind: ExprKind::LitU32(v as u32),
                     },
                     Some(Ty::I53)
@@ -395,6 +400,7 @@ impl Checker {
                         Expr {
                             ty: Ty::I53,
                             span,
+                            brand: None,
                             kind: ExprKind::LitI53(v as i64),
                         }
                     }
@@ -406,12 +412,14 @@ impl Checker {
                         Expr {
                             ty: Ty::I32,
                             span,
+                            brand: None,
                             kind: ExprKind::LitI32(v as i32),
                         }
                     }
                     _ => Expr {
                         ty: Ty::F64,
                         span,
+                        brand: None,
                         kind: ExprKind::LitF64(v),
                     },
                 }
@@ -419,6 +427,7 @@ impl Checker {
             Expression::BooleanLiteral(b) => Expr {
                 ty: Ty::Bool,
                 span,
+                brand: None,
                 kind: ExprKind::LitBool(b.value),
             },
             Expression::Identifier(id) => {
@@ -427,6 +436,7 @@ impl Checker {
                     return Expr {
                         ty: Ty::F64,
                         span,
+                        brand: None,
                         kind: ExprKind::LitF64(f64::INFINITY),
                     };
                 }
@@ -434,16 +444,13 @@ impl Checker {
                     return Expr {
                         ty: Ty::F64,
                         span,
+                        brand: None,
                         kind: ExprKind::LitF64(f64::NAN),
                     };
                 }
                 if let Some(sym) = self.interner.get(name) {
                     if ctx.result_alias == Some(sym) {
-                        return Expr {
-                            ty: ctx.ret_ty,
-                            span,
-                            kind: ExprKind::ResultVal,
-                        };
+                        return Expr::branded(ctx.ret_ty, span, ExprKind::ResultVal, ctx.ret_brand);
                     }
                     if let Some(cursor) = ctx.lookup_slab_cursor(sym).cloned() {
                         let sdef = self.types.struct_def(cursor.struct_id).clone();
@@ -451,10 +458,10 @@ impl Checker {
                             .fields
                             .iter()
                             .enumerate()
-                            .map(|(fidx, f)| Expr {
-                                ty: f.ty,
+                            .map(|(fidx, f)| Expr::branded(
+                                f.ty,
                                 span,
-                                kind: ExprKind::SlabAtField {
+                                ExprKind::SlabAtField {
                                     slab: Box::new(cursor.slab.clone()),
                                     struct_id: cursor.struct_id,
                                     index: Box::new(cursor.index.clone()),
@@ -462,30 +469,43 @@ impl Checker {
                                     unchecked: false,
                                     range: f.range,
                                 },
-                            })
+                                f.brand,
+                            ))
                             .collect();
-                        return Expr {
-                            ty: Ty::Struct(cursor.struct_id),
+                        return Expr::unbranded(
+                            Ty::Struct(cursor.struct_id),
                             span,
-                            kind: ExprKind::StructLit {
+                            ExprKind::StructLit {
                                 struct_id: cursor.struct_id,
                                 fields,
                             },
-                        };
+                        );
                     }
                     if let Some((binding, ty, _)) = self.lookup_binding(sym, ctx) {
                         return match binding {
-                            Binding::Local(lid) => Expr {
+                            Binding::Local(lid) => Expr::branded(
                                 ty,
                                 span,
-                                kind: ExprKind::Local(lid),
-                            },
-                            Binding::Global(gid) => Expr {
+                                ExprKind::Local(lid),
+                                ctx.local_brands.get(&lid).copied(),
+                            ),
+                            Binding::Global(gid) => Expr::branded(
                                 ty,
                                 span,
-                                kind: ExprKind::Global(gid),
-                            },
+                                ExprKind::Global(gid),
+                                self.global_brands.get(&gid).copied(),
+                            ),
                         };
+                    }
+                    if self.lookup_slab_layout(sym, ctx).is_some() {
+                        self.diags.error(
+                            "IBX1005",
+                            span,
+                            format!("Compile-time slab layout `{name}` cannot be used as a runtime value"),
+                            "Named `const` `SlabFieldSpec[]` layouts exist only for `@ibex/prelude` validation and are erased in native codegen.",
+                            format!("Pass `{name}` only as the second argument of `openSlab<Row>(buf, {name})`."),
+                        );
+                        return err_expr(span);
                     }
                     if let Some(&fn_id) = self.fn_by_sym.get(&sym)
                         && matches!(expected, Some(Ty::Fn(_)))
@@ -506,6 +526,7 @@ impl Checker {
                         return Expr {
                             ty: Ty::Fn(sig_id),
                             span,
+                            brand: None,
                             kind: ExprKind::FnRef(fn_id),
                         };
                     }
@@ -550,16 +571,15 @@ impl Checker {
                 let right = self.check_expr(&l.right, Some(Ty::Bool), ctx);
                 self.expect_type(Ty::Bool, left.ty, left.span, "logical operand");
                 self.expect_type(Ty::Bool, right.ty, right.span, "logical operand");
-                ctx.explicit_brand_spans.insert(span, None);
-                Expr {
-                    ty: Ty::Bool,
+                Expr::unbranded(
+                    Ty::Bool,
                     span,
-                    kind: ExprKind::Bin {
+                    ExprKind::Bin {
                         op,
                         left: Box::new(left),
                         right: Box::new(right),
                     },
-                }
+                )
             }
             Expression::ConditionalExpression(c) => {
                 let cond = self.check_expr(&c.test, Some(Ty::Bool), ctx);
@@ -570,16 +590,16 @@ impl Checker {
                 let tb = self.infer_expr_brand(&then_e, ctx);
                 let eb = self.infer_expr_brand(&else_e, ctx);
                 self.expect_brand(tb, eb, then_e.ty, c.alternate.span().start, "ternary branches");
-                ctx.explicit_brand_spans.insert(span, if tb == eb { tb } else { None });
-                Expr {
-                    ty: then_e.ty,
+                Expr::branded(
+                    then_e.ty,
                     span,
-                    kind: ExprKind::Ternary {
+                    ExprKind::Ternary {
                         cond: Box::new(cond),
                         then_expr: Box::new(then_e),
                         else_expr: Box::new(else_e),
                     },
-                }
+                    if tb == eb { tb } else { None },
+                )
             }
             Expression::CallExpression(c) => self.check_call_expr(c, expected, ctx),
             Expression::NewExpression(n) => self.check_new_expr(n, expected, ctx),
@@ -730,6 +750,7 @@ impl Checker {
                         return Expr {
                             ty: Ty::I32,
                             span,
+                            brand: None,
                             kind: ExprKind::LitI32(v as i32),
                         };
                     }
@@ -740,12 +761,14 @@ impl Checker {
                         return Expr {
                             ty: Ty::I53,
                             span,
+                            brand: None,
                             kind: ExprKind::LitI53(v as i64),
                         };
                     }
                     return Expr {
                         ty: Ty::F64,
                         span,
+                        brand: None,
                         kind: ExprKind::LitF64(v),
                     };
                 }
@@ -767,6 +790,7 @@ impl Checker {
                     let zero = Expr {
                         ty: arg.ty,
                         span,
+                        brand: None,
                         kind: if arg.ty == Ty::I32 {
                             ExprKind::LitI32(0)
                         } else {
@@ -776,6 +800,7 @@ impl Checker {
                     return Expr {
                         ty: arg.ty,
                         span,
+                        brand: None,
                         kind: ExprKind::I53Bin {
                             op: BinOp::Sub,
                             left: Box::new(zero),
@@ -788,6 +813,7 @@ impl Checker {
                 Expr {
                     ty: arg.ty,
                     span,
+                    brand: None,
                     kind: ExprKind::Un {
                         op: UnOp::Neg,
                         arg: Box::new(arg),
@@ -805,6 +831,7 @@ impl Checker {
                 Expr {
                     ty: Ty::Bool,
                     span,
+                    brand: None,
                     kind: ExprKind::Un {
                         op: UnOp::Not,
                         arg: Box::new(arg),
@@ -820,6 +847,7 @@ impl Checker {
                     Expr {
                         ty: Ty::I32,
                         span,
+                        brand: None,
                         kind: ExprKind::Cast {
                             to: Ty::I32,
                             arg: Box::new(arg),
@@ -830,6 +858,7 @@ impl Checker {
                 Expr {
                     ty: Ty::I32,
                     span,
+                    brand: None,
                     kind: ExprKind::Un {
                         op: UnOp::BitNot,
                         arg: Box::new(coerced),
@@ -872,20 +901,18 @@ impl Checker {
         // `x | 0` / `x >>> 0` -> explicit modular conversion (`CastMode::Wrap`)!
         if b.operator == BinaryOperator::BitwiseOR && extract_const_i32_expr(&b.right) == Some(0) {
             if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::I32, span, ctx) {
-                ctx.explicit_brand_spans.insert(span, None);
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::I32), ctx);
             self.expect_brand(None, self.infer_expr_brand(&lhs, ctx), lhs.ty, span, "bitwise `| 0`");
             if lhs.ty == Ty::I32 {
-                ctx.explicit_brand_spans.insert(span, None);
-                return Expr { ty: lhs.ty, span, kind: lhs.kind };
+                return Expr::unbranded(lhs.ty, span, lhs.kind);
             }
             if lhs.ty.is_numeric() {
-                ctx.explicit_brand_spans.insert(span, None);
                 return Expr {
                     ty: Ty::I32,
                     span,
+                    brand: None,
                     kind: ExprKind::Cast {
                         to: Ty::I32,
                         arg: Box::new(lhs),
@@ -898,7 +925,6 @@ impl Checker {
             && extract_const_i32_expr(&b.right) == Some(0)
         {
             if let Some(wrapped) = self.try_check_wrapping_arith(&b.left, Ty::U32, span, ctx) {
-                ctx.explicit_brand_spans.insert(span, None);
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::U32), ctx);
@@ -910,6 +936,7 @@ impl Checker {
                 return Expr {
                     ty: Ty::U32,
                     span,
+                    brand: None,
                     kind: ExprKind::Cast {
                         to: Ty::U32,
                         arg: Box::new(lhs),
@@ -969,6 +996,7 @@ impl Checker {
                         let right = Expr {
                             ty: Ty::I32,
                             span: sl.span.start,
+                            brand: None,
                             kind: ExprKind::LitI32(arm.tag),
                         };
                         return self.check_bin_op(op, left, right, span, ctx.in_spec);
@@ -993,6 +1021,7 @@ impl Checker {
                         let left = Expr {
                             ty: Ty::I32,
                             span: sl.span.start,
+                            brand: None,
                             kind: ExprKind::LitI32(arm.tag),
                         };
                         return self.check_bin_op(op, left, right, span, ctx.in_spec);
@@ -1105,7 +1134,6 @@ impl Checker {
                 self.expect_brand(None, rb, right.ty, right.span, "arithmetic operation");
             }
         }
-        ctx.explicit_brand_spans.insert(span, None);
         self.check_bin_op(op, left, right, span, ctx.in_spec)
     }
 
@@ -1133,6 +1161,7 @@ impl Checker {
                 Expr {
                     ty: arg.ty,
                     span: u.span.start,
+                    brand: None,
                     kind: ExprKind::Un {
                         op: UnOp::Neg,
                         arg: Box::new(arg),
@@ -1157,6 +1186,7 @@ impl Checker {
             Some(Expr {
                 ty: target_ty,
                 span,
+                brand: None,
                 kind: ExprKind::Cast {
                     to: target_ty,
                     arg: Box::new(wrapped),
@@ -1197,6 +1227,7 @@ impl Checker {
                     Expr {
                         ty: arg.ty,
                         span: u.span.start,
+                        brand: None,
                         kind: ExprKind::Un {
                             op: UnOp::Neg,
                             arg: Box::new(arg),
@@ -1249,6 +1280,7 @@ impl Checker {
         Expr {
             ty: left.ty,
             span: b.span.start,
+            brand: None,
             kind: ExprKind::Bin {
                 op,
                 left: Box::new(left),
@@ -1302,6 +1334,7 @@ impl Checker {
             return Expr {
                 ty: Ty::Bool,
                 span,
+                brand: None,
                 kind: ExprKind::Bin {
                     op,
                     left: Box::new(left),
@@ -1360,6 +1393,7 @@ impl Checker {
             return Expr {
                 ty: out_ty,
                 span,
+                brand: None,
                 kind: ExprKind::Bin {
                     op,
                     left: Box::new(left),
@@ -1395,6 +1429,7 @@ impl Checker {
             return Expr {
                 ty: res_ty,
                 span,
+                brand: None,
                 kind: ExprKind::I53Bin {
                     op,
                     left: Box::new(left),
@@ -1407,6 +1442,7 @@ impl Checker {
         Expr {
             ty: res_ty,
             span,
+            brand: None,
             kind: ExprKind::Bin {
                 op,
                 left: Box::new(left),
@@ -1446,6 +1482,7 @@ pub(crate) fn err_expr(span: u32) -> Expr {
     Expr {
         ty: Ty::Error,
         span,
+        brand: None,
         kind: ExprKind::LitI32(0),
     }
 }

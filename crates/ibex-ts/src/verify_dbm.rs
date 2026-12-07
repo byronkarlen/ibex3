@@ -11,7 +11,7 @@ pub const I53_MIN_128: i128 = -9_007_199_254_740_991;
 pub const I53_MAX_128: i128 = 9_007_199_254_740_991;
 
 /// Maximum tracked integer + buffer-length variables per function (including zero anchor `0`).
-pub const MAX_DBM_VARS: usize = 72;
+pub const MAX_DBM_VARS: usize = 128;
 
 /// Sentinel for `+∞` (unconstrained). Chosen with huge headroom below `i128::MAX / 4`.
 const INF: i128 = 1i128 << 100;

@@ -418,6 +418,8 @@ pub struct BrandDef {
     pub tag: SymId,
     /// Declaring TypeScript alias name (e.g. `"SafeScore"`), or PascalCase tag if inline.
     pub alias_name: String,
+    /// `true` when explicitly declared via `type Alias = Brand<...>;` (vs. inline anonymous `Brand<T, "Tag">`).
+    pub has_declared_alias: bool,
     /// Underlying numeric scalar base type (`i32`, `u32`, `i53`, or `f64`).
     pub ty: Ty,
     /// Optional inclusive refinement range (`Brand<Ranged<Lo, Hi>, Tag>`).
@@ -695,7 +697,11 @@ type Brand<T extends number, Tag extends string> = T & {
 
 /** Compile-time integer refinement range verified by Tier 1 DBM and enforced at FFI boundaries. */
 type Ranged<TOrLo extends number, LoOrHi extends number, Hi extends number = never> =
-  [Hi] extends [never] ? i32 : TOrLo;
+  ([Hi] extends [never] ? i32 : TOrLo) & {
+    readonly __ibx_range__?: [Hi] extends [never]
+      ? readonly [TOrLo, LoOrHi]
+      : readonly [LoOrHi, Hi];
+  };
 
 /** Write-only output buffer view (`IBX1044` rejects reads and non-`Out<T>` forwarding). */
 interface OutBuffer<Elem> {
@@ -716,7 +722,16 @@ type Out<T> = T extends Float64Array | Float32Array
 type InOut<T> = T;
 
 declare function brand<B extends Brand<number, string>>(x: B["__ibx_brand__"]["base"]): B;
+declare function checkedBrand<B extends Brand<number, string>>(
+  x: B["__ibx_brand__"]["base"],
+  lo?: number,
+  hi?: number,
+): B;
 declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
+declare function clamp(x: i32, lo: i32, hi: i32): i32;
+declare function clamp(x: u32, lo: u32, hi: u32): u32;
+declare function clamp(x: i53, lo: i53, hi: i53): i53;
+declare function clamp(x: f64, lo: f64, hi: f64): f64;
 declare function asBytes(u8: Uint8Array): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */
@@ -767,9 +782,11 @@ declare function i53(x: number): i53;
 declare function f64(x: number): f64;
 declare function idiv(a: i32, b: i32): i32;
 declare function idiv(a: i53, b: i53): i53;
+declare function idiv53(a: i53, b: i53): i53;
 declare function udiv(a: u32, b: u32): u32;
 declare function imod(a: i32, b: i32): i32;
 declare function imod(a: i53, b: i53): i53;
+declare function imod53(a: i53, b: i53): i53;
 declare function umod(a: u32, b: u32): u32;
 declare function checkedDiv(a: i32, b: i32): i32;
 declare function checkedDiv(a: i53, b: i53): i53;

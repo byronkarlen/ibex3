@@ -117,10 +117,10 @@ pub(crate) struct FnCtx {
     pub locals: Vec<LocalDecl>,
     pub scopes: Vec<HashMap<SymId, LocalId>>,
     pub slab_cursors: Vec<HashMap<SymId, SlabRowCursor>>,
+    pub slab_layouts: Vec<HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub local_brands: HashMap<LocalId, SymId>,
-    pub explicit_brand_spans: HashMap<u32, Option<SymId>>,
     pub ret_ty: Ty,
     pub ret_brand: Option<SymId>,
     pub loop_depth: u32,
@@ -138,10 +138,10 @@ impl FnCtx {
             locals: Vec::new(),
             scopes: vec![HashMap::default()],
             slab_cursors: vec![HashMap::default()],
+            slab_layouts: vec![HashMap::default()],
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             local_brands: HashMap::default(),
-            explicit_brand_spans: HashMap::default(),
             ret_ty,
             ret_brand: None,
             loop_depth: 0,
@@ -157,11 +157,22 @@ impl FnCtx {
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::default());
         self.slab_cursors.push(HashMap::default());
+        self.slab_layouts.push(HashMap::default());
     }
 
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
         self.slab_cursors.pop();
+        self.slab_layouts.pop();
+    }
+
+    pub fn lookup_slab_layout(&self, sym: SymId) -> Option<&[crate::check_v010::SlabLayoutEntry]> {
+        for scope in self.slab_layouts.iter().rev() {
+            if let Some(entries) = scope.get(&sym) {
+                return Some(entries);
+            }
+        }
+        None
     }
 
     pub fn lookup_slab_cursor(&self, sym: SymId) -> Option<&SlabRowCursor> {
@@ -244,6 +255,7 @@ pub(crate) struct Checker {
     pub synthetic_fns: Vec<crate::ir::Function>,
     pub outer_capture_syms: HashSet<SymId>,
     pub const_i32_globals: HashMap<SymId, i32>,
+    pub global_slab_layouts: HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>,
 }
 
 impl Checker {
@@ -275,7 +287,17 @@ impl Checker {
             synthetic_fns: Vec::new(),
             outer_capture_syms: HashSet::default(),
             const_i32_globals: HashMap::default(),
+            global_slab_layouts: HashMap::default(),
         }
+    }
+
+    pub(crate) fn lookup_slab_layout<'a>(
+        &'a self,
+        sym: SymId,
+        ctx: &'a FnCtx,
+    ) -> Option<&'a [crate::check_v010::SlabLayoutEntry]> {
+        ctx.lookup_slab_layout(sym)
+            .or_else(|| self.global_slab_layouts.get(&sym).map(Vec::as_slice))
     }
 
     pub fn req_for_span(&self, span_start: u32) -> CertReq {
@@ -317,7 +339,8 @@ impl Checker {
                 self.type_alias_brands.insert(sym, brand);
                 if resolved != Ty::Error {
                     let aname = self.interner.resolve(sym).to_owned();
-                    self.register_brand_def(brand, Some(&aname), resolved, range, alias_span);
+                    let direct = crate::check_v010::is_direct_brand_type(ts_ty);
+                    self.register_brand_def(brand, Some(&aname), direct, resolved, range, alias_span);
                 }
             }
             self.type_aliases.insert(sym, resolved);
@@ -1253,6 +1276,13 @@ impl Checker {
                 );
                 continue;
             };
+            if vdecl.kind == VariableDeclarationKind::Const
+                && d.type_annotation.is_none()
+                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+            {
+                self.global_slab_layouts.insert(sym, entries);
+                continue;
+            }
             let mut dummy = FnCtx::new(Ty::Void);
             let init = self.check_expr(init_ast, declared_ty, &mut dummy);
             let ty = declared_ty.unwrap_or(init.ty);

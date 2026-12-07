@@ -94,7 +94,11 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
         };
         let bname = &bd.alias_name;
         let prim = swift_ret_ty(module, bd.ty);
-        let _ = writeln!(out, "\n    nonisolated public struct {bname}: Sendable, Equatable, Hashable, Comparable {{");
+        if bd.ty == Ty::F64 {
+            let _ = writeln!(out, "\n    nonisolated public struct {bname}: Sendable, Equatable {{");
+        } else {
+            let _ = writeln!(out, "\n    nonisolated public struct {bname}: Sendable, Equatable, Hashable, Comparable {{");
+        }
         if let Some((lo, hi)) = bd.range {
             let _ = writeln!(out, "        public static let min: {prim} = {lo}");
             let _ = writeln!(out, "        public static let max: {prim} = {hi}");
@@ -128,7 +132,11 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
             let _ = writeln!(out, "        public let rawValue: {prim}");
             let _ = writeln!(out, "        public init(_ rawValue: {prim}) {{ self.rawValue = rawValue }}");
         }
-        out.push_str("        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }\n    }\n");
+        if bd.ty == Ty::F64 {
+            out.push_str("    }\n");
+        } else {
+            out.push_str("        public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }\n    }\n");
+        }
     }
 
     // Emit public Sendable Swift structs for flat POD export params/returns (avoids SE-0409 C leakage).

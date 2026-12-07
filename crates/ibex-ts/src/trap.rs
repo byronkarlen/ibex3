@@ -118,7 +118,7 @@ impl IbxTrapCode {
 pub const IBX_SEAM_ABI_VERSION: u32 = 2;
 
 /// Emitter version string folded into cryptographic bundle hashes (`LLP 0017.004`, `LLP 0017.005`, `LLP 0017.006`).
-pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.9.0";
+pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.10.0";
 
 /// Logical recursion depth cap enforced identically in C11 and JS/`.ibc` (`IBX_TRAP_STACK`).
 pub const IBX_MAX_RECURSION_DEPTH: u32 = 256;
@@ -250,6 +250,8 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => collect_callees_expr(arg, out),
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
@@ -295,6 +297,12 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
             base: cond,
             start: then_expr,
             end: else_expr,
+            ..
+        }
+        | ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
             ..
         } => {
             collect_callees_expr(cond, out);

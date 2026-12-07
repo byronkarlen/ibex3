@@ -353,6 +353,14 @@ impl<'a> RewriteCtx<'a> {
                 self.rewrite_expr(arr);
                 self.rewrite_expr(value);
             }
+            ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+                self.rewrite_expr(arr);
+            }
+            ExprKind::Clamp { val, lo, hi, .. } => {
+                self.rewrite_expr(val);
+                self.rewrite_expr(lo);
+                self.rewrite_expr(hi);
+            }
             ExprKind::StrSlice { base, start, end }
             | ExprKind::Subarray {
                 base, start, end, ..
@@ -521,6 +529,14 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         ExprKind::ValueArrayPush { arr, value } => {
             remap_expr(arr, map);
             remap_expr(value, map);
+        }
+        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+            remap_expr(arr, map);
+        }
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            remap_expr(val, map);
+            remap_expr(lo, map);
+            remap_expr(hi, map);
         }
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {

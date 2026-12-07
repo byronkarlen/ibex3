@@ -171,6 +171,8 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -183,6 +185,12 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             scan_expr_alloc_calls(base, alloc, calls);
             scan_expr_alloc_calls(start, alloc, calls);
@@ -437,6 +445,12 @@ pub(crate) fn scan_loop_expr(
             }
             scan_loop_expr(value, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
         }
+        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+            if let Some(bref) = expr_buf_ref(arr) {
+                pushed_bufs.insert(bref);
+            }
+            scan_loop_expr(arr, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
+        }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. } => {
@@ -472,6 +486,12 @@ pub(crate) fn scan_loop_expr(
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             if let Some(bref) = expr_buf_ref(base) {
                 read_bufs.insert(bref);
@@ -619,6 +639,8 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => mark_unchecked_in_expr(arg, iv, hoisted),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
@@ -632,6 +654,12 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             mark_unchecked_in_expr(base, iv, hoisted);
             mark_unchecked_in_expr(start, iv, hoisted);
@@ -796,6 +824,8 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => has_any_checked_indexing_expr(arg),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
@@ -807,6 +837,12 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             has_any_checked_indexing_expr(base)
                 || has_any_checked_indexing_expr(start)
@@ -960,6 +996,8 @@ pub(crate) fn scan_expr_written_params(
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_expr_written_params(arg, params, forwards)
         }
@@ -984,6 +1022,12 @@ pub(crate) fn scan_expr_written_params(
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             scan_expr_written_params(base, params, forwards);
             scan_expr_written_params(start, params, forwards);

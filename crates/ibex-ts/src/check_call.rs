@@ -28,27 +28,18 @@ impl Checker {
             let obj = self.check_expr(&m.object, None, ctx);
             let method = m.property.name.as_str();
             match (obj.ty, method) {
-                (Ty::ValueArray(elem), "push") => {
-                    if c.arguments.len() != 1 {
-                        self.diags.error(
-                            "IBX1010",
-                            span,
-                            "`ValueArray.push` expects exactly 1 argument",
-                            "Push appends one POD `Value<T>` struct or discriminated union element.",
-                            "Pass a single `Value<T>` struct or union value.",
-                        );
-                        return err_expr(span);
+                (Ty::ValueArray(elem), _) => {
+                    if let Some(e) = self.check_value_array_method(obj, elem, method, &c.arguments, span, ctx) {
+                        return e;
                     }
-                    let val = self.check_arg(&c.arguments[0], Some(elem.ty()), ctx);
-                    self.expect_type(elem.ty(), val.ty, val.span, "`ValueArray.push`");
-                    return Expr {
-                        ty: Ty::I32,
+                    self.diags.error(
+                        "IBX1009",
                         span,
-                        kind: ExprKind::ValueArrayPush {
-                            arr: Box::new(obj),
-                            value: Box::new(val),
-                        },
-                    };
+                        format!("Unsupported `ValueArray` method `.{method}()`"),
+                        "Supported `ValueArray<T>` methods: `push(v)`, `get(i)`, `set(i, v)`, `pop()`, `clear()`.",
+                        "Use a supported `ValueArray<T>` method or indexed access `arr[i]`.",
+                    );
+                    return err_expr(span);
                 }
                 (Ty::SlabView(_), "rowRev") => {
                     if c.arguments.len() != 1 {
@@ -66,6 +57,7 @@ impl Checker {
                     return Expr {
                         ty: Ty::U32,
                         span,
+                        brand: None,
                         kind: ExprKind::SlabRowRev {
                             slab: Box::new(obj),
                             index: Box::new(idx),
@@ -108,6 +100,7 @@ impl Checker {
                         Expr {
                             ty: Ty::I32,
                             span,
+                            brand: None,
                             kind: ExprKind::LengthGet {
                                 buf: Box::new(obj.clone()),
                             },
@@ -116,6 +109,7 @@ impl Checker {
                     return Expr {
                         ty: Ty::TypedArray(k),
                         span,
+                        brand: None,
                         kind: ExprKind::Subarray {
                             base: Box::new(obj),
                             start: Box::new(start),
@@ -125,33 +119,7 @@ impl Checker {
                     };
                 }
                 (ty, "slice" | "subarray") if ty.is_byte_source() => {
-                    if c.arguments.len() != 2 {
-                        self.diags.error(
-                            "IBX1010",
-                            span,
-                            "`.slice(start, end)` expects 2 integer arguments",
-                            "Returns a bounds-checked zero-copy byte slice `[start..end)`.",
-                            "Call `buf.slice(start, end)`.",
-                        );
-                        return err_expr(span);
-                    }
-                    let start = self.check_arg(&c.arguments[0], Some(Ty::I32), ctx);
-                    let end = self.check_arg(&c.arguments[1], Some(Ty::I32), ctx);
-                    if !start.ty.is_int() && start.ty != Ty::Error {
-                        self.expect_type(Ty::I32, start.ty, start.span, "`.slice` start");
-                    }
-                    if !end.ty.is_int() && end.ty != Ty::Error {
-                        self.expect_type(Ty::I32, end.ty, end.span, "`.slice` end");
-                    }
-                    return Expr {
-                        ty: Ty::StrSlice,
-                        span,
-                        kind: ExprKind::StrSlice {
-                            base: Box::new(obj),
-                            start: Box::new(start),
-                            end: Box::new(end),
-                        },
-                    };
+                    return self.check_bytes_slice_method(obj, method, &c.arguments, span, ctx);
                 }
                 (
                     ty,
@@ -197,6 +165,7 @@ impl Checker {
                     return Expr {
                         ty: op.ret_ty(),
                         span,
+                        brand: None,
                         kind: ExprKind::StrOp { op, args },
                     };
                 }
@@ -237,6 +206,12 @@ impl Checker {
         if let Some(brand_e) = self.try_check_brand_call(c, cname, ctx) {
             return brand_e;
         }
+        if cname == "clamp" {
+            return self.check_clamp_call(c, expected, ctx);
+        }
+        if cname == "idiv53" || cname == "imod53" {
+            return self.check_idiv53_call(c, cname == "idiv53", ctx);
+        }
         if cname == "asBytes" {
             if c.arguments.len() != 1 {
                 self.diags.error(
@@ -253,17 +228,13 @@ impl Checker {
                 self.expect_type(Ty::BytesView, arg.ty, arg.span, "`asBytes`");
                 return err_expr(span);
             }
-            ctx.explicit_brand_spans.insert(span, None);
             if matches!(arg.ty, Ty::BytesView | Ty::StrSlice) {
-                return Expr {
-                    ty: Ty::BytesView,
-                    span,
-                    kind: arg.kind,
-                };
+                return Expr::unbranded(Ty::BytesView, span, arg.kind);
             }
             let len_e = Expr {
                 ty: Ty::I32,
                 span,
+                brand: None,
                 kind: ExprKind::LengthGet {
                     buf: Box::new(arg.clone()),
                 },
@@ -271,11 +242,13 @@ impl Checker {
             return Expr {
                 ty: Ty::BytesView,
                 span,
+                brand: None,
                 kind: ExprKind::StrSlice {
                     base: Box::new(arg),
                     start: Box::new(Expr {
                         ty: Ty::I32,
                         span,
+                        brand: None,
                         kind: ExprKind::LitI32(0),
                     }),
                     end: Box::new(len_e),
@@ -313,12 +286,13 @@ impl Checker {
                 }
                 _ => None,
             };
-            let arg = self.check_arg(&c.arguments[0], arg_hint, ctx);
+            let mut arg = self.check_arg(&c.arguments[0], arg_hint, ctx);
             if arg.ty != Ty::Error {
                 let arg_brand = self.infer_expr_brand(&arg, ctx);
                 self.expect_brand(None, arg_brand, arg.ty, arg.span, "scalar cast");
             }
             if arg.ty == to && !ctx.in_spec {
+                arg.brand = None;
                 return arg;
             }
             if !arg.ty.is_scalar() && arg.ty != Ty::Error {
@@ -339,6 +313,7 @@ impl Checker {
             return Expr {
                 ty: to,
                 span,
+                brand: None,
                 kind: ExprKind::Cast {
                     to,
                     arg: Box::new(arg),
@@ -386,7 +361,6 @@ impl Checker {
             self.expect_type(operand_ty, right.ty, right.span, cname);
             self.expect_brand(None, self.infer_expr_brand(&left, ctx), operand_ty, left.span, cname);
             self.expect_brand(None, self.infer_expr_brand(&right, ctx), operand_ty, right.span, cname);
-            ctx.explicit_brand_spans.insert(span, None);
             let div_op = match (cname, operand_ty) {
                 ("idiv" | "checkedDiv", Ty::I53) => IntDivOp::CheckedI53Div,
                 ("imod" | "checkedMod", Ty::I53) => IntDivOp::CheckedI53Mod,
@@ -399,6 +373,7 @@ impl Checker {
             return Expr {
                 ty: operand_ty,
                 span,
+                brand: None,
                 kind: ExprKind::IntDiv {
                     op: div_op,
                     left: Box::new(left),
@@ -429,6 +404,7 @@ impl Checker {
             return Expr {
                 ty: Ty::I32,
                 span,
+                brand: None,
                 kind: ExprKind::Math {
                     op: MathOp::F64TotalCmp,
                     args: vec![a, b],
@@ -484,7 +460,7 @@ impl Checker {
                 return err_expr(span);
             }
             if let Some(layout_arg) = c.arguments.get(1) {
-                self.validate_open_slab_layout(sid, layout_arg, span);
+                self.validate_open_slab_layout(sid, layout_arg, span, ctx);
             }
             let bytes = self.check_arg(&c.arguments[0], None, ctx);
             if !matches!(
@@ -505,6 +481,7 @@ impl Checker {
             return Expr {
                 ty: Ty::SlabView(sid),
                 span,
+                brand: None,
                 kind: ExprKind::OpenSlab {
                     struct_id: sid,
                     bytes: Box::new(bytes),
@@ -547,6 +524,7 @@ impl Checker {
             return Expr {
                 ty: sig.ret,
                 span,
+                brand: None,
                 kind: ExprKind::CallParam { param: lid, args },
             };
         }
@@ -585,14 +563,15 @@ impl Checker {
                 "Calls must match the exact parameter count.",
                 format!("Pass {} argument(s) to `{cname}`.", sig.params.len()),
             );
-            return Expr {
-                ty: sig.ret_ty,
+            return Expr::branded(
+                sig.ret_ty,
                 span,
-                kind: ExprKind::Call {
+                ExprKind::Call {
                     callee: fn_id,
                     args: Vec::new(),
                 },
-            };
+                sig.ret_brand,
+            );
         }
         let mut args = Vec::with_capacity(sig.params.len());
         for (idx, a) in c.arguments.iter().enumerate() {
@@ -608,15 +587,15 @@ impl Checker {
             );
             args.push(expr);
         }
-        ctx.explicit_brand_spans.insert(span, sig.ret_brand);
-        Expr {
-            ty: sig.ret_ty,
+        Expr::branded(
+            sig.ret_ty,
             span,
-            kind: ExprKind::Call {
+            ExprKind::Call {
                 callee: fn_id,
                 args,
             },
-        }
+            sig.ret_brand,
+        )
     }
 
     fn check_math_call(
@@ -682,13 +661,13 @@ impl Checker {
                 acc = Expr {
                     ty: elem_ty,
                     span,
+                    brand: None,
                     kind: ExprKind::Math {
                         op,
                         args: vec![acc, next],
                     },
                 };
             }
-            ctx.explicit_brand_spans.insert(span, None);
             return acc;
         }
         if arguments.len() != op.arity() {
@@ -711,6 +690,7 @@ impl Checker {
             return Expr {
                 ty: rty,
                 span,
+                brand: None,
                 kind: ExprKind::Math { op, args: vec![a] },
             };
         }
@@ -732,6 +712,7 @@ impl Checker {
         Expr {
             ty: if is_int_op { Ty::I32 } else { Ty::F64 },
             span,
+            brand: None,
             kind: ExprKind::Math { op, args },
         }
     }
@@ -784,6 +765,7 @@ impl Checker {
             return Expr {
                 ty: Ty::TypedArray(kind),
                 span,
+                brand: None,
                 kind: ExprKind::NewTypedArray {
                     kind,
                     len: Box::new(len),
@@ -818,6 +800,7 @@ impl Checker {
                 Expr {
                     ty: Ty::I32,
                     span,
+                    brand: None,
                     kind: ExprKind::LitI32(16),
                 }
             } else {
@@ -830,6 +813,7 @@ impl Checker {
             return Expr {
                 ty: Ty::ValueArray(elem),
                 span,
+                brand: None,
                 kind: ExprKind::NewValueArray {
                     elem,
                     initial_cap: Box::new(cap),
@@ -919,10 +903,10 @@ impl Checker {
                     &props,
                     span,
                     ctx,
-                    |fidx, fty| Expr {
-                        ty: fty,
-                        span: sp_span,
-                        kind: ExprKind::SlabAtField {
+                    |fidx, fty| Expr::branded(
+                        fty,
+                        sp_span,
+                        ExprKind::SlabAtField {
                             slab: Box::new(cursor.slab.clone()),
                             struct_id: sid,
                             index: Box::new(cursor.index.clone()),
@@ -930,11 +914,13 @@ impl Checker {
                             unchecked: false,
                             range: sfields.get(fidx).and_then(|f| f.range),
                         },
-                    },
+                        sfields.get(fidx).and_then(|f| f.brand),
+                    ),
                 );
                 return Expr {
                     ty: Ty::Struct(sid),
                     span,
+                    brand: None,
                     kind: ExprKind::StructLit {
                         struct_id: sid,
                         fields,
@@ -971,20 +957,23 @@ impl Checker {
                 );
                 return err_expr(span);
             }
+            let sfields = self.types.struct_def(sid).fields.clone();
             let fields = self.check_struct_fields_with_spread(sid, &props, span, ctx, |fidx, fty| {
-                Expr {
-                    ty: fty,
-                    span: sp_span,
-                    kind: ExprKind::FieldGet {
+                Expr::branded(
+                    fty,
+                    sp_span,
+                    ExprKind::FieldGet {
                         base: Box::new(base.clone()),
                         struct_id: sid,
                         field_idx: fidx,
                     },
-                }
+                    sfields.get(fidx).and_then(|f| f.brand),
+                )
             });
             return Expr {
                 ty: Ty::Struct(sid),
                 span,
+                brand: None,
                 kind: ExprKind::StructLit {
                     struct_id: sid,
                     fields,
@@ -998,6 +987,7 @@ impl Checker {
                 Expr {
                     ty: Ty::Struct(sid),
                     span,
+                    brand: None,
                     kind: ExprKind::StructLit {
                         struct_id: sid,
                         fields,
@@ -1049,6 +1039,7 @@ impl Checker {
                 Expr {
                     ty: Ty::Union(uid),
                     span,
+                    brand: None,
                     kind: ExprKind::UnionLit {
                         union_id: uid,
                         arm_tag: tag,
@@ -1145,6 +1136,7 @@ impl Checker {
                     out.push(Expr {
                         ty: Ty::I32,
                         span: *pspan,
+                        brand: None,
                         kind: ExprKind::LitI32(tag),
                     });
                     continue;
@@ -1183,11 +1175,11 @@ impl Checker {
             && let Some(cursor) = ctx.lookup_slab_cursor(sym).cloned()
         {
             let fsym = self.interner.intern(prop);
-            let Some((fidx, fty, frange)) = self
+            let Some((fidx, fty, frange, fbrand)) = self
                 .types
                 .struct_def(cursor.struct_id)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty, f.range))
+                .map(|(i, f)| (i, f.ty, f.range, f.brand))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1201,10 +1193,10 @@ impl Checker {
                 );
                 return err_expr(span);
             };
-            return Expr {
-                ty: fty,
+            return Expr::branded(
+                fty,
                 span,
-                kind: ExprKind::SlabAtField {
+                ExprKind::SlabAtField {
                     slab: Box::new(cursor.slab),
                     struct_id: cursor.struct_id,
                     index: Box::new(cursor.index),
@@ -1212,7 +1204,8 @@ impl Checker {
                     unchecked: false,
                     range: frange,
                 },
-            };
+                fbrand,
+            );
         }
 
         // Recognize zero-copy `slab[i].field`!
@@ -1242,11 +1235,10 @@ impl Checker {
                 );
                 return err_expr(span);
             };
-            ctx.explicit_brand_spans.insert(span, fbrand);
-            return Expr {
-                ty: fty,
+            return Expr::branded(
+                fty,
                 span,
-                kind: ExprKind::SlabAtField {
+                ExprKind::SlabAtField {
                     slab: Box::new(slab),
                     struct_id: sid,
                     index: Box::new(idx),
@@ -1254,7 +1246,8 @@ impl Checker {
                     unchecked: false,
                     range: frange,
                 },
-            };
+                fbrand,
+            );
         }
 
         // Recognize zero-copy `slab.at(i).field`!
@@ -1284,11 +1277,10 @@ impl Checker {
                             );
                             return err_expr(span);
                         };
-                        ctx.explicit_brand_spans.insert(span, fbrand);
-                        return Expr {
-                            ty: fty,
+                        return Expr::branded(
+                            fty,
                             span,
-                            kind: ExprKind::SlabAtField {
+                            ExprKind::SlabAtField {
                                 slab: Box::new(slab),
                                 struct_id: sid,
                                 index: Box::new(idx),
@@ -1296,7 +1288,8 @@ impl Checker {
                                 unchecked: false,
                                 range: frange,
                             },
-                        };
+                            fbrand,
+                        );
                     }
                 }
 
@@ -1315,6 +1308,7 @@ impl Checker {
                     return Expr {
                         ty: Ty::F64,
                         span,
+                        brand: None,
                         kind: ExprKind::LitF64(v),
                     };
                 }
@@ -1322,14 +1316,7 @@ impl Checker {
 
         let base = self.check_expr(&m.object, None, ctx);
         if prop == "length" && base.ty.is_buffer() {
-            ctx.explicit_brand_spans.insert(span, None);
-            return Expr {
-                ty: Ty::I32,
-                span,
-                kind: ExprKind::LengthGet {
-                    buf: Box::new(base),
-                },
-            };
+            return Expr::unbranded(Ty::I32, span, ExprKind::LengthGet { buf: Box::new(base) });
         }
 
         let fsym = self.interner.intern(prop);
@@ -1341,16 +1328,16 @@ impl Checker {
                     .find_field(fsym)
                     .map(|(i, f)| (i, f.ty, f.brand))
                 {
-                    ctx.explicit_brand_spans.insert(span, fbrand);
-                    Expr {
-                        ty: fty,
+                    Expr::branded(
+                        fty,
                         span,
-                        kind: ExprKind::FieldGet {
+                        ExprKind::FieldGet {
                             base: Box::new(base),
                             struct_id: sid,
                             field_idx: fidx,
                         },
-                    }
+                        fbrand,
+                    )
                 } else {
                     self.diags.error(
                         "IBX1009",
@@ -1364,15 +1351,14 @@ impl Checker {
             }
             Ty::Union(uid) => {
                 if fsym == self.kind_sym {
-                    ctx.explicit_brand_spans.insert(span, None);
-                    return Expr {
-                        ty: Ty::I32,
+                    return Expr::unbranded(
+                        Ty::I32,
                         span,
-                        kind: ExprKind::UnionTag {
+                        ExprKind::UnionTag {
                             base: Box::new(base),
                             union_id: uid,
                         },
-                    };
+                    );
                 }
                 // Check if `base` is narrowed to a specific union arm inside `switch`/`if`!
                 if let ExprKind::Local(lid) = base.kind
@@ -1384,18 +1370,18 @@ impl Checker {
                                 .find_field(fsym)
                                 .map(|(i, f)| (i, f.ty, f.brand))
                             {
-                                ctx.explicit_brand_spans.insert(span, fbrand);
-                                return Expr {
-                                    ty: fty,
+                                return Expr::branded(
+                                    fty,
                                     span,
-                                    kind: ExprKind::UnionFieldGet {
+                                    ExprKind::UnionFieldGet {
                                         base: Box::new(base),
                                         union_id: uid,
                                         arm_tag: tag,
                                         struct_id: arm_sid,
                                         field_idx: fidx,
                                     },
-                                };
+                                    fbrand,
+                                );
                             }
                 self.diags.error(
                     "IBX1003",
@@ -1446,6 +1432,7 @@ impl Checker {
         Expr {
             ty: elem_ty,
             span,
+            brand: None,
             kind: ExprKind::IndexGet {
                 buf: Box::new(buf),
                 index: Box::new(index),

@@ -21,7 +21,10 @@ use crate::verify_farkas::{
 use crate::verify_ranged::{
     build_entry_dbm, check_ranged_call_args, check_ranged_expr, check_ranged_in_contract,
     check_ranged_local_with_rhs, check_ranged_struct_fields, fail_closed_ranged_on_vmap_overflow,
-    fn_has_ranged_obligations, verify_globals_ranged, verify_ranged_without_requires,
+    verify_globals_ranged,
+};
+use crate::verify_v010::{
+    check_checked_brand_expr, check_clamp_expr, run_no_requires_ranged_closure,
 };
 use crate::verify_summary::{
     FnSummary, apply_call_return_summary, check_call_requires, extract_fn_summary,
@@ -127,6 +130,8 @@ pub(crate) struct FnVarMap {
     pub(crate) union_field_var: BTreeMap<(LocalId, i32, usize), usize>,
     /// Static `Ranged<Lo, Hi>` bounds per `(StructId, field_idx)` for read-site interval injection.
     pub(crate) struct_field_ranges: BTreeMap<(StructId, usize), (i128, i128)>,
+    /// Verified `Ranged<Lo, Hi>` bounds per immutable global for read-site interval injection.
+    pub(crate) global_ranges: BTreeMap<GlobalId, (i128, i128)>,
     /// Struct type ID per `Ty::Struct` local (for re-seeding field ranges on assignment).
     pub(crate) local_struct_id: BTreeMap<LocalId, StructId>,
     /// Synthetic `result()` DBM variable for compound `ensures(...)` checks.
@@ -250,6 +255,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         let ret_brand_alias: Option<String> = module.functions[fi]
             .ret_brand
             .and_then(|sym| module.types.brand_def(sym))
+            .filter(|b| b.has_declared_alias)
             .map(|b| b.alias_name.clone());
         let local_ranges: Vec<Option<(i128, i128)>> =
             module.functions[fi].locals.iter().map(|l| l.range).collect();
@@ -352,6 +358,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             fn_ret_brands: &fn_ret_brands,
             types: &module.types,
             ret_brand_alias: ret_brand_alias.as_deref(),
+            ret_is_branded: module.functions[fi].ret_brand.is_some(),
             req_allowed_idents: &req_allowed_idents,
             fn_body_open_brace_end,
         };
@@ -405,54 +412,21 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         fn_had_error[fi] = diags.len() > diag_before;
     }
 
-    // Modular soundness closure + no-erasable-`requires` Ranged re-check (LLP 0017.006 §2.1.1):
-    for fi in 0..nf {
-        if !module.functions[fi].exported
-            && module.functions[fi].unchecked_depends_on_requires
-            && fn_summaries[fi].call_count > 0
-            && fn_summaries[fi].all_callers_proved_requires
-        {
-            module.functions[fi].unchecked_depends_on_requires = false;
-        }
-        if module.functions[fi].unchecked_depends_on_requires
-            && !fn_had_error[fi]
-            && fn_has_ranged_obligations(module, &module.functions[fi], &fn_summaries)
-            && let Some(vmap) = FnVarMap::build(module, &module.functions[fi])
-        {
-            let f = &module.functions[fi];
-            let local_brands: Vec<Option<SymId>> = f.locals.iter().map(|l| l.brand).collect();
-            let ret_alias = f
-                .ret_brand
-                .and_then(|s| module.types.brand_def(s))
-                .map(|b| b.alias_name.as_str());
-            let mut req_idents: BTreeSet<String> = immut_globals.iter().cloned().collect();
-            for &pid in &f.params {
-                req_idents.insert(f.locals[pid.0 as usize].name.clone());
-            }
-            let pm = FnPacketMeta {
-                local_brands: &local_brands,
-                global_names: &global_names,
-                global_brands: &global_brands,
-                fn_names: &fn_names,
-                fn_ret_brands: &fn_ret_brands,
-                types: &module.types,
-                ret_brand_alias: ret_alias,
-                req_allowed_idents: &req_idents,
-                fn_body_open_brace_end: f.body_open_brace_end,
-            };
-            verify_ranged_without_requires(
-                module,
-                f,
-                &vmap,
-                &global_const_lens,
-                &struct_field_ranges,
-                &fn_summaries,
-                Some(&pm),
-                &mut summary.repair_packets,
-                diags,
-            );
-        }
-    }
+    // Modular soundness closure + no-erasable-`requires` Ranged re-check (LLP 0017.006 §2.1.1, LLP 0017.007 §2.4):
+    run_no_requires_ranged_closure(
+        module,
+        &mut fn_summaries,
+        &fn_had_error,
+        &global_const_lens,
+        &struct_field_ranges,
+        &global_names,
+        &global_brands,
+        &immut_globals,
+        &fn_names,
+        &fn_ret_brands,
+        &mut summary.repair_packets,
+        diags,
+    );
 
     summary.fn_summaries = fn_summaries;
     summary
@@ -546,6 +520,7 @@ impl<'a> FnVerifier<'a> {
                 .filter(|s| !s.contains("__for_lim_"))
                 .collect();
             self.line_facts.push(LineFacts {
+                file: self.diags.file().to_owned(),
                 fn_name: self.fn_name.to_owned(),
                 line,
                 facts,
@@ -1070,6 +1045,7 @@ impl<'a> FnVerifier<'a> {
                                 &state,
                                 cdbm.as_ref(),
                                 None,
+                                Some(crate::repair_cti::GoalCheck::Cond(cond)),
                                 is_dl,
                                 bridge.clone(),
                                 !is_dl,
@@ -1351,6 +1327,8 @@ impl<'a> FnVerifier<'a> {
             | ExprKind::NewValueArray {
                 initial_cap: arg, ..
             }
+            | ExprKind::ValueArrayPop { arr: arg }
+            | ExprKind::ValueArrayClear { arr: arg }
             | ExprKind::Old(arg) => self.check_expr(arg, state),
             ExprKind::Call { callee, args } => {
                 for a in args.iter_mut() {
@@ -1386,6 +1364,7 @@ impl<'a> FnVerifier<'a> {
                                         &lbl,
                                         &lbl,
                                         state,
+                                        None,
                                         None,
                                         None,
                                         false,
@@ -1457,9 +1436,30 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            ExprKind::RangedCheck { expr, lo, hi } => {
+            ExprKind::Clamp {
+                val,
+                lo,
+                hi,
+                unchecked,
+            } => {
+                self.check_expr(val, state);
+                self.check_expr(lo, state);
+                self.check_expr(hi, state);
+                check_clamp_expr(self, lo, hi, unchecked, span, state);
+            }
+            ExprKind::RangedCheck {
+                expr,
+                lo,
+                hi,
+                runtime_checked,
+                unchecked,
+            } => {
                 self.check_expr(expr, state);
-                check_ranged_expr(self, "ranged-brand", "branded value", expr, (*lo, *hi), span, state);
+                if *runtime_checked {
+                    check_checked_brand_expr(self, expr, (*lo, *hi), unchecked, span, state);
+                } else {
+                    check_ranged_expr(self, "ranged-brand", "branded value", expr, (*lo, *hi), span, state);
+                }
             }
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 self.check_expr(lo, state);

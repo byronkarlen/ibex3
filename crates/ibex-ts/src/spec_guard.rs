@@ -350,9 +350,28 @@ fn canonical_expr(e: &Expr, func: &Function, module: &Module) -> String {
         ExprKind::Global(g) => format!("g:{}", module.globals[g.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
         ExprKind::Old(inner) => format!("old({})", canonical_expr(inner, func, module)),
-        ExprKind::RangedCheck { expr, lo, hi } => {
-            format!("ranged<{lo},{hi}>({})", canonical_expr(expr, func, module))
+        ExprKind::RangedCheck {
+            expr,
+            lo,
+            hi,
+            runtime_checked,
+            ..
+        } => {
+            let tag = if *runtime_checked {
+                "checked_ranged"
+            } else {
+                "ranged"
+            };
+            format!("{tag}<{lo},{hi}>({})", canonical_expr(expr, func, module))
         }
+        ExprKind::Clamp { val, lo, hi, .. } => format!(
+            "clamp({}, {}, {})",
+            canonical_expr(val, func, module),
+            canonical_expr(lo, func, module),
+            canonical_expr(hi, func, module)
+        ),
+        ExprKind::ValueArrayPop { arr } => format!("{}.pop()", canonical_expr(arr, func, module)),
+        ExprKind::ValueArrayClear { arr } => format!("{}.clear()", canonical_expr(arr, func, module)),
         ExprKind::LengthGet { buf } => format!("{}.length", canonical_expr(buf, func, module)),
         ExprKind::Un { op, arg } => format!("({op:?} {})", canonical_expr(arg, func, module)),
         ExprKind::Cast { to, arg, .. } => format!(
@@ -790,6 +809,7 @@ fn perturb_returns(stmts: &mut [Stmt], ret_ty: Ty, delta: i32) {
                     let lit = Expr {
                         ty: ret_ty,
                         span: sp,
+                        brand: None,
                         kind: match ret_ty {
                             Ty::U32 => ExprKind::LitU32(delta.unsigned_abs()),
                             Ty::I53 => ExprKind::LitI53(delta as i64),
@@ -950,6 +970,7 @@ fn apply_mutant_site(stmts: &mut [Stmt], target_idx: usize) -> bool {
                             expr: Expr {
                                 ty: Ty::I32,
                                 span: sp,
+                                brand: None,
                                 kind: ExprKind::LitI32(0),
                             },
                             span: sp,

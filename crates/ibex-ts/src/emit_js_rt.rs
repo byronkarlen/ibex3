@@ -4,7 +4,6 @@
 //!
 //! @ref LLP 0017#summary — zero-runtime plain browser JS helpers
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::emit_js::{JsEmitter, js_local_name};
@@ -26,6 +25,10 @@ pub(crate) struct UsedHelpers {
     pub checked_i53_mod: bool,
     pub i53_check: bool,
     pub ranged_check: bool,
+    pub checked_brand: bool,
+    pub clamp: bool,
+    pub clamp_unchecked: bool,
+    pub va_pop: bool,
     pub narrow_i53: bool,
     pub narrow_i32: bool,
     pub narrow_u32: bool,
@@ -94,6 +97,9 @@ impl UsedHelpers {
             || self.checked_i53_mod
             || self.i53_check
             || self.ranged_check
+            || self.checked_brand
+            || self.clamp
+            || self.va_pop
             || self.narrow_i53
             || self.narrow_i32
             || self.narrow_u32
@@ -174,6 +180,18 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.ranged_check {
         out.push_str("function __ibxRangedCheck(v, lo, hi) { if (v < lo || v > hi) __ibxTrap(\"ranged slab field out of bounds\"); return v; }\n");
+    }
+    if u.checked_brand {
+        out.push_str("function __ibxCheckedBrand(v, lo, hi) { if (v < lo || v > hi) __ibxTrap(\"ranged brand out of bounds\"); return v; }\n");
+    }
+    if u.clamp {
+        out.push_str("function __ibxClamp(v, lo, hi) { if (!(lo <= hi)) __ibxTrap(\"clamp: invalid bounds\"); return v < lo ? lo : (v > hi ? hi : v); }\n");
+    }
+    if u.clamp_unchecked {
+        out.push_str("function __ibxClampU(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }\n");
+    }
+    if u.va_pop {
+        out.push_str("function __ibxVaPop(a) { if (a.length === 0) __ibxTrap(\"ValueArray pop on empty\"); return a.pop(); }\n");
     }
     if u.narrow_i53 {
         out.push_str("function __ibxNarrowI53(x) { if (x < -9007199254740991n || x > 9007199254740991n) __ibxTrap(\"contract integer overflow\"); return Number(x); }\n");
@@ -464,11 +482,19 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => js_collect_old_expr(arg, out),
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
+            ..
         } => {
             js_collect_old_expr(cond, out);
             js_collect_old_expr(then_expr, out);
@@ -625,95 +651,6 @@ pub(crate) fn emit_js_export_domain_checks(
     }
 }
 
-/// Collect parameter buffer locals read inside any `old(...)` expression so `--contracts=check`
-/// can deep-snapshot their entry contents (`__old_buf_N = buf.slice()`), making both `old(a)[i]`
-/// and `forall(0, n, (i) => old(a[i]) === a[i])` observe true pre-state contents!
-pub(crate) fn js_collect_old_buf_params(func: &Function) -> Vec<LocalId> {
-    let mut set = BTreeSet::new();
-    let mut olds = Vec::new();
-    js_collect_old_stmts(&func.body, &mut olds);
-    for (_, inner) in olds {
-        collect_buf_locals_in_expr(inner, func, &mut set);
-    }
-    set.into_iter().collect()
-}
-
-fn collect_buf_locals_in_expr(e: &Expr, func: &Function, out: &mut BTreeSet<LocalId>) {
-    match &e.kind {
-        ExprKind::Local(l) => {
-            let decl = &func.locals[l.0 as usize];
-            if decl.is_param && decl.ty.is_buffer() {
-                out.insert(*l);
-            }
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet {
-            buf: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabAtField {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: left,
-            index: right,
-            ..
-        }
-        | ExprKind::BinaryRead {
-            buf: left,
-            offset: right,
-            ..
-        } => {
-            collect_buf_locals_in_expr(left, func, out);
-            collect_buf_locals_in_expr(right, func, out);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::Old(arg)
-        | ExprKind::RangedCheck { expr: arg, .. } => collect_buf_locals_in_expr(arg, func, out),
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_buf_locals_in_expr(cond, func, out);
-            collect_buf_locals_in_expr(then_expr, func, out);
-            collect_buf_locals_in_expr(else_expr, func, out);
-        }
-        ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray {
-            base, start, end, ..
-        } => {
-            collect_buf_locals_in_expr(base, func, out);
-            collect_buf_locals_in_expr(start, func, out);
-            collect_buf_locals_in_expr(end, func, out);
-        }
-        ExprKind::Quantifier { lo, hi, body, .. } => {
-            collect_buf_locals_in_expr(lo, func, out);
-            collect_buf_locals_in_expr(hi, func, out);
-            collect_buf_locals_in_expr(body, func, out);
-        }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. } => {
-            for a in args {
-                collect_buf_locals_in_expr(a, func, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
     match &e.kind {
         ExprKind::Local(l) => !func.locals[l.0 as usize].is_param,
@@ -747,12 +684,20 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => js_expr_uses_non_param_local(arg, func),
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
+            ..
         } => {
             js_expr_uses_non_param_local(cond, func)
                 || js_expr_uses_non_param_local(then_expr, func)
@@ -927,7 +872,13 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
 pub(crate) fn is_spec_bigint(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::I53Bin { spec_exact: true, .. } => true,
-        ExprKind::Old(inner) | ExprKind::RangedCheck { expr: inner, .. } => is_spec_bigint(inner),
+        ExprKind::Old(inner) => is_spec_bigint(inner),
+        ExprKind::RangedCheck {
+            expr: inner,
+            runtime_checked,
+            unchecked,
+            ..
+        } => (!*runtime_checked || *unchecked) && is_spec_bigint(inner),
         ExprKind::Ternary {
             then_expr,
             else_expr,
@@ -1114,12 +1065,29 @@ impl<'a> JsEmitter<'a> {
         if self.opts.contracts != ContractMode::Check {
             return;
         }
-        for pid in js_collect_old_buf_params(self.func) {
+        let targets = crate::emit_c_old::collect_old_snapshot_targets(self.func);
+        for pid in targets.buf_params {
             self.tmp_id += 1;
             let snap = format!("__old_buf_{}", self.tmp_id);
             let pname = js_local_name(self.func, pid);
             self.write_indent();
-            let _ = writeln!(self.out, "const {snap} = {pname}.slice();");
+            if matches!(self.func.locals[pid.0 as usize].ty, Ty::ValueArray(_)) {
+                let _ = writeln!(self.out, "const {snap} = {pname}.map((__x) => ({{ ...__x }}));");
+            } else {
+                let _ = writeln!(self.out, "const {snap} = {pname}.slice();");
+            }
+            self.old_buf_snaps.push((pid, snap));
+        }
+        for pid in targets.val_params {
+            self.tmp_id += 1;
+            let snap = format!("__old_val_{}", self.tmp_id);
+            let pname = js_local_name(self.func, pid);
+            self.write_indent();
+            if matches!(self.func.locals[pid.0 as usize].ty, Ty::Struct(_) | Ty::Union(_)) {
+                let _ = writeln!(self.out, "const {snap} = {{ ...{pname} }};");
+            } else {
+                let _ = writeln!(self.out, "const {snap} = {pname};");
+            }
             self.old_buf_snaps.push((pid, snap));
         }
         let mut olds: Vec<(usize, &Expr)> = Vec::new();
@@ -1136,6 +1104,83 @@ impl<'a> JsEmitter<'a> {
             self.out.push_str(";\n");
             self.old_snapshots.push((key, snap));
         }
+    }
+
+    pub(crate) fn emit_va_pop_js(&mut self, arr: &Expr) {
+        self.used.va_pop = true;
+        self.out.push_str("__ibxVaPop(");
+        self.emit_expr(arr);
+        self.out.push(')');
+    }
+
+    pub(crate) fn emit_va_clear_js(&mut self, arr: &Expr) {
+        self.out.push('(');
+        self.emit_expr(arr);
+        self.out.push_str(".length = 0)");
+    }
+
+    pub(crate) fn emit_clamp_js(&mut self, val: &Expr, lo: &Expr, hi: &Expr, unchecked: bool) {
+        if unchecked {
+            self.used.clamp_unchecked = true;
+            self.out.push_str("__ibxClampU(");
+        } else {
+            self.used.clamp = true;
+            self.out.push_str("__ibxClamp(");
+        }
+        self.emit_expr_num(val);
+        self.out.push_str(", ");
+        self.emit_expr_num(lo);
+        self.out.push_str(", ");
+        self.emit_expr_num(hi);
+        self.out.push(')');
+    }
+
+    pub(crate) fn emit_ranged_check_js(
+        &mut self,
+        expr: &Expr,
+        lo: i128,
+        hi: i128,
+        runtime_checked: bool,
+        unchecked: bool,
+    ) {
+        if !runtime_checked || unchecked {
+            self.emit_expr(expr);
+            return;
+        }
+        self.used.checked_brand = true;
+        self.out.push_str("__ibxCheckedBrand(");
+        self.emit_expr_num(expr);
+        let _ = write!(self.out, ", {lo}, {hi})");
+    }
+
+    pub(crate) fn emit_quantifier_js(
+        &mut self,
+        is_forall: bool,
+        var: LocalId,
+        lo: &Expr,
+        hi: &Expr,
+        body: &Expr,
+    ) {
+        let vname = js_local_name(self.func, var);
+        self.out.push_str("((__qlo, __qhi) => { for (let ");
+        self.out.push_str(&vname);
+        self.out.push_str(" = __qlo; ");
+        self.out.push_str(&vname);
+        self.out.push_str(" < __qhi; ");
+        self.out.push_str(&vname);
+        if is_forall {
+            self.out.push_str("++) { if (!(");
+            self.emit_expr(body);
+            self.out.push_str(")) return false; } return true; })(");
+        } else {
+            self.out.push_str("++) { if (");
+            self.emit_expr(body);
+            self.out.push_str(") return true; } return false; })(");
+        }
+        self.emit_expr_num(lo);
+        self.out.push_str(", ");
+        self.emit_expr_num(hi);
+        self.out.push(')');
     }
 
     pub(crate) fn emit_fn_contract_ensures(&mut self, result_var: Option<&str>) {

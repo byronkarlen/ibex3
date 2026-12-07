@@ -9,11 +9,11 @@ use std::fmt::Write as _;
 
 use crate::diag::push_json_str;
 use crate::ir::*;
+use crate::repair_cti::{GoalCheck, build_buf_counter_dbm, is_valid_ts_patch};
 use crate::trap::sha256_hex;
 use crate::types::{SymId, Ty, TypeArena};
 use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 use crate::verify_farkas::LinFactStore;
-use crate::verify_summary::build_buf_counter_dbm;
 use crate::verify_t1::{FnVarMap, FnVerifier, LinVal, ObligationStatus};
 use crate::verify_t1_eval::{
     check_ensures_cond, e_cond_mentions_result, eval_interval, eval_lin_expr, expr_is_domain_limit,
@@ -65,11 +65,13 @@ pub struct RepairPatch {
     pub patch: String,
     pub rationale: String,
     pub insert_at: Option<PatchAnchor>,
+    pub insert_file: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct RepairPacket {
     pub obligation_id: String,
+    pub file: String,
     pub fn_name: String,
     pub kind: &'static str,
     pub line: u32,
@@ -82,9 +84,10 @@ pub struct RepairPacket {
     pub suggested_patches: Vec<RepairPatch>,
 }
 
-/// Abstract DBM state snapshot at a source line for `ibex3c --ibx --facts-at <line>`.
+/// Abstract DBM state snapshot at a source line for `ibex3c --ibx --facts-at [file:]<line>`.
 #[derive(Clone, Debug)]
 pub struct LineFacts {
+    pub file: String,
     pub fn_name: String,
     pub line: u32,
     pub facts: Vec<String>,
@@ -100,6 +103,7 @@ pub(crate) struct FnPacketMeta<'a> {
     pub fn_ret_brands: &'a [Option<SymId>],
     pub types: &'a TypeArena,
     pub ret_brand_alias: Option<&'a str>,
+    pub ret_is_branded: bool,
     pub req_allowed_idents: &'a BTreeSet<String>,
     pub fn_body_open_brace_end: u32,
 }
@@ -131,10 +135,12 @@ impl<'a> FnPacketMeta<'a> {
 
 /// Anchor + scope configuration for building one `RepairPacket` v2.
 pub(crate) struct PacketBuildCtx<'a> {
+    pub file: &'a str,
     pub fn_name: &'a str,
     pub ret_ty: Ty,
     pub ret_range: Option<(i128, i128)>,
     pub ret_brand_alias: Option<&'a str>,
+    pub ret_is_branded: bool,
     pub facts: &'a LinFactStore,
     pub in_loop: bool,
     pub guard_anchor: Option<PatchAnchor>,
@@ -142,6 +148,7 @@ pub(crate) struct PacketBuildCtx<'a> {
     pub inv_anchor: Option<PatchAnchor>,
     pub req_allowed_idents: Option<&'a BTreeSet<String>>,
     pub override_vertex: Option<&'a [i128]>,
+    pub goal_check: Option<GoalCheck<'a>>,
     pub allow_code_patches: bool,
 }
 
@@ -163,7 +170,8 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 .get(l.0 as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("v{}", l.0));
-            let branded = ctx.local_brands.get(l.0 as usize).copied().flatten().is_some();
+            let branded = e.brand.is_some()
+                || ctx.local_brands.get(l.0 as usize).copied().flatten().is_some();
             wrap_brand(name, branded)
         }
         ExprKind::Global(g) => {
@@ -172,7 +180,8 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 .get(g.0 as usize)
                 .cloned()
                 .unwrap_or_else(|| format!("g{}", g.0));
-            let branded = ctx.global_brands.get(g.0 as usize).copied().flatten().is_some();
+            let branded = e.brand.is_some()
+                || ctx.global_brands.get(g.0 as usize).copied().flatten().is_some();
             wrap_brand(name, branded)
         }
         ExprKind::LitI32(v) => v.to_string(),
@@ -329,6 +338,14 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
             pretty_ir_expr(then_expr, ctx, unbrand_scalars),
             pretty_ir_expr(else_expr, ctx, unbrand_scalars)
         ),
+        ExprKind::Clamp { val, lo, hi, .. } => format!(
+            "clamp({}, {}, {})",
+            pretty_ir_expr(val, ctx, true),
+            pretty_ir_expr(lo, ctx, true),
+            pretty_ir_expr(hi, ctx, true)
+        ),
+        ExprKind::ValueArrayPop { arr } => format!("{}.pop()", pretty_ir_expr(arr, ctx, false)),
+        ExprKind::ValueArrayClear { arr } => format!("{}.clear()", pretty_ir_expr(arr, ctx, false)),
         ExprKind::Old(inner) => format!("old({})", pretty_ir_expr(inner, ctx, false)),
         ExprKind::ResultVal => "result".to_owned(),
         _ => "expr".to_owned(),
@@ -484,12 +501,16 @@ pub(crate) fn bridge_idents_allowed_in_requires(
                     | "Math"
                     | "unbrand"
                     | "brand"
+                    | "checkedBrand"
+                    | "clamp"
                     | "i32"
                     | "u32"
                     | "i53"
                     | "f64"
                     | "idiv"
                     | "imod"
+                    | "idiv53"
+                    | "imod53"
                     | "udiv"
                     | "umod"
                     | "checkedDiv"
@@ -574,37 +595,58 @@ pub(crate) fn build_repair_packet(
     {
         if ctx.in_loop {
             RepairClass::InvariantTooWeak
-        } else if vertex_satisfies_lin_facts(vals, ctx.facts) {
-            RepairClass::ReachableCounterexample
-        } else {
+        } else if !vertex_satisfies_lin_facts(vals, ctx.facts) {
             RepairClass::AbstractCounterexample
+        } else {
+            match ctx.goal_check.map(|gc| gc.is_violated(vals, vmap)) {
+                Some(Some(true)) | None => RepairClass::ReachableCounterexample,
+                Some(Some(false)) => {
+                    // Spurious abstract vertex concretely satisfies the goal; do not report a false CTI!
+                    vertex.clear();
+                    RepairClass::AbstractCounterexample
+                }
+                Some(None) => RepairClass::AbstractCounterexample,
+            }
         }
     } else {
         RepairClass::NoCounterexampleFound
     };
 
     let mut suggested_patches = Vec::new();
+    let mk_file = |anchor: Option<PatchAnchor>| anchor.map(|_| ctx.file.to_owned());
     for inv in houdini_invs {
         let patch = if ctx.inv_anchor.is_some() {
             format!("\n    invariant({inv});")
         } else {
             format!("invariant({inv});")
         };
-        suggested_patches.push(RepairPatch {
-            edit_class: "add_invariant",
-            patch,
-            rationale: "Inductive zone candidate verified by 1-round template Houdini.".to_owned(),
-            insert_at: ctx.inv_anchor,
-        });
+        if is_valid_ts_patch(&patch) {
+            suggested_patches.push(RepairPatch {
+                edit_class: "add_invariant",
+                patch,
+                rationale: "Inductive zone candidate verified by 1-round template Houdini.".to_owned(),
+                insert_at: ctx.inv_anchor,
+                insert_file: mk_file(ctx.inv_anchor),
+            });
+        }
     }
     if !is_domain_limit && ctx.allow_code_patches && is_code_bridge(&missing_bridge) {
-        let early_ret = build_early_return(ctx.ret_ty, ctx.ret_range, ctx.ret_brand_alias);
-        suggested_patches.push(RepairPatch {
-            edit_class: "add_guard",
-            patch: format!("if (!({missing_bridge})) {early_ret}"),
-            rationale: "Runtime guard directly closes the missing relational fact.".to_owned(),
-            insert_at: ctx.guard_anchor,
-        });
+        let early_ret = build_early_return(
+            ctx.ret_ty,
+            ctx.ret_range,
+            ctx.ret_brand_alias,
+            ctx.ret_is_branded,
+        );
+        let guard_patch = format!("if (!({missing_bridge})) {early_ret}");
+        if is_valid_ts_patch(&guard_patch) {
+            suggested_patches.push(RepairPatch {
+                edit_class: "add_guard",
+                patch: guard_patch,
+                rationale: "Runtime guard directly closes the missing relational fact.".to_owned(),
+                insert_at: ctx.guard_anchor,
+                insert_file: mk_file(ctx.guard_anchor),
+            });
+        }
         if !kind.starts_with("ranged")
             && let Some(allowed) = ctx.req_allowed_idents
             && bridge_idents_allowed_in_requires(&missing_bridge, allowed)
@@ -614,19 +656,23 @@ pub(crate) fn build_repair_packet(
             } else {
                 format!("requires({missing_bridge});")
             };
-            suggested_patches.push(RepairPatch {
-                edit_class: "strengthen_requires",
-                patch,
-                rationale:
-                    "Precondition closes the obligation (WARNING: strengthens API contract)."
-                        .to_owned(),
-                insert_at: ctx.req_anchor,
-            });
+            if is_valid_ts_patch(&patch) {
+                suggested_patches.push(RepairPatch {
+                    edit_class: "strengthen_requires",
+                    patch,
+                    rationale:
+                        "Precondition closes the obligation (WARNING: strengthens API contract)."
+                            .to_owned(),
+                    insert_at: ctx.req_anchor,
+                    insert_file: mk_file(ctx.req_anchor),
+                });
+            }
         }
     }
 
     RepairPacket {
         obligation_id,
+        file: ctx.file.to_owned(),
         fn_name: ctx.fn_name.to_owned(),
         kind,
         line,
@@ -644,21 +690,25 @@ fn build_early_return(
     ret_ty: Ty,
     ret_range: Option<(i128, i128)>,
     ret_brand_alias: Option<&str>,
+    ret_is_branded: bool,
 ) -> String {
-    if let Some(alias) = ret_brand_alias
-        && ret_ty.is_numeric()
-    {
-        let inner = match (ret_ty, ret_range) {
-            (Ty::I32, Some((lo, _))) => format!("{lo}"),
-            (Ty::U32, Some((lo, _))) => format!("u32({lo})"),
-            (Ty::I53, Some((lo, _))) => format!("i53({lo})"),
-            (Ty::I32, None) => "0".to_owned(),
-            (Ty::U32, None) => "u32(0)".to_owned(),
-            (Ty::I53, None) => "i53(0)".to_owned(),
-            (Ty::F64, _) => "0.0".to_owned(),
-            _ => "0".to_owned(),
-        };
-        return format!("return brand<{alias}>({inner});");
+    if ret_is_branded {
+        if let Some(alias) = ret_brand_alias
+            && ret_ty.is_numeric()
+        {
+            let inner = match (ret_ty, ret_range) {
+                (Ty::I32, Some((lo, _))) => format!("{lo}"),
+                (Ty::U32, Some((lo, _))) => format!("u32({lo})"),
+                (Ty::I53, Some((lo, _))) => format!("i53({lo})"),
+                (Ty::I32, None) => "0".to_owned(),
+                (Ty::U32, None) => "u32(0)".to_owned(),
+                (Ty::I53, None) => "i53(0)".to_owned(),
+                (Ty::F64, _) => "0.0".to_owned(),
+                _ => "0".to_owned(),
+            };
+            return format!("return brand<{alias}>({inner});");
+        }
+        return "fail(1, \"precondition failed\");".to_owned();
     }
     match (ret_ty, ret_range) {
         (Ty::I32, Some((lo, _))) => format!("return {lo};"),
@@ -705,6 +755,7 @@ impl<'a> FnVerifier<'a> {
         state: &Dbm,
         counter_dbm: Option<&Dbm>,
         override_vertex: Option<&[i128]>,
+        goal_check: Option<GoalCheck<'_>>,
         is_domain_limit: bool,
         missing_bridge: String,
         allow_code_patches: bool,
@@ -719,10 +770,12 @@ impl<'a> FnVerifier<'a> {
             .map(|m| self.make_anchor(m.fn_body_open_brace_end));
         let inv_anchor = self.loop_body_open_brace_end.map(|off| self.make_anchor(off));
         let ctx = PacketBuildCtx {
+            file: self.diags.file(),
             fn_name: self.fn_name,
             ret_ty: self.ret_ty,
             ret_range: self.ret_range,
             ret_brand_alias: self.packet_meta.and_then(|m| m.ret_brand_alias),
+            ret_is_branded: self.packet_meta.is_some_and(|m| m.ret_is_branded),
             facts: &self.facts,
             in_loop: self.in_loop,
             guard_anchor,
@@ -730,6 +783,7 @@ impl<'a> FnVerifier<'a> {
             inv_anchor,
             req_allowed_idents: self.packet_meta.map(|m| m.req_allowed_idents),
             override_vertex,
+            goal_check,
             allow_code_patches,
         };
         let pkt = build_repair_packet(
@@ -763,25 +817,60 @@ impl<'a> FnVerifier<'a> {
     ) {
         let b_s = self.pretty_expr(buf, false);
         let i_s = self.pretty_expr(index, true);
-        let goal = if width == 1 {
-            format!("{i_s} >= 0 && {i_s} < {b_s}.length")
+        let (lo_str, hi_str) = match index.ty {
+            Ty::U32 => (
+                String::new(),
+                if width == 1 {
+                    format!("{i_s} < u32({b_s}.length)")
+                } else {
+                    format!("u32({width}) <= u32({b_s}.length) && {i_s} <= u32({b_s}.length) - u32({width})")
+                },
+            ),
+            Ty::I53 => (
+                format!("{i_s} >= i53(0)"),
+                if width == 1 {
+                    format!("{i_s} < i53({b_s}.length)")
+                } else {
+                    format!("i53({width}) <= i53({b_s}.length) && {i_s} <= i53({b_s}.length) - i53({width})")
+                },
+            ),
+            _ => (
+                format!("{i_s} >= 0"),
+                if width == 1 {
+                    format!("{i_s} < {b_s}.length")
+                } else {
+                    format!("{width} <= {b_s}.length && {i_s} <= {b_s}.length - {width}")
+                },
+            ),
+        };
+        let full_goal = if lo_str.is_empty() {
+            hi_str.clone()
         } else {
-            format!("{i_s} >= 0 && {i_s} + {width} <= {b_s}.length")
+            format!("{lo_str} && {hi_str}")
         };
         let cti = build_buf_counter_dbm(state, buf, index, width, self.vmap);
         let (cdbm, bridge) = match &cti {
-            Some((d, b)) => (Some(d), b.clone()),
-            None => (None, goal.clone()),
+            Some((d, lo_ok, hi_ok)) => {
+                let b = match (*lo_ok || lo_str.is_empty(), *hi_ok) {
+                    (false, false) => full_goal.clone(),
+                    (true, false) => hi_str.clone(),
+                    (false, true) => lo_str.clone(),
+                    (true, true) => full_goal.clone(),
+                };
+                (Some(d), b)
+            }
+            None => (None, full_goal.clone()),
         };
         self.push_repair_packet(
             kind,
             line,
             col,
             label,
-            &goal,
+            &full_goal,
             state,
             cdbm,
             None,
+            Some(GoalCheck::Bounds { buf, index, width }),
             expr_is_domain_limit(index),
             bridge,
             true,
@@ -822,6 +911,7 @@ impl<'a> FnVerifier<'a> {
             "exact integer arithmetic",
             &goal,
             state,
+            None,
             None,
             None,
             is_dl,
@@ -895,6 +985,7 @@ impl<'a> FnVerifier<'a> {
             state,
             cdbm.as_ref(),
             None,
+            Some(GoalCheck::DivZero { op, left, right }),
             expr_is_domain_limit(right),
             bridge,
             true,
@@ -956,6 +1047,7 @@ impl<'a> FnVerifier<'a> {
             state,
             cdbm.as_ref(),
             None,
+            Some(GoalCheck::Subarray { base, start, end }),
             expr_is_domain_limit(start) || expr_is_domain_limit(end),
             bridge.clone(),
             true,
@@ -1028,6 +1120,7 @@ impl<'a> FnVerifier<'a> {
                     &sample,
                     cdbm.as_ref(),
                     None,
+                    Some(GoalCheck::Cond(e_cond)),
                     is_dl,
                     bridge.clone(),
                     !is_dl,
@@ -1047,6 +1140,8 @@ pub fn format_repair_packets_json(packets: &[RepairPacket]) -> String {
         }
         out.push_str("{\"id\":");
         push_json_str(&mut out, &p.obligation_id);
+        out.push_str(",\"file\":");
+        push_json_str(&mut out, &p.file);
         out.push_str(",\"fn\":");
         push_json_str(&mut out, &p.fn_name);
         out.push_str(",\"kind\":");
@@ -1084,9 +1179,11 @@ pub fn format_repair_packets_json(packets: &[RepairPacket]) -> String {
             out.push_str(",\"rationale\":");
             push_json_str(&mut out, &sp.rationale);
             if let Some(a) = sp.insert_at {
+                out.push_str(",\"insertAt\":{\"file\":");
+                push_json_str(&mut out, sp.insert_file.as_deref().unwrap_or(&p.file));
                 let _ = write!(
                     out,
-                    ",\"insertAt\":{{\"start\":{},\"end\":{},\"line\":{},\"col\":{}}}",
+                    ",\"start\":{},\"end\":{},\"line\":{},\"col\":{}}}",
                     a.start, a.end, a.line, a.col
                 );
             } else {
@@ -1100,10 +1197,25 @@ pub fn format_repair_packets_json(packets: &[RepairPacket]) -> String {
     out
 }
 
-/// Format verified facts at a given source line (`--facts-at <line>`).
+/// Format verified facts at a given source line (`--facts-at [file:]<line>`).
 pub fn format_facts_at_line(snapshots: &[LineFacts], target_line: u32) -> String {
+    format_facts_at_file_line(snapshots, None, target_line)
+}
+
+/// Format verified facts matching an optional file suffix and target line (`--facts-at file.ibx.ts:42`).
+pub fn format_facts_at_file_line(
+    snapshots: &[LineFacts],
+    file_filter: Option<&str>,
+    target_line: u32,
+) -> String {
     let mut best: Option<&LineFacts> = None;
     for s in snapshots {
+        if let Some(ff) = file_filter
+            && s.file != ff
+            && !s.file.ends_with(ff)
+        {
+            continue;
+        }
         if s.line == target_line {
             best = Some(s);
             break;
@@ -1116,8 +1228,8 @@ pub fn format_facts_at_line(snapshots: &[LineFacts], target_line: u32) -> String
         return format!("No verified DBM facts recorded near line {target_line}.\n");
     };
     let mut out = format!(
-        "ibex-ts facts @ line {} (fn `{}`):\n",
-        snap.line, snap.fn_name
+        "ibex-ts facts @ {}:{} (fn `{}`):\n",
+        snap.file, snap.line, snap.fn_name
     );
     if snap.facts.is_empty() {
         out.push_str("  (top — no tight scalar/relational bounds)\n");

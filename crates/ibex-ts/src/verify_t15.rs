@@ -523,6 +523,16 @@ fn eval_finite_expr(
             _ => eval_finite_expr(arg, env, violations),
         },
         ExprKind::RangedCheck { expr, .. } => eval_finite_expr(expr, env, violations),
+        ExprKind::Clamp { val, lo, hi, .. } if e.ty == Ty::F64 => {
+            let v = eval_finite_expr(val, env, violations);
+            let l = eval_finite_expr(lo, env, violations);
+            let h = eval_finite_expr(hi, env, violations);
+            if v.finite && l.finite && h.finite && l.lo <= h.hi {
+                FloatInterval::finite_range(l.lo.max(v.lo.min(h.lo)), h.hi.min(v.hi.max(l.hi)))
+            } else {
+                FloatInterval::TOP
+            }
+        }
         ExprKind::Un { op: UnOp::Neg, arg } => eval_finite_expr(arg, env, violations).neg_iv(),
         ExprKind::Bin { op, left, right } if e.ty == Ty::F64 => {
             let l = eval_finite_expr(left, env, violations);

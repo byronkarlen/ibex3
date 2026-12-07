@@ -789,7 +789,7 @@ impl<'a> JsEmitter<'a> {
                 right,
                 unchecked,
             } => {
-                if *unchecked && self.allow_unchecked() {
+                if *unchecked && !self.in_old_eval && self.allow_unchecked() {
                     match op {
                         IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
                             let sym = if *op == IntDivOp::CheckedIdiv { "/" } else { "%" };
@@ -1069,7 +1069,7 @@ impl<'a> JsEmitter<'a> {
                 index,
                 unchecked,
             } => {
-                if *unchecked && self.allow_unchecked() {
+                if *unchecked && !self.in_old_eval && self.allow_unchecked() {
                     self.emit_expr(buf);
                     self.out.push('[');
                     self.emit_expr_num(index);
@@ -1249,6 +1249,9 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(value);
                 self.out.push(')');
             }
+            ExprKind::ValueArrayPop { arr } => self.emit_va_pop_js(arr),
+            ExprKind::ValueArrayClear { arr } => self.emit_va_clear_js(arr),
+            ExprKind::Clamp { val, lo, hi, unchecked } => self.emit_clamp_js(val, lo, hi, *unchecked),
             ExprKind::BytesLit(bytes) => {
                 let idx = self.byte_lits.len();
                 self.byte_lits.push(bytes.clone());
@@ -1270,7 +1273,7 @@ impl<'a> JsEmitter<'a> {
                 end,
                 unchecked,
             } => {
-                if *unchecked && self.allow_unchecked() {
+                if *unchecked && !self.in_old_eval && self.allow_unchecked() {
                     self.emit_expr(base);
                     self.out.push_str(".subarray(");
                     self.emit_expr(start);
@@ -1337,29 +1340,14 @@ impl<'a> JsEmitter<'a> {
                 lo,
                 hi,
                 body,
-            } => {
-                let vname = js_local_name(self.func, *var);
-                self.out.push_str("((__qlo, __qhi) => { for (let ");
-                self.out.push_str(&vname);
-                self.out.push_str(" = __qlo; ");
-                self.out.push_str(&vname);
-                self.out.push_str(" < __qhi; ");
-                self.out.push_str(&vname);
-                if *is_forall {
-                    self.out.push_str("++) { if (!(");
-                    self.emit_expr(body);
-                    self.out.push_str(")) return false; } return true; })(");
-                } else {
-                    self.out.push_str("++) { if (");
-                    self.emit_expr(body);
-                    self.out.push_str(") return true; } return false; })(");
-                }
-                self.emit_expr_num(lo);
-                self.out.push_str(", ");
-                self.emit_expr_num(hi);
-                self.out.push(')');
-            }
-            ExprKind::RangedCheck { expr, .. } => self.emit_expr(expr),
+            } => self.emit_quantifier_js(*is_forall, *var, lo, hi, body),
+            ExprKind::RangedCheck {
+                expr,
+                lo,
+                hi,
+                runtime_checked,
+                unchecked,
+            } => self.emit_ranged_check_js(expr, *lo, *hi, *runtime_checked, *unchecked),
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {
                 self.out.push('0');
             }

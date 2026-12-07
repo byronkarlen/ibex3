@@ -7,7 +7,6 @@
 use std::fmt::Write as _;
 
 use crate::emit_c::{FnCEmitter, c_type};
-use crate::emit_c_expr::{write_c_byte_string, write_const_table_elems};
 use crate::ir::*;
 use crate::types::Ty;
 
@@ -21,7 +20,7 @@ impl<'a> FnCEmitter<'a> {
         let mut olds: Vec<(usize, &Expr)> = Vec::new();
         collect_old_exprs_stmts(&self.func.body, &mut olds);
         for (key, inner) in olds {
-            if expr_uses_non_param_local(inner, self.func) {
+            if inner.ty.is_buffer() || expr_uses_non_param_local(inner, self.func) {
                 continue;
             }
             let val = self.eval_expr(inner);
@@ -139,7 +138,7 @@ impl<'a> FnCEmitter<'a> {
     }
 }
 
-fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
+pub(crate) fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
     match &e.kind {
         ExprKind::Local(l) => !func.locals[l.0 as usize].is_param,
         ExprKind::Bin { left, right, .. }
@@ -172,12 +171,20 @@ fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => expr_uses_non_param_local(arg, func),
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
+            ..
         } => {
             expr_uses_non_param_local(cond, func)
                 || expr_uses_non_param_local(then_expr, func)
@@ -292,11 +299,19 @@ fn collect_old_exprs<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Expr)>) {
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => collect_old_exprs(arg, out),
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
+        }
+        | ExprKind::Clamp {
+            val: cond,
+            lo: then_expr,
+            hi: else_expr,
+            ..
         } => {
             collect_old_exprs(cond, out);
             collect_old_exprs(then_expr, out);
@@ -465,8 +480,29 @@ pub(crate) fn c_va_u_push_fn(name: &str, prefix: &str) -> String {
     }
 }
 
-/// Emit ISO C11 `_Static_assert` layout & field-type fingerprint for an exported flat POD struct
-/// (LLP 0017.006 §3.1.2) so any hypothetical cross-header name collision fails compilation hard.
+pub(crate) fn c_pod_union_guard(name: &str, prefix: &str) -> String {
+    match c_type_tag(prefix) {
+        None => format!("IBX_U_{name}_DEFINED"),
+        Some(tag) => format!("IBX_U_{tag}__{name}_DEFINED"),
+    }
+}
+
+pub(crate) fn c_pod_va_guard(name: &str, prefix: &str) -> String {
+    match c_type_tag(prefix) {
+        None => format!("IBX_VA_{name}_DEFINED"),
+        Some(tag) => format!("IBX_VA_{tag}__{name}_DEFINED"),
+    }
+}
+
+pub(crate) fn c_pod_va_u_guard(name: &str, prefix: &str) -> String {
+    match c_type_tag(prefix) {
+        None => format!("IBX_VA_U_{name}_DEFINED"),
+        Some(tag) => format!("IBX_VA_U_{tag}__{name}_DEFINED"),
+    }
+}
+
+/// Emit ISO C11 `_Static_assert` + C++17 `static_assert` layout & field-type fingerprint for an
+/// exported flat POD struct (`LLP 0017.007 §3.2`) so cross-header collisions fail compilation hard in both C11 and C++17.
 pub(crate) fn emit_c_pod_static_assert(
     s: &crate::types::StructDef,
     prefix: &str,
@@ -477,17 +513,20 @@ pub(crate) fn emit_c_pod_static_assert(
     }
     let cname = c_pod_struct_name(&s.name, prefix);
     let mut layout_checks = vec![format!("sizeof({cname}) == {}u", s.c_size)];
-    let mut type_checks = Vec::with_capacity(s.fields.len());
+    let mut c_type_checks = Vec::with_capacity(s.fields.len());
+    let mut cpp_type_checks = Vec::with_capacity(s.fields.len());
     for f in &s.fields {
         layout_checks.push(format!("offsetof({cname}, f_{}) == {}u", f.name, f.c_offset));
         let cty = crate::emit_c_rt::c_scalar_ty(f.ty);
-        type_checks.push(format!("_Generic((({cname} *)0)->f_{}, {cty}: 1, default: 0)", f.name));
+        c_type_checks.push(format!("_Generic((({cname} *)0)->f_{}, {cty}: 1, default: 0)", f.name));
+        cpp_type_checks.push(format!("std::is_same<decltype((({cname} *)0)->f_{}), {cty}>::value", f.name));
     }
     let layout_cond = layout_checks.join(" && ");
     let _ = writeln!(
         out,
-        "#ifdef __cplusplus\nstatic_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\n#else\n_Static_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\n_Static_assert({}, \"ibex-ts POD field type mismatch\");\n#endif",
-        type_checks.join(" && ")
+        "#ifdef __cplusplus\nstatic_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\nstatic_assert({}, \"ibex-ts POD field type mismatch\");\n#else\n_Static_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\n_Static_assert({}, \"ibex-ts POD field type mismatch\");\n#endif",
+        cpp_type_checks.join(" && "),
+        c_type_checks.join(" && ")
     );
 }
 
@@ -541,16 +580,25 @@ pub(crate) fn emit_type_defs(
             let ready = u.arms.iter().all(|a| emitted_s[a.struct_id.0 as usize]);
             if ready {
                 let uname = c_pod_union_name(&u.name, prefix);
+                let uguard = c_pod_union_guard(&u.name, prefix);
+                let _ = writeln!(out, "#ifndef {uguard}\n#define {uguard}");
                 let _ = writeln!(out, "typedef struct {{");
                 let _ = writeln!(out, "    int32_t kind;");
                 let _ = writeln!(out, "    union {{");
+                let mut arm_checks = vec![format!("offsetof({uname}, kind) == 0u")];
                 for a in &u.arms {
                     let arm_s = module.types.struct_def(a.struct_id);
                     let arm_cname = c_pod_struct_name(&arm_s.name, prefix);
                     let _ = writeln!(out, "        {arm_cname} arm_{};", a.tag);
+                    arm_checks.push(format!("sizeof((({uname} *)0)->u.arm_{}) == sizeof({arm_cname})", a.tag));
                 }
                 let _ = writeln!(out, "    }} u;");
-                let _ = writeln!(out, "}} {uname};\n");
+                let _ = writeln!(out, "}} {uname};\n#endif");
+                let cond = arm_checks.join(" && ");
+                let _ = writeln!(
+                    out,
+                    "#ifdef __cplusplus\nstatic_assert({cond}, \"ibex-ts union layout mismatch\");\n#else\n_Static_assert({cond}, \"ibex-ts union layout mismatch\");\n#endif\n"
+                );
                 emitted_u[idx] = true;
                 progress = true;
             }
@@ -566,8 +614,10 @@ pub(crate) fn emit_type_defs(
     for s in &module.types.structs {
         let sc = c_pod_struct_name(&s.name, prefix);
         let va = c_pod_va_name(&s.name, prefix);
+        let vguard = c_pod_va_guard(&s.name, prefix);
         let new_fn = c_va_new_fn(&s.name, prefix);
         let push_fn = c_va_push_fn(&s.name, prefix);
+        let _ = writeln!(out, "#ifndef {vguard}\n#define {vguard}");
         let _ = writeln!(
             out,
             "typedef struct {{ {sc} *ptr; uint32_t len; uint32_t cap; }} {va};"
@@ -578,14 +628,20 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "IBX_INLINE uint32_t {push_fn}({va} *a, {sc} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof({sc})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        {sc} *np = ({sc} *)realloc(a->ptr, (size_t)nc * sizeof({sc}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n"
+            "IBX_INLINE uint32_t {push_fn}({va} *a, {sc} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof({sc})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        {sc} *np = ({sc} *)realloc(a->ptr, (size_t)nc * sizeof({sc}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n#endif"
+        );
+        let _ = writeln!(
+            out,
+            "#ifdef __cplusplus\nstatic_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
     for u in &module.types.unions {
         let uc = c_pod_union_name(&u.name, prefix);
         let va = c_pod_va_u_name(&u.name, prefix);
+        let vguard = c_pod_va_u_guard(&u.name, prefix);
         let new_fn = c_va_u_new_fn(&u.name, prefix);
         let push_fn = c_va_u_push_fn(&u.name, prefix);
+        let _ = writeln!(out, "#ifndef {vguard}\n#define {vguard}");
         let _ = writeln!(
             out,
             "typedef struct {{ {uc} *ptr; uint32_t len; uint32_t cap; }} {va};"
@@ -596,7 +652,111 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "IBX_INLINE uint32_t {push_fn}({va} *a, {uc} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof({uc})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        {uc} *np = ({uc} *)realloc(a->ptr, (size_t)nc * sizeof({uc}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n"
+            "IBX_INLINE uint32_t {push_fn}({va} *a, {uc} v, int32_t *out, const char **ibx_msg) {{\n    if (a->len >= 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n    if (a->len >= a->cap) {{\n        if (a->cap > 0x7fffffffu) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        uint32_t nc = a->cap ? a->cap * 2u : 16u;\n        if ((uint64_t)nc > (uint64_t)SIZE_MAX / sizeof({uc})) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        {uc} *np = ({uc} *)realloc(a->ptr, (size_t)nc * sizeof({uc}));\n        if (!np) IBX_RET_TRAP(IBX_TRAP_ALLOC, \"oom\");\n        a->ptr = np;\n        a->cap = nc;\n    }}\n    a->ptr[a->len++] = v;\n    *out = (int32_t)a->len;\n    return IBX_OK;\n}}\n#endif"
         );
+        let _ = writeln!(
+            out,
+            "#ifdef __cplusplus\nstatic_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+        );
+    }
+}
+
+pub(crate) fn write_c_byte_string(bytes: &[u8], out: &mut String) {
+    out.push('"');
+    for &b in bytes {
+        let _ = write!(out, "\\x{b:02x}");
+    }
+    out.push('"');
+}
+
+pub(crate) fn write_const_table_elems(data: &ConstTableData, out: &mut String) {
+    match data {
+        ConstTableData::F64(vals) => {
+            if vals.is_empty() {
+                out.push_str("0.0");
+                return;
+            }
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if v.is_nan() {
+                    out.push_str("NAN");
+                } else if v.is_infinite() {
+                    out.push_str(if *v < 0.0 { "(-INFINITY)" } else { "INFINITY" });
+                } else {
+                    let s = format!("{v:?}");
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        out.push_str(&s);
+                    } else {
+                        let _ = write!(out, "{s}.0");
+                    }
+                }
+            }
+        }
+        ConstTableData::F32(vals) => {
+            if vals.is_empty() {
+                out.push_str("0.0f");
+                return;
+            }
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let d = *v as f64;
+                if d.is_nan() {
+                    out.push_str("NAN");
+                } else if d.is_infinite() {
+                    out.push_str(if d < 0.0 { "(-INFINITY)" } else { "INFINITY" });
+                } else {
+                    let s = format!("{d:?}");
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        let _ = write!(out, "(float){s}");
+                    } else {
+                        let _ = write!(out, "(float){s}.0");
+                    }
+                }
+            }
+        }
+        ConstTableData::I32(vals) => {
+            if vals.is_empty() {
+                out.push('0');
+                return;
+            }
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if *v == i32::MIN {
+                    out.push_str("(-2147483647 - 1)");
+                } else {
+                    let _ = write!(out, "{v}");
+                }
+            }
+        }
+        ConstTableData::U32(vals) => {
+            if vals.is_empty() {
+                out.push_str("0u");
+                return;
+            }
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{v}u");
+            }
+        }
+        ConstTableData::U8(vals) => {
+            if vals.is_empty() {
+                out.push_str("0u");
+                return;
+            }
+            for (i, v) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{v}u");
+            }
+        }
     }
 }

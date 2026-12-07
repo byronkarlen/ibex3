@@ -187,6 +187,8 @@ fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => collect_direct_callees_expr(arg, out),
         ExprKind::Ternary {
             cond,
@@ -200,6 +202,12 @@ fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray {
             base, start, end, ..
+        }
+        | ExprKind::Clamp {
+            val: base,
+            lo: start,
+            hi: end,
+            ..
         } => {
             collect_direct_callees_expr(base, out);
             collect_direct_callees_expr(start, out);
@@ -421,16 +429,36 @@ fn subst_expr_inner(e: &Expr, map: &BTreeMap<LocalId, &Expr>) -> Expr {
             then_expr: Box::new(subst_expr_inner(then_expr, map)),
             else_expr: Box::new(subst_expr_inner(else_expr, map)),
         },
-        ExprKind::RangedCheck { expr, lo, hi } => ExprKind::RangedCheck {
+        ExprKind::RangedCheck {
+            expr,
+            lo,
+            hi,
+            runtime_checked,
+            unchecked,
+        } => ExprKind::RangedCheck {
             expr: Box::new(subst_expr_inner(expr, map)),
             lo: *lo,
             hi: *hi,
+            runtime_checked: *runtime_checked,
+            unchecked: *unchecked,
+        },
+        ExprKind::Clamp {
+            val,
+            lo,
+            hi,
+            unchecked,
+        } => ExprKind::Clamp {
+            val: Box::new(subst_expr_inner(val, map)),
+            lo: Box::new(subst_expr_inner(lo, map)),
+            hi: Box::new(subst_expr_inner(hi, map)),
+            unchecked: *unchecked,
         },
         other => other.clone(),
     };
     Expr {
         ty: e.ty,
         span: e.span,
+        brand: e.brand,
         kind,
     }
 }
@@ -731,10 +759,15 @@ fn collect_small_lits_expr(e: &Expr, out: &mut BTreeSet<i128>) {
         ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
             collect_small_lits_expr(arg, out);
         }
-        ExprKind::RangedCheck { expr, lo, hi } => {
+        ExprKind::RangedCheck { expr, lo, hi, .. } => {
             out.insert(*lo);
             out.insert(*hi);
             collect_small_lits_expr(expr, out);
+        }
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            collect_small_lits_expr(val, out);
+            collect_small_lits_expr(lo, out);
+            collect_small_lits_expr(hi, out);
         }
         _ => {}
     }
@@ -903,7 +936,20 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::StrSlice { .. }
         | ExprKind::NewTypedArray { .. }
         | ExprKind::NewValueArray { .. }
-        | ExprKind::ValueArrayPush { .. } => true,
+        | ExprKind::ValueArrayPush { .. }
+        | ExprKind::ValueArrayPop { .. } => true,
+        ExprKind::ValueArrayClear { arr } => expr_has_direct_trap(arr),
+        ExprKind::Clamp {
+            val,
+            lo,
+            hi,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(val)
+                || expr_has_direct_trap(lo)
+                || expr_has_direct_trap(hi)
+        }
         ExprKind::Subarray {
             base,
             start,
@@ -970,8 +1016,13 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::RangedCheck { expr: arg, .. } => expr_has_direct_trap(arg),
+        | ExprKind::LengthGet { buf: arg } => expr_has_direct_trap(arg),
+        ExprKind::RangedCheck {
+            expr: arg,
+            runtime_checked,
+            unchecked,
+            ..
+        } => (*runtime_checked && !*unchecked) || expr_has_direct_trap(arg),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -1261,63 +1312,6 @@ where
     }
 }
 
-/// Build a counterexample DBM (`state ∧ (index < 0 ∨ index >= len)`) for a residual bounds check
-/// so `RepairPacket` can extract a concrete integer vertex directly from the zone!
-pub(crate) fn build_buf_counter_dbm(
-    state: &Dbm,
-    buf: &Expr,
-    index: &Expr,
-    width: u32,
-    vmap: &FnVarMap,
-) -> Option<(Dbm, String)> {
-    let bref = match buf.kind {
-        ExprKind::Local(l) => BufRef::Local(l),
-        ExprKind::Global(g) => BufRef::Global(g),
-        _ => return None,
-    };
-    let &len_v = vmap.len_var.get(&bref)?;
-    let lv = eval_lin_expr(index, state, vmap)?;
-    let lname = &vmap.names[len_v];
-    let iname = &vmap.names[lv.var];
-    let w = width as i128;
-
-    // Check both upper violation (`index + width > len`) and lower violation (`index < 0`)
-    // so the emitted bridge closes EVERY failing side in one mechanical splice!
-    let mut upper = state.clone();
-    upper.add_diff(len_v, lv.var, lv.off + w - 1);
-    let mut lower = state.clone();
-    let lo_ok = if lv.var == 0 {
-        lv.off >= 0
-    } else {
-        lower.add_upper(lv.var, -1 - lv.off);
-        lower.is_bottom()
-    };
-    let hi_ok = upper.is_bottom();
-    let fmt_lin = |off: i128| -> String {
-        if lv.var == 0 {
-            off.to_string()
-        } else if off == 0 {
-            iname.clone()
-        } else if off > 0 {
-            format!("{iname} + {off}")
-        } else {
-            format!("{iname} - {}", -off)
-        }
-    };
-    let lo_str = format!("{} >= 0", fmt_lin(lv.off));
-    let hi_str = if w == 1 {
-        format!("{} < {lname}", fmt_lin(lv.off))
-    } else {
-        format!("{} <= {lname}", fmt_lin(lv.off + w))
-    };
-    match (lo_ok, hi_ok) {
-        (false, false) => Some((upper, format!("{lo_str} && {hi_str}"))),
-        (true, false) => Some((upper, hi_str)),
-        (false, true) => Some((lower, lo_str)),
-        (true, true) => None,
-    }
-}
-
 /// Prove `decreases(measure)` on a `while` loop:
 /// 1. Under `body_in`, `measure >= 0`,
 /// 2. After executing one body iteration from a symbolic snapshot `m0 = measure`, `measure' < m0`
@@ -1406,6 +1400,7 @@ fn prove_diff_measure_decreases(
         union_tag_var: vmap.union_tag_var.clone(),
         union_field_var: vmap.union_field_var.clone(),
         struct_field_ranges: vmap.struct_field_ranges.clone(),
+        global_ranges: vmap.global_ranges.clone(),
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         names: ext_names,

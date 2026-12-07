@@ -16,12 +16,14 @@ mod check_expr;
 mod check_refine;
 mod check_spec;
 mod check_stmt;
+mod check_v010;
 mod check_v02;
 pub mod diag;
 pub mod emit_bundle;
 pub mod emit_c;
 mod emit_c_contracts;
 mod emit_c_expr;
+mod emit_c_old;
 pub mod emit_c_rt;
 pub mod emit_js;
 mod emit_js_rt;
@@ -36,6 +38,7 @@ pub mod ir;
 pub mod module_link;
 mod monomorph;
 pub mod prelude_js;
+mod repair_cti;
 pub mod repair_packet;
 pub mod self_audit;
 pub mod spec_guard;
@@ -49,6 +52,7 @@ pub mod verify_t1;
 pub mod verify_t15;
 mod verify_t1_eval;
 mod verify_t1_loops;
+mod verify_v010;
 
 pub use certify::{CertReport, FnCertEntry, LoopCertEntry, certify_module};
 pub use check::check_source;
@@ -68,8 +72,8 @@ pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_
 pub use emit_swift::{emit_modulemap, emit_swift};
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
 pub use repair_packet::{
-    LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_line,
-    format_repair_packets_json,
+    LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_file_line,
+    format_facts_at_line, format_repair_packets_json,
 };
 pub use self_audit::{SelfAuditOptions, SelfAuditReport, SelfAuditViolation, self_audit_module};
 pub use spec_guard::{
@@ -103,12 +107,28 @@ pub fn check_and_certify_path(
     entry_path: &std::path::Path,
     strict_certify: bool,
 ) -> Result<CheckedModule, Vec<Diagnostic>> {
-    let linked = link_module_path(entry_path)?;
-    match check_and_certify(&linked.entry_name, &linked.combined, strict_certify) {
-        Ok(cm) => Ok(cm),
-        Err(mut diags) => {
+    check_and_certify_path_with_report(entry_path, strict_certify).map_err(|(diags, _)| diags)
+}
+
+/// Link, check, and certify `entry_path`, preserving the remapped `CertReport` (including
+/// `repair_packets` and `line_facts` with file-accurate `insertAt` byte spans) even on hard
+/// certification failure (`LLP 0017.007 §4.1`).
+pub fn check_and_certify_path_with_report(
+    entry_path: &std::path::Path,
+    strict_certify: bool,
+) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
+    let linked = link_module_path(entry_path).map_err(|d| (d, None))?;
+    match check_and_certify_with_report(&linked.entry_name, &linked.combined, strict_certify) {
+        Ok(mut cm) => {
+            linked.remap_report(&mut cm.report);
+            Ok(cm)
+        }
+        Err((mut diags, mut maybe_report)) => {
             linked.remap_diagnostics(&mut diags);
-            Err(diags)
+            if let Some(ref mut rep) = maybe_report {
+                linked.remap_report(rep);
+            }
+            Err((diags, maybe_report))
         }
     }
 }
@@ -121,17 +141,31 @@ pub fn check_and_certify(
     src: &str,
     strict_certify: bool,
 ) -> Result<CheckedModule, Vec<Diagnostic>> {
+    check_and_certify_with_report(filename, src, strict_certify).map_err(|(diags, _)| diags)
+}
+
+/// Same as [`check_and_certify`], but returns `Option<CertReport>` alongside `Vec<Diagnostic>`
+/// on failure so `--explain` and `--facts-at` work on hard certification and `Ranged` errors.
+/// Suppresses `repair_packets` whenever type errors occurred so ill-typed partial IR cannot propose
+/// malformed patches (`LLP 0017.007 §4.1`).
+pub fn check_and_certify_with_report(
+    filename: &str,
+    src: &str,
+    strict_certify: bool,
+) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
     let (maybe_module, mut type_diags) = check::check_source_with_partial(filename, src);
     let Some(mut module) = maybe_module else {
-        return Err(type_diags);
+        return Err((type_diags, None));
     };
-    let report = certify_module(&mut module, src, strict_certify);
+    let mut report = certify_module(&mut module, src, strict_certify);
     if !type_diags.is_empty() {
-        type_diags.extend(report.diagnostics);
-        return Err(type_diags);
+        type_diags.extend(report.diagnostics.clone());
+        report.repair_packets.clear();
+        return Err((type_diags, Some(Box::new(report))));
     }
     if !report.certified_ok {
-        return Err(report.diagnostics);
+        let diags = report.diagnostics.clone();
+        return Err((diags, Some(Box::new(report))));
     }
     Ok(CheckedModule {
         module,
@@ -185,3 +219,5 @@ mod v05_verify_tests;
 mod v06_v07_tests;
 #[cfg(test)]
 mod v09_tests;
+#[cfg(test)]
+mod v010_tests;

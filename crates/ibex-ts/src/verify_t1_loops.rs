@@ -630,6 +630,14 @@ impl FnVarMap {
                 }
             }
         }
+        let mut global_ranges = BTreeMap::new();
+        for g in &module.globals {
+            if g.is_const
+                && let Some(r) = g.range
+            {
+                global_ranges.insert(g.id, r);
+            }
+        }
 
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
@@ -732,6 +740,7 @@ impl FnVarMap {
             union_tag_var,
             union_field_var,
             struct_field_ranges,
+            global_ranges,
             local_struct_id,
             result_var,
             names,
@@ -1000,8 +1009,15 @@ fn collect_old_local_ids_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
         }
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => {
             collect_old_local_ids_expr(arg, out);
+        }
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            collect_old_local_ids_expr(val, out);
+            collect_old_local_ids_expr(lo, out);
+            collect_old_local_ids_expr(hi, out);
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_old_local_ids_expr(lo, out);

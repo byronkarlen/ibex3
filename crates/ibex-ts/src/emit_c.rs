@@ -51,7 +51,9 @@ impl Default for CEmitOptions {
 /// Emit a complete standalone or embeddable strict ISO C11 translation unit from `TypedIR`.
 pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     let recursive_fns = compute_recursive_fns(module);
-    let uses_alloc = crate::emit_c_expr::module_uses_alloc(module);
+    let uses_alloc = crate::emit_c_expr::module_uses_alloc(module)
+        || (opts.contracts == ContractMode::Check
+            && crate::emit_c_old::module_uses_old_buf_snaps(module));
     let mut out = String::with_capacity(module.functions.len() * 1024 + 8192);
     out.push_str(IBX_KERNEL_H);
     if uses_alloc {
@@ -77,6 +79,8 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             ptr_aliases: Vec::new(),
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
+            old_param_snaps: Vec::new(),
+            in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
             tmp_counter: 0,
@@ -188,7 +192,7 @@ pub(crate) fn c_impl_symbol(f: &Function) -> String {
     format!("ibx_impl_{}_{}", f.id.0, f.name)
 }
 
-fn emit_impl_signature(
+pub(crate) fn emit_impl_signature(
     module: &Module,
     f: &Function,
     prefix: &str,
@@ -288,6 +292,8 @@ fn emit_fn_prototypes(
             ptr_aliases: Vec::new(),
             slab_aliases: Vec::new(),
             old_snapshots: Vec::new(),
+            old_param_snaps: Vec::new(),
+            in_old_eval: false,
             cur_result_var: None,
             while_measures: Vec::new(),
             tmp_counter: 0,
@@ -322,6 +328,8 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) ptr_aliases: Vec<(BufRef, String)>,
     pub(crate) slab_aliases: Vec<(BufRef, String, String, String, String)>,
     pub(crate) old_snapshots: Vec<(usize, String)>,
+    pub(crate) old_param_snaps: Vec<(LocalId, String)>,
+    pub(crate) in_old_eval: bool,
     pub(crate) cur_result_var: Option<String>,
     pub(crate) while_measures: Vec<(String, String)>,
     pub(crate) tmp_counter: u32,
@@ -363,6 +371,23 @@ impl<'a> FnCEmitter<'a> {
     }
 
     fn emit_impl_fn(&mut self) {
+        let mut req_prefix = 0usize;
+        while req_prefix < self.func.body.len() {
+            match &self.func.body[req_prefix] {
+                Stmt::Contract {
+                    kind: ContractKind::Requires | ContractKind::Ensures,
+                    ..
+                } => req_prefix += 1,
+                _ => break,
+            }
+        }
+        if self.opts.contracts == ContractMode::Check {
+            let targets = crate::emit_c_old::collect_old_snapshot_targets(self.func);
+            if !targets.is_empty() {
+                self.emit_impl_fn_with_old_snaps(&targets, req_prefix);
+                return;
+            }
+        }
         let is_rec = self.is_fn_recursive(self.func.id);
         emit_impl_signature(
             self.module,
@@ -386,25 +411,15 @@ impl<'a> FnCEmitter<'a> {
         }
         // Emit leading `requires(...)` checks BEFORE `old(...)` snapshots so invalid inputs trap
         // on `requires` rather than trapping while evaluating `old(buf[0])`!
-        let mut req_prefix = 0usize;
-        while req_prefix < self.func.body.len() {
-            match &self.func.body[req_prefix] {
-                Stmt::Contract {
-                    kind: ContractKind::Requires,
-                    cond,
-                    label,
-                    ..
-                } => {
-                    self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
-                    req_prefix += 1;
-                }
-                Stmt::Contract {
-                    kind: ContractKind::Ensures,
-                    ..
-                } => {
-                    req_prefix += 1;
-                }
-                _ => break,
+        for stmt in &self.func.body[..req_prefix] {
+            if let Stmt::Contract {
+                kind: ContractKind::Requires,
+                cond,
+                label,
+                ..
+            } = stmt
+            {
+                self.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
             }
         }
         self.emit_fn_contract_entry();
@@ -416,7 +431,7 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n\n");
     }
 
-    fn emit_impl_disjoint_guard(&mut self, a: LocalId, b: LocalId) {
+    pub(crate) fn emit_impl_disjoint_guard(&mut self, a: LocalId, b: LocalId) {
         let a_ty = self.func.locals[a.0 as usize].ty;
         let b_ty = self.func.locals[b.0 as usize].ty;
         let ae = format!("l_{}", a.0);
@@ -698,7 +713,7 @@ impl<'a> FnCEmitter<'a> {
         }
     }
 
-    fn emit_stmts(&mut self, stmts: &[Stmt]) {
+    pub(crate) fn emit_stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             self.emit_stmt(s);
         }

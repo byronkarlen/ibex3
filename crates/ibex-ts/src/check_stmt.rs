@@ -64,6 +64,16 @@ impl Checker {
                                 .type_annotation
                                 .as_ref()
                                 .and_then(|a| self.extract_type_brand(&a.type_annotation));
+                            // Compile-time `const LAYOUT = [...] as const` slab layout descriptor (LLP 0017.007 §2.5).
+                            if is_const
+                                && d.type_annotation.is_none()
+                                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+                            {
+                                if let Some(scope) = ctx.slab_layouts.last_mut() {
+                                    scope.insert(sym, entries);
+                                }
+                                continue;
+                            }
                             // Zero-copy bindable `SlabView` row cursor: `const row = slab.at(i)` or `const row = slab[i]`!
                             if let Some(cursor) = self.try_match_slab_row_expr(init_ast, ctx, out) {
                                 if let Some(dt) = declared {
@@ -385,11 +395,7 @@ impl Checker {
                 self.expect_type(Ty::Bool, e.ty, t.span().start, "`for` condition");
                 e
             }
-            None => Expr {
-                ty: Ty::Bool,
-                span: f.span.start,
-                kind: ExprKind::LitBool(true),
-            },
+            None => Expr::unbranded(Ty::Bool, f.span.start, ExprKind::LitBool(true)),
         };
         let mut body = Vec::new();
         ctx.loop_depth += 1;
@@ -927,11 +933,7 @@ impl Checker {
                     init: idx,
                     span,
                 });
-                Expr {
-                    ty: ctx.local(tid).ty,
-                    span,
-                    kind: ExprKind::Local(tid),
-                }
+                Expr::unbranded(ctx.local(tid).ty, span, ExprKind::Local(tid))
             }
         };
         Some(SlabRowCursor {
@@ -1012,6 +1014,7 @@ impl Checker {
                     init: Expr {
                         ty: fty,
                         span: pspan,
+                        brand: fbrand,
                         kind: ExprKind::SlabAtField {
                             slab: Box::new(cursor.slab.clone()),
                             struct_id: cursor.struct_id,
@@ -1042,11 +1045,7 @@ impl Checker {
                         init,
                         span,
                     });
-                    Expr {
-                        ty: Ty::Struct(sid),
-                        span,
-                        kind: ExprKind::Local(tid),
-                    }
+                    Expr::unbranded(Ty::Struct(sid), span, ExprKind::Local(tid))
                 };
                 (base, sid, None)
             }
@@ -1116,6 +1115,7 @@ impl Checker {
             let bsym = self.interner.intern(&bind_name);
             let lid = ctx.add_local(bind_name, bsym, fty, is_const, false);
             ctx.locals[lid.0 as usize].range = frange;
+            ctx.locals[lid.0 as usize].brand = fbrand;
             if let Some(b) = fbrand {
                 ctx.local_brands.insert(lid, b);
             }
@@ -1124,6 +1124,7 @@ impl Checker {
                     Expr {
                         ty: Ty::I32,
                         span: pspan,
+                        brand: None,
                         kind: ExprKind::UnionTag {
                             base: Box::new(base_expr.clone()),
                             union_id: uid,
@@ -1133,6 +1134,7 @@ impl Checker {
                     Expr {
                         ty: fty,
                         span: pspan,
+                        brand: fbrand,
                         kind: ExprKind::UnionFieldGet {
                             base: Box::new(base_expr.clone()),
                             union_id: uid,
@@ -1146,6 +1148,7 @@ impl Checker {
                 Expr {
                     ty: fty,
                     span: pspan,
+                    brand: fbrand,
                     kind: ExprKind::FieldGet {
                         base: Box::new(base_expr.clone()),
                         struct_id: sid,

@@ -367,7 +367,31 @@ impl MathOp {
 pub struct Expr {
     pub ty: Ty,
     pub span: u32,
+    /// First-class nominal brand tag (`Brand<T, "Tag">`), tracked directly on the expression node (LLP 0017.007 §2.1).
+    pub brand: Option<SymId>,
     pub kind: ExprKind,
+}
+
+impl Expr {
+    #[inline]
+    pub fn unbranded(ty: Ty, span: u32, kind: ExprKind) -> Self {
+        Self {
+            ty,
+            span,
+            brand: None,
+            kind,
+        }
+    }
+
+    #[inline]
+    pub fn branded(ty: Ty, span: u32, kind: ExprKind, brand: Option<SymId>) -> Self {
+        Self {
+            ty,
+            span,
+            brand,
+            kind,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -492,6 +516,22 @@ pub enum ExprKind {
         arr: Box<Expr>,
         value: Box<Expr>,
     },
+    /// Pop and return the last POD element from a `ValueArray<T>` (traps `IBX_TRAP_BOUNDS` when empty).
+    ValueArrayPop {
+        arr: Box<Expr>,
+    },
+    /// Reset a `ValueArray<T>` length to 0 without deallocating capacity (`no-trap`).
+    ValueArrayClear {
+        arr: Box<Expr>,
+    },
+    /// Pure numeric `clamp(val, lo, hi)` across `i32`/`u32`/`i53`/`f64` (LLP 0017.007 §2.3).
+    /// Traps `IBX_TRAP_CONTRACT` if `!(lo <= hi)` unless `unchecked` is discharged by Tier 1 DBM.
+    Clamp {
+        val: Box<Expr>,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        unchecked: bool,
+    },
     /// Compile-time UTF-8 byte literal (`bytes("...")`).
     BytesLit(Vec<u8>),
     /// Zero-copy bounds-checked byte subslice `strSlice(base, start, end)`.
@@ -540,11 +580,14 @@ pub enum ExprKind {
         hi: Box<Expr>,
         body: Box<Expr>,
     },
-    /// Compile-time `Ranged<Lo, Hi>` check emitted by `brand<Target>(expr)` (zero runtime codegen).
+    /// Refinement `Ranged<Lo, Hi>` check emitted by `brand<Target>(expr)` (static-only, `runtime_checked: false`)
+    /// or `checkedBrand<Target>(expr)` (runtime-checked unless statically discharged by the no-requires pass).
     RangedCheck {
         expr: Box<Expr>,
         lo: i128,
         hi: i128,
+        runtime_checked: bool,
+        unchecked: bool,
     },
 }
 
