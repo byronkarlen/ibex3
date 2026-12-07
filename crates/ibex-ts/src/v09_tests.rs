@@ -944,6 +944,7 @@ export function nonCodeEnsures(x: i32): i32 {
     // Nonlinear `ensures(x * x >= 0)` must be `DomainLimit` with empty vertex & zero bogus `postcondition` guard!
     let p_nl = cm_m.report.repair_packets.iter().find(|p| p.fn_name == "nonCodeEnsures").expect("nonCodeEnsures packet");
     assert_eq!(p_nl.classification, RepairClass::DomainLimit);
+    assert!(p_nl.vertex.is_empty(), "DomainLimit must leave vertex empty: {:?}", p_nl.vertex);
     assert!(p_nl.suggested_patches.is_empty(), "DomainLimit must not emit bogus patches");
 
     // 5. Verify compile_c_to_binary works cleanly on a v0.9.0 branded + ranged kernel!
@@ -961,5 +962,166 @@ export function main(): i32 {
     compile_c_to_binary(&c_bin, &bin_path, &CEmitOptions { emit_main: true, fast_build: true, ..Default::default() }).unwrap();
     let out = String::from_utf8_lossy(&Command::new(&bin_path).output().unwrap().stdout).trim().to_owned();
     assert_eq!(out, "OK 42");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v091_panel_hardening_closure() {
+    let dir = temp_dir("v091_panel");
+
+    // 1. Seat 1: `mk(x).id` preserves Brand tag & `i32(rowId)` rejects implicit unbranding!
+    let brand_call_field = r#"
+type RowId = Brand<i32, "RowId">;
+type ColId = Brand<i32, "ColId">;
+type Rec = Value<{ readonly id: RowId }>;
+function mk(x: RowId): Rec { return { id: x }; }
+export function bad1(x: RowId): i32 { return mk(x).id + 5; }
+export function bad2(x: RowId): ColId { return brand<ColId>(mk(x).id); }
+export function bad3(x: RowId): ColId { return brand<ColId>(i32(x)); }
+"#;
+    let err_b = check_and_certify("brand_field.ibx.ts", brand_call_field, false).unwrap_err();
+    assert!(
+        err_b.iter().filter(|d| d.code == "IBX1045").count() >= 3,
+        "mk(x).id and i32(x) must enforce IBX1045:\n{}",
+        format_diagnostics_human(&err_b)
+    );
+
+    // 2. Seat 2 Critical #1: Pre-DBM / post-LinFactStore state mixing MUST NOT prove `x = a + b`!
+    let state_mix = r#"
+export function badMix(a: i32, b: i32): Ranged<0, 100> {
+    let x: Ranged<0, 100> = 50;
+    x = a + b;
+    return x;
+}
+"#;
+    let err_mix = check_and_certify("state_mix.ibx.ts", state_mix, false).unwrap_err();
+    assert!(err_mix.iter().any(|d| d.code == "IBX2014"), "pre/post fact mixing must reject x = a + b: {:?}", err_mix);
+
+    // 3. Seat 2 Critical #2: Unproved `requires` call summary & transitive erasable `requires` MUST fail!
+    let unproved_req = r#"
+function h(x: i32): i32 {
+    requires(x >= 0 && x <= 10);
+    return x;
+}
+export function badDirect(a: i32): Ranged<0, 10> {
+    return h(a);
+}
+"#;
+    let err_ur = check_and_certify("unproved_req.ibx.ts", unproved_req, false).unwrap_err();
+    assert!(err_ur.iter().any(|d| d.code == "IBX2014"), "unproved callee requires must not trust summary: {:?}", err_ur);
+
+    let trans_req = r#"
+function inner(x: i32): Ranged<0, 10> {
+    requires(x >= 0 && x <= 10);
+    return x;
+}
+export function outer(x: i32): Ranged<0, 10> {
+    requires(x >= 0 && x <= 10);
+    return inner(x);
+}
+"#;
+    let err_tr = check_and_certify("trans_req.ibx.ts", trans_req, false).unwrap_err();
+    assert!(err_tr.iter().any(|d| d.code == "IBX2014"), "transitive erasable requires must not launder Ranged: {:?}", err_tr);
+
+    // 4. Seat 2 High #3: Global call `param_ranges` check & mutable `Ranged` param under erasable `requires`!
+    let glob_call = r#"
+function idR(x: Ranged<0, 100>): Ranged<0, 100> { return x; }
+const G: Ranged<0, 100> = idR(999);
+export function getG(): Ranged<0, 100> { return G; }
+"#;
+    let err_gc = check_and_certify("glob_call.ibx.ts", glob_call, false).unwrap_err();
+    assert!(err_gc.iter().any(|d| d.code == "IBX2014"), "global call arg must verify param_ranges: {:?}", err_gc);
+
+    let mut_param = r#"
+export function badMutParam(p: Ranged<0, 100>, x: i32): i32 {
+    requires(x >= 0 && x <= 100);
+    p = x;
+    return p;
+}
+"#;
+    let err_mp = check_and_certify("mut_param.ibx.ts", mut_param, false).unwrap_err();
+    assert!(err_mp.iter().any(|d| d.code == "IBX2014"), "reassigned Ranged param under erasable requires must fail: {:?}", err_mp);
+
+    // 5. Seat 2 High #4: `Cast` on `spec_exact` (`i32(x * y)` & `u32(x * y)`) checks `i32`/`u32` bounds in BOTH C11 & JS!
+    let cast_spec = r#"
+export function castNarrow(x: i32, y: i32): i32 {
+    ensures(i32(x * y) >= 0);
+    ensures(u32(x * y) >= u32(0));
+    return 1;
+}
+"#;
+    let cm_cs = check_and_certify("cast_spec.ibx.ts", cast_spec, false).unwrap();
+    let c_cs = emit_c(&cm_cs.module, &CEmitOptions { emit_main: false, symbol_prefix: "cs_".into(), contracts: ContractMode::Check, fast_build: true, ..Default::default() });
+    let h_cs = emit_h(&cm_cs.module, "cs_");
+    let js_cs = emit_js(&cm_cs.module, &JsEmitOptions { esm_exports: true, emit_runner: false, contracts: ContractMode::Check, force_checked_bounds: false });
+    std::fs::write(dir.join("cs.h"), &h_cs).unwrap();
+    let lib_cs = dir.join("libcs.a");
+    compile_c_to_static_lib(&c_cs, &lib_cs, &CEmitOptions { emit_main: false, symbol_prefix: "cs_".into(), contracts: ContractMode::Check, fast_build: true, ..Default::default() }).unwrap();
+    let main_cs = dir.join("cs_main.c");
+    std::fs::write(&main_cs, "#include <stdio.h>\n#include \"cs.h\"\nint main(void){ const char *m=NULL; int32_t o=0; uint32_t s1=cs_castNarrow(10,20,&o,&m); uint32_t s2=cs_castNarrow(100000,100000,&o,&m); printf(\"%u|%u\\n\",s1,s2); return 0; }\n").unwrap();
+    let bin_cs = dir.join("cs_bin");
+    assert!(Command::new("clang").args(["-std=c11", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-O1"]).arg("-I").arg(&dir).arg(&main_cs).arg(&lib_cs).args(["-lm", "-o"]).arg(&bin_cs).output().unwrap().status.success());
+    let c_cs_out = String::from_utf8_lossy(&Command::new(&bin_cs).output().unwrap().stdout).trim().to_owned();
+    assert_eq!(c_cs_out, "0|11");
+    std::fs::write(dir.join("cs.mjs"), &js_cs).unwrap();
+    std::fs::write(dir.join("cs_test.mjs"), "import { castNarrow } from './cs.mjs'; const s1 = castNarrow(10, 20) === 1 ? 0 : 99; let s2 = 0; try { castNarrow(100000, 100000); } catch (e) { s2 = e instanceof RangeError ? 11 : 99; } console.log(`${s1}|${s2}`);\n").unwrap();
+    let js_cs_out = String::from_utf8_lossy(&Command::new("node").arg(dir.join("cs_test.mjs")).output().unwrap().stdout).trim().to_owned();
+    assert_eq!(js_cs_out, c_cs_out);
+
+    // 6. Seat 3 High #2: Header compiles cleanly under strict C++17 (`clang++ -std=c++17 -pedantic-errors`)!
+    let cpp_src = r#"
+type Pt = Value<{ readonly x: f64; readonly y: i32 }>;
+export function mk(x: f64, y: i32): Pt { return { x, y }; }
+"#;
+    let cm_cpp = check_and_certify("cpp_hdr.ibx.ts", cpp_src, false).unwrap();
+    let h_cpp = emit_h(&cm_cpp.module, "cpph_");
+    let cpp_file = dir.join("check_cpp.cc");
+    std::fs::write(&cpp_file, format!("{h_cpp}\nint main() {{ return 0; }}\n")).unwrap();
+    let cxx = Command::new("clang++")
+        .args(["-std=c++17", "-pedantic-errors", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+        .arg(&cpp_file)
+        .output()
+        .expect("clang++");
+    assert!(cxx.status.success(), "C++17 header check failed:\n{}", String::from_utf8_lossy(&cxx.stderr));
+
+    // 7. Seat 4 & 5: `@ibex/prelude` `openSlab` passed directly into compiled `.mjs` + honest non-negatable CTI + Kotlin/Swift reserved names!
+    let sl_mod = r#"
+type DocRow = Value<{ readonly score: Ranged<0, 100>; readonly weight: f64 }>;
+export function sumW(s: SlabView<DocRow>): f64 {
+    let acc: f64 = 0.0;
+    for (let i: i32 = 0; i < s.length; i++) acc += s.at(i).weight;
+    return acc;
+}
+"#;
+    let cm_sm = check_and_certify("sl_interop.ibx.ts", sl_mod, false).unwrap();
+    let js_sm = emit_js(&cm_sm.module, &JsEmitOptions { esm_exports: true, emit_runner: false, ..Default::default() });
+    std::fs::write(dir.join("prelude.mjs"), IBEX_TS_PRELUDE_JS).unwrap();
+    std::fs::write(dir.join("sl_interop.mjs"), &js_sm).unwrap();
+    let raw_sl = build_ranged_doc_slab(10, 20);
+    let csv: String = raw_sl.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    std::fs::write(
+        dir.join("sl_interop_test.mjs"),
+        format!("import {{ openSlab }} from './prelude.mjs'; import {{ sumW }} from './sl_interop.mjs'; const sl = openSlab(new Uint8Array([{csv}]), [['score', 'i32', 0, 100], ['weight', 'f64']]); console.log(sumW(sl));\n"),
+    ).unwrap();
+    let sl_out = Command::new("node").arg(dir.join("sl_interop_test.mjs")).output().unwrap();
+    assert!(sl_out.status.success(), "prelude SlabView -> .mjs failed:\n{}", String::from_utf8_lossy(&sl_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&sl_out.stdout).trim(), "4");
+
+    // Non-negatable `assert(x + y >= 0)` must NOT fabricate a satisfying vertex as `ReachableCounterexample`!
+    let non_neg = r#"
+export function sumAssert(x: i32, y: i32): i32 {
+    assert(x + y >= 0);
+    return 0;
+}
+"#;
+    let cm_nn = check_and_certify("non_neg.ibx.ts", non_neg, false).unwrap();
+    let p_nn = cm_nn.report.repair_packets.iter().find(|p| p.kind == "assert").expect("assert packet");
+    assert_eq!(p_nn.classification, RepairClass::NoCounterexampleFound, "non-negatable assert must not emit ReachableCounterexample: {:?}", p_nn);
+    assert!(p_nn.vertex.is_empty(), "non-negatable assert must omit vertex: {:?}", p_nn.vertex);
+
+    // Reserved Kotlin/Swift type names (`ByteBuffer`, `UnsafeBufferPointer`) must fail IBX1006!
+    let bad_kt_ty = "type ByteBuffer = Value<{ readonly x: i32 }>;\nexport function mk(p: ByteBuffer): ByteBuffer { return p; }\n";
+    assert!(check_and_certify("bad_kt_ty.ibx.ts", bad_kt_ty, false).unwrap_err().iter().any(|d| d.code == "IBX1006"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

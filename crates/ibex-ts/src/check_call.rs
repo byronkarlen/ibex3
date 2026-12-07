@@ -314,15 +314,11 @@ impl Checker {
                 _ => None,
             };
             let arg = self.check_arg(&c.arguments[0], arg_hint, ctx);
-            if arg.ty == to {
-                if self.infer_expr_brand(&arg, ctx).is_some() {
-                    ctx.explicit_brand_spans.insert(span, None);
-                    return Expr {
-                        ty: arg.ty,
-                        span,
-                        kind: arg.kind,
-                    };
-                }
+            if arg.ty != Ty::Error {
+                let arg_brand = self.infer_expr_brand(&arg, ctx);
+                self.expect_brand(None, arg_brand, arg.ty, arg.span, "scalar cast");
+            }
+            if arg.ty == to && !ctx.in_spec {
                 return arg;
             }
             if !arg.ty.is_scalar() && arg.ty != Ty::Error {
@@ -1228,11 +1224,11 @@ impl Checker {
             let slab = self.check_expr(&cm.object, None, ctx);
             let idx = self.check_index_expr(&cm.expression, ctx);
             let fsym = self.interner.intern(prop);
-            let Some((fidx, fty, frange)) = self
+            let Some((fidx, fty, frange, fbrand)) = self
                 .types
                 .struct_def(sid)
                 .find_field(fsym)
-                .map(|(i, f)| (i, f.ty, f.range))
+                .map(|(i, f)| (i, f.ty, f.range, f.brand))
             else {
                 self.diags.error(
                     "IBX1009",
@@ -1246,6 +1242,7 @@ impl Checker {
                 );
                 return err_expr(span);
             };
+            ctx.explicit_brand_spans.insert(span, fbrand);
             return Expr {
                 ty: fty,
                 span,
@@ -1269,11 +1266,11 @@ impl Checker {
                         let idx_ast = call.arguments[0].as_expression().unwrap();
                         let idx = self.check_index_expr(idx_ast, ctx);
                         let fsym = self.interner.intern(prop);
-                        let Some((fidx, fty, frange)) = self
+                        let Some((fidx, fty, frange, fbrand)) = self
                             .types
                             .struct_def(sid)
                             .find_field(fsym)
-                            .map(|(i, f)| (i, f.ty, f.range))
+                            .map(|(i, f)| (i, f.ty, f.range, f.brand))
                         else {
                             self.diags.error(
                                 "IBX1009",
@@ -1287,6 +1284,7 @@ impl Checker {
                             );
                             return err_expr(span);
                         };
+                        ctx.explicit_brand_spans.insert(span, fbrand);
                         return Expr {
                             ty: fty,
                             span,
@@ -1324,6 +1322,7 @@ impl Checker {
 
         let base = self.check_expr(&m.object, None, ctx);
         if prop == "length" && base.ty.is_buffer() {
+            ctx.explicit_brand_spans.insert(span, None);
             return Expr {
                 ty: Ty::I32,
                 span,
@@ -1336,12 +1335,13 @@ impl Checker {
         let fsym = self.interner.intern(prop);
         match base.ty {
             Ty::Struct(sid) => {
-                if let Some((fidx, fty)) = self
+                if let Some((fidx, fty, fbrand)) = self
                     .types
                     .struct_def(sid)
                     .find_field(fsym)
-                    .map(|(i, f)| (i, f.ty))
+                    .map(|(i, f)| (i, f.ty, f.brand))
                 {
+                    ctx.explicit_brand_spans.insert(span, fbrand);
                     Expr {
                         ty: fty,
                         span,
@@ -1364,6 +1364,7 @@ impl Checker {
             }
             Ty::Union(uid) => {
                 if fsym == self.kind_sym {
+                    ctx.explicit_brand_spans.insert(span, None);
                     return Expr {
                         ty: Ty::I32,
                         span,
@@ -1377,12 +1378,13 @@ impl Checker {
                 if let ExprKind::Local(lid) = base.kind
                     && let Some(&(n_uid, tag, arm_sid)) = ctx.narrowed.get(&lid)
                         && n_uid == uid
-                            && let Some((fidx, fty)) = self
+                            && let Some((fidx, fty, fbrand)) = self
                                 .types
                                 .struct_def(arm_sid)
                                 .find_field(fsym)
-                                .map(|(i, f)| (i, f.ty))
+                                .map(|(i, f)| (i, f.ty, f.brand))
                             {
+                                ctx.explicit_brand_spans.insert(span, fbrand);
                                 return Expr {
                                     ty: fty,
                                     span,

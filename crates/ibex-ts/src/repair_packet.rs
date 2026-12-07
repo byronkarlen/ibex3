@@ -394,7 +394,8 @@ pub(crate) fn vertex_satisfies_lin_facts(vals: &[i128], facts: &LinFactStore) ->
     true
 }
 
-/// True if `bridge` looks like valid executable TS boolean syntax (not a prose label like `"postcondition"`).
+/// True if `bridge` looks like valid executable TS boolean syntax (not a prose label,
+/// fallback `expr` placeholder, or side-effecting user function call).
 pub(crate) fn is_code_bridge(bridge: &str) -> bool {
     let s = bridge.trim();
     if s.is_empty() || s.contains("result") || s.contains("old(") {
@@ -402,6 +403,31 @@ pub(crate) fn is_code_bridge(bridge: &str) -> bool {
     }
     if matches!(s, "postcondition" | "assert" | "invariant" | "expr") {
         return false;
+    }
+    // Reject fallback `expr` placeholder tokens and any user function call `foo(...)`
+    // (pure built-in casts/unbrand/Math are allowed) so `add_guard` never duplicates side effects.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let start = i;
+            let prev_is_dot = i > 0 && bytes[i - 1] == b'.';
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let ident = &s[start..i];
+            if !prev_is_dot && ident == "expr" {
+                return false;
+            }
+            if i < bytes.len() && bytes[i] == b'(' && !is_pure_bridge_call(ident, prev_is_dot) {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
     }
     s.contains("<=")
         || s.contains(">=")
@@ -412,6 +438,19 @@ pub(crate) fn is_code_bridge(bridge: &str) -> bool {
         || s.contains("&&")
         || s.contains("||")
         || s.starts_with('!')
+}
+
+fn is_pure_bridge_call(ident: &str, after_dot: bool) -> bool {
+    if after_dot {
+        return matches!(
+            ident,
+            "min" | "max" | "abs" | "floor" | "ceil" | "trunc" | "sqrt" | "imul" | "clz32" | "fround" | "at"
+        );
+    }
+    matches!(
+        ident,
+        "unbrand" | "brand" | "i32" | "u32" | "i53" | "f64" | "idiv" | "imod" | "udiv" | "umod" | "checkedDiv" | "checkedMod" | "f64TotalCmp"
+    )
 }
 
 /// True iff every free root identifier in `bridge` is a function parameter or immutable global
@@ -506,9 +545,10 @@ pub(crate) fn build_repair_packet(
         .take(8)
         .collect();
 
-    // Never emit a satisfying vertex: extract ONLY from a negated `counter_dbm` or a
-    // pre-verified `override_vertex` that concretely violates the obligation.
-    let extracted_vals: Option<Vec<i128>> = if let Some(ov) = ctx.override_vertex {
+    // Never emit a satisfying vertex, and keep `vertex` empty on `DomainLimit`.
+    let extracted_vals: Option<Vec<i128>> = if is_domain_limit {
+        None
+    } else if let Some(ov) = ctx.override_vertex {
         Some(ov.to_vec())
     } else {
         counter_dbm.and_then(Dbm::extract_vertex)
@@ -565,7 +605,8 @@ pub(crate) fn build_repair_packet(
             rationale: "Runtime guard directly closes the missing relational fact.".to_owned(),
             insert_at: ctx.guard_anchor,
         });
-        if let Some(allowed) = ctx.req_allowed_idents
+        if !kind.starts_with("ranged")
+            && let Some(allowed) = ctx.req_allowed_idents
             && bridge_idents_allowed_in_requires(&missing_bridge, allowed)
         {
             let patch = if ctx.req_anchor.is_some() {
@@ -966,7 +1007,7 @@ impl<'a> FnVerifier<'a> {
                         }
                     }
                     let neg = refine_cond(&bound, e_cond, false, self.vmap);
-                    (bound, (!neg.is_bottom()).then_some(neg))
+                    (bound.clone(), (!neg.is_bottom() && !bound.le(&neg)).then_some(neg))
                 } else {
                     (Dbm::top(self.vmap.n()), None)
                 };

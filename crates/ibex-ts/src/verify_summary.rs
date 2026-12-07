@@ -466,6 +466,14 @@ pub(crate) fn apply_call_return_summary(
     if state.is_bottom() {
         return;
     }
+    if !summary.requires_clauses.is_empty()
+        && !check_call_requires(state, summary, args, vmap)
+            .iter()
+            .all(|(ok, _)| *ok)
+    {
+        state.forget(dv);
+        return;
+    }
     // Pre-compute argument linear terms BEFORE forgetting `dv` (in case `dst` appears in `args`!).
     let mut rel_constraints: Vec<(usize, i128, i128)> = Vec::new();
     for &(pi, lo_off, hi_off) in &summary.ret_rel_params {
@@ -927,7 +935,7 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         } => {
             !*unchecked
                 || range.is_some()
-                || e.ty == Ty::StrSlice
+                || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
                 || expr_has_direct_trap(slab)
                 || expr_has_direct_trap(index)
         }

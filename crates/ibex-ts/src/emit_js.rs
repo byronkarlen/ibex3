@@ -862,7 +862,7 @@ impl<'a> JsEmitter<'a> {
                                 (Ty::I32, Ty::U32 | Ty::I53) | (Ty::U32, Ty::I32 | Ty::I53)
                             ))
                     {
-                        self.emit_expr(arg);
+                        self.emit_expr_num(arg);
                     } else {
                         match (*to, arg.ty) {
                             (Ty::I32, _) => {

@@ -483,14 +483,10 @@ pub(crate) fn emit_c_pod_static_assert(
         let cty = crate::emit_c_rt::c_scalar_ty(f.ty);
         type_checks.push(format!("_Generic((({cname} *)0)->f_{}, {cty}: 1, default: 0)", f.name));
     }
+    let layout_cond = layout_checks.join(" && ");
     let _ = writeln!(
         out,
-        "_Static_assert({}, \"ibex-ts POD layout mismatch\");",
-        layout_checks.join(" && ")
-    );
-    let _ = writeln!(
-        out,
-        "#if !defined(__cplusplus)\n_Static_assert({}, \"ibex-ts POD field type mismatch\");\n#endif",
+        "#ifdef __cplusplus\nstatic_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\n#else\n_Static_assert({layout_cond}, \"ibex-ts POD layout mismatch\");\n_Static_assert({}, \"ibex-ts POD field type mismatch\");\n#endif",
         type_checks.join(" && ")
     );
 }

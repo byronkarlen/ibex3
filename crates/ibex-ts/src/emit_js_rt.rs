@@ -561,7 +561,7 @@ pub(crate) fn emit_js_export_domain_checks(
                 used.open_slab = true;
                 let _ = writeln!(
                     out,
-                    "  if ({name} instanceof Uint8Array) {name} = __ibxOpenSlab({name}, {stride});"
+                    "  if ({name} instanceof Uint8Array) {name} = __ibxOpenSlab({name}, {stride}); else if ({name} && {name}._ibxRaw instanceof Uint8Array) {name} = __ibxOpenSlab({name}._ibxRaw, {stride});"
                 );
             }
             Ty::Struct(sid) => {

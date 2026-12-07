@@ -268,6 +268,7 @@ export function openSlab(buf, fields) {
     return dv.getUint32(dirOff + i * 24 + 8, true);
   };
   const view = { length: rowCount, at: readRow, rowRev };
+  Object.defineProperty(view, "_ibxRaw", { value: bytes });
   return new Proxy(view, {
     get(target, prop, recv) {
       const idx = _parseArrayIdx(prop, rowCount, "slab row");

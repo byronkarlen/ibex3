@@ -322,11 +322,7 @@ impl<'a> FnCEmitter<'a> {
             }
             ExprKind::Cast { to, arg, mode } => {
                 let a_raw = self.eval_expr(arg);
-                let a = if is_spec_i128(arg) {
-                    self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", &a_raw)
-                } else {
-                    a_raw
-                };
+                let a = self.emit_narrow_spec_i128(arg, &a_raw);
                 if let CastMode::Checked { unchecked } = mode {
                     if *to == arg.ty {
                         return a;

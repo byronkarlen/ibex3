@@ -171,7 +171,7 @@ pub(crate) fn fn_has_ranged_obligations(
     summaries: &[FnSummary],
 ) -> bool {
     func.ret_range.is_some()
-        || func.locals.iter().any(|l| !l.is_param && l.range.is_some())
+        || func.locals.iter().any(|l| l.range.is_some())
         || stmts_have_ranged_obligations(module, &func.body, summaries)
 }
 
@@ -398,7 +398,32 @@ fn verify_global_expr_ranged(
             verify_global_expr_ranged(module, gname, then_expr, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(module, gname, else_expr, state, facts, vmap, fn_summaries, diags);
         }
-        ExprKind::Call { args, .. } | ExprKind::Math { args, .. } => {
+        ExprKind::Call { callee, args } => {
+            for a in args {
+                verify_global_expr_ranged(module, gname, a, state, facts, vmap, fn_summaries, diags);
+            }
+            if let Some(sum) = fn_summaries.get(callee.0 as usize) {
+                for (idx, range_opt) in sum.param_ranges.iter().enumerate() {
+                    if let Some((lo, hi)) = *range_opt
+                        && let Some(arg) = args.get(idx)
+                        && !prove_expr_in_range(arg, (lo, hi), state, facts, vmap, fn_summaries)
+                    {
+                        diags.error(
+                            "IBX2014",
+                            arg.span,
+                            format!(
+                                "Cannot prove argument {} of `{}` in global `{gname}` satisfies `Ranged<{lo}, {hi}>`",
+                                idx + 1,
+                                sum.fn_name
+                            ),
+                            "Refinement bounds on callee parameters are verified statically in global initializers.",
+                            format!("Ensure the argument lies within `[{lo}, {hi}]`."),
+                        );
+                    }
+                }
+            }
+        }
+        ExprKind::Math { args, .. } => {
             for a in args {
                 verify_global_expr_ranged(module, gname, a, state, facts, vmap, fn_summaries, diags);
             }
@@ -561,6 +586,18 @@ pub(crate) fn verify_ranged_without_requires(
     diags: &mut DiagBag,
 ) {
     let mut sum_clone = fn_summaries.to_vec();
+    for (idx, s) in sum_clone.iter_mut().enumerate() {
+        if module
+            .functions
+            .get(idx)
+            .is_some_and(|f| f.unchecked_depends_on_requires)
+        {
+            s.ret_bounds = None;
+            s.ret_range = None;
+            s.ret_rel_params.clear();
+            s.ret_rel_lens.clear();
+        }
+    }
     let entry_no_req = build_entry_dbm(module, func, vmap, global_const_lens);
     let local_ranges: Vec<Option<(i128, i128)>> = func.locals.iter().map(|l| l.range).collect();
     let local_names: Vec<String> = func.locals.iter().map(|l| l.name.clone()).collect();
@@ -596,6 +633,7 @@ pub(crate) fn verify_ranged_without_requires(
         cur_stmt_in_block: true,
         in_loop: false,
         loop_body_open_brace_end: None,
+        caller_depends_on_requires: false,
     };
     let _ = verifier.exec_stmts(&mut body_clone, entry_no_req);
 }
@@ -612,6 +650,7 @@ pub(crate) fn check_ranged_local_with_rhs(
     range: (i128, i128),
     span: u32,
     pre_state: &Dbm,
+    pre_facts: &LinFactStore,
     post_state: &Dbm,
 ) {
     if !v.discharge || post_state.is_bottom() {
@@ -627,7 +666,7 @@ pub(crate) fn check_ranged_local_with_rhs(
         lo_ok && hi_ok
     });
     let proved = proved_post
-        || prove_expr_in_range(rhs, range, pre_state, &v.facts, v.vmap, v.fn_summaries);
+        || prove_expr_in_range(rhs, range, pre_state, pre_facts, v.vmap, v.fn_summaries);
     let (line, col) = v.diags.line_col(span);
     let label = format!("{local_name} in [{lo}, {hi}]");
     if proved {
@@ -641,7 +680,7 @@ pub(crate) fn check_ranged_local_with_rhs(
         );
     } else {
         v.push_obligation("ranged", line, col, ObligationStatus::Residual, &label, "");
-        emit_ranged_error_expr(
+        emit_ranged_error_expr_with_facts(
             v,
             "ranged",
             &format!("`{local_name}`"),
@@ -649,6 +688,7 @@ pub(crate) fn check_ranged_local_with_rhs(
             range,
             span,
             pre_state,
+            pre_facts,
         );
     }
 }
@@ -664,8 +704,12 @@ pub(crate) fn prove_expr_in_range(
 ) -> bool {
     let (lo, hi) = range;
     let mut iv = eval_interval(e, state, vmap);
-    if let ExprKind::Call { callee, .. } = &e.kind
+    if let ExprKind::Call { callee, args } = &e.kind
         && let Some(sum) = fn_summaries.get(callee.0 as usize)
+        && (sum.requires_clauses.is_empty()
+            || crate::verify_summary::check_call_requires(state, sum, args, vmap)
+                .iter()
+                .all(|(ok, _)| *ok))
     {
         for bound in [sum.ret_bounds, sum.ret_range].into_iter().flatten() {
             iv = match iv {
@@ -804,10 +848,25 @@ fn emit_ranged_error_expr(
     span: u32,
     state: &Dbm,
 ) {
+    let facts = v.facts.clone();
+    emit_ranged_error_expr_with_facts(v, kind, what, expr, range, span, state, &facts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ranged_error_expr_with_facts(
+    v: &mut FnVerifier<'_>,
+    kind: &'static str,
+    what: &str,
+    expr: &Expr,
+    range: (i128, i128),
+    span: u32,
+    state: &Dbm,
+    facts: &LinFactStore,
+) {
     let (lo, hi) = range;
     let expr_s = v.pretty_expr(expr, true);
     let (cdbm, override_v, lo_fails, hi_fails) =
-        build_ranged_counter(expr, range, state, &v.facts, v.vmap);
+        build_ranged_counter(expr, range, state, facts, v.vmap);
     let bridge = match (lo_fails, hi_fails) {
         (true, false) => format!("{expr_s} >= {lo}"),
         (false, true) => format!("{expr_s} <= {hi}"),

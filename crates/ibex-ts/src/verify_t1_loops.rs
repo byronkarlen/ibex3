@@ -58,6 +58,7 @@ pub(crate) fn sim_step_stmts(
         cur_stmt_in_block: false,
         in_loop: false,
         loop_body_open_brace_end: None,
+        caller_depends_on_requires: false,
     };
     let o = sim.exec_stmts(stmts, state);
     (o.normal, o.continues)
@@ -102,6 +103,7 @@ pub(crate) fn sim_step_stmt(
         cur_stmt_in_block: false,
         in_loop: false,
         loop_body_open_brace_end: None,
+        caller_depends_on_requires: false,
     };
     let o = sim.exec_stmt(stmt, state);
     (o.normal, o.continues)
@@ -211,6 +213,7 @@ impl<'a> FnVerifier<'a> {
                     cur_stmt_in_block: false,
                     in_loop: false,
                     loop_body_open_brace_end: None,
+                    caller_depends_on_requires: false,
                 };
                 let b_in = assume_for_cond(st, true);
                 let mut out = sim.exec_stmts(body, b_in);
@@ -437,6 +440,7 @@ impl<'a> FnVerifier<'a> {
                     cur_stmt_in_block: false,
                     in_loop: false,
                     loop_body_open_brace_end: None,
+                    caller_depends_on_requires: false,
                 };
                 let b_in = refine_cond(st, cond, true, vmap);
                 let mut out = sim.exec_stmts(body, b_in);

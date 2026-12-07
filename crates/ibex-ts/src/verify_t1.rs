@@ -381,6 +381,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             cur_stmt_in_block: true,
             in_loop: false,
             loop_body_open_brace_end: None,
+            caller_depends_on_requires: req_idx > 0,
         };
 
         let out = verifier.exec_stmts(&mut module.functions[fi].body, after_req);
@@ -485,6 +486,7 @@ pub(crate) struct FnVerifier<'a> {
     pub(crate) cur_stmt_in_block: bool,
     pub(crate) in_loop: bool,
     pub(crate) loop_body_open_brace_end: Option<u32>,
+    pub(crate) caller_depends_on_requires: bool,
 }
 
 impl<'a> FnVerifier<'a> {
@@ -635,6 +637,7 @@ impl<'a> FnVerifier<'a> {
                 self.record_line_facts(*span, &state);
                 self.check_expr(init, &state);
                 let pre_state = state.clone();
+                let pre_facts = self.facts.clone();
                 self.kill_pushed_facts(init);
                 havoc_push_effects(&mut state, init, self.vmap);
                 let rhs_lin = eval_lin_form(init, &self.facts, &state, self.vmap);
@@ -651,7 +654,7 @@ impl<'a> FnVerifier<'a> {
                     && !matches!(init.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
                 {
                     let lname = self.local_names.get(local.0 as usize).cloned().unwrap_or_default();
-                    check_ranged_local_with_rhs(self, *local, &lname, init, range, *span, &pre_state, &state);
+                    check_ranged_local_with_rhs(self, *local, &lname, init, range, *span, &pre_state, &pre_facts, &state);
                 }
                 FlowOut::normal(state)
             }
@@ -659,6 +662,7 @@ impl<'a> FnVerifier<'a> {
                 self.record_line_facts(*span, &state);
                 self.check_expr(value, &state);
                 let pre_state = state.clone();
+                let pre_facts = self.facts.clone();
                 self.kill_pushed_facts(value);
                 havoc_push_effects(&mut state, value, self.vmap);
                 let rhs_lin = eval_lin_form(value, &self.facts, &state, self.vmap);
@@ -675,7 +679,7 @@ impl<'a> FnVerifier<'a> {
                     && !matches!(value.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
                 {
                     let lname = self.local_names.get(local.0 as usize).cloned().unwrap_or_default();
-                    check_ranged_local_with_rhs(self, *local, &lname, value, range, *span, &pre_state, &state);
+                    check_ranged_local_with_rhs(self, *local, &lname, value, range, *span, &pre_state, &pre_facts, &state);
                 }
                 FlowOut::normal(state)
             }
@@ -1053,7 +1057,7 @@ impl<'a> FnVerifier<'a> {
                             state = refine_cond(&state, cond, true, self.vmap);
                         } else if self.discharge {
                             let neg = refine_cond(&state, cond, false, self.vmap);
-                            let cdbm = (!neg.is_bottom()).then_some(neg);
+                            let cdbm = (!neg.is_bottom() && !state.le(&neg)).then_some(neg);
                             let is_dl = expr_is_domain_limit(cond);
                             let bridge = if is_dl { String::new() } else { self.pretty_expr(cond, false) };
                             let lbl = label.as_deref().unwrap_or(kind_s);
@@ -1390,7 +1394,7 @@ impl<'a> FnVerifier<'a> {
                                     );
                                 }
                             }
-                            if !all_ok {
+                            if !all_ok || self.caller_depends_on_requires {
                                 self.fn_summaries[ci].all_callers_proved_requires = false;
                             }
                         }
