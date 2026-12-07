@@ -72,6 +72,7 @@
 #define FLAG_OBJ_NON_CONFIG (1u << 11)
 #define FLAG_EXTERNAL       (1u << 11)
 #define FLAG_HOST_ARENA     (1u << 12)
+#define FLAG_DATAVIEW       (1u << 12)
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
@@ -167,6 +168,7 @@ typedef struct { uint32_t pat_str, flags_str, src_str, compiled_id, flags, pad; 
 typedef struct { uint32_t shape_id; uint32_t count; uint32_t keys[16]; } ForInCacheEntry;
 typedef struct { uint32_t dst_shape, src_shape, out_shape, epoch_count; uint8_t dst_slots[8]; } ObjectAssignEntry;
 typedef struct { uint32_t src_shape, out_shape, excl[3]; uint16_t out_icap; uint8_t excl_cnt, copy_cnt, src_slots[8]; } ObjectRestEntry;
+typedef struct { uint32_t props_shape, old_iter_shape, proto_slot, target_proto, new_iter_shape, proto_epoch; } GenProtoEntry;
 
 #define CAP_FAST_NONE      0u
 #define CAP_FAST_F64_1     1u
@@ -357,7 +359,7 @@ struct VmState {
     ObjectAssignEntry *assign_cache;
     uint32_t array_ctor, array_ctor_slot;
     const BoundFnFast *bound_fn_fast; uint32_t num_bound_fn_fast, set_add_slot;
-    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache;
+    uint32_t join_active, pad5; CMicrotaskJob *c_microtasks; uint32_t c_microtasks_len, c_microtasks_cap, proxy_set_shapes[4], proxy_set_slots[4]; ObjectRestEntry *rest_cache; GenProtoEntry *gen_proto_cache;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -371,6 +373,7 @@ _Static_assert(sizeof(RegExpCtorEntry) == 24, "RegExpCtorEntry size mismatch");
 _Static_assert(sizeof(ForInCacheEntry) == 72, "ForInCacheEntry size mismatch");
 _Static_assert(sizeof(ObjectAssignEntry) == 24, "ObjectAssignEntry size mismatch");
 _Static_assert(sizeof(ObjectRestEntry) == 32, "ObjectRestEntry size mismatch");
+_Static_assert(sizeof(GenProtoEntry) == 24, "GenProtoEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
 _Static_assert(sizeof(BoundFnFast) == 40, "BoundFnFast size mismatch");
 _Static_assert(sizeof(CMicrotaskJob) == 16, "CMicrotaskJob size mismatch");

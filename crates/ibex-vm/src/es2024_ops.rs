@@ -873,7 +873,22 @@ pub fn dispatch_es2024(
                     generator_proto(vm)
                 };
                 let iter_ptr = vm.root_at(saved).as_ptr().unwrap();
-                let _ = crate::object::set_prototype_of(vm, iter_ptr, target_proto);
+                let (old_sh, old_proto) = unsafe {
+                    let h = *(vm.heap.ptr_to_raw(iter_ptr) as *const CellHeader);
+                    if h.kind() == Some(CellKind::Object) {
+                        (h.extra, (*(vm.heap.ptr_to_raw(iter_ptr) as *const ibex_heap::ObjectCell)).proto)
+                    } else {
+                        (0, HeapPtr32::NULL)
+                    }
+                };
+                if crate::object::set_prototype_of(vm, iter_ptr, target_proto).is_ok() {
+                    // @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — populate C SetGeneratorProto cache
+                    let live_callee = vm.root_at(r_callee);
+                    let live_iter = vm.root_at(saved).as_ptr().unwrap();
+                    crate::fast_paths_w18::record_gen_proto_cache(
+                        vm, live_callee, live_iter, old_sh, old_proto, target_proto,
+                    );
+                }
                 let out = vm.root_at(saved);
                 vm.pop_roots(saved);
                 return Ok(out);

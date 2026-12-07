@@ -1257,7 +1257,8 @@ pub(crate) fn fast_get_by_val_i16(
 
 #[inline]
 fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new_shape_id: u32) {
-    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 1022) as usize;
+    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — 4K 2-way mask alignment
+    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 4094) as usize;
     let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
     vm.caches_dirty |= 2;
     let e0 = vm.by_val_put[base];

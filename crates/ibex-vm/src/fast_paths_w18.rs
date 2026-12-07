@@ -256,6 +256,67 @@ pub(crate) fn record_object_rest_cache(
     vm.caches_dirty |= 512;
 }
 
+/// Populate the 64-entry direct-mapped C `SetGeneratorProto(503)` cache.
+///
+/// @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — record GenProtoEntry
+#[inline]
+pub(crate) fn record_gen_proto_cache(
+    vm: &mut Vm,
+    callee: Value,
+    iter_ptr: HeapPtr32,
+    old_iter_shape: u32,
+    old_iter_proto: HeapPtr32,
+    target_proto: HeapPtr32,
+) {
+    if old_iter_shape == 0
+        || old_iter_proto != vm.roots.intrinsics.object_proto
+        || target_proto.is_null()
+        || vm.shapes.is_proto(old_iter_shape)
+        || !callee.is_object()
+    {
+        return;
+    }
+    let iter_hdr = unsafe { *(vm.heap.ptr_to_raw(iter_ptr) as *const CellHeader) };
+    let new_iter_shape = iter_hdr.extra;
+    if iter_hdr.kind() != Some(CellKind::Object) || new_iter_shape == old_iter_shape {
+        return;
+    }
+    let callee_ptr = callee.as_ptr().unwrap();
+    let chdr = unsafe { *(vm.heap.ptr_to_raw(callee_ptr) as *const CellHeader) };
+    if chdr.kind() != Some(CellKind::Closure) {
+        return;
+    }
+    let cprops = unsafe { (*(vm.heap.ptr_to_raw(callee_ptr) as *const ibex_heap::ClosureCell)).props };
+    if cprops.is_null() {
+        return;
+    }
+    let phdr = unsafe { *(vm.heap.ptr_to_raw(cprops) as *const CellHeader) };
+    if phdr.kind() != Some(CellKind::Object) {
+        return;
+    }
+    let props_shape = phdr.extra;
+    let Some(desc) = vm.shapes.lookup(props_shape, vm.wk.prototype) else {
+        return;
+    };
+    if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 || desc.slot >= phdr.aux() as u32 {
+        return;
+    }
+    let pv = crate::object::read_own_slot(vm, cprops, desc.slot);
+    if pv != Value::from_object(target_proto) {
+        return;
+    }
+    let idx = ((props_shape.wrapping_mul(2654435761)) ^ (old_iter_shape.wrapping_mul(40503))) as usize & 63;
+    vm.gen_proto_cache[idx] = crate::abi::GenProtoEntry {
+        props_shape,
+        old_iter_shape,
+        proto_slot: desc.slot,
+        target_proto: target_proto.raw(),
+        new_iter_shape,
+        proto_epoch: vm.shapes.proto_epoch,
+    };
+    vm.caches_dirty |= 1024;
+}
+
 #[cfg(test)]
 mod wave18_tests {
     use crate::{Vm, VmConfig};

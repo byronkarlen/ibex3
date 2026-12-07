@@ -907,16 +907,18 @@ pub(crate) fn fast_get_by_val_symbol(
                 let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CollectionCell);
                 (c.proto, c.props)
             };
-            let expected = if hdr.kind() == Some(CellKind::Map) {
-                vm.roots.intrinsics.map_proto
-            } else {
-                vm.roots.intrinsics.set_proto
-            };
-            if props.is_null() && proto == expected {
+            let expected = if hdr.kind() == Some(CellKind::Map) { vm.roots.intrinsics.map_proto } else { vm.roots.intrinsics.set_proto };
+            if props.is_null() && !proto.is_null() && (proto == expected || proto.raw() < 0x3fff_ff00) {
                 let mut tmp = crate::abi::Pic4::default();
                 let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
                 if vm.shapes.proto_epoch == epoch_before {
-                    record_mega_get_key_impl(vm, ktag, tmp.entries[0]);
+                    // @ref LLP 0007.023#22-mapset-subclass-symbol-mega_get-recording--by_val_put-4k-mask-fix-pic_cachers-modules_rtrs — Map/Set subclass synthetic mega_get
+                    let mut e = tmp.entries[0];
+                    if proto == expected { record_mega_get_key_impl(vm, ktag, e); }
+                    else if matches!(e.kind_epoch & 0xff, crate::abi::PIC_PROTO_INLINE | crate::abi::PIC_PROTO_OVERFLOW | crate::abi::PIC_ABSENT) {
+                        e.shape_id = 0xC000_0000u32 | proto.raw();
+                        record_mega_get_key_impl(vm, ktag, e);
+                    }
                 }
                 return Some(res.raw());
             }

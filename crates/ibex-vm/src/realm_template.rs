@@ -1150,6 +1150,7 @@ impl Vm {
                 for_in_cache,
                 assign_cache,
                 rest_cache,
+                gen_proto_cache,
                 priv_brand_cache,
                 caches_dirty,
                 obj_to_str_atoms,
@@ -1329,9 +1330,8 @@ impl Vm {
                 if (dirty & 256) != 0 {
                     assign_cache.fill(crate::abi::ObjectAssignEntry::default());
                 }
-                if (dirty & 512) != 0 {
-                    rest_cache.fill(crate::abi::ObjectRestEntry::default());
-                }
+                if (dirty & 512) != 0 { rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+                if (dirty & 1024) != 0 { gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
                 *caches_dirty = 0;
             }
             *obj_to_str_atoms = [0; 8];
@@ -1474,9 +1474,8 @@ impl Vm {
             if (dirty & 256) != 0 {
                 self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
             }
-            if (dirty & 512) != 0 {
-                self.rest_cache.fill(crate::abi::ObjectRestEntry::default());
-            }
+            if (dirty & 512) != 0 { self.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+            if (dirty & 1024) != 0 { self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
             self.caches_dirty = 0;
         }
     }

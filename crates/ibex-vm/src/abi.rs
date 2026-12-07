@@ -438,6 +438,20 @@ pub struct ObjectRestEntry {
     pub src_slots: [u8; 8],
 }
 
+/// Flat C-side `SetGeneratorProto(503)` cache entry (24 bytes, cleared on GC / proto_epoch).
+///
+/// @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — GenProtoEntry ABI
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GenProtoEntry {
+    pub props_shape: u32,
+    pub old_iter_shape: u32,
+    pub proto_slot: u32,
+    pub target_proto: u32,
+    pub new_iter_shape: u32,
+    pub proto_epoch: u32,
+}
+
 /// Flat C-side microtask staging entry for fulfilled/primitive `AwaitPromiseThen(572)` (16 bytes).
 ///
 /// @ref LLP 0007.021#25-pure-c-microtask-staging-queue-for-fulfilled-awaitpromisethen572-abirs-dispatch_abih-vmrs-promisers-dispatch_fast_w18c-dispatch_callincc — CMicrotaskJob ABI
@@ -656,6 +670,8 @@ pub struct VmState {
     pub proxy_set_slots: [u32; 4],
     /// 64-entry direct-mapped C shape-transition cache for `ObjectRest(407)` (`LLP 0007.022` §2.3).
     pub rest_cache: *mut ObjectRestEntry,
+    /// 64-entry direct-mapped C cache for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
+    pub gen_proto_cache: *mut GenProtoEntry,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -712,6 +728,7 @@ const _: () = {
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
     assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
+    assert!(core::mem::size_of::<GenProtoEntry>() == 24);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
     #[cfg(target_pointer_width = "64")]
     {

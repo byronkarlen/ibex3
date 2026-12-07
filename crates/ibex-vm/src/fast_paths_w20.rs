@@ -213,4 +213,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn wave22_dataview_flag_map_subclass_sym_and_gen_proto_fast_paths() {
+        let src = r#"
+            // 1. FLAG_DATAVIEW exactness across normal, mutated-shape, null-proto, plain objs
+            const ab = new ArrayBuffer(16);
+            const dv1 = new DataView(ab);
+            const dv2 = new DataView(ab, 4, 8);
+            dv2.extraProp = 123;
+            Object.setPrototypeOf(dv2, null);
+            const u8 = new Uint8Array(ab);
+            const plain1 = { a: 1, b: 2 };
+            const plain2 = Object.create(null);
+            plain2.x = 9;
+            let ivHits = 0;
+            for (let i = 0; i < 40; i++) {
+                if (ArrayBuffer.isView(dv1) && ArrayBuffer.isView(dv2) && ArrayBuffer.isView(u8)
+                    && !ArrayBuffer.isView(plain1) && !ArrayBuffer.isView(plain2)
+                    && !ArrayBuffer.isView(ab) && !ArrayBuffer.isView({}) && !ArrayBuffer.isView(null)) {
+                    ivHits++;
+                }
+            }
+
+            // 2. Map/Set subclass [Symbol.iterator] mega_get + prototype override invalidation
+            class AccMap extends Map {
+                add(k, v) { this.set(k, (this.get(k) || 0) + v); }
+            }
+            class AccSet extends Set {}
+            const am = new AccMap();
+            am.add("a", 3); am.add("b", 7);
+            const as = new AccSet([10, 20]);
+            let mapSum = 0, setSum = 0;
+            for (let i = 0; i < 20; i++) {
+                for (const [, v] of am) mapSum += v;
+                for (const v of as) setSum += v;
+            }
+            AccMap.prototype[Symbol.iterator] = function* () { yield ["z", 100]; };
+            let mapAfter = 0;
+            for (const [, v] of am) mapAfter += v;
+
+            // 3. Pure-C SetGeneratorProto(503) cache + mutated .prototype & non-object fallback
+            function* gen(x) { yield x; yield x + 1; }
+            let genSum = 0;
+            let protoOk = 0;
+            for (let i = 0; i < 30; i++) {
+                const it = gen(i);
+                if (Object.getPrototypeOf(it) === gen.prototype) protoOk++;
+                for (const v of it) genSum += v;
+            }
+            const customProto = Object.create(Object.getPrototypeOf(gen.prototype));
+            customProto.tag = 77;
+            gen.prototype = customProto;
+            const itCustom = gen(5);
+            const customTag = itCustom.tag;
+            let customSum = 0;
+            for (const v of itCustom) customSum += v;
+            gen.prototype = 42; // non-object fallback -> %GeneratorPrototype%
+            const itFallback = gen(9);
+            let fallbackSum = 0;
+            for (const v of itFallback) fallbackSum += v;
+
+            // 4. i16 PutByVal cache across 4K buckets
+            const idxObj = {};
+            for (let i = 0; i < 40; i++) idxObj[i] = i * 2;
+            let idxSum = 0;
+            for (let i = 0; i < 40; i++) idxSum += idxObj[i];
+
+            globalThis.__out = JSON.stringify({
+                ivHits, mapSum, setSum, mapAfter, genSum, protoOk, customTag, customSum, fallbackSum, idxSum
+            });
+        "#;
+        let expected = r#"{"ivHits":40,"mapSum":200,"setSum":600,"mapAfter":100,"genSum":900,"protoOk":30,"customTag":77,"customSum":11,"fallbackSum":19,"idxSum":1560}"#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), expected, "w22 gc_stress={gc_stress}");
+        }
+    }
 }

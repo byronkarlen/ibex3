@@ -312,6 +312,12 @@
                 regs[dst] = rr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
+        } else if (bid == 503u && argc == 1u) {
+            uint64_t gpr;
+            if (__builtin_expect(ibex_try_set_generator_proto_fast(vm, cage, regs[base], fp->closure, &gpr), 1)) {
+                regs[dst] = gpr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
         } else if (bid == 572u && argc == 3u) {
             uint64_t awr;
             if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {

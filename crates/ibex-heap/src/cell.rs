@@ -67,6 +67,11 @@ pub const FLAG_PROMISE_UNHANDLED: u32 = 1 << 15;
 /// guest JS cannot spoof capability-denial exit codes with plain `{ code: "CAP_DENIED" }`.
 /// (Bit 15 is unused on `CellKind::Object`.)
 pub const FLAG_CAP_DENIED: u32 = 1 << 15;
+/// On `CellKind::Object`, bit 12 permanently marks ES2024 `[[DataView]]` instances (bit 12 is
+/// `FLAG_HOST_ARENA` on `StringExternal`/`ArrayBuffer` only, unused on `CellKind::Object`, and
+/// preserved across shape/prototype mutations).
+/// @ref LLP 0007.023#21-flag_dataview-1--12-on-cellkindobject--c-arraybufferisview331-cellrs-dispatch_abih-dataviewrs-dispatch_fast_w16c — DataView header flag
+pub const FLAG_DATAVIEW: u32 = 1 << 12;
 
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

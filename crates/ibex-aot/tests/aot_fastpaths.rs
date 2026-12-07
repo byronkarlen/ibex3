@@ -890,3 +890,61 @@ print(readGetters(arr));
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// Wave 22 (`LLP 0007.023`): AOT `inline_prim_to_f64` in `OP_ADD`/`OP_SUB`/`to_num` +
+/// inline 2/3-arg `Math.min`/`Math.max` (including `-0.0` and `NaN`) under UBSan + `GC_STRESS`.
+#[test]
+fn aot_prim_to_f64_and_math_min_max_ubsan() {
+    let (dir, rt) = (TempDir::new("w22_prim_math"), ensure_aot_rt_lib());
+    let src = r##"
+function levStep(a, b) {
+    let acc = 0;
+    for (let i = 0; i < a.length; i++) {
+        for (let j = 0; j < b.length; j++) {
+            const diff = a.charCodeAt(i) !== b.charCodeAt(j);
+            const rpl = acc + +diff;
+            const del = acc + 1;
+            const ins = acc + 2;
+            acc = Math.min(rpl, del, ins);
+        }
+    }
+    return acc;
+}
+function edgeCases(t, f, n, u) {
+    return [
+        t + 1, f + 2, n + 3, Number.isNaN(u + 1),
+        t - f, n - t, "s" + t,
+        Math.min(5, 2), Math.max(5, 8),
+        Math.min(3, 1, 2), Math.max(1, 3, 2),
+        Object.is(Math.min(0, -0), -0),
+        Object.is(Math.max(-0, 0), 0),
+        Number.isNaN(Math.min(1, NaN, 2)),
+        Number.isNaN(Math.max(1, 2, NaN)),
+    ].join(",");
+}
+print(levStep("kitten", "sitting") + "|" + edgeCases(true, false, null, undefined));
+"##;
+    let ibc = compile_js(src);
+    let (interp_out, _) = run_interpreted(&ibc);
+    let bin = dir.path().join("w22_prim_math_bin");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt),
+            ubsan: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (args, gc_stress) in [(&[][..], false), (&[][..], true), (&["--step-fuel", "17"][..], false)] {
+        let mut cmd = Command::new(&bin);
+        cmd.args(args);
+        if gc_stress {
+            cmd.env("IBEX_GC_STRESS", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
+    }
+}

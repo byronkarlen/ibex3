@@ -208,6 +208,24 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 compute += 10;
             } else if matches!(
                 inst.op,
+                DecodedOp::Add { .. }
+                    | DecodedOp::Sub { .. }
+                    | DecodedOp::Mul { .. }
+                    | DecodedOp::Div { .. }
+                    | DecodedOp::Mod { .. }
+                    | DecodedOp::Lt { .. }
+                    | DecodedOp::Le { .. }
+                    | DecodedOp::Gt { .. }
+                    | DecodedOp::Ge { .. }
+                    | DecodedOp::JLess { .. }
+                    | DecodedOp::StrictEq { .. }
+                    | DecodedOp::StrictNeq { .. }
+                    | DecodedOp::JStrictEqI8 { .. }
+                    | DecodedOp::JStrictNeqI8 { .. }
+            ) {
+                compute += 6;
+            } else if matches!(
+                inst.op,
                 DecodedOp::Call { .. }
                     | DecodedOp::Call0 { .. }
                     | DecodedOp::Call1 { .. }
@@ -239,13 +257,18 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         }
         let code_len = fa.meta.code_len as u64;
         let density = ((compute * 256) / code_len.max(64)).min(240);
+        // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — size-density weighted AOT auto-select
         if fa.has_loops {
             if large_module {
-                // On large libraries (>96 fns), 512 KiB cannot cover the whole call graph;
-                // compile self-contained compute/scanner loops to avoid AOT<->interpreter ping-pong.
+                // On large libraries (>96 fns), pack compact compute/scanner loops by value-per-byte
+                // so a single giant fallback function does not exhaust the __TEXT budget.
                 if !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
-                    let s = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
-                    base_scores[fn_id] = s;
+                    let raw = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
+                    base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
+                    seed_fns.insert(fn_id);
+                } else if compute >= 40 && call_count <= 12 && code_len <= 2048 {
+                    let raw = (fa.counted_loops.len() as u64).min(4) * 600 + 360 + density;
+                    base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
                     seed_fns.insert(fn_id);
                 } else if call_count <= 2 && code_len <= 1024 && density >= 25 {
                     let s = 300 + density + ((1024 - code_len) / 4);
@@ -253,8 +276,8 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     seed_fns.insert(fn_id);
                 }
             } else if !fa.counted_loops.is_empty() {
-                let s = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
-                base_scores[fn_id] = s;
+                let raw = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
+                base_scores[fn_id] = ((raw * 512) / code_len.max(256)).max(1);
                 seed_fns.insert(fn_id);
             } else if code_len <= 1024 {
                 let s = 300 + density + ((1024 - code_len) / 4);
@@ -317,19 +340,25 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         };
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
+            let is_direct = direct_ids.contains(&fn_id);
+            let hop_cap = if hop == 0 && is_direct { 2048 } else { max_len };
             if visited.contains(&fn_id)
                 || fn_id as u32 == view.header.entry_func
                 || !is_aot_eligible(fa)
-                || fa.meta.code_len > max_len
+                || fa.meta.code_len > hop_cap
             {
                 continue;
             }
             let n = &names[fn_id];
-            if direct_ids.contains(&fn_id) || (!n.is_empty() && called_names.contains(n)) {
-                let bonus = match hop {
-                    0 => 260,
-                    1 => 140,
-                    _ => 70,
+            if is_direct || (!n.is_empty() && called_names.contains(n)) {
+                let bonus = if hop == 0 && is_direct && fa.has_loops {
+                    1200
+                } else {
+                    match hop {
+                        0 => 260,
+                        1 => 140,
+                        _ => 70,
+                    }
                 };
                 base_scores[fn_id] = base_scores[fn_id].max(bonus);
                 visited.insert(fn_id);

@@ -310,9 +310,23 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {{ if (vm->args_shapes[_ak] == len) {{ if (idx < (m >> 16)) {{ uint32_t sv; memcpy(&sv, o + 16 + (size_t)idx * 4u, 4); *out_val = unpack_sv(cage, sv); return 1; }} break; }} }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "                if (k == CELL_OBJECT && idx < 0x7fff0000u) {{ const ByValEntry *be = inline_by_val_lookup_raw_2way(vm->by_val_get, len, 0x80000000u | idx); if (be != NULL) return inline_by_val_get_read(cage, o, m >> 16, be, out_val); }}");
+    let _ = writeln!(out, "                if (k == CELL_ARRAY && (m & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u && (m >> 16) <= 2u && vm->array_push_clean_epoch == vm->proto_epoch) {{ uint32_t apr, apo; memcpy(&apr, o + 8, 4); memcpy(&apo, o + 16, 4); if (apr == vm->array_proto && apo == 0u) {{ *out_val = ETAG_UNDEFINED; return 1; }} }}");
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "        if (ibex_try_get_by_val_int_fast(vm, cage, ov, kv, out_val)) return 1;");
+    // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — AOT PTAG_STRING[idx] fast path
+    let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_STRING) & (kv < UINT64_C(0x41e0000000000000))) {{");
+    let _ = writeln!(out, "        double kd = u64_to_f64(kv); int32_t si = (int32_t)kd;");
+    let _ = writeln!(out, "        if ((double)si == kd) {{");
+    let _ = writeln!(out, "            uint32_t idx = (uint32_t)si; const uint8_t *sc = cage + (uint32_t)ov; uint32_t sm; memcpy(&sm, sc, 4);");
+    let _ = writeln!(out, "            const uint8_t *sd; uint32_t sl, sb;");
+    let _ = writeln!(out, "            if (str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb)) {{");
+    let _ = writeln!(out, "                if (idx < sl) {{");
+    let _ = writeln!(out, "                    uint16_t cu; if ((sm & FLAG_TWO_BYTE) == 0u) cu = sd[idx]; else memcpy(&cu, sd + (size_t)idx * 2u, 2);");
+    let _ = writeln!(out, "                    if (cu < 128u) {{ uint32_t cp = vm->ascii_chars[cu]; if (cp != 0u) {{ *out_val = PTAG_STRING | (uint64_t)cp; return 1; }} }}");
+    let _ = writeln!(out, "                }} else {{ *out_val = ETAG_UNDEFINED; return 1; }}");
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & PTAG_MASK) == PTAG_STRING)) {{");
     let _ = writeln!(out, "        const uint8_t *o = cage + (uint32_t)ov; uint32_t m; memcpy(&m, o, 4);");
     let _ = writeln!(out, "        if ((m & 0xffu) == CELL_OBJECT) {{");
@@ -325,10 +339,10 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "    }} else if (((ov & PTAG_MASK) == PTAG_OBJECT) & ((kv & ETAG_MASK) == ETAG_SYMBOL)) {{");
     let _ = writeln!(out, "        uint32_t sym_id = (uint32_t)kv; if (sym_id < 0x7fffffffu) {{");
     let _ = writeln!(out, "            const uint8_t *o = cage + (uint32_t)ov; uint64_t hdr; memcpy(&hdr, o, 8); uint32_t m = (uint32_t)hdr, k = m & 0xffu, mk = sym_id | 0x80000000u;");
-    let _ = writeln!(out, "            if (k == CELL_OBJECT) {{ return {prefix}_try_mega_get_key(vm, cage, o, (uint32_t)(hdr >> 32), m >> 16, mk, out_val) == 1; }}");
+    let _ = writeln!(out, "            if (k == CELL_OBJECT) {{ uint32_t sh = (uint32_t)(hdr >> 32); if (__builtin_expect(sh == vm->iter_obj_shape && sh != 0u, 0)) {{ uint32_t ipr; memcpy(&ipr, o + 12, 4); return (ipr != 0u && ipr < 0x40000000u) && {prefix}_try_mega_get_key(vm, cage, NULL, 0x80000000u | ipr, 0u, mk, out_val) == 1; }} return {prefix}_try_mega_get_key(vm, cage, o, sh, m >> 16, mk, out_val) == 1; }}");
     let _ = writeln!(out, "            else if (k == CELL_ARRAY) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr == vm->array_proto) return {prefix}_try_mega_get_key(vm, cage, NULL, SYNTH_SHAPE_ARRAY, 0u, mk, out_val) == 1; }}");
-    let _ = writeln!(out, "            else if (k == CELL_MAP) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr == vm->map_proto) return {prefix}_try_mega_get_key(vm, cage, NULL, SYNTH_SHAPE_MAP, 0u, mk, out_val) == 1; }}");
-    let _ = writeln!(out, "            else if (k == CELL_SET) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr == vm->set_proto) return {prefix}_try_mega_get_key(vm, cage, NULL, SYNTH_SHAPE_SET, 0u, mk, out_val) == 1; }}");
+    let _ = writeln!(out, "            else if (k == CELL_MAP) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr != 0u) {{ uint32_t s = (pr == vm->map_proto) ? SYNTH_SHAPE_MAP : (pr < 0x3fffff00u ? (0xc0000000u | pr) : 0u); if (s != 0u) return {prefix}_try_mega_get_key(vm, cage, NULL, s, 0u, mk, out_val) == 1; }} }}");
+    let _ = writeln!(out, "            else if (k == CELL_SET) {{ uint32_t pr, po; memcpy(&pr, o + 8, 4); memcpy(&po, o + 16, 4); if (po == 0u && pr != 0u) {{ uint32_t s = (pr == vm->set_proto) ? SYNTH_SHAPE_SET : (pr < 0x3fffff00u ? (0xc0000000u | pr) : 0u); if (s != 0u) return {prefix}_try_mega_get_key(vm, cage, NULL, s, 0u, mk, out_val) == 1; }} }}");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    return 0;");
@@ -509,6 +523,12 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
     let _ = writeln!(out, "                    }}");
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
+    // @ref LLP 0007.023#24-aot-inline_prim_to_f64--inline-mathminmax--density-weighted---aot-select-auto-num_optrs-emitrs-dispatch_fast_inlineh-selectrs — AOT C native construct fast paths
+    let _ = writeln!(out, "        }} else if ((uint8_t)cw0 == CELL_NATIVE_FN) {{");
+    let _ = writeln!(out, "            uint32_t nbid = (uint32_t)(cw0 >> 32);");
+    let _ = writeln!(out, "            if (argc == 1u && nbid == 30u && inline_try_array_ctor_fast(vm, cage, args, 1u, out_ret)) return DISPATCH_OK;");
+    let _ = writeln!(out, "            if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u && ibex_try_construct_coll_fast(vm, cage, nbid, args, argc, out_ret)) return DISPATCH_OK;");
+    let _ = writeln!(out, "            if (argc == 1u && nbid == 220u && ibex_try_new_set_from_array_fast(vm, cage, args[0], out_ret)) return DISPATCH_OK;");
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    *out_ret = ibex_slow_construct(vm, cv, args, argc);");

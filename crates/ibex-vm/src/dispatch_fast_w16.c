@@ -926,12 +926,9 @@ int ibex_try_call_w16_fast(
         uint32_t ck = (uint32_t)hdr & 0xffu;
         if (ck == CELL_TYPED_ARRAY) { *out_res = ETAG_TRUE; return 1; }
         if (ck == CELL_OBJECT) {
-            uint32_t sh = (uint32_t)(hdr >> 32);
-            if (vm->dataview_shape_id != 0u && sh == vm->dataview_shape_id) {
-                *out_res = ETAG_TRUE; return 1;
-            }
-            if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
-            return 0;
+            /* @ref LLP 0007.023#21-flag_dataview-1--12-on-cellkindobject--c-arraybufferisview331-cellrs-dispatch_abih-dataviewrs-dispatch_fast_w16c — exact DataView flag test */
+            *out_res = ((uint32_t)hdr & FLAG_DATAVIEW) ? ETAG_TRUE : ETAG_FALSE;
+            return 1;
         }
         if (ck == CELL_ARRAY || ck == CELL_MAP || ck == CELL_SET || ck == CELL_WEAKMAP
             || ck == CELL_CLOSURE || ck == CELL_NATIVE_FN || ck == CELL_REGEXP

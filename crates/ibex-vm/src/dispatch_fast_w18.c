@@ -785,6 +785,51 @@ int ibex_try_object_rest_fast(
     return 1;
 }
 
+/*
+ * Pure-C 64-entry cached fast path for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
+ *
+ * @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — C SetGeneratorProto fast path
+ */
+int ibex_try_set_generator_proto_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t iter_v,
+    uint64_t callee_v,
+    uint64_t *out_res
+) {
+    if (__builtin_expect((iter_v & PTAG_MASK) != PTAG_OBJECT || (callee_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    uint32_t iter_off = (uint32_t)iter_v;
+    uint8_t *iter = cage + iter_off;
+    uint64_t ihdr; memcpy(&ihdr, iter, 8);
+    uint32_t imeta = (uint32_t)ihdr;
+    if (__builtin_expect((imeta & (0xffu | FLAG_FROZEN | FLAG_IMMUTABLE_PROTO | FLAG_NON_EXTENSIBLE)) != CELL_OBJECT, 0)) return 0;
+    uint32_t iproto; memcpy(&iproto, iter + 12, 4);
+    if (__builtin_expect(iproto != vm->object_proto, 0)) return 0;
+    uint32_t ish = (uint32_t)(ihdr >> 32);
+    const uint8_t *callee = cage + (uint32_t)callee_v;
+    uint32_t cmeta; memcpy(&cmeta, callee, 4);
+    if (__builtin_expect((cmeta & 0xffu) != CELL_CLOSURE, 0)) return 0;
+    uint32_t cprops; memcpy(&cprops, callee + 16, 4);
+    if (__builtin_expect(cprops == 0u, 0)) return 0;
+    const uint8_t *po = cage + cprops;
+    uint64_t phdr; memcpy(&phdr, po, 8);
+    uint32_t pmeta = (uint32_t)phdr;
+    if (__builtin_expect((pmeta & 0xffu) != CELL_OBJECT, 0)) return 0;
+    uint32_t psh = (uint32_t)(phdr >> 32);
+    uint32_t idx = ((psh * 2654435761u) ^ (ish * 40503u)) & 63u;
+    const GenProtoEntry *ge = &vm->gen_proto_cache[idx];
+    if (__builtin_expect(ge->props_shape != psh || ge->old_iter_shape != ish
+        || ge->proto_epoch != vm->proto_epoch || ge->proto_slot >= (pmeta >> 16), 0)) return 0;
+    uint32_t psv; memcpy(&psv, po + 16 + (size_t)ge->proto_slot * 4u, 4);
+    uint32_t want_sv = STAG_OBJECT | ge->target_proto;
+    if (__builtin_expect(psv != want_sv || iter_off == ge->target_proto, 0)) return 0;
+    memcpy(iter + 4, &ge->new_iter_shape, 4);
+    memcpy(iter + 12, &ge->target_proto, 4);
+    check_write_barrier(vm, cage, iter_off, want_sv);
+    *out_res = iter_v;
+    return 1;
+}
+
 extern int32_t ibex_dispatch_enter(
     VmState *vm,
     const uint8_t *ip,

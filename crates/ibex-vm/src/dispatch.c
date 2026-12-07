@@ -1062,14 +1062,7 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
         } \
     } while (0)
 
-/* @ref LLP 0007.022#24-fast-booleannull-tonumber-in-num_binop--op_add--inline-mathminmax-dispatchc-dispatch_arithincc — primitive bool/null/undefined ToNumber */
-static inline int inline_prim_to_f64(uint64_t v, double *out) {
-    if (v < FIRST_TAG_BITS) { *out = u64_to_f64(v); return 1; }
-    if (v == ETAG_FALSE || v == ETAG_NULL) { *out = 0.0; return 1; }
-    if (v == ETAG_TRUE) { *out = 1.0; return 1; }
-    if (v == ETAG_UNDEFINED) { *out = NAN; return 1; }
-    return 0;
-}
+/* inline_prim_to_f64 is defined in dispatch_fast_inline.h (shared with ibex-aot). */
 
 #define NUM_BINOP(op_id_, expr_) \
     do { \
