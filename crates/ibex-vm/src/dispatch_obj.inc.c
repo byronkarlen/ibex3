@@ -305,16 +305,10 @@
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 } else if (kind == CELL_OBJECT && (meta & FLAG_OBJ_NON_CONFIG) != 0u && idx < 8u) {
-                    /* Fast `arguments[idx]` read for unmapped arguments shapes (`LLP 0007.015` §2.2). */
-                    for (uint32_t _ak = idx + 1u; _ak <= 8u; _ak++) {
-                        if (vm->args_shapes[_ak] == len) {
-                            if (__builtin_expect(idx < (meta >> 16), 1)) {
-                                uint32_t sv; memcpy(&sv, obj + 16 + (size_t)idx * 4u, 4);
-                                regs[dst] = unpack_sv(cage, sv);
-                                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
-                            }
-                            break;
-                        }
+                    uint64_t av;
+                    if (ibex_try_get_args_idx(vm, cage, obj, meta, len, idx, &av)) {
+                        regs[dst] = av;
+                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
                 }
             }
@@ -415,6 +409,13 @@
             }
         }
     L_get_by_val_slow:
+        if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
+            uint64_t iv;
+            if (__builtin_expect(ibex_try_get_by_val_int_fast(vm, cage, ov, kv, &iv), 1)) {
+                regs[dst] = iv;
+                NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+            }
+        }
         PREP_SLOW();
         uint64_t r = ibex_slow_get_by_val(vm, ov, kv);
         CHECK_SLOW_STATUS();
@@ -536,6 +537,11 @@
             }
         }
     L_put_by_val_slow:
+        if (((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < FIRST_TAG_BITS)) {
+            if (__builtin_expect(ibex_try_put_by_val_int_fast(vm, cage, ov, kv, vv), 1)) {
+                NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
+            }
+        }
         PREP_SLOW();
         int32_t err = ibex_slow_put_by_val(vm, ov, kv, vv);
         cage = vm->cage_base;

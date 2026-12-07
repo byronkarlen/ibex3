@@ -169,6 +169,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         names.push(name);
     }
 
+    let large_module = nf > 96;
     let mut base_scores = vec![0u64; nf];
     let mut seed_fns: BTreeSet<usize> = BTreeSet::new();
     for (fn_id, fa) in fas.iter().enumerate() {
@@ -179,6 +180,7 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             continue;
         }
         let mut compute = 0u64;
+        let mut call_count = 0u32;
         for inst in &fa.insts {
             if matches!(
                 inst.op,
@@ -190,21 +192,62 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::MulN { .. }
                     | DecodedOp::AddI8N { .. }
                     | DecodedOp::BitAndI8N { .. }
+                    | DecodedOp::BitAnd { .. }
+                    | DecodedOp::BitOr { .. }
+                    | DecodedOp::BitXor { .. }
+                    | DecodedOp::Shl { .. }
+                    | DecodedOp::Shr { .. }
+                    | DecodedOp::UShr { .. }
                     | DecodedOp::GetByVal { .. }
                     | DecodedOp::PutByVal { .. }
             ) {
                 compute += 10;
+            } else if matches!(
+                inst.op,
+                DecodedOp::Call { .. }
+                    | DecodedOp::Call0 { .. }
+                    | DecodedOp::Call1 { .. }
+                    | DecodedOp::Call2 { .. }
+                    | DecodedOp::Call3 { .. }
+                    | DecodedOp::CallProp0 { .. }
+                    | DecodedOp::Construct { .. }
+            ) {
+                call_count += 1;
             }
         }
+        let code_len = fa.meta.code_len as u64;
+        let density = ((compute * 256) / code_len.max(64)).min(240);
         if fa.has_loops {
-            let s = (fa.counted_loops.len() as u64) * 1000 + 200 + compute;
-            base_scores[fn_id] = s;
-            seed_fns.insert(fn_id);
-        } else if fa.is_pure_leaf && compute > 0 && fa.meta.code_len <= 1024 {
-            base_scores[fn_id] = compute;
+            if large_module {
+                // On large libraries (>96 fns), 512 KiB cannot cover the whole call graph;
+                // only compile self-contained compute loops to avoid AOT<->interpreter ping-pong.
+                if !fa.counted_loops.is_empty() && compute > 0 && call_count <= 4 {
+                    let s = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
+                    base_scores[fn_id] = s;
+                    seed_fns.insert(fn_id);
+                } else if call_count == 0 && code_len <= 1024 && density >= 25 {
+                    let s = 300 + density + ((1024 - code_len) / 4);
+                    base_scores[fn_id] = s;
+                    seed_fns.insert(fn_id);
+                }
+            } else if !fa.counted_loops.is_empty() {
+                let s = (fa.counted_loops.len() as u64).min(4) * 1000 + 400 + density;
+                base_scores[fn_id] = s;
+                seed_fns.insert(fn_id);
+            } else if code_len <= 1024 {
+                let s = 300 + density + ((1024 - code_len) / 4);
+                base_scores[fn_id] = s;
+                seed_fns.insert(fn_id);
+            } else if code_len <= 4096 && density >= 35 {
+                let s = 220 + density;
+                base_scores[fn_id] = s;
+                seed_fns.insert(fn_id);
+            }
+        } else if !large_module && fa.is_pure_leaf && compute > 0 && code_len <= 1024 {
+            base_scores[fn_id] = density.max(1);
         }
     }
-    if seed_fns.is_empty() {
+    if seed_fns.is_empty() && !large_module {
         for (fn_id, fa) in fas.iter().enumerate() {
             if is_aot_eligible(fa) && fa.has_loops {
                 base_scores[fn_id] = (fa.counted_loops.len() as u64) * 1000 + 200;
@@ -216,10 +259,11 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     // 3-hop call-graph expansion from loop-bearing functions: pull in helper functions
     // and methods referenced by name or direct closure creation inside loops (eliminates
     // AOT<->interpreter trampoline overhead on OO/codec kernels like richards & fflate).
-    // Hop 2 is restricted to tiny leaf-sized helpers (<= 64 bytes) to avoid pulling cold code.
+    // Hop 2 is restricted to tiny leaf-sized helpers (<= 192 bytes) to avoid pulling cold code.
     let mut frontier = seed_fns.clone();
     let mut visited = seed_fns;
-    for hop in 0..3u64 {
+    let max_hops = if large_module { 1u64 } else { 3u64 };
+    for hop in 0..max_hops {
         let mut called_names: BTreeSet<String> = BTreeSet::new();
         let mut direct_ids: BTreeSet<usize> = BTreeSet::new();
         for &fid in &frontier {
@@ -242,7 +286,11 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                 }
             }
         }
-        let max_len = if hop < 2 { 1536 } else { 192 };
+        let max_len = match hop {
+            0 => 1024,
+            1 => 768,
+            _ => 192,
+        };
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
             if visited.contains(&fn_id)
@@ -255,9 +303,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             let n = &names[fn_id];
             if direct_ids.contains(&fn_id) || (!n.is_empty() && called_names.contains(n)) {
                 let bonus = match hop {
-                    0 => 120,
-                    1 => 60,
-                    _ => 30,
+                    0 => 260,
+                    1 => 140,
+                    _ => 70,
                 };
                 base_scores[fn_id] = base_scores[fn_id].max(bonus);
                 visited.insert(fn_id);
@@ -279,9 +327,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut manifest = SelectionManifest::default();
     let mut total_bc = 0u64;
-    for (score, fn_id) in scored.into_iter().take(64) {
+    for (score, fn_id) in scored.into_iter().take(48) {
         let bc = fas[fn_id as usize].meta.code_len as u64;
-        if total_bc > 0 && total_bc + bc > 36_864 {
+        if total_bc > 0 && total_bc + bc > 20_480 {
             continue;
         }
         total_bc += bc;

@@ -350,9 +350,11 @@ pub struct CallFrame {
 }
 
 /// Bit 31 of `CallFrame::mod_id` marks fast-path `new Ctor(...)` frames so `Ret`/`RetUndef`
-/// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..31`.
+/// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..30`.
+/// Bit 30 marks fast-path `super(...)` frames so `GetNewTarget` walks to the enclosing `new` frame.
 pub const CALL_FRAME_CONSTRUCT_FLAG: u32 = 0x8000_0000;
-pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x7fff_ffff;
+pub const CALL_FRAME_SUPER_FLAG: u32 = 0x4000_0000;
+pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x3fff_ffff;
 
 impl CallFrame {
     #[inline(always)]
@@ -363,6 +365,11 @@ impl CallFrame {
     #[inline(always)]
     pub const fn is_construct(&self) -> bool {
         (self.mod_id & CALL_FRAME_CONSTRUCT_FLAG) != 0
+    }
+
+    #[inline(always)]
+    pub const fn is_super_call(&self) -> bool {
+        (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
     }
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]

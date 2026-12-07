@@ -1364,8 +1364,9 @@ IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
 #endif
 IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t *out_val) {
     if (__builtin_expect((meta & FLAG_TA_AUTO_LEN) != 0u, 0)) return 0;
-    uint32_t ab_off, ta_h;
+    uint32_t ab_off, byte_off, ta_h;
     memcpy(&ab_off, obj + 8, 4);
+    memcpy(&byte_off, obj + 12, 4);
     memcpy(&ta_h, obj + 24, 4);
     if (__builtin_expect(ab_off == 0u || ta_h == 0u, 0)) return 0;
     const uint8_t *ab = cage + ab_off;
@@ -1373,55 +1374,46 @@ IBEX_ALWAYS_INLINE int inline_ta_get(const VmState *vm, const uint8_t *cage, con
     memcpy(&ab_meta, ab, 4);
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
-    const uint8_t *dp; uint32_t avail_bytes;
+    const uint8_t *buf_ptr; uint32_t buf_len;
     uint16_t tk = (uint16_t)(meta >> 16);
-    if (__builtin_expect(!ept_resolve_typed_array_ro(vm, obj, &dp, &avail_bytes), 0))
+    if (__builtin_expect(!ept_resolve_buffer_ro(vm, ta_h, &buf_ptr, &buf_len) || byte_off > buf_len, 0))
         return IBEX_INLINE_TA_GET_SHARED(vm, obj, tk, idx, out_val);
+    const uint8_t *dp = buf_ptr + byte_off;
+    uint32_t avail_bytes = buf_len - byte_off;
     double dv;
     if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
         dv = (double)dp[idx];
     } else if (tk == 4u) {
         if (__builtin_expect((uint64_t)idx * 2u + 2u > (uint64_t)avail_bytes, 0)) return 0;
-        uint16_t uv; memcpy(&uv, dp + (size_t)idx * 2u, 2);
-        dv = (double)uv;
-    } else if (tk == 5u) {
-        if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        int32_t iv; memcpy(&iv, dp + (size_t)idx * 4u, 4);
-        dv = (double)iv;
+        uint16_t uv; memcpy(&uv, dp + (size_t)idx * 2u, 2); dv = (double)uv;
     } else if (tk == 6u) {
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        uint32_t uv; memcpy(&uv, dp + (size_t)idx * 4u, 4);
-        dv = (double)uv;
+        uint32_t uv; memcpy(&uv, dp + (size_t)idx * 4u, 4); dv = (double)uv;
+    } else if (tk == 5u) {
+        if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
+        int32_t iv; memcpy(&iv, dp + (size_t)idx * 4u, 4); dv = (double)iv;
     } else if (tk == 3u) {
         if (__builtin_expect((uint64_t)idx * 2u + 2u > (uint64_t)avail_bytes, 0)) return 0;
-        int16_t iv; memcpy(&iv, dp + (size_t)idx * 2u, 2);
-        dv = (double)iv;
+        int16_t iv; memcpy(&iv, dp + (size_t)idx * 2u, 2); dv = (double)iv;
     } else if (tk == 1u) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
         dv = (double)(int8_t)dp[idx];
     } else if (tk == 7u) {
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
-        float fv; memcpy(&fv, dp + (size_t)idx * 4u, 4);
-        *out_val = f64_to_u64((double)fv);
-        return 1;
+        float fv; memcpy(&fv, dp + (size_t)idx * 4u, 4); *out_val = f64_to_u64((double)fv); return 1;
     } else if (tk == 8u) {
         if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
-        memcpy(&dv, dp + (size_t)idx * 8u, 8);
-        *out_val = f64_to_u64(dv);
-        return 1;
-    } else {
-        return 0;
-    }
-    uint64_t u; memcpy(&u, &dv, 8);
-    *out_val = u;
-    return 1;
+        memcpy(&dv, dp + (size_t)idx * 8u, 8); *out_val = f64_to_u64(dv); return 1;
+    } else { return 0; }
+    uint64_t u; memcpy(&u, &dv, 8); *out_val = u; return 1;
 }
 
 IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uint8_t *obj, uint32_t meta, uint32_t idx, uint64_t vv) {
     if (__builtin_expect((meta & (FLAG_FROZEN | FLAG_TA_AUTO_LEN)) != 0u || vv >= FIRST_TAG_BITS, 0)) return 0;
-    uint32_t ab_off, ta_h;
+    uint32_t ab_off, byte_off, ta_h;
     memcpy(&ab_off, obj + 8, 4);
+    memcpy(&byte_off, obj + 12, 4);
     memcpy(&ta_h, obj + 24, 4);
     if (__builtin_expect(ab_off == 0u || ta_h == 0u, 0)) return 0;
     const uint8_t *ab = cage + ab_off;
@@ -1429,10 +1421,12 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
     memcpy(&ab_meta, ab, 4);
     memcpy(&ab_h, ab + 16, 4);
     if (__builtin_expect((ab_meta & 0xffu) != CELL_ARRAY_BUFFER || (ab_meta & FLAG_AB_RESIZABLE) != 0u || ab_h != ta_h, 0)) return 0;
-    uint8_t *dp; uint32_t avail_bytes;
+    uint8_t *buf_ptr; uint32_t buf_len;
     uint16_t tk = (uint16_t)(meta >> 16);
-    if (__builtin_expect(!ept_resolve_typed_array_rw(vm, obj, &dp, &avail_bytes), 0))
+    if (__builtin_expect(!ept_resolve_buffer_rw(vm, ta_h, &buf_ptr, &buf_len) || byte_off > buf_len, 0))
         return IBEX_INLINE_TA_PUT_SHARED(vm, obj, tk, idx, vv);
+    uint8_t *dp = buf_ptr + byte_off;
+    uint32_t avail_bytes = buf_len - byte_off;
     double dv = u64_to_f64(vv);
     if (__builtin_expect(tk == 0u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
@@ -1458,8 +1452,7 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
         if (!(dv > 0.0)) cv = 0u;
         else if (dv >= 255.0) cv = 255u;
         else {
-            double f = floor(dv);
-            double diff = dv - f;
+            double f = floor(dv), diff = dv - f;
             int iv = (int)f;
             if (diff > 0.5 || (diff == 0.5 && (iv & 1) != 0)) iv += 1;
             cv = (uint8_t)iv;
@@ -1492,5 +1485,10 @@ static inline int str_key_eq_1b(const VmState *vm, const uint8_t *cage, uint32_t
 
 extern int ibex_try_call_coll_fast(VmState *vm, uint8_t *cage, uint32_t bid,
     uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+extern void ibex_slow_derived_ctor_bad_ret(VmState *vm, uint64_t ret_raw) IBEX_COLD;
+extern int ibex_try_get_by_val_int_fast(const VmState *vm, const uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t *out_val);
+extern int ibex_try_put_by_val_int_fast(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
+extern int ibex_try_array_join_double_fast(VmState *vm, uint8_t *cage, const uint8_t *st, uint32_t alen, const uint8_t *sep_p, uint32_t sep_len, uint64_t *out_res);
+extern int ibex_try_construct_coll_fast(VmState *vm, uint8_t *cage, uint32_t nbid, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 
 #endif

@@ -855,6 +855,116 @@ console.log(
   mapped, filtered, reduced, reducedNoInit, mutOut.length + ':' + (2 in mutOut) + ':' + mutOut[0],
   (subMapped instanceof MyArr) + ':' + subMapped.join(',')
 );` },
+  { name: 'sweep17_inlining_int_keys_derived_ctors_and_builtins', src: `
+// 1. Same-function capturing-closure & straight-line multi-statement inlining + discarded postfix ++
+function inlineSuite(arr) {
+  const mask = 255;
+  const shift = 2;
+  const h = function(i) {
+    const a = arr[i];
+    const b = arr[i + 1];
+    return ((a ^ (b << shift)) & mask);
+  };
+  let acc = 0;
+  for (let i = 0; i < arr.length - 1; i++) {
+    acc += h(i);
+  }
+  let post = 10;
+  post++;
+  const box = { v: 5 };
+  box.v++;
+  const ks = [1, 2, 3];
+  ks[1]++;
+  let bi = 3n;
+  bi++;
+  return acc + ':' + post + ':' + box.v + ':' + ks[1] + ':' + bi.toString();
+}
+const inlRes = inlineSuite(new Uint8Array([3, 7, 11, 19, 23]));
+
+// 2. Integer-keyed Array (negative keys) & Object (signed small ints)
+const bp = [{ p: -1 }];
+for (let k = -6; k <= 6; k++) bp[k] = { p: k * 10 };
+let bpSum = 0;
+for (let r = 0; r < 3; r++) {
+  for (let k = -6; k <= 6; k++) {
+    bpSum += bp[k].p;
+    bp[k] = { p: bp[k].p + 1 };
+  }
+}
+const io = {};
+for (let k = -4; k <= 4; k++) io[k] = k * 3;
+io[-2] = 99;
+const ioRes = io[-4] + ':' + io[-2] + ':' + io[0] + ':' + io[4] + ':' + (io[99] === undefined);
+
+// 3. Derived class constructors, super(), implicit forward, new.target, return rules, Try/Catch non-intercept
+class BaseA {
+  constructor(x) {
+    this.a = x;
+    this.nt = new.target ? new.target.name : 'none';
+  }
+}
+class MidB extends BaseA {
+  constructor(x, y) {
+    super(x + 1);
+    this.b = y;
+  }
+}
+class LeafC extends MidB {}
+class OverrideD extends BaseA {
+  constructor(x) {
+    super(x);
+    return { custom: x * 2 };
+  }
+}
+class BadPrimE extends BaseA {
+  constructor() {
+    try {
+      super(1);
+      return 42;
+    } catch (e) {
+      return { caughtInside: true };
+    }
+  }
+}
+class NoSuperF extends BaseA {
+  constructor() {}
+}
+class SubArr extends Array {
+  sum() { return this.reduce((a, b) => a + b, 0); }
+}
+const cInst = new LeafC(10, 20);
+const dInst = new OverrideD(7);
+function CustomTarget() {}
+const rcInst = Reflect.construct(LeafC, [3, 4], CustomTarget);
+let badPrimErr = 'none';
+try { new BadPrimE(); } catch (e) { badPrimErr = e.name; }
+let noSuperErr = 'none';
+try { new NoSuperF(); } catch (e) { noSuperErr = e.name; }
+const sa = new SubArr(2, 3, 5);
+const clsRes = [
+  cInst.a, cInst.b, cInst.nt,
+  dInst.custom,
+  rcInst.a, rcInst.b, rcInst.nt,
+  badPrimErr, noSuperErr,
+  (sa instanceof SubArr) + ':' + sa.sum()
+].join(',');
+
+// 4. Builtins: Array.join (DoubleArray + 1-elem SMI), parseInt (radix 2..36), decodeURIComponent, Number, WeakMap/Map, String.match
+const jRes = [1, 2, 3].join('.') + '|' + [42].join('.') + '|' + ['a', null, 'b'].join('-');
+const piRes = [parseInt('z', 36), parseInt('10', 36), parseInt(' -0x1a', 16), parseInt('1011', 2), parseInt('xyz', 10)].join(',');
+let uriErr = 'none';
+try { decodeURIComponent('%E0%A4%A'); } catch (e) { uriErr = e.name; }
+const uriRes = decodeURIComponent('plain_ascii') + '|' + decodeURIComponent('caf\\xe9') + '|' + decodeURIComponent('a%20b') + '|' + uriErr;
+const numRes = [Number(), Number(5), Number(null), Number(true), Number(false), isNaN(Number(undefined))].join(',');
+const wm = new WeakMap();
+const wk = {};
+wm.set(wk, 123);
+const mp = new Map();
+mp.set('k', 456);
+const re1 = /^v(\\d+)\\.(\\d+)$/;
+const mRes = ('nope'.match(re1) === null) + ':' + ('v1.2'.match(re1)[2]) + ':' + ('abc'.match(/z/g) === null);
+
+console.log(inlRes, bpSum, ioRes, clsRes, jRes, piRes, uriRes, numRes, wm.get(wk), mp.get('k'), mRes);` },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), 'ibex3-conformance-'));

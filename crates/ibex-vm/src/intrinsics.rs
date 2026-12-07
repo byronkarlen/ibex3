@@ -1187,21 +1187,7 @@ pub(crate) fn dispatch_proto_misc(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(s))
         }
-        BuiltinId::GetNewTarget => {
-            let cur_fp = vm.state.fp as usize;
-            let val = vm
-                .construct_targets
-                .last()
-                .and_then(|&(fp, root_idx)| (fp == cur_fp).then(|| vm.root_at(root_idx)))
-                .unwrap_or_else(|| unsafe {
-                    if !vm.state.fp.is_null() && (*vm.state.fp).is_construct() {
-                        (*vm.state.fp).closure
-                    } else {
-                        Value::UNDEFINED
-                    }
-                });
-            Ok(val)
-        }
+        BuiltinId::GetNewTarget => Ok(crate::es2024_ops::resolve_new_target(vm)),
         _ => Ok(Value::UNDEFINED),
     }
 }

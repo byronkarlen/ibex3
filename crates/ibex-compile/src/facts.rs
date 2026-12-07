@@ -17,6 +17,8 @@ pub(crate) struct Facts<'a> {
     pub by_value: FxHashSet<SymbolId>,
     pub arrow_this: Vec<bool>,
     pub inline: FxHashMap<SymbolId, u16>,
+    pub inline_owner: FxHashMap<SymbolId, Option<u16>>,
+    pub inline_stmts: Vec<Option<&'a [Statement<'a>]>>,
     pub callables: FxHashMap<SymbolId, u16>,
     pub methods: FxHashMap<(SymbolId, String), u16>,
     pub returns: Vec<Option<&'a Expression<'a>>>,
@@ -30,6 +32,7 @@ impl<'a> Facts<'a> {
     pub fn new(analysis: &Analysis<'a>, nodes: &AstNodes<'a>) -> Self {
         let mut facts = Self {
             arrow_this: vec![false; analysis.functions.len()],
+            inline_stmts: vec![None; analysis.functions.len()],
             returns: analysis
                 .functions
                 .iter()
@@ -116,23 +119,114 @@ impl<'a> Facts<'a> {
         facts
             .callables
             .retain(|symbol, _| declarations.get(symbol) == Some(&1));
-        for (&symbol, &id) in &facts.callables {
-            if analysis.scoping.symbol_scope_id(symbol) != analysis.scoping.root_scope_id() {
-                continue;
-            }
-            let Unit::Function(f) = analysis.functions[id as usize] else {
-                continue;
+        let mut var_decl_ends = FxHashMap::<SymbolId, (u32, Span)>::default();
+        for node in nodes.iter() {
+            let block: Option<(&[Statement<'a>], Span)> = match node.kind() {
+                AstKind::Program(prog) => Some((prog.body.as_slice(), prog.span)),
+                AstKind::FunctionBody(body) => Some((body.statements.as_slice(), body.span)),
+                AstKind::BlockStatement(blk) => Some((blk.body.as_slice(), blk.span)),
+                _ => None,
             };
-            if f.r#type != FunctionType::FunctionDeclaration
-                || f.params.rest.is_some()
-                || f.r#async
-                || f.generator
-            {
-                continue;
+            if let Some((stmts, blk_span)) = block {
+                for stmt in stmts {
+                    if let Statement::VariableDeclaration(vd) = stmt {
+                        for d in &vd.declarations {
+                            if let BindingPattern::BindingIdentifier(id) = &d.id
+                                && let Some(sym) = id.symbol_id.get()
+                            {
+                                var_decl_ends.insert(sym, (d.span.end, blk_span));
+                            }
+                        }
+                    }
+                }
             }
-            let params = f
-                .params
-                .items
+        }
+        for (&symbol, &id) in &facts.callables {
+            let sym_scope = analysis.scoping.symbol_scope_id(symbol);
+            let decl_owner = analysis.owner(sym_scope);
+            let (is_hoisted_decl, params_list, body_stmts) = match analysis.functions[id as usize] {
+                Unit::Function(f) => {
+                    if f.params.rest.is_some() || f.r#async || f.generator {
+                        continue;
+                    }
+                    let Some(body) = f.body.as_ref() else { continue };
+                    (
+                        f.r#type == FunctionType::FunctionDeclaration,
+                        &f.params.items,
+                        Some(body.statements.as_slice()),
+                    )
+                }
+                Unit::Arrow(f) => {
+                    if f.params.rest.is_some() || f.r#async {
+                        continue;
+                    }
+                    let stmts = match &f.body {
+                        ArrowFunctionBody::FunctionBody(body) => Some(body.statements.as_slice()),
+                        _ => None,
+                    };
+                    (false, &f.params.items, stmts)
+                }
+                _ => continue,
+            };
+            let mut same_owner_only = false;
+            if is_hoisted_decl {
+                let is_top_of_fn = sym_scope == analysis.scoping.root_scope_id()
+                    || matches!(
+                        nodes.kind(analysis.scoping.get_node_id(sym_scope)),
+                        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)
+                    );
+                if !is_top_of_fn {
+                    continue;
+                }
+            } else {
+                let Some(&(decl_end, blk_span)) = var_decl_ends.get(&symbol) else {
+                    continue;
+                };
+                let is_top_of_fn = sym_scope == analysis.scoping.root_scope_id()
+                    || matches!(
+                        nodes.kind(analysis.scoping.get_node_id(sym_scope)),
+                        AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)
+                    );
+                if !is_top_of_fn {
+                    same_owner_only = true;
+                }
+                let safe_order = analysis
+                    .scoping
+                    .get_resolved_references(symbol)
+                    .all(|r| {
+                        let rspan = nodes.kind(r.node_id()).span();
+                        if rspan.start <= decl_end || !contains(blk_span, rspan) {
+                            return false;
+                        }
+                        let mut cur = analysis.owner(r.scope_id());
+                        while cur != decl_owner {
+                            match analysis.functions[cur as usize] {
+                                Unit::Function(ef) => {
+                                    if ef.r#type == FunctionType::FunctionDeclaration
+                                        || ef.span.start <= decl_end
+                                    {
+                                        return false;
+                                    }
+                                }
+                                Unit::Arrow(ef) => {
+                                    if ef.span.start <= decl_end {
+                                        return false;
+                                    }
+                                }
+                                _ => return false,
+                            }
+                            let Some(p) = analysis.effective_parent_function(cur) else {
+                                return false;
+                            };
+                            cur = p;
+                        }
+                        true
+                    });
+                if !safe_order {
+                    continue;
+                }
+            }
+            let params = params_list
                 .iter()
                 .map(|p| {
                     if p.initializer.is_some() {
@@ -144,10 +238,23 @@ impl<'a> Facts<'a> {
                     id.symbol_id.get()
                 })
                 .collect::<Option<FxHashSet<_>>>();
-            if let (Some(params), Some(body)) = (params, facts.returns[id as usize])
-                && leaf_cost(body, analysis, &params).is_some_and(|cost| cost <= 24)
+            let Some(params) = params else { continue };
+            if let Some(body) = facts.returns[id as usize] {
+                if leaf_cost(body, analysis, &params, None).is_some_and(|cost| cost <= 24) {
+                    facts.inline.insert(symbol, id);
+                    facts.inline_owner.insert(symbol, same_owner_only.then_some(decl_owner));
+                } else if leaf_cost(body, analysis, &params, Some(decl_owner))
+                    .is_some_and(|cost| cost <= 24)
+                {
+                    facts.inline.insert(symbol, id);
+                    facts.inline_owner.insert(symbol, Some(decl_owner));
+                }
+            } else if let Some(stmts) = body_stmts
+                && inline_stmts_cost(stmts, analysis, &params).is_some_and(|cost| cost <= 40)
             {
+                facts.inline_stmts[id as usize] = Some(stmts);
                 facts.inline.insert(symbol, id);
+                facts.inline_owner.insert(symbol, same_owner_only.then_some(decl_owner));
             }
         }
         facts.immutable_captures(analysis, nodes, &declarations);
@@ -557,7 +664,7 @@ impl<'a> Facts<'a> {
                         })
                         .collect::<FxHashSet<_>>();
                     if self.returns[*function as usize]
-                        .is_some_and(|body| leaf_cost(body, analysis, &params).is_some())
+                        .is_some_and(|body| leaf_cost(body, analysis, &params, None).is_some())
                     {
                         self.methods.insert((symbol, key), *function);
                     }
@@ -681,11 +788,19 @@ fn leaf_cost(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
     params: &FxHashSet<SymbolId>,
+    outer_owner: Option<u16>,
 ) -> Option<usize> {
     Some(match e.without_parentheses() {
         Expression::Identifier(id)
             if id.name != "arguments"
-                && analysis.symbol(id).is_some_and(|s| params.contains(&s)) =>
+                && analysis.symbol(id).is_some_and(|s| {
+                    params.contains(&s)
+                        || outer_owner.is_some_and(|owner| {
+                            analysis.owners.get(&s) == Some(&owner)
+                                && analysis.writes[&s].is_empty()
+                                && !analysis.needs_tdz(s)
+                        })
+                }) =>
         {
             1
         }
@@ -694,16 +809,89 @@ fn leaf_cost(
         | Expression::NullLiteral(_)
         | Expression::StringLiteral(_) => 1,
         Expression::BinaryExpression(e) if e.operator.as_str() != "**" => {
-            1 + leaf_cost(&e.left, analysis, params)? + leaf_cost(&e.right, analysis, params)?
+            1 + leaf_cost(&e.left, analysis, params, outer_owner)?
+                + leaf_cost(&e.right, analysis, params, outer_owner)?
         }
         Expression::UnaryExpression(e) if e.operator.as_str() != "delete" => {
-            1 + leaf_cost(&e.argument, analysis, params)?
+            1 + leaf_cost(&e.argument, analysis, params, outer_owner)?
         }
-        Expression::StaticMemberExpression(e) => 1 + leaf_cost(&e.object, analysis, params)?,
+        Expression::StaticMemberExpression(e) => {
+            1 + leaf_cost(&e.object, analysis, params, outer_owner)?
+        }
         Expression::ComputedMemberExpression(e) => {
-            1 + leaf_cost(&e.object, analysis, params)?
-                + leaf_cost(&e.expression, analysis, params)?
+            1 + leaf_cost(&e.object, analysis, params, outer_owner)?
+                + leaf_cost(&e.expression, analysis, params, outer_owner)?
         }
         _ => return None,
     })
+}
+
+fn inline_stmts_cost(
+    stmts: &[Statement<'_>],
+    analysis: &Analysis<'_>,
+    params: &FxHashSet<SymbolId>,
+) -> Option<usize> {
+    if stmts.is_empty() || stmts.len() > 6 {
+        return None;
+    }
+    let mut allowed = params.clone();
+    let mut total = 0usize;
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_last = idx + 1 == stmts.len();
+        match stmt {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        return None;
+                    };
+                    let sym = id.symbol_id.get()?;
+                    if analysis.captured.contains(&sym) || analysis.needs_tdz(sym) {
+                        return None;
+                    }
+                    if let Some(init) = d.init.as_ref() {
+                        total += 1 + leaf_cost(init, analysis, &allowed, None)?;
+                    } else {
+                        total += 1;
+                    }
+                    allowed.insert(sym);
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                let Expression::AssignmentExpression(a) = es.expression.without_parentheses() else {
+                    return None;
+                };
+                if a.operator.as_str() == "**=" || a.operator.to_logical_operator().is_some() {
+                    return None;
+                }
+                let lhs_cost = match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        let sym = analysis.symbol(id)?;
+                        if !allowed.contains(&sym)
+                            || analysis.captured.contains(&sym)
+                            || analysis.scoping.symbol_flags(sym).is_const_variable()
+                        {
+                            return None;
+                        }
+                        1
+                    }
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        1 + leaf_cost(&m.object, analysis, &allowed, None)?
+                            + leaf_cost(&m.expression, analysis, &allowed, None)?
+                    }
+                    AssignmentTarget::StaticMemberExpression(m) => {
+                        1 + leaf_cost(&m.object, analysis, &allowed, None)?
+                    }
+                    _ => return None,
+                };
+                total += lhs_cost + leaf_cost(&a.right, analysis, &allowed, None)?;
+            }
+            Statement::ReturnStatement(r) if is_last => {
+                if let Some(arg) = r.argument.as_ref() {
+                    total += 1 + leaf_cost(arg, analysis, &allowed, None)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(total)
 }

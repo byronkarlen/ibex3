@@ -996,12 +996,16 @@ impl Vm {
                 let mut verified = Vec::with_capacity(nf);
                 for i in 0..nf {
                     let meta = tm.func_metas[i];
-                    let mut ics =
-                        vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-                    let ics_ptr = ics.as_mut_ptr();
                     let (code, is_ver) = match tm.verified_code_offsets[i] {
                         Some(off) => (unsafe { base_ptr.add(off) }, true),
                         None => (core::ptr::null(), false),
+                    };
+                    let (ics, ics_ptr) = if is_ver || tm.aot_fns[i].is_some() {
+                        let mut b = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
+                        let p = b.as_mut_ptr();
+                        (b, p)
+                    } else {
+                        (Box::default(), core::ptr::null_mut())
                     };
                     funcs.push(FuncExecMeta {
                         code,

@@ -651,12 +651,20 @@ pub fn builtin_define_property(
                 let cl_live = vm.root_at(saved).as_ptr().unwrap();
                 unsafe { (*(vm.heap.ptr_to_raw(cl_live) as *mut ClosureCell)).instance_shape = 0; }
                 let sh_p = unsafe { (*(vm.heap.ptr_to_raw(vm.root_at(r_p).as_ptr().unwrap()) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(sh_p, atom).is_none() && crate::es2024_ops::closure_has_implicit_prototype(vm, cl_live) {
+                let direct_nonconfig_data = !is_frozen_target_cell
+                    && !vm.shapes.is_non_extensible(sh_p)
+                    && !pd.is_accessor()
+                    && pd.has_value
+                    && pd.has_writable
+                    && !pd.enumerable
+                    && !pd.configurable;
+                if !direct_nonconfig_data && vm.shapes.lookup(sh_p, atom).is_none() && crate::es2024_ops::closure_has_implicit_prototype(vm, cl_live) {
                     let _ = ensure_closure_prototype(vm, vm.root_at(saved));
                 }
                 let p_cur = vm.root_at(r_p).as_ptr().unwrap();
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(p_cur) as *const ObjectCell)).header.extra };
-                if vm.shapes.lookup(sh, atom).is_none()
+                if !direct_nonconfig_data
+                    && vm.shapes.lookup(sh, atom).is_none()
                     && crate::es2024_ops::closure_has_prototype(vm, cl_live)
                 {
                     let fn_val = vm.root_at(saved);

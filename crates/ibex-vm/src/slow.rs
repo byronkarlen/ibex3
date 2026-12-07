@@ -717,9 +717,8 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-        if key.is_symbol() && let Some(r) = crate::object_fast::fast_get_by_val_symbol(vm, obj, ptr, hdr, key) {
-            return r;
-        }
+        if key.is_symbol() && let Some(r) = crate::object_fast::fast_get_by_val_symbol(vm, obj, ptr, hdr, key) { return r; }
+        if key.is_number() && let Some(r) = crate::modules_rt::fast_get_by_val_i16(vm, obj, ptr, hdr, key) { return r; }
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
                 let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);
@@ -769,17 +768,10 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_put_by_val(
-    state: *mut VmState,
-    obj_raw: u64,
-    key_raw: u64,
-    val_raw: u64,
-) -> i32 {
+pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64, key_raw: u64, val_raw: u64) -> i32 {
     let vm = unsafe { vm_from_state(state) };
     vm.slow_stats.put_by_val += 1;
-    let obj = Value(obj_raw);
-    let key = Value(key_raw);
-    let val = Value(val_raw);
+    let (obj, key, val) = (Value(obj_raw), Value(key_raw), Value(val_raw));
     if obj.is_null() || obj.is_undefined() {
         let err = vm.make_type_error("Cannot set properties of null or undefined");
         set_throw(vm, err);
@@ -788,6 +780,7 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(
     if obj.is_object() {
         let ptr = obj.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if key.is_number() && let Some(err) = crate::modules_rt::fast_put_by_val_i16(vm, obj, hdr, key, val) { return err; }
         match hdr.kind() {
             Some(CellKind::Object) if key.is_string() => {
                 let (sh, key_ptr, epoch_before) = (hdr.extra, key.as_ptr().unwrap(), vm.shapes.proto_epoch);

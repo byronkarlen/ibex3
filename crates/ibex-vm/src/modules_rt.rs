@@ -341,11 +341,9 @@ impl Vm {
             {
                 distinct_pkgs.insert(p);
             }
-            let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
-            let ics_ptr = ics.as_mut_ptr();
             funcs.push(FuncExecMeta {
                 code: core::ptr::null(),
-                ics: ics_ptr,
+                ics: core::ptr::null_mut(),
                 consts: consts_ptr,
                 aot_fn: None,
                 num_regs: meta.num_regs,
@@ -357,7 +355,7 @@ impl Vm {
                 pad1: 0,
             });
             func_metas.push(meta);
-            ics_storage.push(ics);
+            ics_storage.push(Box::default());
         }
         // Multi-package capability bundles MUST run on a frozen `globalThis` so ungranted packages
         // cannot communicate via ambient `globalThis` properties or shadow globals seen by granted packages.
@@ -447,6 +445,11 @@ impl Vm {
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
         let ptr = code.as_ptr();
+        if m.ics_storage[idx].is_empty() {
+            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
+            m.funcs[idx].ics = ics.as_mut_ptr();
+            m.ics_storage[idx] = ics;
+        }
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
         Ok(ptr)
@@ -858,11 +861,10 @@ fn call_super_impl(
         }
     }
     let r_this = vm.push_root(this_val);
-    let caller_fp = vm.state.fp as usize;
-    let caller_nt = vm
-        .construct_targets
-        .last()
-        .and_then(|&(fp, idx)| (fp == caller_fp).then(|| vm.root_at(idx)));
+    let caller_nt = {
+        let nt = crate::es2024_ops::resolve_new_target(vm);
+        (!nt.is_undefined()).then_some(nt)
+    };
     let pushed_nt = if let Some(nt) = caller_nt {
         let r_nt = vm.push_root(nt);
         let expected_fp = unsafe { vm.state.fp.add(1) as usize };
@@ -1090,4 +1092,255 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Throw the ES2024 ReferenceError/TypeError when a fast-path derived constructor returns a non-object.
+///
+/// # Safety
+/// `state` must point to the active `VmState` belonging to a live `Vm`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_derived_ctor_bad_ret(
+    state: *mut crate::abi::VmState,
+    ret_raw: u64,
+) {
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    if let Err(exc) = crate::es2024_ops::check_derived_ctor_return(vm, Value(ret_raw)) {
+        vm.roots.pending_exception = exc;
+        vm.state.exception = exc;
+        vm.state.status = crate::abi::DISPATCH_THROW;
+    }
+}
+
+#[inline]
+fn format_i16_key(n: i16, buf: &mut [u8; 8]) -> &str {
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut pos = 8usize;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[pos..]) }
+}
+
+#[inline]
+fn extract_exact_i16(key: Value) -> Option<i16> {
+    let f = key.as_f64()?;
+    if (-32768.0..=32767.0).contains(&f) {
+        let i = f as i16;
+        if (i as f64) == f {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Fast zero-String-alloc integer-key `GetByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
+/// (negative `i16`), populating `vm.by_val_get` with sentinel raw key `0x8000_0000 | (i as u16)`.
+pub(crate) fn fast_get_by_val_i16(
+    vm: &mut Vm,
+    obj: Value,
+    ptr: HeapPtr32,
+    hdr: CellHeader,
+    key: Value,
+) -> Option<u64> {
+    let i = extract_exact_i16(key)?;
+    let kind = hdr.kind()?;
+    if kind != CellKind::Object && !(kind == CellKind::Array && i < 0) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    let atom = vm.roots.atoms.intern(format_i16_key(i, &mut buf));
+    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Some(Value::UNDEFINED.raw());
+    }
+    let raw_key = 0x8000_0000u32 | (i as u16 as u32);
+    if kind == CellKind::Object {
+        let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
+        let mut tmp = crate::abi::Pic4::default();
+        let res = crate::object::get_prop_with_ic(vm, obj, atom, Some(&mut tmp));
+        if vm.shapes.proto_epoch == epoch_before {
+            if vm.shapes.is_dict(sh) {
+                if let Some(d) = vm.shapes.lookup(sh, atom)
+                    && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+                    && d.slot <= 0x00ff_ffff
+                {
+                    crate::pic_cache::record_by_val_get_raw(
+                        vm, sh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | d.slot, 0,
+                    );
+                }
+            } else {
+                let e = tmp.entries[0];
+                let k = e.kind_epoch & 0xff;
+                if e.shape_id == sh {
+                    if k == crate::abi::PIC_OWN_INLINE || k == crate::abi::PIC_OWN_OVERFLOW {
+                        let sl = if k == crate::abi::PIC_OWN_INLINE { e.slot } else { e.aux_u32.wrapping_add(e.slot) };
+                        if sl <= 0x00ff_ffff {
+                            crate::pic_cache::record_by_val_get_raw(
+                                vm, sh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | sl, 0,
+                            );
+                        }
+                    } else if k == crate::abi::PIC_PROTO_INLINE && e.slot <= 0x00ff_ffff && e.aux_u32 != 0 {
+                        crate::pic_cache::record_by_val_get_raw(
+                            vm, sh, raw_key, (crate::abi::PIC_PROTO_INLINE << 24) | e.slot, e.aux_u32,
+                        );
+                    } else if k == crate::abi::PIC_ABSENT {
+                        crate::pic_cache::record_by_val_get_raw(vm, sh, raw_key, crate::abi::PIC_ABSENT << 24, 0);
+                    }
+                }
+            }
+        }
+        return Some(res.raw());
+    }
+    let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
+    if !props.is_null() {
+        let psh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
+        if let Some(d) = vm.shapes.lookup(psh, atom)
+            && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+            && d.slot <= 0x00ff_ffff
+        {
+            let v = crate::object::read_own_slot(vm, props, d.slot);
+            crate::pic_cache::record_by_val_get_raw(
+                vm, psh, raw_key, (crate::abi::PIC_OWN_INLINE << 24) | d.slot, 0,
+            );
+            return Some(v.raw());
+        }
+    }
+    Some(crate::object::get_prop_by_atom(vm, obj, atom).raw())
+}
+
+#[inline]
+fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new_shape_id: u32) {
+    let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 1022) as usize;
+    let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
+    vm.caches_dirty |= 2;
+    let e0 = vm.by_val_put[base];
+    if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
+        vm.by_val_put[base] = entry;
+    } else if vm.by_val_put[base + 1].shape_id == 0
+        || (vm.by_val_put[base + 1].shape_id == sh && vm.by_val_put[base + 1].key_str == key_raw)
+    {
+        vm.by_val_put[base + 1] = entry;
+    } else {
+        vm.by_val_put[base + 1] = e0;
+        vm.by_val_put[base] = entry;
+    }
+}
+
+/// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
+/// (negative `i16`), populating `vm.by_val_put` with sentinel raw key `0x8000_0000 | (i as u16)`.
+pub(crate) fn fast_put_by_val_i16(
+    vm: &mut Vm,
+    obj: Value,
+    hdr: CellHeader,
+    key: Value,
+    val: Value,
+) -> Option<i32> {
+    let i = extract_exact_i16(key)?;
+    let kind = hdr.kind()?;
+    if kind != CellKind::Object && !(kind == CellKind::Array && i < 0) {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    let atom = vm.roots.atoms.intern(format_i16_key(i, &mut buf));
+    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Some(1);
+    }
+    let raw_key = 0x8000_0000u32 | (i as u16 as u32);
+    let epoch_before = vm.shapes.proto_epoch;
+    if kind == CellKind::Object {
+        let (sh, icap) = (hdr.extra, hdr.aux() as u32);
+        let mut tmp = crate::abi::Pic4::default();
+        return Some(match crate::object::put_prop_with_ic(vm, obj, atom, val, Some(&mut tmp)) {
+            Ok(()) => {
+                if vm.shapes.proto_epoch == epoch_before {
+                    if vm.shapes.is_dict(sh) {
+                        if !vm.shapes.is_frozen(sh)
+                            && let Some(d) = vm.shapes.lookup(sh, atom)
+                            && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+                            && (d.attrs & crate::shape::PROP_WRITABLE) != 0
+                        {
+                            let sk = if d.slot < icap {
+                                (crate::abi::PIC_OWN_INLINE << 24) | d.slot
+                            } else {
+                                (crate::abi::PIC_OWN_OVERFLOW << 24) | (d.slot - icap)
+                            };
+                            record_by_val_put_raw(vm, sh, raw_key, sk, 0);
+                        }
+                    } else {
+                        let e = tmp.entries[0];
+                        let k = e.kind_epoch & 0xff;
+                        if e.shape_id == sh
+                            && (k == crate::abi::PIC_OWN_INLINE
+                                || k == crate::abi::PIC_ADD_INLINE
+                                || k == crate::abi::PIC_OWN_OVERFLOW)
+                        {
+                            record_by_val_put_raw(
+                                vm, sh, raw_key, (k << 24) | (e.slot & 0x00ff_ffff), e.aux_u32,
+                            );
+                        }
+                    }
+                }
+                0
+            }
+            Err(exc) => {
+                if vm.state.status != crate::abi::DISPATCH_OOM {
+                    vm.roots.pending_exception = exc;
+                    vm.state.exception = exc;
+                    vm.state.status = crate::abi::DISPATCH_THROW;
+                }
+                1
+            }
+        });
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let res = crate::object::put_prop_with_ic(scope.vm(), obj, atom, val, None);
+    let obj_live = scope.get(h_obj);
+    let vm = scope.vm();
+    Some(match res {
+        Ok(()) => {
+            if vm.shapes.proto_epoch == epoch_before
+                && let Some(ap) = obj_live.as_ptr()
+            {
+                let ah = unsafe { *(vm.heap.ptr_to_raw(ap) as *const CellHeader) };
+                let props = unsafe { (*(vm.heap.ptr_to_raw(ap) as *const ibex_heap::ArrayCell)).props };
+                if !ah.is_frozen_cell() && !props.is_null() {
+                    let ph = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header };
+                    let (psh, picap) = (ph.extra, ph.aux() as u32);
+                    if !vm.shapes.is_frozen(psh)
+                        && let Some(d) = vm.shapes.lookup(psh, atom)
+                        && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+                        && (d.attrs & crate::shape::PROP_WRITABLE) != 0
+                    {
+                        let sk = if d.slot < picap {
+                            (crate::abi::PIC_OWN_INLINE << 24) | d.slot
+                        } else {
+                            (crate::abi::PIC_OWN_OVERFLOW << 24) | (d.slot - picap)
+                        };
+                        record_by_val_put_raw(vm, psh, raw_key, sk, 0);
+                    }
+                }
+            }
+            0
+        }
+        Err(exc) => {
+            if vm.state.status != crate::abi::DISPATCH_OOM {
+                vm.roots.pending_exception = exc;
+                vm.state.exception = exc;
+                vm.state.status = crate::abi::DISPATCH_THROW;
+            }
+            1
+        }
+    })
 }

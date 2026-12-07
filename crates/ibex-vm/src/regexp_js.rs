@@ -706,8 +706,8 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
     vm.push_root(re_val);
 
     let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled = get_compiled(vm, re_ptr);
-    if (compiled.flags & FLAG_G) == 0 {
+    let rflags = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).flags };
+    if (rflags & FLAG_G) == 0 {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
         let res = match regexp_builtin_exec(vm, re_ptr, s_live) {
             Ok(Some((cid, m))) => {
@@ -720,6 +720,7 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
         vm.pop_roots(saved);
         return finish_regexp_builtin(vm, res);
     }
+    let compiled = get_compiled(vm, re_ptr);
 
     // Global match: collect all match spans in one zero-alloc pass under VM fuel.
     let s_live = vm.root_at(saved).as_ptr().unwrap();

@@ -65,7 +65,7 @@ int ibex_try_call_native_fast(
     if ((bid >= 424u && bid <= 431u) || (bid >= 434u && bid <= 441u)) {
         return ibex_try_call_dataview_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
-    if (bid == 14u || bid == 33u || bid == 35u || bid == 48u || bid == 49u || bid == 61u || bid == 132u || bid == 191u || bid == 250u || (bid >= 231u && bid <= 233u)) {
+    if (bid == 14u || bid == 33u || bid == 35u || bid == 48u || bid == 49u || bid == 61u || bid == 132u || bid == 191u || bid == 250u || bid == 323u || (bid >= 231u && bid <= 233u)) {
         return ibex_try_call_extra_fast(vm, cage, bid, slow_this, slow_args, slow_argc, out_res);
     }
     if (bid == 4u || bid == 6u || bid == 46u || bid == 80u || bid == 84u || bid == 176u || bid == 254u || bid == 290u || bid == 293u || bid == 331u || bid == 382u || bid == 499u || bid == 569u) {
@@ -576,7 +576,7 @@ int ibex_try_call_native_fast(
             if (slow_args[1] < FIRST_TAG_BITS) rad = js_to_i32(u64_to_f64(slow_args[1]));
             else ok = 0;
         }
-        if (ok && (rad == 0 || rad == 10 || rad == 16)) {
+        if (ok && (rad == 0 || (rad >= 2 && rad <= 36))) {
             const uint8_t *sc = cage + (uint32_t)slow_args[0];
             uint32_t smeta; memcpy(&smeta, sc, 4);
             const uint8_t *sdata; uint32_t slen, sbytes;
@@ -595,8 +595,8 @@ int ibex_try_call_native_fast(
                 while (i < slen) {
                     uint8_t c = sdata[i]; int d = -1;
                     if (c >= '0' && c <= '9') d = c - '0';
-                    else if (rad == 16 && c >= 'a' && c <= 'f') d = 10 + (c - 'a');
-                    else if (rad == 16 && c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+                    else if (c >= 'a' && c <= 'z') d = 10 + (c - 'a');
+                    else if (c >= 'A' && c <= 'Z') d = 10 + (c - 'A');
                     if (d < 0 || d >= rad) break;
                     digits++;
                     acc = acc * (uint64_t)rad + (uint64_t)d;
@@ -649,6 +649,8 @@ int ibex_try_call_native_fast(
                         *out_res = PTAG_STRING | (uint64_t)off;
                         return 1;
                     }
+                } else if (st_off != 0u && ((uint16_t)(ameta >> 16)) == 0u) {
+                    if (ibex_try_array_join_double_fast(vm, cage, cage + st_off, alen, sep_p, sep_len, out_res)) return 1;
                 } else if (st_off != 0u && ((uint16_t)(ameta >> 16)) == 1u) {
                     const uint8_t *st = cage + st_off;
                     uint32_t st_cap, st_len; memcpy(&st_cap, st + 4, 4); memcpy(&st_len, st + 8, 4);
@@ -660,6 +662,18 @@ int ibex_try_call_native_fast(
                                 uint32_t sp0 = sv0 & ~7u;
                                 if (sp0 != 0u) {
                                     *out_res = PTAG_STRING | (uint64_t)sp0;
+                                    return 1;
+                                }
+                            } else if ((sv0 & STAG_MASK) == STAG_SMI) {
+                                uint8_t nb[12];
+                                uint32_t nl = inline_fmt_i32_ascii((int32_t)sv0 >> 3, nb);
+                                uint32_t sz = (16u + nl + 7u) & ~7u;
+                                if (vm->nursery_end - vm->nursery_ptr >= sz) {
+                                    uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
+                                    uint8_t *dst = cage + off;
+                                    uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)nl << 32), h1 = (uint64_t)nl << 32, z = 0ull;
+                                    memcpy(dst + sz - 8u, &z, 8); memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8); memcpy(dst + 16, nb, nl);
+                                    *out_res = PTAG_STRING | (uint64_t)off;
                                     return 1;
                                 }
                             } else if (sv0 == SV_NULL || sv0 == SV_UNDEFINED) {
@@ -1031,16 +1045,20 @@ int ibex_try_call_native_fast(
         if (bid == 172u) {
             return ibex_try_call_w16_fast(vm, cage, 172u, slow_this, slow_args, slow_argc, out_res);
         }
-    } else if (bid == 75u && vm->fuel_remaining_u64 == UINT64_MAX
+    } else if (((bid == 75u && slow_argc >= 2u) || (bid == 174u && slow_argc >= 1u))
+        && vm->fuel_remaining_u64 == UINT64_MAX
         && vm->regexp_replace_valid_epoch == vm->proto_epoch
         && (slow_this & PTAG_MASK) == PTAG_STRING
-        && slow_argc >= 2u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
-        /* String.prototype.replace(re, str|fn) zero-match C fast path (unlimited-fuel only) */
-        uint64_t rep_v = slow_args[1];
-        int rep_safe = ((rep_v & PTAG_MASK) == PTAG_STRING);
-        if (!rep_safe && (rep_v & PTAG_MASK) == PTAG_OBJECT) {
-            uint8_t rk = cage[(uint32_t)rep_v];
-            rep_safe = (rk == CELL_CLOSURE || rk == CELL_NATIVE_FN);
+        && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {
+        /* String.prototype.replace(75) / match(174) zero-match C fast path (unlimited-fuel only) */
+        int rep_safe = (bid == 174u);
+        if (!rep_safe) {
+            uint64_t rep_v = slow_args[1];
+            rep_safe = ((rep_v & PTAG_MASK) == PTAG_STRING);
+            if (!rep_safe && (rep_v & PTAG_MASK) == PTAG_OBJECT) {
+                uint8_t rk = cage[(uint32_t)rep_v];
+                rep_safe = (rk == CELL_CLOSURE || rk == CELL_NATIVE_FN);
+            }
         }
         if (rep_safe) {
             uint8_t *re = cage + (uint32_t)slow_args[0];
@@ -1091,7 +1109,7 @@ int ibex_try_call_native_fast(
                                 uint32_t sv0 = STAG_SMI;
                                 memcpy(re + 20, &sv0, 4);
                             }
-                            *out_res = slow_this;
+                            *out_res = (bid == 174u) ? ETAG_NULL : slow_this;
                             return 1;
                         }
                     }

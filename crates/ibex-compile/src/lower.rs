@@ -873,6 +873,12 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.throw_error("TypeError", "Assignment to constant variable.")?;
                 return Ok(());
             }
+            if self.frame_spill.binding_slot(symbol).is_none()
+                && let Some(&reg) = self.bindings.get(&symbol)
+            {
+                self.mov(reg, value);
+                return Ok(());
+            }
             if self.analysis.owners.contains_key(&symbol) {
                 if let Some(slot) = self.frame_spill.binding_slot(symbol) {
                     return self.store_spilled_binding(symbol, slot, value);

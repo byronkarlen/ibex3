@@ -1368,20 +1368,17 @@ pub(crate) fn cache_ctor_proto_shape_impl(
     }
     let phdr = unsafe { *(vm.heap.ptr_to_raw(props) as *const ibex_heap::CellHeader) };
     if phdr.kind() == Some(ibex_heap::CellKind::Object)
-        && !vm.shapes.is_dict(phdr.extra)
         && let Some(desc) = vm.shapes.lookup(phdr.extra, proto_atom)
+        && (!vm.shapes.is_dict(phdr.extra) || (desc.attrs & crate::shape::PROP_CONFIGURABLE) == 0)
         && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
         && desc.slot < phdr.aux() as u32
     {
         let psh = phdr.extra;
         if !vm.state.ctor_proto_shapes.contains(&psh) {
-            for k in 0..4 {
-                if vm.state.ctor_proto_shapes[k] == 0 {
-                    vm.state.ctor_proto_shapes[k] = psh;
-                    vm.state.ctor_proto_slots[k] = desc.slot;
-                    break;
-                }
-            }
+            vm.state.ctor_proto_shapes.copy_within(0..3, 1);
+            vm.state.ctor_proto_slots.copy_within(0..3, 1);
+            vm.state.ctor_proto_shapes[0] = psh;
+            vm.state.ctor_proto_slots[0] = desc.slot;
         }
     }
 }

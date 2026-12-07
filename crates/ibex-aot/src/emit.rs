@@ -66,6 +66,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) frame_backed: bool,
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
+    pub(crate) compact_calls: bool,
     pub(crate) cse: GetByIdCsePlan,
     pub(crate) dv_plan: DataViewOptPlan,
     pub(crate) num_plan: KnownNumPlan,
@@ -195,7 +196,8 @@ pub fn emit_function(
     );
 
     let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS || fa.label_pcs.len() > 64;
-    let use_ool_helpers = frame_backed || fa.meta.code_len > 2048;
+    let use_ool_helpers =
+        frame_backed || fa.meta.code_len > 2048 || (!fa.has_loops && fa.meta.code_len > 512);
     if use_ool_helpers {
         let _ = writeln!(out, "#define unpack_sv {prefix}_ool_unpack_sv");
         let _ = writeln!(out, "#define try_pack_sv_fast {prefix}_ool_try_pack_sv");
@@ -255,6 +257,22 @@ pub fn emit_function(
     let compact_ics = fa.label_pcs.len() > 24
         || fa.meta.code_len > 2048
         || (!fa.has_loops && view.header.num_functions > 32);
+    let call_count = fa
+        .insts
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.op,
+                DecodedOp::Call { .. }
+                    | DecodedOp::Call0 { .. }
+                    | DecodedOp::Call1 { .. }
+                    | DecodedOp::Call2 { .. }
+                    | DecodedOp::Call3 { .. }
+                    | DecodedOp::CallProp0 { .. }
+            )
+        })
+        .count();
+    let compact_calls = compact_ics || call_count >= 5 || fa.meta.code_len > 512;
     let cse = plan_get_by_id_cse(fa, compact_ics);
     for s in 0..cse.num_slots {
         let _ = writeln!(
@@ -280,6 +298,7 @@ pub fn emit_function(
         frame_backed,
         use_ool_helpers,
         compact_ics,
+        compact_calls,
         cse,
         dv_plan,
         num_plan,
@@ -1124,7 +1143,7 @@ fn emit_call(
     let post_pc = pc + len;
     let this_r = base + 1;
     let hint = resolve_call_hint(ctx, inst_idx, base);
-    if ctx.compact_ics && argc <= 4 {
+    if ctx.compact_calls && argc <= 4 {
         let arg_exprs: Vec<String> = (0..argc)
             .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))
             .collect();
@@ -1299,7 +1318,7 @@ fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if ctx.compact_ics && argc <= 4 {
+    if ctx.compact_calls && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,

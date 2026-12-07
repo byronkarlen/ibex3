@@ -25,13 +25,17 @@ impl<'a> Lower<'_, '_, 'a> {
         let Expression::Identifier(id) = callee else {
             return Ok(false);
         };
-        let Some(&function) = self
-            .analysis
-            .symbol(id)
-            .and_then(|s| self.analysis.facts.inline.get(&s))
-        else {
+        let Some(sym) = self.analysis.symbol(id) else {
             return Ok(false);
         };
+        let Some(&function) = self.analysis.facts.inline.get(&sym) else {
+            return Ok(false);
+        };
+        if let Some(Some(req_owner)) = self.analysis.facts.inline_owner.get(&sym)
+            && *req_owner != self.id
+        {
+            return Ok(false);
+        }
         let unit = self.analysis.functions[function as usize];
         let params = unit.params().unwrap();
         if self.next_reg as usize + arguments.len().max(params.items.len()) + 24 > 256 {
@@ -51,11 +55,13 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             let symbol = id.symbol_id.get().unwrap();
             let value = if let Some(&reg) = values.get(index) {
-                if opt::is_number(
-                    arguments[index].to_expression(),
-                    self.analysis,
-                    &saved_numbers,
-                ) {
+                if self.analysis.writes[&symbol].is_empty()
+                    && opt::is_number(
+                        arguments[index].to_expression(),
+                        self.analysis,
+                        &saved_numbers,
+                    )
+                {
                     self.numbers.insert(symbol);
                 }
                 reg
@@ -66,7 +72,50 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             saved_bindings.push((symbol, self.bindings.insert(symbol, value)));
         }
-        self.expr_into(self.analysis.facts.returns[function as usize].unwrap(), dst)?;
+        if let Some(ret_expr) = self.analysis.facts.returns[function as usize] {
+            self.expr_into(ret_expr, dst)?;
+        } else if let Some(stmts) = self.analysis.facts.inline_stmts[function as usize] {
+            let mut returned = false;
+            for stmt in stmts {
+                match stmt {
+                    Statement::VariableDeclaration(vd) => {
+                        for d in &vd.declarations {
+                            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                                unreachable!()
+                            };
+                            let sym = id.symbol_id.get().unwrap();
+                            let reg = self.alloc()?;
+                            if let Some(init) = d.init.as_ref() {
+                                self.expr_into(init, reg)?;
+                                if self.analysis.writes[&sym].is_empty()
+                                    && opt::is_number(init, self.analysis, &self.numbers)
+                                {
+                                    self.numbers.insert(sym);
+                                }
+                            } else {
+                                self.emit(Opcode::LoadUndef, &[reg]);
+                            }
+                            saved_bindings.push((sym, self.bindings.insert(sym, reg)));
+                        }
+                    }
+                    Statement::ExpressionStatement(es) => {
+                        self.discard_expression(&es.expression)?;
+                    }
+                    Statement::ReturnStatement(r) => {
+                        if let Some(arg) = r.argument.as_ref() {
+                            self.expr_into(arg, dst)?;
+                        } else {
+                            self.emit(Opcode::LoadUndef, &[dst]);
+                        }
+                        returned = true;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if !returned {
+                self.emit(Opcode::LoadUndef, &[dst]);
+            }
+        }
         for (symbol, previous) in saved_bindings.into_iter().rev() {
             if let Some(reg) = previous {
                 self.bindings.insert(symbol, reg);
@@ -123,6 +172,10 @@ impl<'a> Lower<'_, '_, 'a> {
             {
                 let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
                 self.emit(Opcode::AddI8N, &[local, local, delta as u8]);
+            }
+            Expression::UpdateExpression(e) => {
+                let tmp = self.alloc()?;
+                self.update_inner(e, tmp, true)?;
             }
             _ => {
                 self.expr(expression)?;
@@ -809,8 +862,12 @@ impl<'a> Lower<'_, '_, 'a> {
             return Ok(());
         }
         let place = self.place(&expression.left)?;
+        let prim_key = expression
+            .left
+            .as_simple_assignment_target()
+            .is_some_and(|t| self.computed_key_is_primitive(t));
         match place {
-            Place::Property(obj, Key::Register(key_reg)) => {
+            Place::Property(obj, Key::Register(key_reg)) if !prim_key => {
                 let ok = self.ir.label();
                 let bad = self.ir.label();
                 self.branch_nullish(obj, bad)?;
@@ -820,7 +877,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
-            Place::SuperProperty(target, _, Key::Register(key_reg)) => {
+            Place::SuperProperty(target, _, Key::Register(key_reg)) if !prim_key => {
                 let ok = self.ir.label();
                 let bad = self.ir.label();
                 self.branch_nullish(target, bad)?;
@@ -865,10 +922,31 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    fn computed_key_is_primitive(&self, target: &SimpleAssignmentTarget<'a>) -> bool {
+        if let SimpleAssignmentTarget::ComputedMemberExpression(m) = target {
+            return opt::is_number(&m.expression, self.analysis, &self.numbers)
+                || matches!(
+                    crate::ts::unwrap_parens_and_ts(&m.expression),
+                    Expression::StringLiteral(_)
+                );
+        }
+        false
+    }
+
     pub fn update(&mut self, expression: &UpdateExpression<'a>, dst: u8) -> Result<()> {
+        self.update_inner(expression, dst, false)
+    }
+
+    fn update_inner(
+        &mut self,
+        expression: &UpdateExpression<'a>,
+        dst: u8,
+        discard: bool,
+    ) -> Result<()> {
         let place = self.simple_place(&expression.argument)?;
+        let prim_key = self.computed_key_is_primitive(&expression.argument);
         match place {
-            Place::Property(obj, Key::Register(key_reg)) => {
+            Place::Property(obj, Key::Register(key_reg)) if !prim_key => {
                 let ok = self.ir.label();
                 let bad = self.ir.label();
                 self.branch_nullish(obj, bad)?;
@@ -878,7 +956,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.bind(ok);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
-            Place::SuperProperty(target, _, Key::Register(key_reg)) => {
+            Place::SuperProperty(target, _, Key::Register(key_reg)) if !prim_key => {
                 let ok = self.ir.label();
                 let bad = self.ir.label();
                 self.branch_nullish(target, bad)?;
@@ -905,7 +983,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
         } else {
             let d_reg = self.alloc()?;
-            if !expression.prefix {
+            if !expression.prefix && !discard {
                 self.number(d_reg, 0.0)?;
                 self.call_builtin(old, 550, &[old, d_reg])?;
             }
@@ -913,7 +991,9 @@ impl<'a> Lower<'_, '_, 'a> {
             self.call_builtin(value, 550, &[old, d_reg])?;
         }
         self.store_place(&place, value)?;
-        self.mov(dst, if expression.prefix { value } else { old });
+        if !discard {
+            self.mov(dst, if expression.prefix { value } else { old });
+        }
         Ok(())
     }
 

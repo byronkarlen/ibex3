@@ -8,6 +8,21 @@
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
         if (__builtin_expect((int32_t)fp->mod_id < 0 && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
+            if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+                if (fp == vm->entry_fp) {
+                    vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                    ibex_slow_derived_ctor_bad_ret(vm, ret_v);
+                    return DISPATCH_THROW;
+                }
+                const uint8_t *nip = fp->saved_ip;
+                uint8_t op_len = fp->call_len;
+                uint64_t *pregs = fp->saved_regs;
+                Pic4 *pics = fp->saved_ics;
+                fp--; regs = pregs; ics = pics; ip = nip - op_len;
+                vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                ibex_slow_derived_ctor_bad_ret(vm, ret_v);
+                HANDLE_THROW(vm->exception);
+            }
             ret_v = fp->this_val;
         }
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
@@ -28,6 +43,21 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
+        if (__builtin_expect((int32_t)fp->mod_id < 0 && (vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+            if (fp == vm->entry_fp) {
+                vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
+                return DISPATCH_THROW;
+            }
+            const uint8_t *nip = fp->saved_ip;
+            uint8_t op_len = fp->call_len;
+            uint64_t *pregs = fp->saved_regs;
+            Pic4 *pics = fp->saved_ics;
+            fp--; regs = pregs; ics = pics; ip = nip - op_len;
+            vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+            ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
+            HANDLE_THROW(vm->exception);
+        }
         uint64_t ret_v = __builtin_expect((int32_t)fp->mod_id < 0, 0) ? fp->this_val : ETAG_UNDEFINED;
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
@@ -187,18 +217,17 @@
             if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
             NEXT_AT(ccode);
         }
-        if ((argc == 1u || argc == 0u) && (regs[base] & PTAG_MASK) == PTAG_OBJECT) {
+        if ((regs[base] & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t ch; memcpy(&ch, cage + (uint32_t)regs[base], 8);
-            uint64_t ar;
             if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN) {
-                uint32_t cbid = (uint32_t)(ch >> 32);
-                if (argc == 1u && cbid == 30u
+                uint32_t nbid = (uint32_t)(ch >> 32);
+                uint64_t ar;
+                if (argc == 1u && nbid == 30u
                     && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], 1u, &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
-                }
-                if (argc == 0u && (cbid == 210u || cbid == 220u)
-                    && ibex_try_new_coll_fast(vm, cage, cbid, &ar)) {
+                } else if ((nbid == 230u || nbid == 210u || nbid == 220u) && argc <= 1u
+                    && ibex_try_construct_coll_fast(vm, cage, nbid, &regs[base + 2], argc, &ar)) {
                     regs[dst] = ar;
                     NEXT_AT(ip + OP_LEN_CONSTRUCT);
                 }
@@ -251,7 +280,28 @@
                 regs[dst] = pbr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 412u || bid == 411u || bid == 250u) {
+        } else if (bid == 412u || bid == 413u || bid == 415u) {
+            CallFrame *snxt = NULL;
+            const uint8_t *scode = NULL;
+            if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT
+                && ibex_try_call_super_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CALL_BUILTIN, dst, bid, base, argc, &snxt, &scode)) {
+                FuncExecMeta *sfm = &vm->funcs[snxt->fn_id];
+                if (__builtin_expect(sfm->aot_fn != NULL, 0)) {
+                    slow_aot_fn = sfm->aot_fn; slow_aot_nxt = snxt; slow_aot_code = scode;
+                    goto L_call_aot_slow;
+                }
+                fp = snxt; regs = snxt->regs; ics = sfm->ics;
+                if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
+                NEXT_AT(scode);
+            }
+            if (bid == 412u) {
+                uint64_t br;
+                if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
+                    regs[dst] = br;
+                    NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                }
+            }
+        } else if (bid == 568u || bid == 502u || bid == 410u || bid == 170u || bid == 571u || bid == 411u || bid == 250u) {
             uint64_t br;
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;
