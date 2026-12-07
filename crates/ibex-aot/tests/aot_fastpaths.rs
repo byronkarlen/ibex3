@@ -948,3 +948,74 @@ print(levStep("kitten", "sitting") + "|" + edgeCases(true, false, null, undefine
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), interp_out);
     }
 }
+
+/// Regression: `plan_selective_aot` must skip oversized candidates rather than breaking out of
+/// the hottest-first packing loop and wasting the remaining `__TEXT` budget.
+#[test]
+fn aot_select_packer_skips_oversized_candidate() {
+    let mut big_body = String::from("let s = n;\n");
+    for i in 0..80 {
+        big_body.push_str(&format!(
+            "if ((s & {}) === 0) s = (s + {}.1 + n * 0.5) | 0; else s = (s - {}) ^ {};\n",
+            (i & 15) + 1,
+            i,
+            i + 3,
+            i * 7 + 1
+        ));
+    }
+    big_body.push_str("return s;\n");
+    let src = format!(
+        "function tinyHot(n) {{ return n + 1; }}\n\
+         function hugeMid(n) {{\n{big_body}}}\n\
+         function tinyTail(n) {{ return n * 2 + 3; }}\n\
+         print(tinyHot(5) + hugeMid(7) + tinyTail(9));\n"
+    );
+    let ibc = compile_js(&src);
+    let manifest = ibex_aot::parse_selection_manifest(
+        r#"{"hot":[{"name":"tinyHot","weight":1000},{"name":"hugeMid","weight":500},{"name":"tinyTail","weight":100}]}"#,
+    )
+    .unwrap();
+    let opts = CompileAotOptions {
+        rt_lib_path: Some(ensure_aot_rt_lib()),
+        ..Default::default()
+    };
+    let uncapped = ibex_aot::plan_selective_aot(
+        &ibc,
+        Some(&manifest),
+        None,
+        &opts,
+        &ibex_aot::EmitOptions::default(),
+    )
+    .unwrap();
+    let sz_hot = uncapped.entries.iter().find(|e| e.name == "tinyHot").unwrap().text_bytes;
+    let sz_huge = uncapped.entries.iter().find(|e| e.name == "hugeMid").unwrap().text_bytes;
+    let sz_tail = uncapped.entries.iter().find(|e| e.name == "tinyTail").unwrap().text_bytes;
+    assert!(
+        sz_huge > sz_hot + sz_tail + 4096,
+        "test setup expects hugeMid ({sz_huge}B) >> tinyHot ({sz_hot}B) + tinyTail ({sz_tail}B)"
+    );
+    // Pick a budget strictly above tinyHot + tinyTail + other_text_bytes, and strictly below tinyHot + hugeMid.
+    let need_both_tiny = uncapped.other_text_bytes + sz_hot + sz_tail + 2048;
+    let budget_kb = need_both_tiny.div_ceil(1024);
+    assert!(
+        budget_kb * 1024 < sz_hot + sz_huge,
+        "test setup expects budget ({}B) < tinyHot + hugeMid ({}B)",
+        budget_kb * 1024,
+        sz_hot + sz_huge
+    );
+    let packed = ibex_aot::plan_selective_aot(
+        &ibc,
+        Some(&manifest),
+        Some(budget_kb),
+        &opts,
+        &ibex_aot::EmitOptions::default(),
+    )
+    .unwrap();
+    assert!(packed.total_text_bytes <= budget_kb * 1024);
+    assert!(packed.entries.iter().any(|e| e.name == "tinyHot" && e.compiled));
+    assert!(packed.entries.iter().any(|e| e.name == "hugeMid" && !e.compiled));
+    assert!(
+        packed.entries.iter().any(|e| e.name == "tinyTail" && e.compiled),
+        "oversized hugeMid must be skipped so tinyTail still packs within budget"
+    );
+}

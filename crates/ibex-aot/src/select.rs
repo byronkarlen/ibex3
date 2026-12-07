@@ -1006,34 +1006,31 @@ pub fn plan_selective_aot(
     let mut final_measured = measured_cand.clone();
 
     if let Some(cap) = budget_bytes {
-        // Rank candidates hottest-first (weight desc, fn_id asc) and pack a strict hotness prefix.
+        // Rank candidates hottest-first (weight desc, fn_id asc) and greedily pack functions
+        // that fit within `cap`, skipping oversized functions instead of aborting the prefix.
         let mut ranked: Vec<usize> = (0..nf).filter(|&i| final_mask[i]).collect();
         ranked.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
 
-        let mut packed = vec![false; nf];
-        let mut used = measured_cand.other_text_bytes;
-        let mut chosen_order = Vec::new();
-        for &id in &ranked {
-            let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
-            if used.saturating_add(sz) <= cap {
-                packed[id] = true;
-                used = used.saturating_add(sz);
-                chosen_order.push(id);
-            } else {
-                // Strict hottest-first prefix: stop packing once the next hottest function exceeds cap.
-                break;
+        let pack_with_base = |base_other: u64| -> (Vec<bool>, Vec<usize>) {
+            let mut packed = vec![false; nf];
+            let mut used = base_other;
+            let mut chosen_order = Vec::new();
+            for &id in &ranked {
+                let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
+                if used.saturating_add(sz) <= cap {
+                    packed[id] = true;
+                    used = used.saturating_add(sz);
+                    chosen_order.push(id);
+                }
             }
-        }
-        // If `other_text_bytes` from the full candidate object included cold shared helpers
-        // that the hottest function does not reference, still try packing the hottest prefix
-        // whose own `.text` fits within `cap`; the exact measurement loop below enforces `cap`.
-        if chosen_order.is_empty()
-            && let Some(&hottest) = ranked.first()
-            && measured_cand.fn_sizes.get(&(hottest as u32)).copied().unwrap_or(0) <= cap
-        {
-            packed[hottest] = true;
-            chosen_order.push(hottest);
-        }
+            (packed, chosen_order)
+        };
+
+        // Start from `base_other = 0` so inflated `other_text_bytes` from an all-candidates
+        // trial object never falsely excludes a hot function; if the first exact measurement
+        // exceeds `cap`, repack once against the measured `other_text_bytes` before shedding.
+        let (mut packed, mut chosen_order) = pack_with_base(0);
+        let mut repacked = false;
 
         // Measure the exact packed `.o` and shed lowest-priority functions if codegen/helpers pushed
         // actual total `.text` over the strict cap; fail closed if even 0 compiled functions exceed cap.
@@ -1045,6 +1042,15 @@ pub fn plan_selective_aot(
                 final_mask = packed;
                 final_measured = m;
                 break;
+            }
+            if !repacked && m.other_text_bytes > 0 && m.other_text_bytes <= cap {
+                repacked = true;
+                let (next_packed, next_order) = pack_with_base(m.other_text_bytes);
+                if next_packed != packed {
+                    packed = next_packed;
+                    chosen_order = next_order;
+                    continue;
+                }
             }
             if let Some(dropped) = chosen_order.pop() {
                 packed[dropped] = false;
