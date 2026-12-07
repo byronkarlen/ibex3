@@ -543,7 +543,7 @@ type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
 export function badNoTrap(x: i32): SafeScore {
   certify("no-trap");
   requires(x >= 0 && x <= 100);
-  return checkedBrand<SafeScore>(x);
+  return checkedBrand<SafeScore>(x, 0, 100);
 }
 "#;
     assert!(
@@ -555,7 +555,7 @@ export function badNoTrap(x: i32): SafeScore {
 type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
 export function fromReq(x: i32): SafeScore {
   requires(x >= 0 && x <= 100);
-  return checkedBrand<SafeScore>(x);
+  return checkedBrand<SafeScore>(x, 0, 100);
 }
 "#;
     let cm_circ = check_and_certify("circ_rt.ibx.ts", circ_runtime, false).unwrap();
@@ -628,8 +628,8 @@ export function f(x: i32): SafeScore {
     let lock_src_b = r#"
 type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
 export function f(x: i32): SafeScore {
-  ensures((r: SafeScore) => unbrand(r) === unbrand(checkedBrand<SafeScore>(clamp(x, 0, 100))));
-  return checkedBrand<SafeScore>(clamp(x, 0, 100));
+  ensures((r: SafeScore) => unbrand(r) === unbrand(checkedBrand<SafeScore>(clamp(x, 0, 100), 0, 100)));
+  return checkedBrand<SafeScore>(clamp(x, 0, 100), 0, 100);
 }
 "#;
     let ma = check_and_certify("lock_a.ibx.ts", lock_src_a, false).unwrap();
@@ -646,7 +646,7 @@ export function f(x: i32): SafeScore {
     let global_cb_src = r#"
 type SafeScore = Brand<Ranged<i32, 0, 100>, "Score">;
 function badSeed(): i32 { return 150; }
-const G_BAD: SafeScore = checkedBrand<SafeScore>(badSeed());
+const G_BAD: SafeScore = checkedBrand<SafeScore>(badSeed(), 0, 100);
 export function readBad(): SafeScore { return G_BAD; }
 "#;
     let cm_glob = check_and_certify("global_cb.ibx.ts", global_cb_src, false)
@@ -698,7 +698,7 @@ export function clI32(x: i32, lo: i32, hi: i32): i32 { return clamp(x, lo, hi); 
 export function clU32(x: u32, lo: u32, hi: u32): u32 { return clamp(x, lo, hi); }
 export function clI53(x: i53, lo: i53, hi: i53): i53 { return clamp(x, lo, hi); }
 export function clF64(x: f64, lo: f64, hi: f64): f64 { return clamp(x, lo, hi); }
-export function cb1(x: i32): SafeScore { return checkedBrand<SafeScore>(x); }
+export function cb1(x: i32): SafeScore { return checkedBrand<SafeScore>(x, 0, 100); }
 export function cb3(x: i32): SafeScore { return checkedBrand<SafeScore>(x, 0, 100); }
 "#;
     let cm_rt = check_and_certify("clamp_rt.ibx.ts", rt_src, false).unwrap();

@@ -721,17 +721,19 @@ type Out<T> = T extends Float64Array | Float32Array
       : T;
 type InOut<T> = T;
 
+type UnbrandedNum<T extends number> = T extends Brand<number, string> ? never : T;
 declare function brand<B extends Brand<number, string>>(x: B["__ibx_brand__"]["base"]): B;
 declare function checkedBrand<B extends Brand<number, string>>(
   x: B["__ibx_brand__"]["base"],
-  lo?: number,
-  hi?: number,
+  lo: number,
+  hi: number,
 ): B;
 declare function unbrand<B extends Brand<number, string>>(x: B): B["__ibx_brand__"]["base"];
-declare function clamp(x: i32, lo: i32, hi: i32): i32;
-declare function clamp(x: u32, lo: u32, hi: u32): u32;
-declare function clamp(x: i53, lo: i53, hi: i53): i53;
-declare function clamp(x: f64, lo: f64, hi: f64): f64;
+declare function clamp<T extends number>(
+  x: UnbrandedNum<T>,
+  lo: UnbrandedNum<T>,
+  hi: UnbrandedNum<T>,
+): UnbrandedNum<T>;
 declare function asBytes(u8: Uint8Array): Bytes;
 
 /** Flat, acyclic, deeply readonly POD value record (#[repr(C)]-compatible). */

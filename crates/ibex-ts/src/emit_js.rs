@@ -1251,7 +1251,9 @@ impl<'a> JsEmitter<'a> {
             }
             ExprKind::ValueArrayPop { arr } => self.emit_va_pop_js(arr),
             ExprKind::ValueArrayClear { arr } => self.emit_va_clear_js(arr),
-            ExprKind::Clamp { val, lo, hi, unchecked } => self.emit_clamp_js(val, lo, hi, *unchecked),
+            ExprKind::Clamp { val, lo, hi, unchecked } => {
+                self.emit_clamp_js(val, lo, hi, *unchecked && !self.opts.force_checked_bounds)
+            }
             ExprKind::BytesLit(bytes) => {
                 let idx = self.byte_lits.len();
                 self.byte_lits.push(bytes.clone());
@@ -1347,7 +1349,13 @@ impl<'a> JsEmitter<'a> {
                 hi,
                 runtime_checked,
                 unchecked,
-            } => self.emit_ranged_check_js(expr, *lo, *hi, *runtime_checked, *unchecked),
+            } => self.emit_ranged_check_js(
+                expr,
+                *lo,
+                *hi,
+                *runtime_checked,
+                *unchecked && !self.opts.force_checked_bounds,
+            ),
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {
                 self.out.push('0');
             }

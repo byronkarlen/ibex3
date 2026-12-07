@@ -97,14 +97,17 @@ impl Checker {
                         }
                         e
                     } else {
-                        Expr {
-                            ty: Ty::I32,
-                            span,
-                            brand: None,
-                            kind: ExprKind::LengthGet {
-                                buf: Box::new(obj.clone()),
-                            },
+                        if !matches!(obj.kind, ExprKind::Local(_) | ExprKind::Global(_)) {
+                            self.diags.error(
+                                "IBX1010",
+                                span,
+                                "1-argument `.subarray(start)` requires a named buffer variable",
+                                "Binding the receiver to a `const` guarantees single evaluation when defaulting `end` to `buf.length`.",
+                                "Bind the receiver first: `const b = ...; b.subarray(start)`.",
+                            );
+                            return err_expr(span);
                         }
+                        Expr::unbranded(Ty::I32, span, ExprKind::LengthGet { buf: Box::new(obj.clone()) })
                     };
                     return Expr {
                         ty: Ty::TypedArray(k),

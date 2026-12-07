@@ -479,6 +479,9 @@ pub(crate) fn scan_loop_expr(
             for a in args {
                 if let Some(bref) = expr_buf_ref(a) {
                     read_bufs.insert(bref);
+                    if matches!(a.ty, Ty::ValueArray(_)) {
+                        pushed_bufs.insert(bref);
+                    }
                 }
                 scan_loop_expr(a, iv, pushed_bufs, read_bufs, iv_indexed_bufs, non_iv_indexed);
             }

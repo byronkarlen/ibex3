@@ -310,8 +310,13 @@ fn expr_has_ranged_obligations(
         | ExprKind::Old(arg) => {
             expr_has_ranged_obligations(module, arg, summaries, include_runtime_checked)
         }
-        ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            include_runtime_checked
+                || expr_has_ranged_obligations(module, val, summaries, include_runtime_checked)
+                || expr_has_ranged_obligations(module, lo, summaries, include_runtime_checked)
+                || expr_has_ranged_obligations(module, hi, summaries, include_runtime_checked)
+        }
+        ExprKind::Ternary { cond, then_expr, else_expr } => {
             expr_has_ranged_obligations(module, cond, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, then_expr, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, else_expr, summaries, include_runtime_checked)
@@ -340,7 +345,7 @@ fn expr_has_ranged_obligations(
 /// nested `ExprKind::RangedCheck`, `ExprKind::Clamp`, and ranged `StructLit`/`UnionLit` fields.
 pub(crate) fn verify_globals_ranged(
     module: &mut Module,
-    fn_summaries: &[FnSummary],
+    fn_summaries: &mut [FnSummary],
     diags: &mut DiagBag,
 ) {
     if module.globals.is_empty() {
@@ -373,6 +378,7 @@ pub(crate) fn verify_globals_ranged(
     let facts = LinFactStore::default();
     let types = &module.types;
     for g in &mut module.globals {
+        crate::verify_v010::taint_callees_in_expr(&g.init, fn_summaries);
         verify_global_expr_ranged(types, &g.name, &mut g.init, &state, &facts, &vmap, fn_summaries, diags);
         if let Some((lo, hi)) = g.range
             && !matches!(g.init.kind, ExprKind::RangedCheck { lo: rlo, hi: rhi, .. } if rlo == lo && rhi == hi)
@@ -464,14 +470,33 @@ fn verify_global_expr_ranged(
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. } => {
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
             verify_global_expr_ranged(types, gname, left, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(types, gname, right, state, facts, vmap, fn_summaries, diags);
         }
-        ExprKind::Un { arg, .. } | ExprKind::Cast { arg, .. } => {
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Old(arg) => {
             verify_global_expr_ranged(types, gname, arg, state, facts, vmap, fn_summaries, diags);
         }
-        ExprKind::Ternary { cond, then_expr, else_expr } => {
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             verify_global_expr_ranged(types, gname, cond, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(types, gname, then_expr, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(types, gname, else_expr, state, facts, vmap, fn_summaries, diags);
@@ -501,12 +526,24 @@ fn verify_global_expr_ranged(
                 }
             }
         }
-        ExprKind::Math { args, .. } => {
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::CallParam { args, .. } => {
             for a in args.iter_mut() {
                 verify_global_expr_ranged(types, gname, a, state, facts, vmap, fn_summaries, diags);
             }
         }
-        _ => {}
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => {}
     }
 }
 
@@ -693,6 +730,7 @@ pub(crate) fn verify_ranged_without_requires(
     let local_ranges: Vec<Option<(i128, i128)>> = func.locals.iter().map(|l| l.range).collect();
     let local_names: Vec<String> = func.locals.iter().map(|l| l.name.clone()).collect();
     let mut body_clone = func.body.clone();
+    crate::verify_v010::reset_runtime_unchecked_stmts(&mut body_clone);
     let mut dummy_obs = Vec::new();
     let mut dummy_wit = Vec::new();
     let mut dummy_lf = Vec::new();

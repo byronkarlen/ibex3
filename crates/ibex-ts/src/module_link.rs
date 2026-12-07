@@ -44,16 +44,24 @@ impl FileSegment {
             return None;
         }
         let local = comb_off - self.combined_byte_start;
+        let mut endpoint_hit = None;
         for &(c_off, o_off, len) in &self.chunks {
-            if local >= c_off && local <= c_off + len {
+            if local >= c_off && local < c_off + len {
                 let orig_byte = o_off + (local - c_off);
                 let line_idx = self.orig_line_starts.partition_point(|&s| s <= orig_byte).saturating_sub(1);
                 let line = (line_idx as u32) + 1;
                 let col = orig_byte.saturating_sub(self.orig_line_starts[line_idx]) + 1;
                 return Some((orig_byte, line, col));
             }
+            if local == c_off + len && endpoint_hit.is_none() {
+                let orig_byte = o_off + len;
+                let line_idx = self.orig_line_starts.partition_point(|&s| s <= orig_byte).saturating_sub(1);
+                let line = (line_idx as u32) + 1;
+                let col = orig_byte.saturating_sub(self.orig_line_starts[line_idx]) + 1;
+                endpoint_hit = Some((orig_byte, line, col));
+            }
         }
-        None
+        endpoint_hit
     }
 
     fn remap_line_col(&self, local_line: u32, comb_col: u32) -> (u32, u32) {
@@ -88,6 +96,17 @@ impl LinkedSource {
                     d.file = seg.display_path.clone();
                     d.line = ol;
                     d.col = oc;
+                    d.edits.retain_mut(|ed| {
+                        if let (Some((os, _, _)), Some((oe, _, _))) =
+                            (seg.map_combined_byte(ed.start), seg.map_combined_byte(ed.end))
+                        {
+                            ed.start = os;
+                            ed.end = oe;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                     break;
                 }
             }

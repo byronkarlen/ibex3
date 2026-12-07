@@ -199,7 +199,11 @@ impl<'a> FnCEmitter<'a> {
             }
             first = false;
             let p = &self.func.locals[pid.0 as usize];
-            let _ = write!(self.out, "{} l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+            if matches!(p.ty, Ty::ValueArray(_)) {
+                let _ = write!(self.out, "{} *l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+            } else {
+                let _ = write!(self.out, "{} l_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
+            }
         }
         if self.func.ret_ty != Ty::Void {
             if !first {
@@ -280,14 +284,22 @@ impl<'a> FnCEmitter<'a> {
             let heap = format!("ibx_oheap_{idx}");
             let ptr = format!("ibx_optr_{idx}");
             let snap = format!("ibx_obuf_{idx}");
-            let src = format!("l_{}", pid.0);
-            let _ = writeln!(self.out, "    {elem_ty} {stk}[64];");
+            let src = if matches!(p.ty, Ty::ValueArray(_)) {
+                format!("(*l_{})", pid.0)
+            } else {
+                format!("l_{}", pid.0)
+            };
+            if !is_rec {
+                let _ = writeln!(self.out, "    {elem_ty} {stk}[64];");
+            }
             let _ = writeln!(self.out, "    {elem_ty} *{heap} = NULL;");
             let _ = writeln!(self.out, "    {elem_ty} *{ptr} = NULL;");
             let _ = writeln!(self.out, "    if ({src}.len > 0u) {{");
-            let _ = writeln!(self.out, "        if ({src}.len <= 64u) {{");
-            let _ = writeln!(self.out, "            {ptr} = {stk};");
-            let _ = writeln!(self.out, "        }} else {{");
+            if !is_rec {
+                let _ = writeln!(self.out, "        if ({src}.len <= 64u) {{");
+                let _ = writeln!(self.out, "            {ptr} = {stk};");
+                let _ = writeln!(self.out, "        }} else {{");
+            }
             let _ = writeln!(
                 self.out,
                 "            if ((uint64_t){src}.len > (uint64_t)SIZE_MAX / sizeof({elem_ty})) {{"
@@ -308,7 +320,9 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "                IBX_RET_TRAP(IBX_TRAP_ALLOC, \"old() snapshot oom\");");
             let _ = writeln!(self.out, "            }}");
             let _ = writeln!(self.out, "            {ptr} = {heap};");
-            let _ = writeln!(self.out, "        }}");
+            if !is_rec {
+                let _ = writeln!(self.out, "        }}");
+            }
             let _ = writeln!(
                 self.out,
                 "        memcpy({ptr}, {src}.ptr, (size_t){src}.len * sizeof({elem_ty}));"
@@ -493,5 +507,104 @@ impl<'a> FnCEmitter<'a> {
         self.write_indent();
         let _ = writeln!(self.out, "({av}).len = 0u;");
         "0".to_owned()
+    }
+}
+
+pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) -> bool {
+    use crate::emit_c_expr::expr_may_trap_or_call;
+    for s in stmts {
+        match s {
+            Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Print { .. }
+            | Stmt::BinaryWrite { .. } => {
+                return true;
+            }
+            Stmt::Contract { .. } => {
+                if contracts_active {
+                    return true;
+                }
+            }
+            Stmt::Let { init, .. } => {
+                if expr_may_trap_or_call(init) {
+                    return true;
+                }
+            }
+            Stmt::Assign { value, .. } => {
+                if expr_may_trap_or_call(value) {
+                    return true;
+                }
+            }
+            Stmt::IndexAssign {
+                buf,
+                index,
+                value,
+                unchecked,
+                ..
+            } => {
+                if !*unchecked
+                    || expr_may_trap_or_call(buf)
+                    || expr_may_trap_or_call(index)
+                    || expr_may_trap_or_call(value)
+                {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_may_trap_or_call(cond)
+                    || stmts_may_trap_or_break(then_body, contracts_active)
+                    || stmts_may_trap_or_break(else_body, contracts_active)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { .. } | Stmt::ForCounted(_) | Stmt::SwitchUnion { .. } | Stmt::SwitchInt { .. } => {
+                return true;
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                if expr_may_trap_or_call(expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn count_body_ops(stmts: &[Stmt]) -> u64 {
+    let mut n = 0u64;
+    for s in stmts {
+        n = n.saturating_add(1);
+        if let Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } = s
+        {
+            n = n.saturating_add(count_body_ops(then_body).max(count_body_ops(else_body)));
+        }
+    }
+    n.max(1)
+}
+
+pub(crate) fn impl_buf_ptr_bytes(ty: Ty, expr: &str) -> (String, String) {
+    match ty {
+        Ty::TypedArray(k) => (
+            format!("{expr}.ptr"),
+            format!("(uint64_t){expr}.len * {}u", k.elem_size()),
+        ),
+        Ty::BytesView | Ty::StrSlice => (format!("{expr}.ptr"), format!("(uint64_t){expr}.len")),
+        Ty::SlabView(_) => (
+            format!("{expr}.rows"),
+            format!("(uint64_t){expr}.len * (uint64_t){expr}.stride"),
+        ),
+        _ => (format!("{expr}.ptr"), "0u".to_owned()),
     }
 }

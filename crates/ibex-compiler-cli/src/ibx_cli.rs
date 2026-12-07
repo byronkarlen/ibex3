@@ -296,7 +296,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--bundle <dir>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -321,36 +321,47 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     };
 
     if auto_fix && input_path != Path::new("-") {
-        let Ok(mut src) = std::fs::read_to_string(&input_path) else {
+        let Ok(orig_src) = std::fs::read_to_string(&input_path) else {
             eprintln!("ibex3c --ibx: failed to read {}", input_path.display());
             return ExitCode::from(2);
         };
-        let vname = filename
-            .clone()
-            .unwrap_or_else(|| input_path.to_string_lossy().into_owned());
+        let mut src = orig_src.clone();
+        let canon_in = std::fs::canonicalize(&input_path).unwrap_or_else(|_| input_path.clone());
+        let canon_str = canon_in.to_string_lossy().into_owned();
+        let raw_str = input_path.to_string_lossy().into_owned();
         let mut total_edits = 0usize;
         for _ in 0..4 {
-            match check_and_certify(&vname, &src, certify_strict) {
+            let res = if fix_dry_run {
+                let vname = filename.clone().unwrap_or_else(|| raw_str.clone());
+                check_and_certify(&vname, &src, certify_strict)
+            } else {
+                check_and_certify_path(&input_path, certify_strict)
+            };
+            match res {
                 Ok(_) => break,
                 Err(diags) => {
-                    let (next, applied) = apply_diagnostic_fixes(&src, &diags);
+                    let entry_diags: Vec<_> = diags
+                        .into_iter()
+                        .filter(|d| fix_dry_run || d.file == canon_str || d.file == raw_str)
+                        .collect();
+                    let (next, applied) = apply_diagnostic_fixes(&src, &entry_diags);
                     if applied == 0 {
                         break;
                     }
                     src = next;
                     total_edits += applied;
+                    if !fix_dry_run
+                        && let Err(e) = std::fs::write(&input_path, &src)
+                    {
+                        eprintln!("ibex3c --ibx: failed to write {}: {e}", input_path.display());
+                        return ExitCode::from(2);
+                    }
                 }
             }
         }
         if fix_dry_run {
             print!("{src}");
             return ExitCode::SUCCESS;
-        }
-        if total_edits > 0
-            && let Err(e) = std::fs::write(&input_path, &src)
-        {
-            eprintln!("ibex3c --ibx: failed to write {}: {e}", input_path.display());
-            return ExitCode::from(2);
         }
         eprintln!(
             "ibex3c --ibx --fix: applied {total_edits} edit(s) to {}",
@@ -401,26 +412,44 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             if let Some((ref ff, line)) = facts_at_spec
                 && let Some(ref rep) = maybe_report
             {
-                print!("{}", format_facts_at_file_line(&rep.line_facts, ff.as_deref(), line));
+                let text = format_facts_at_file_line(&rep.line_facts, ff.as_deref(), line);
+                if run_explain || diagnostics_json || certify_json {
+                    eprint!("{text}");
+                } else {
+                    print!("{text}");
+                }
             }
             return ExitCode::from(1);
         }
     };
 
-    if certify {
-        if certify_json || diagnostics_json {
-            println!("{}", checked.report.format_json());
-        } else {
-            print!("{}", checked.report.format_human());
+    let ok_cert_json = certify && (certify_json || diagnostics_json);
+    if ok_cert_json && run_explain {
+        let cj = checked.report.format_json();
+        let pj = format_repair_packets_json(&checked.report.repair_packets);
+        let cj_inner = cj.trim().strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("");
+        let pj_inner = pj.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or("\"repairPackets\":[]");
+        println!("{{{cj_inner},{pj_inner}}}");
+    } else {
+        if certify {
+            if certify_json || diagnostics_json {
+                println!("{}", checked.report.format_json());
+            } else {
+                print!("{}", checked.report.format_human());
+            }
+        }
+        if run_explain {
+            println!("{}", format_repair_packets_json(&checked.report.repair_packets));
         }
     }
 
-    if run_explain {
-        println!("{}", format_repair_packets_json(&checked.report.repair_packets));
-    }
-
     if let Some((ref ff, line)) = facts_at_spec {
-        print!("{}", format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line));
+        let text = format_facts_at_file_line(&checked.report.line_facts, ff.as_deref(), line);
+        if ok_cert_json || run_explain {
+            eprint!("{text}");
+        } else {
+            print!("{text}");
+        }
     }
 
     if run_self_audit {

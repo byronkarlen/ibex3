@@ -52,6 +52,16 @@ impl Checker {
                         BindingPattern::BindingIdentifier(id) => {
                             let name = id.name.to_string();
                             let sym = self.interner.intern(&name);
+                            // Compile-time `const LAYOUT = [...] as const` slab layout descriptor (LLP 0017.007 §2.5).
+                            if is_const
+                                && crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
+                                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+                            {
+                                if let Some(scope) = ctx.slab_layouts.last_mut() {
+                                    scope.insert(sym, entries);
+                                }
+                                continue;
+                            }
                             let declared = d
                                 .type_annotation
                                 .as_ref()
@@ -64,16 +74,6 @@ impl Checker {
                                 .type_annotation
                                 .as_ref()
                                 .and_then(|a| self.extract_type_brand(&a.type_annotation));
-                            // Compile-time `const LAYOUT = [...] as const` slab layout descriptor (LLP 0017.007 §2.5).
-                            if is_const
-                                && d.type_annotation.is_none()
-                                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
-                            {
-                                if let Some(scope) = ctx.slab_layouts.last_mut() {
-                                    scope.insert(sym, entries);
-                                }
-                                continue;
-                            }
                             // Zero-copy bindable `SlabView` row cursor: `const row = slab.at(i)` or `const row = slab[i]`!
                             if let Some(cursor) = self.try_match_slab_row_expr(init_ast, ctx, out) {
                                 if let Some(dt) = declared {
@@ -91,6 +91,17 @@ impl Checker {
                             }
                             let init = self.check_expr(init_ast, declared, ctx);
                             let ty = declared.unwrap_or(init.ty);
+                            if matches!(ty, Ty::ValueArray(_))
+                                && !matches!(init.kind, ExprKind::NewValueArray { .. } | ExprKind::Call { .. })
+                            {
+                                self.diags.error(
+                                    "IBX1044",
+                                    d.span.start,
+                                    "`ValueArray<T>` cannot be aliased to another local variable",
+                                    "Aliasing a growable `ValueArray<T>` would risk dangling pointers across reallocations in C11.",
+                                    "Use the original `ValueArray<T>` variable directly or pass it as a parameter to a helper function.",
+                                );
+                            }
                             let init_brand = self.infer_expr_brand(&init, ctx);
                             if let Some(dt) = declared {
                                 self.expect_type(dt, init.ty, d.span.start, "variable initializer");

@@ -225,7 +225,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
     }
 
     // Verify top-level globals against `Ranged` bounds and nested `RangedCheck`/`StructLit`.
-    verify_globals_ranged(module, &fn_summaries, diags);
+    verify_globals_ranged(module, &mut fn_summaries, diags);
     let global_names: Vec<String> = module.globals.iter().map(|g| g.name.clone()).collect();
     let global_brands: Vec<Option<SymId>> = module.globals.iter().map(|g| g.brand).collect();
     let immut_globals: Vec<String> = module
@@ -244,6 +244,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
         let diag_before = diags.len();
         let Some(vmap) = FnVarMap::build(module, &module.functions[fi]) else {
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
+            crate::verify_v010::taint_callees_in_stmts(&module.functions[fi].body, &mut fn_summaries);
             fail_closed_ranged_on_vmap_overflow(module, &module.functions[fi], &mut fn_summaries, fi, diags);
             continue;
         };

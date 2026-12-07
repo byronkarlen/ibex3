@@ -39,6 +39,12 @@ pub(crate) enum GoalCheck<'a> {
         left: &'a Expr,
         right: &'a Expr,
     },
+    Overflow {
+        op: BinOp,
+        ty: Ty,
+        left: &'a Expr,
+        right: &'a Expr,
+    },
 }
 
 impl GoalCheck<'_> {
@@ -74,6 +80,18 @@ impl GoalCheck<'_> {
                     return Some(l == I32_MIN_128 && r == -1);
                 }
                 Some(false)
+            }
+            Self::Overflow { op, ty, left, right } => {
+                let (tlo, thi) = ty_int_limits(ty)?;
+                let l = eval_expr_at_vertex(left, vals, vmap)?;
+                let r = eval_expr_at_vertex(right, vals, vmap)?;
+                let exact = match op {
+                    BinOp::Add => l.checked_add(r)?,
+                    BinOp::Sub => l.checked_sub(r)?,
+                    BinOp::Mul => l.checked_mul(r)?,
+                    _ => return None,
+                };
+                Some(exact < tlo || exact > thi)
             }
         }
     }
@@ -180,7 +198,13 @@ pub(crate) fn eval_expr_at_vertex(e: &Expr, vals: &[i128], vmap: &FnVarMap) -> O
                     Ty::I53 => a.checked_neg(),
                     _ => None,
                 },
-                UnOp::BitNot => Some(!(a as i32) as i128),
+                UnOp::BitNot => {
+                    if e.ty == Ty::U32 {
+                        Some((!(a as u32)) as i128)
+                    } else {
+                        Some((!(a as i32)) as i128)
+                    }
+                }
                 UnOp::Not => Some(i128::from(a == 0)),
             }
         }

@@ -789,6 +789,16 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
         } else {
             state.assign_var_plus_const(dv, lv.var, lv.off);
         }
+        if let ExprKind::RangedCheck {
+            lo,
+            hi,
+            runtime_checked: true,
+            ..
+        } = rhs.kind
+        {
+            state.add_range(dv, lo, hi);
+            state.close_canonical();
+        }
         return;
     }
 

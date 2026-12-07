@@ -71,6 +71,7 @@ pub(crate) fn run_no_requires_ranged_closure(
                 req_allowed_idents: &req_idents,
                 fn_body_open_brace_end: f.body_open_brace_end,
             };
+            let mut tmp_pkts = Vec::new();
             let synced_body = verify_ranged_without_requires(
                 module,
                 f,
@@ -79,9 +80,19 @@ pub(crate) fn run_no_requires_ranged_closure(
                 struct_field_ranges,
                 fn_summaries,
                 Some(&pm),
-                repair_packets,
+                &mut tmp_pkts,
                 diags,
             );
+            for pkt in tmp_pkts {
+                if !repair_packets.iter().any(|existing| {
+                    existing.fn_name == pkt.fn_name
+                        && existing.kind == pkt.kind
+                        && existing.line == pkt.line
+                        && existing.col == pkt.col
+                }) {
+                    repair_packets.push(pkt);
+                }
+            }
             sync_checked_brand_discharge(&synced_body, &mut module.functions[fi].body);
         }
     }
@@ -194,6 +205,15 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
             sync_checked_brand_expr(fr, tr);
         }
         (
+            ExprKind::Clamp { val: fa, lo: fb, hi: fc, unchecked: fu },
+            ExprKind::Clamp { val: ta, lo: tb, hi: tc, unchecked: tu },
+        ) => {
+            *tu = *fu;
+            sync_checked_brand_expr(fa, ta);
+            sync_checked_brand_expr(fb, tb);
+            sync_checked_brand_expr(fc, tc);
+        }
+        (
             ExprKind::Ternary { cond: fa, then_expr: fb, else_expr: fc },
             ExprKind::Ternary { cond: ta, then_expr: tb, else_expr: tc },
         )
@@ -204,10 +224,6 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
         | (
             ExprKind::Subarray { base: fa, start: fb, end: fc, .. },
             ExprKind::Subarray { base: ta, start: tb, end: tc, .. },
-        )
-        | (
-            ExprKind::Clamp { val: fa, lo: fb, hi: fc, .. },
-            ExprKind::Clamp { val: ta, lo: tb, hi: tc, .. },
         ) => {
             sync_checked_brand_expr(fa, ta);
             sync_checked_brand_expr(fb, tb);
@@ -312,7 +328,8 @@ pub(crate) fn apply_clamp_assign(
     state.close_canonical();
 }
 
-/// Discharge `Clamp.unchecked = true` when Tier 1 DBM statically proves `lo <= hi`.
+/// Discharge `Clamp.unchecked = true` ONLY when Tier 1 DBM statically proves `lo <= hi`
+/// without relying on erasable `requires(...)` (`!v.caller_depends_on_requires`).
 pub(crate) fn check_clamp_expr(
     v: &mut FnVerifier<'_>,
     lo: &Expr,
@@ -325,7 +342,7 @@ pub(crate) fn check_clamp_expr(
         return;
     }
     let (line, col) = v.diags.line_col(span);
-    if prove_clamp_bounds_ordered(lo, hi, state, &v.facts, v.vmap) {
+    if !v.caller_depends_on_requires && prove_clamp_bounds_ordered(lo, hi, state, &v.facts, v.vmap) {
         *unchecked = true;
         v.push_obligation("clamp-bounds", line, col, ObligationStatus::Proved, "clamp lo <= hi", "dbm-clamp");
     } else {
@@ -414,8 +431,18 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
         }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                if matches!(a.ty, Ty::ValueArray(_))
+                    && let ExprKind::Local(l) = a.kind
+                    && let Some(&lv) = vmap.len_var.get(&BufRef::Local(l))
+                {
+                    state.assign_interval(lv, Some(0), Some(I32_MAX_128));
+                }
+                havoc_push_effects(state, a, vmap);
+            }
+        }
+        ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
@@ -522,8 +549,17 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
             collect_pushed_locals_expr(then_expr, out);
             collect_pushed_locals_expr(else_expr, out);
         }
-        ExprKind::Call { args, .. }
-        | ExprKind::Math { args, .. }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                if matches!(a.ty, Ty::ValueArray(_))
+                    && let ExprKind::Local(l) = a.kind
+                {
+                    out.insert(l);
+                }
+                collect_pushed_locals_expr(a, out);
+            }
+        }
+        ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
@@ -532,5 +568,249 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
             }
         }
         _ => {}
+    }
+}
+
+/// Reset `Clamp.unchecked` and `RangedCheck { runtime_checked: true, unchecked }` to `false`
+/// before running the requires-free closure pass so it cannot inherit `requires`-tainted bits.
+pub(crate) fn reset_runtime_unchecked_stmts(stmts: &mut [Stmt]) {
+    for s in stmts {
+        match s {
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. }
+            | Stmt::Contract { cond: init, .. }
+            | Stmt::Fail { code: init, .. } => reset_runtime_unchecked_expr(init),
+            Stmt::Return { value: Some(v), .. } => reset_runtime_unchecked_expr(v),
+            Stmt::IndexAssign { buf, index, value, .. }
+            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+                reset_runtime_unchecked_expr(buf);
+                reset_runtime_unchecked_expr(index);
+                reset_runtime_unchecked_expr(value);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                reset_runtime_unchecked_expr(cond);
+                reset_runtime_unchecked_stmts(then_body);
+                reset_runtime_unchecked_stmts(else_body);
+            }
+            Stmt::While { cond, body, .. } => {
+                reset_runtime_unchecked_expr(cond);
+                reset_runtime_unchecked_stmts(body);
+            }
+            Stmt::ForCounted(cf) => {
+                reset_runtime_unchecked_expr(&mut cf.init);
+                reset_runtime_unchecked_expr(&mut cf.limit);
+                reset_runtime_unchecked_stmts(&mut cf.body);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    reset_runtime_unchecked_stmts(&mut a.body);
+                }
+                reset_runtime_unchecked_stmts(default_body);
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                reset_runtime_unchecked_expr(scrutinee);
+                for (_, b) in arms {
+                    reset_runtime_unchecked_stmts(b);
+                }
+                reset_runtime_unchecked_stmts(default_body);
+            }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    reset_runtime_unchecked_expr(a);
+                }
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}
+
+fn reset_runtime_unchecked_expr(e: &mut Expr) {
+    match &mut e.kind {
+        ExprKind::RangedCheck { expr, runtime_checked, unchecked, .. } => {
+            if *runtime_checked {
+                *unchecked = false;
+            }
+            reset_runtime_unchecked_expr(expr);
+        }
+        ExprKind::Clamp { val, lo, hi, unchecked } => {
+            *unchecked = false;
+            reset_runtime_unchecked_expr(val);
+            reset_runtime_unchecked_expr(lo);
+            reset_runtime_unchecked_expr(hi);
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            reset_runtime_unchecked_expr(left);
+            reset_runtime_unchecked_expr(right);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Old(arg) => reset_runtime_unchecked_expr(arg),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            reset_runtime_unchecked_expr(cond);
+            reset_runtime_unchecked_expr(then_expr);
+            reset_runtime_unchecked_expr(else_expr);
+        }
+        ExprKind::Call { args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::CallParam { args, .. } => {
+            for a in args {
+                reset_runtime_unchecked_expr(a);
+            }
+        }
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => {}
+    }
+}
+
+/// Taint `all_callers_proved_requires = false` for any callee called inside an unverified context
+/// (e.g., global initializers or functions that overflowed `MAX_DBM_VARS`).
+pub(crate) fn taint_callees_in_stmts(stmts: &[Stmt], summaries: &mut [FnSummary]) {
+    for s in stmts {
+        match s {
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. }
+            | Stmt::Contract { cond: init, .. }
+            | Stmt::Fail { code: init, .. } => taint_callees_in_expr(init, summaries),
+            Stmt::Return { value: Some(v), .. } => taint_callees_in_expr(v, summaries),
+            Stmt::IndexAssign { buf, index, value, .. }
+            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+                taint_callees_in_expr(buf, summaries);
+                taint_callees_in_expr(index, summaries);
+                taint_callees_in_expr(value, summaries);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                taint_callees_in_expr(cond, summaries);
+                taint_callees_in_stmts(then_body, summaries);
+                taint_callees_in_stmts(else_body, summaries);
+            }
+            Stmt::While { cond, body, .. } => {
+                taint_callees_in_expr(cond, summaries);
+                taint_callees_in_stmts(body, summaries);
+            }
+            Stmt::ForCounted(cf) => {
+                taint_callees_in_expr(&cf.init, summaries);
+                taint_callees_in_expr(&cf.limit, summaries);
+                taint_callees_in_stmts(&cf.body, summaries);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    taint_callees_in_stmts(&a.body, summaries);
+                }
+                taint_callees_in_stmts(default_body, summaries);
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                taint_callees_in_expr(scrutinee, summaries);
+                for (_, b) in arms {
+                    taint_callees_in_stmts(b, summaries);
+                }
+                taint_callees_in_stmts(default_body, summaries);
+            }
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    taint_callees_in_expr(a, summaries);
+                }
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+}
+
+pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
+    match &e.kind {
+        ExprKind::Call { callee, args } => {
+            if let Some(s) = summaries.get_mut(callee.0 as usize) {
+                s.call_count += 1;
+                s.all_callers_proved_requires = false;
+            }
+            for a in args {
+                taint_callees_in_expr(a, summaries);
+            }
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            taint_callees_in_expr(left, summaries);
+            taint_callees_in_expr(right, summaries);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::Old(arg) => taint_callees_in_expr(arg, summaries),
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
+            taint_callees_in_expr(cond, summaries);
+            taint_callees_in_expr(then_expr, summaries);
+            taint_callees_in_expr(else_expr, summaries);
+        }
+        ExprKind::Math { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::CallParam { args, .. } => {
+            for a in args {
+                taint_callees_in_expr(a, summaries);
+            }
+        }
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ResultVal
+        | ExprKind::FnRef(_) => {}
     }
 }

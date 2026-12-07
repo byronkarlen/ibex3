@@ -296,8 +296,13 @@ impl Checker {
         sym: SymId,
         ctx: &'a FnCtx,
     ) -> Option<&'a [crate::check_v010::SlabLayoutEntry]> {
-        ctx.lookup_slab_layout(sym)
-            .or_else(|| self.global_slab_layouts.get(&sym).map(Vec::as_slice))
+        ctx.lookup_slab_layout(sym).or_else(|| {
+            if ctx.lookup(sym).is_some() {
+                None
+            } else {
+                self.global_slab_layouts.get(&sym).map(Vec::as_slice)
+            }
+        })
     }
 
     pub fn req_for_span(&self, span_start: u32) -> CertReq {
@@ -325,26 +330,8 @@ impl Checker {
             );
         }
 
-        // Resolve simple scalar/buffer aliases first, preserving declared modes, ranges, and brands!
-        for (sym, ts_ty, alias_span) in pending_aliases {
-            let resolved = self.resolve_type(ts_ty);
-            if let Some(explicit_mode) = self.extract_explicit_param_mode(ts_ty) {
-                self.type_alias_modes.insert(sym, explicit_mode);
-            }
-            let range = self.extract_type_range(ts_ty);
-            if let Some(r) = range {
-                self.type_alias_ranges.insert(sym, r);
-            }
-            if let Some(brand) = self.extract_type_brand(ts_ty) {
-                self.type_alias_brands.insert(sym, brand);
-                if resolved != Ty::Error {
-                    let aname = self.interner.resolve(sym).to_owned();
-                    let direct = crate::check_v010::is_direct_brand_type(ts_ty);
-                    self.register_brand_def(brand, Some(&aname), direct, resolved, range, alias_span);
-                }
-            }
-            self.type_aliases.insert(sym, resolved);
-        }
+        // Resolve type aliases order-independently (fixpoint over forward alias references).
+        self.resolve_pending_aliases(pending_aliases);
 
         // Pass 1: Populate struct fields and union arms.
         for (sid, members) in pending_structs {
@@ -1112,6 +1099,9 @@ impl Checker {
             return;
         };
         let name = id.name.to_string();
+        if crate::check_v010::is_reserved_intrinsic_name(&name) {
+            self.diags.error("IBX1006", f.span.start, format!("Function `{name}` shadows a reserved Ibex TS built-in intrinsic"), "Built-in intrinsics cannot be redefined by user functions without creating TS/AOT divergence.", format!("Rename `{name}` to a non-reserved identifier."));
+        }
         let sym = self.interner.intern(&name);
         let mut params = Vec::with_capacity(f.params.items.len());
         let mut param_brands = Vec::with_capacity(f.params.items.len());
@@ -1254,6 +1244,23 @@ impl Checker {
             };
             let name = id.name.to_string();
             let sym = self.interner.intern(&name);
+            let Some(init_ast) = &d.init else {
+                self.diags.error(
+                    "IBX1002",
+                    d.span.start,
+                    format!("Top-level variable `{name}` must be initialized"),
+                    "Uninitialized globals can observe `undefined`.",
+                    format!("Provide an explicit initializer for `{name}`."),
+                );
+                continue;
+            };
+            if vdecl.kind == VariableDeclarationKind::Const
+                && crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
+                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+            {
+                self.global_slab_layouts.insert(sym, entries);
+                continue;
+            }
             let declared_ty = d
                 .type_annotation
                 .as_ref()
@@ -1266,23 +1273,6 @@ impl Checker {
                 .type_annotation
                 .as_ref()
                 .and_then(|a| self.extract_type_brand(&a.type_annotation));
-            let Some(init_ast) = &d.init else {
-                self.diags.error(
-                    "IBX1002",
-                    d.span.start,
-                    format!("Top-level variable `{name}` must be initialized"),
-                    "Uninitialized globals can observe `undefined`.",
-                    format!("Provide an explicit initializer for `{name}`."),
-                );
-                continue;
-            };
-            if vdecl.kind == VariableDeclarationKind::Const
-                && d.type_annotation.is_none()
-                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
-            {
-                self.global_slab_layouts.insert(sym, entries);
-                continue;
-            }
             let mut dummy = FnCtx::new(Ty::Void);
             let init = self.check_expr(init_ast, declared_ty, &mut dummy);
             let ty = declared_ty.unwrap_or(init.ty);

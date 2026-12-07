@@ -14,6 +14,7 @@ use crate::emit_c_contracts::{
     c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name, emit_globals,
     emit_type_defs,
 };
+use crate::emit_c_old::{count_body_ops, impl_buf_ptr_bytes, stmts_may_trap_or_break};
 use crate::emit_c_rt::{
     IBX_KERNEL_ALLOC_H, IBX_KERNEL_H, c_scalar_ty, emit_flat_export_sig,
     emit_flat_fueled_export_sig, emit_standalone_main,
@@ -209,7 +210,11 @@ pub(crate) fn emit_impl_signature(
         first = false;
         let p = &f.locals[pid.0 as usize];
         write_c_type(&module.types, p.ty, prefix, out);
-        let _ = write!(out, " l_{}", pid.0);
+        if matches!(p.ty, Ty::ValueArray(_)) {
+            let _ = write!(out, " *l_{}", pid.0);
+        } else {
+            let _ = write!(out, " l_{}", pid.0);
+        }
     }
     if is_recursive {
         if !first {
@@ -701,7 +706,14 @@ impl<'a> FnCEmitter<'a> {
 
     pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {
         match b {
-            BufRef::Local(l) => format!("l_{}", l.0),
+            BufRef::Local(l) => {
+                let loc = &self.func.locals[l.0 as usize];
+                if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                    format!("(*l_{})", l.0)
+                } else {
+                    format!("l_{}", l.0)
+                }
+            }
             BufRef::Global(g) => format!("g_{}", self.module.globals[g.0 as usize].name),
         }
     }
@@ -1365,15 +1377,11 @@ impl<'a> FnCEmitter<'a> {
         if !unchecked {
             self.write_indent();
             if index.ty == Ty::I32 {
-                let _ = writeln!(
-                    self.out,
-                    "if (IBX_UNLIKELY({iv} < 0 || (uint32_t){iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
-                );
+                let _ = writeln!(self.out, "if (IBX_UNLIKELY({iv} < 0 || (uint32_t){iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");");
+            } else if index.ty == Ty::I53 {
+                let _ = writeln!(self.out, "if (IBX_UNLIKELY({iv} < 0 || (uint64_t){iv} >= (uint64_t)({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");");
             } else {
-                let _ = writeln!(
-                    self.out,
-                    "if (IBX_UNLIKELY({iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
-                );
+                let _ = writeln!(self.out, "if (IBX_UNLIKELY({iv} >= ({b_val}).len)) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");");
             }
         }
         self.write_indent();
@@ -1390,104 +1398,5 @@ impl<'a> FnCEmitter<'a> {
             Ty::TypedArray(TaKind::U8) => format!("(uint8_t)(uint32_t)({v})"),
             _ => v,
         }
-    }
-}
-
-fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) -> bool {
-    use crate::emit_c_expr::expr_may_trap_or_call;
-    for s in stmts {
-        match s {
-            Stmt::Break { .. }
-            | Stmt::Continue { .. }
-            | Stmt::Return { .. }
-            | Stmt::Fail { .. }
-            | Stmt::Print { .. }
-            | Stmt::BinaryWrite { .. } => {
-                return true;
-            }
-            Stmt::Contract { .. } => {
-                if contracts_active {
-                    return true;
-                }
-            }
-            Stmt::Let { init, .. } => {
-                if expr_may_trap_or_call(init) {
-                    return true;
-                }
-            }
-            Stmt::Assign { value, .. } => {
-                if expr_may_trap_or_call(value) {
-                    return true;
-                }
-            }
-            Stmt::IndexAssign {
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
-                if !*unchecked
-                    || expr_may_trap_or_call(buf)
-                    || expr_may_trap_or_call(index)
-                    || expr_may_trap_or_call(value)
-                {
-                    return true;
-                }
-            }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                if expr_may_trap_or_call(cond)
-                    || stmts_may_trap_or_break(then_body, contracts_active)
-                    || stmts_may_trap_or_break(else_body, contracts_active)
-                {
-                    return true;
-                }
-            }
-            Stmt::While { .. } | Stmt::ForCounted(_) | Stmt::SwitchUnion { .. } | Stmt::SwitchInt { .. } => {
-                return true;
-            }
-            Stmt::ExprStmt { expr, .. } => {
-                if expr_may_trap_or_call(expr) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn count_body_ops(stmts: &[Stmt]) -> u64 {
-    let mut n = 0u64;
-    for s in stmts {
-        n = n.saturating_add(1);
-        if let Stmt::If {
-            then_body,
-            else_body,
-            ..
-        } = s
-        {
-            n = n.saturating_add(count_body_ops(then_body).max(count_body_ops(else_body)));
-        }
-    }
-    n.max(1)
-}
-
-fn impl_buf_ptr_bytes(ty: Ty, expr: &str) -> (String, String) {
-    match ty {
-        Ty::TypedArray(k) => (
-            format!("{expr}.ptr"),
-            format!("(uint64_t){expr}.len * {}u", k.elem_size()),
-        ),
-        Ty::BytesView | Ty::StrSlice => (format!("{expr}.ptr"), format!("(uint64_t){expr}.len")),
-        Ty::SlabView(_) => (
-            format!("{expr}.rows"),
-            format!("(uint64_t){expr}.len * (uint64_t){expr}.stride"),
-        ),
-        _ => (format!("{expr}.ptr"), "0u".to_owned()),
     }
 }

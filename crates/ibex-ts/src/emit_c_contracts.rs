@@ -632,7 +632,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({sc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({sc} *) && offsetof({va}, cap) == sizeof({sc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({sc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
     for u in &module.types.unions {
@@ -656,7 +656,7 @@ pub(crate) fn emit_type_defs(
         );
         let _ = writeln!(
             out,
-            "#ifdef __cplusplus\nstatic_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(offsetof({va}, ptr) == 0u && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
+            "#ifdef __cplusplus\nstatic_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#else\n_Static_assert(sizeof({va}) == sizeof({uc} *) + 2u * sizeof(uint32_t) && offsetof({va}, ptr) == 0u && offsetof({va}, len) == sizeof({uc} *) && offsetof({va}, cap) == sizeof({uc} *) + sizeof(uint32_t) && sizeof(*((({va} *)0)->ptr)) == sizeof({uc}), \"ibex-ts ValueArray layout mismatch\");\n#endif\n"
         );
     }
 }

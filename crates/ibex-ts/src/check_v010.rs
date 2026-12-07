@@ -26,6 +26,89 @@ pub(crate) struct SlabLayoutEntry {
     pub span: u32,
 }
 
+/// True when `name` is a reserved Ibex TS built-in intrinsic that user functions cannot shadow.
+pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
+    matches!(
+        name,
+        "clamp"
+            | "checkedBrand"
+            | "brand"
+            | "unbrand"
+            | "idiv"
+            | "imod"
+            | "idiv53"
+            | "imod53"
+            | "udiv"
+            | "umod"
+            | "checkedDiv"
+            | "checkedMod"
+            | "f64TotalCmp"
+            | "openSlab"
+            | "subview"
+            | "asBytes"
+            | "bytes"
+            | "certify"
+            | "requires"
+            | "ensures"
+            | "invariant"
+            | "decreases"
+            | "assert"
+            | "fail"
+            | "old"
+            | "result"
+            | "forall"
+            | "exists"
+    )
+}
+
+/// True when a variable type annotation is omitted or explicitly `readonly SlabFieldSpec[]` / `SlabFieldSpec[]`.
+pub(crate) fn is_slab_layout_type_ann(ann: Option<&oxc_ast::ast::TSTypeAnnotation<'_>>) -> bool {
+    let Some(a) = ann else {
+        return true;
+    };
+    let mut t = &a.type_annotation;
+    if let TSType::TSTypeOperatorType(op) = t {
+        t = &op.type_annotation;
+    }
+    if let TSType::TSArrayType(arr) = t
+        && let TSType::TSTypeReference(tr) = &arr.element_type
+        && let TSTypeName::IdentifierReference(id) = &tr.type_name
+    {
+        return id.name.as_str() == "SlabFieldSpec";
+    }
+    false
+}
+
+/// True when `ty` references any type-alias name present in `unresolved`.
+fn ts_type_mentions_unresolved(
+    ty: &TSType<'_>,
+    unresolved: &rustc_hash::FxHashSet<String>,
+) -> bool {
+    match ty {
+        TSType::TSTypeReference(tr) => {
+            if let TSTypeName::IdentifierReference(id) = &tr.type_name
+                && unresolved.contains(id.name.as_str())
+            {
+                return true;
+            }
+            if let Some(args) = &tr.type_arguments {
+                for p in &args.params {
+                    if ts_type_mentions_unresolved(p, unresolved) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TSType::TSParenthesizedType(p) => ts_type_mentions_unresolved(&p.type_annotation, unresolved),
+        TSType::TSTypeOperatorType(op) => ts_type_mentions_unresolved(&op.type_annotation, unresolved),
+        TSType::TSArrayType(arr) => ts_type_mentions_unresolved(&arr.element_type, unresolved),
+        TSType::TSUnionType(u) => u.types.iter().any(|t| ts_type_mentions_unresolved(t, unresolved)),
+        TSType::TSIntersectionType(i) => i.types.iter().any(|t| ts_type_mentions_unresolved(t, unresolved)),
+        _ => false,
+    }
+}
+
 /// True if `ty` directly names `Brand<...>` (possibly wrapped in parentheses, `Readonly`, `In`, `Out`, `InOut`, `Value`, or `Ranged`).
 /// Returns `false` for transparent type-alias references (`type Local = Orig;`) so multi-file import aliases do not trigger duplicate-brand errors.
 pub(crate) fn is_direct_brand_type(ty: &TSType<'_>) -> bool {
@@ -271,14 +354,32 @@ impl Checker {
             );
             return err_expr(span);
         };
-        if c.arguments.len() != 1 && c.arguments.len() != 3 {
-            self.diags.error(
-                "IBX1010",
-                span,
-                "`checkedBrand<Target>(x, lo?, hi?)` expects 1 argument (or 3 with explicit literal bounds)",
-                "Pass `checkedBrand<B>(x)` or `checkedBrand<B>(x, lo, hi)` matching `B`'s declared range for `@ibex/prelude` parity.",
-                format!("Call `checkedBrand<Target>(x)` or `checkedBrand<Target>(x, {lo}, {hi})`."),
-            );
+        if c.arguments.len() != 3 {
+            if c.arguments.len() == 1 && c.span.end > c.span.start {
+                let insert_pos = c.span.end - 1;
+                self.diags.error_with_edit(
+                    "IBX1046",
+                    span,
+                    format!(
+                        "`checkedBrand<Target>(x, {lo}, {hi})` requires explicit literal bounds `({lo}, {hi})` for 3-way `@ibex/prelude` parity"
+                    ),
+                    "Type arguments are erased when running directly under Node with `@ibex/prelude`, so explicit `(lo, hi)` bounds guarantee identical runtime trapping across C11, compiled JS, and Node.",
+                    format!("Pass `checkedBrand<Target>(x, {lo}, {hi})` (or run `--fix` to insert `, {lo}, {hi}`)."),
+                    crate::diag::TextEdit {
+                        start: insert_pos,
+                        end: insert_pos,
+                        replacement: format!(", {lo}, {hi}"),
+                    },
+                );
+            } else {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`checkedBrand<Target>(x, lo, hi)` expects exactly 3 arguments",
+                    "Pass `checkedBrand<B>(x, lo, hi)` matching `B`'s declared range for 3-way C11/JS/`@ibex/prelude` parity.",
+                    format!("Call `checkedBrand<Target>(x, {lo}, {hi})`."),
+                );
+            }
             return err_expr(span);
         }
         let arg = self.check_arg(&c.arguments[0], Some(target_ty), ctx);
@@ -294,24 +395,22 @@ impl Checker {
                 "`checkedBrand<...>` argument",
             );
         }
-        if c.arguments.len() == 3 {
-            let got_lo = c.arguments[1]
-                .as_expression()
-                .and_then(extract_const_i128_value);
-            let got_hi = c.arguments[2]
-                .as_expression()
-                .and_then(extract_const_i128_value);
-            if got_lo != Some(lo) || got_hi != Some(hi) {
-                self.diags.error(
-                    "IBX1046",
-                    span,
-                    format!(
-                        "`checkedBrand` explicit bounds do not match target range `[{lo}, {hi}]`"
-                    ),
-                    "Optional `(lo, hi)` arguments exist for `@ibex/prelude` runtime parity and must exactly match the declared `Ranged` bounds.",
-                    format!("Pass `checkedBrand<Target>(x, {lo}, {hi})` or omit `(lo, hi)`."),
-                );
-            }
+        let got_lo = c.arguments[1]
+            .as_expression()
+            .and_then(extract_const_i128_value);
+        let got_hi = c.arguments[2]
+            .as_expression()
+            .and_then(extract_const_i128_value);
+        if got_lo != Some(lo) || got_hi != Some(hi) {
+            self.diags.error(
+                "IBX1046",
+                span,
+                format!(
+                    "`checkedBrand` explicit bounds do not match target range `[{lo}, {hi}]`"
+                ),
+                "Explicit `(lo, hi)` arguments must exactly match the declared `Ranged` bounds so C11, compiled JS, and `@ibex/prelude` enforce the exact same interval.",
+                format!("Pass `checkedBrand<Target>(x, {lo}, {hi})`."),
+            );
         }
         Expr::branded(
             arg.ty,
@@ -568,13 +667,15 @@ impl Checker {
             return err_expr(span);
         }
         let start = self.check_arg(&args[0], Some(Ty::I32), ctx);
+        let start_label = if allow_one { "`.subarray` start" } else { "`.slice` start" };
+        let end_label = if allow_one { "`.subarray` end" } else { "`.slice` end" };
         if !start.ty.is_int() && start.ty != Ty::Error {
-            self.expect_type(Ty::I32, start.ty, start.span, "`.slice` start");
+            self.expect_type(Ty::I32, start.ty, start.span, start_label);
         }
         let end = if let Some(arg1) = args.get(1) {
             let e = self.check_arg(arg1, Some(Ty::I32), ctx);
             if !e.ty.is_int() && e.ty != Ty::Error {
-                self.expect_type(Ty::I32, e.ty, e.span, "`.slice` end");
+                self.expect_type(Ty::I32, e.ty, e.span, end_label);
             }
             e
         } else {
@@ -605,5 +706,57 @@ impl Checker {
                 end: Box::new(end),
             },
         )
+    }
+
+    /// Resolve type aliases order-independently (fixpoint over forward alias references).
+    pub(crate) fn resolve_pending_aliases<'a>(&mut self, pending_aliases: Vec<(SymId, &'a TSType<'a>, u32)>) {
+        let mut remaining = pending_aliases;
+        let max_passes = remaining.len().max(1);
+        for pass in 0..max_passes {
+            if remaining.is_empty() {
+                break;
+            }
+            let unresolved: rustc_hash::FxHashSet<String> = remaining
+                .iter()
+                .map(|(s, _, _)| self.interner.resolve(*s).to_owned())
+                .collect();
+            let mut next = Vec::new();
+            let mut progressed = false;
+            for (sym, ts_ty, alias_span) in remaining {
+                if pass + 1 < max_passes && ts_type_mentions_unresolved(ts_ty, &unresolved) {
+                    next.push((sym, ts_ty, alias_span));
+                    continue;
+                }
+                progressed = true;
+                self.resolve_one_alias(sym, ts_ty, alias_span);
+            }
+            remaining = next;
+            if !progressed {
+                for (sym, ts_ty, alias_span) in remaining {
+                    self.resolve_one_alias(sym, ts_ty, alias_span);
+                }
+                break;
+            }
+        }
+    }
+
+    fn resolve_one_alias(&mut self, sym: SymId, ts_ty: &TSType<'_>, alias_span: u32) {
+        let resolved = self.resolve_type(ts_ty);
+        if let Some(explicit_mode) = self.extract_explicit_param_mode(ts_ty) {
+            self.type_alias_modes.insert(sym, explicit_mode);
+        }
+        let range = self.extract_type_range(ts_ty);
+        if let Some(r) = range {
+            self.type_alias_ranges.insert(sym, r);
+        }
+        if let Some(brand) = self.extract_type_brand(ts_ty) {
+            self.type_alias_brands.insert(sym, brand);
+            if resolved != Ty::Error {
+                let aname = self.interner.resolve(sym).to_owned();
+                let direct = is_direct_brand_type(ts_ty);
+                self.register_brand_def(brand, Some(&aname), direct, resolved, range, alias_span);
+            }
+        }
+        self.type_aliases.insert(sym, resolved);
     }
 }

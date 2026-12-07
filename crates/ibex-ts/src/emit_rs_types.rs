@@ -246,7 +246,7 @@ pub(crate) fn emit_dts_v09(module: &Module) -> String {
 
     if needed_slab {
         out.push_str(
-            "export interface SlabView<Row> {\n  readonly length: number;\n  at(index: number): Row;\n  rowRev(index: number): number;\n}\n\n",
+            "export interface SlabView<Row> {\n  readonly length: number;\n  readonly [index: number]: Row;\n  at(index: number): Row;\n  rowRev(index: number): number;\n}\n\n",
         );
     }
     for sid in emitted_structs {

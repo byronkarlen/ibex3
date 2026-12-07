@@ -226,7 +226,12 @@ impl<'a> FnCEmitter<'a> {
                 {
                     snap.clone()
                 } else {
-                    format!("l_{}", l.0)
+                    let loc = &self.func.locals[l.0 as usize];
+                    if loc.is_param && matches!(loc.ty, Ty::ValueArray(_)) {
+                        format!("(*l_{})", l.0)
+                    } else {
+                        format!("l_{}", l.0)
+                    }
                 }
             }
             ExprKind::Global(g) => format!("g_{}", self.module.globals[g.0 as usize].name),
@@ -438,12 +443,21 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             ExprKind::Call { callee, args } => {
+                let f = self.module.func(*callee);
                 let mut evaled = Vec::with_capacity(args.len() + 3);
                 for (i, a) in args.iter().enumerate() {
                     let later: Vec<&Expr> = args[i + 1..].iter().collect();
-                    evaled.push(self.eval_expr_for_lhs(a, &later));
+                    let v = self.eval_expr_for_lhs(a, &later);
+                    let is_va_param = f
+                        .params
+                        .get(i)
+                        .is_some_and(|pid| matches!(f.locals[pid.0 as usize].ty, Ty::ValueArray(_)));
+                    if is_va_param {
+                        evaled.push(format!("&({v})"));
+                    } else {
+                        evaled.push(v);
+                    }
                 }
-                let f = self.module.func(*callee);
                 let sym = c_impl_symbol(f);
                 if self.is_fn_recursive(*callee) {
                     if self.is_fn_recursive(self.func.id) {
@@ -604,6 +618,11 @@ impl<'a> FnCEmitter<'a> {
                         self.out,
                         "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= ({bv}).len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
                     );
+                } else if index.ty == Ty::I53 {
+                    let _ = writeln!(
+                        self.out,
+                        "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t)({bv}).len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+                    );
                 } else {
                     let _ = writeln!(
                         self.out,
@@ -683,6 +702,11 @@ impl<'a> FnCEmitter<'a> {
                                 self.out,
                                 "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
                             );
+                        } else if index.ty == Ty::I53 {
+                            let _ = writeln!(
+                                self.out,
+                                "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t){sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
+                            );
                         } else {
                             let _ = writeln!(
                                 self.out,
@@ -736,6 +760,11 @@ impl<'a> FnCEmitter<'a> {
                             let _ = writeln!(
                                 self.out,
                                 "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
+                            );
+                        } else if index.ty == Ty::I53 {
+                            let _ = writeln!(
+                                self.out,
+                                "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t){sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
                             );
                         } else {
                             let _ = writeln!(
@@ -804,6 +833,11 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(
                         self.out,
                         "if ({idx_tmp} < 0 || (uint32_t){idx_tmp} >= {sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
+                    );
+                } else if index.ty == Ty::I53 {
+                    let _ = writeln!(
+                        self.out,
+                        "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t){sl_tmp}.len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"slab index out of bounds\");"
                     );
                 } else {
                     let _ = writeln!(

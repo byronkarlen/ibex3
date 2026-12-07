@@ -466,7 +466,7 @@ fn is_pure_bridge_call(ident: &str, after_dot: bool) -> bool {
     }
     matches!(
         ident,
-        "unbrand" | "brand" | "i32" | "u32" | "i53" | "f64" | "idiv" | "imod" | "udiv" | "umod" | "checkedDiv" | "checkedMod" | "f64TotalCmp"
+        "unbrand" | "brand" | "checkedBrand" | "clamp" | "i32" | "u32" | "i53" | "f64" | "idiv" | "imod" | "idiv53" | "imod53" | "udiv" | "umod" | "checkedDiv" | "checkedMod" | "f64TotalCmp"
     )
 }
 
@@ -594,6 +594,9 @@ pub(crate) fn build_repair_packet(
         && !vertex.is_empty()
     {
         if ctx.in_loop {
+            if ctx.goal_check.and_then(|gc| gc.is_violated(vals, vmap)) == Some(false) {
+                vertex.clear();
+            }
             RepairClass::InvariantTooWeak
         } else if !vertex_satisfies_lin_facts(vals, ctx.facts) {
             RepairClass::AbstractCounterexample
@@ -913,7 +916,7 @@ impl<'a> FnVerifier<'a> {
             state,
             None,
             None,
-            None,
+            Some(GoalCheck::Overflow { op, ty, left, right }),
             is_dl,
             bridge,
             !is_dl,
@@ -1004,7 +1007,12 @@ impl<'a> FnVerifier<'a> {
         let b_s = self.pretty_expr(base, false);
         let s_s = self.pretty_expr(start, true);
         let e_s = self.pretty_expr(end, true);
-        let bridge = format!("{s_s} >= 0 && {s_s} <= {e_s} && {e_s} <= {b_s}.length");
+        let bridge = match (start.ty, end.ty) {
+            (Ty::I32, Ty::I32) => format!("{s_s} >= 0 && {s_s} <= {e_s} && {e_s} <= {b_s}.length"),
+            (Ty::U32, Ty::U32) => format!("{s_s} <= {e_s} && {e_s} <= u32({b_s}.length)"),
+            (Ty::I53, Ty::I53) => format!("{s_s} >= i53(0) && {s_s} <= {e_s} && {e_s} <= i53({b_s}.length)"),
+            _ => format!("i53({s_s}) >= i53(0) && i53({s_s}) <= i53({e_s}) && i53({e_s}) <= i53({b_s}.length)"),
+        };
         let mut cdbm: Option<Dbm> = None;
         if let Some(slv) = eval_lin_expr(start, state, self.vmap) {
             if slv.var != 0 {

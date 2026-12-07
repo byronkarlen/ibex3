@@ -82,8 +82,20 @@ impl ModuleTheoremLock {
                     ParamMode::InOut => "InOut",
                 };
                 let _ = write!(sig, "{mode}:{}", l.ty.display(&checked.module.types));
+                if let Some((lo, hi)) = l.range {
+                    let _ = write!(sig, "[{lo}..{hi}]");
+                }
+                if let Some(b) = l.brand {
+                    let _ = write!(sig, "@{}", checked.module.interner.resolve(b));
+                }
             }
             let _ = write!(sig, "->{}", f.ret_ty.display(&checked.module.types));
+            if let Some((lo, hi)) = f.ret_range {
+                let _ = write!(sig, "[{lo}..{hi}]");
+            }
+            if let Some(b) = f.ret_brand {
+                let _ = write!(sig, "@{}", checked.module.interner.resolve(b));
+            }
 
             let facets = req_facets_list(f.req);
             let mut requires = Vec::new();

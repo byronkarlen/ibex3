@@ -54,9 +54,10 @@ export function brand(x) {
 }
 
 export function checkedBrand(x, lo, hi) {
-  if (lo !== undefined && hi !== undefined) {
-    if (!Number.isFinite(x) || x < lo || x > hi) _trap("ranged brand out of bounds");
+  if (typeof lo !== "number" || typeof hi !== "number") {
+    _trap("checkedBrand requires explicit (lo, hi) bounds");
   }
+  if (!Number.isFinite(x) || x < lo || x > hi) _trap("ranged brand out of bounds");
   return x;
 }
 
