@@ -90,6 +90,10 @@ impl<'a> JsEmitter<'a> {
                         self.used.bin_write_f64 = true;
                         "__ibxWriteF64LE"
                     }
+                    BinaryKind::I64 | BinaryKind::U64 => {
+                        self.used.i64.bin_write_64 = true;
+                        "__ibxWrite64LE"
+                    }
                     BinaryKind::U16BE => {
                         self.used.bin_write_u16_be = true;
                         "__ibxWrite16BE"
@@ -113,6 +117,10 @@ impl<'a> JsEmitter<'a> {
                     BinaryKind::F64BE => {
                         self.used.bin_write_f64_be = true;
                         "__ibxWriteF64BE"
+                    }
+                    BinaryKind::I64BE | BinaryKind::U64BE => {
+                        self.used.i64.bin_write_64_be = true;
+                        "__ibxWrite64BE"
                     }
                 };
                 self.write_indent();

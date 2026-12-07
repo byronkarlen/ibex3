@@ -411,10 +411,12 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         ExprKind::Math { op: MathOp::Abs, args } if e.ty == Ty::I32 => {
             true || args.iter().any(expr_has_direct_trap)
         }
-        ExprKind::Bin { left, right, .. } => {
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. } => {
             expr_has_direct_trap(left) || expr_has_direct_trap(right)
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
@@ -437,6 +439,7 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_direct_trap),
@@ -448,6 +451,8 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitF64(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -467,6 +472,8 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitF64(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -696,7 +703,12 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
             }
             matches!(op, MathOp::Abs) && e.ty == Ty::I32 && *written
         }
+        ExprKind::Wrap64Bin { left, right, .. } => {
+            scan_expr_atomic(left, ctx, written) || scan_expr_atomic(right, ctx, written)
+        }
+        ExprKind::Bit64Un { arg, .. } => scan_expr_atomic(arg, ctx, written),
         ExprKind::CallParam { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
@@ -943,6 +955,7 @@ fn expr_writes_buf(
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {

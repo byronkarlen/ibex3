@@ -158,6 +158,8 @@ fn emit_kt_scalar_pair(
             push_kt_pod_call_args(types, sid, &pname, &mut call);
         } else if p.ty == Ty::U32 {
             call.push(format!("{pname}.toInt()"));
+        } else if p.ty == Ty::U64 {
+            call.push(format!("{pname}.toLong()"));
         } else {
             call.push(pname);
         }
@@ -169,6 +171,9 @@ fn emit_kt_scalar_pair(
         }
         Ty::U32 => {
             let _ = writeln!(out, "        return {inv}.toUInt()");
+        }
+        Ty::U64 => {
+            let _ = writeln!(out, "        return {inv}.toULong()");
         }
         _ => {
             let _ = writeln!(out, "        return {inv}");
@@ -259,6 +264,8 @@ fn emit_kt_direct_pair(
             push_kt_pod_call_args(types, sid, &pname, &mut call);
         } else if p.ty == Ty::U32 {
             call.push(format!("{pname}.toInt()"));
+        } else if p.ty == Ty::U64 {
+            call.push(format!("{pname}.toLong()"));
         } else {
             call.push(pname);
         }
@@ -271,6 +278,9 @@ fn emit_kt_direct_pair(
         }
         Ty::U32 => {
             let _ = writeln!(out, "        return {inv}.toUInt()");
+        }
+        Ty::U64 => {
+            let _ = writeln!(out, "        return {inv}.toULong()");
         }
         _ => {
             let _ = writeln!(out, "        return {inv}");
@@ -333,6 +343,8 @@ fn emit_kt_heap_pair(
             push_kt_pod_call_args(types, sid, &pname, &mut call);
         } else if p.ty == Ty::U32 {
             call.push(format!("{pname}.toInt()"));
+        } else if p.ty == Ty::U64 {
+            call.push(format!("{pname}.toLong()"));
         } else {
             call.push(pname);
         }
@@ -344,6 +356,9 @@ fn emit_kt_heap_pair(
         }
         Ty::U32 => {
             let _ = writeln!(out, "        return {inv}.toUInt()");
+        }
+        Ty::U64 => {
+            let _ = writeln!(out, "        return {inv}.toULong()");
         }
         _ => {
             let _ = writeln!(out, "        return {inv}");
@@ -736,7 +751,7 @@ fn emit_jni_return(ctx: &JniEmitCtx<'_>, ret_ty: Ty, out: &mut String) {
         Ty::Bool => out.push_str("    return out_val != 0u ? JNI_TRUE : JNI_FALSE;\n"),
         Ty::I32 => out.push_str("    return (jint)out_val;\n"),
         Ty::U32 => out.push_str("    return (jint)out_val;\n"),
-        Ty::I53 => out.push_str("    return (jlong)out_val;\n"),
+        Ty::I53 | Ty::I64 | Ty::U64 => out.push_str("    return (jlong)out_val;\n"),
         Ty::F64 => out.push_str("    return (jdouble)out_val;\n"),
         Ty::Struct(sid) => emit_jni_c_pod_return(ctx.types, sid, ctx.pkg_slash, ctx.pascal, out),
         _ => out.push_str("    return 0;\n"),
@@ -764,7 +779,7 @@ fn kt_jni_scalar(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
-        Ty::I53 => "Long",
+        Ty::I53 | Ty::I64 | Ty::U64 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -775,7 +790,8 @@ fn kt_pub_param(types: &TypeArena, ty: Ty) -> String {
         Ty::Bool => "Boolean".to_owned(),
         Ty::I32 => "Int".to_owned(),
         Ty::U32 => "UInt".to_owned(),
-        Ty::I53 => "Long".to_owned(),
+        Ty::I53 | Ty::I64 => "Long".to_owned(),
+        Ty::U64 => "ULong".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => types.struct_def(sid).name.clone(),
         _ => "Int".to_owned(),
@@ -787,7 +803,7 @@ fn kt_jni_ret(types: &TypeArena, ty: Ty) -> String {
         Ty::Void | Ty::Error => "Unit".to_owned(),
         Ty::Bool => "Boolean".to_owned(),
         Ty::I32 | Ty::U32 => "Int".to_owned(),
-        Ty::I53 => "Long".to_owned(),
+        Ty::I53 | Ty::I64 | Ty::U64 => "Long".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => types.struct_def(sid).name.clone(),
         _ => "Int".to_owned(),
@@ -800,7 +816,8 @@ fn kt_pub_ret(types: &TypeArena, ty: Ty) -> String {
         Ty::Bool => "Boolean".to_owned(),
         Ty::I32 => "Int".to_owned(),
         Ty::U32 => "UInt".to_owned(),
-        Ty::I53 => "Long".to_owned(),
+        Ty::I53 | Ty::I64 => "Long".to_owned(),
+        Ty::U64 => "ULong".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => types.struct_def(sid).name.clone(),
         _ => "Int".to_owned(),
@@ -811,10 +828,11 @@ fn kt_jni_heap_ty(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
-        Ty::I53 => "Long",
+        Ty::I53 | Ty::I64 | Ty::U64 => "Long",
         Ty::F64 => "Double",
         Ty::TypedArray(TaKind::F64) => "DoubleArray",
         Ty::TypedArray(TaKind::F32) => "FloatArray",
+        Ty::TypedArray(TaKind::I64 | TaKind::U64) => "LongArray",
         Ty::TypedArray(TaKind::I32 | TaKind::U32) => "IntArray",
         Ty::TypedArray(TaKind::I16 | TaKind::U16) => "ShortArray",
         Ty::TypedArray(TaKind::I8 | TaKind::U8)
@@ -830,7 +848,7 @@ fn jni_c_ret(ty: Ty) -> &'static str {
         Ty::Void | Ty::Error => "void",
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
-        Ty::I53 => "jlong",
+        Ty::I53 | Ty::I64 | Ty::U64 => "jlong",
         Ty::F64 => "jdouble",
         Ty::Struct(_) => "jobject",
         _ => "jint",
@@ -841,7 +859,7 @@ fn jni_c_scalar(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
-        Ty::I53 => "jlong",
+        Ty::I53 | Ty::I64 | Ty::U64 => "jlong",
         Ty::F64 => "jdouble",
         _ => "jint",
     }
@@ -852,7 +870,8 @@ fn jni_scalar_to_c(ty: Ty, idx: usize) -> String {
         Ty::Bool => format!("(uint8_t)(p_{idx} != JNI_FALSE ? 1u : 0u)"),
         Ty::I32 => format!("(int32_t)p_{idx}"),
         Ty::U32 => format!("(uint32_t)p_{idx}"),
-        Ty::I53 => format!("(int64_t)p_{idx}"),
+        Ty::I53 | Ty::I64 => format!("(int64_t)p_{idx}"),
+        Ty::U64 => format!("(uint64_t)p_{idx}"),
         Ty::F64 => format!("(double)p_{idx}"),
         _ => format!("(int32_t)p_{idx}"),
     }
@@ -862,10 +881,11 @@ fn jni_c_heap_param(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
-        Ty::I53 => "jlong",
+        Ty::I53 | Ty::I64 | Ty::U64 => "jlong",
         Ty::F64 => "jdouble",
         Ty::TypedArray(TaKind::F64) => "jdoubleArray",
         Ty::TypedArray(TaKind::F32) => "jfloatArray",
+        Ty::TypedArray(TaKind::I64 | TaKind::U64) => "jlongArray",
         Ty::TypedArray(TaKind::I32 | TaKind::U32) => "jintArray",
         Ty::TypedArray(TaKind::I16 | TaKind::U16) => "jshortArray",
         Ty::TypedArray(TaKind::I8 | TaKind::U8)
@@ -880,6 +900,7 @@ fn jni_c_arr_elem(ty: Ty) -> &'static str {
     match ty {
         Ty::TypedArray(TaKind::F64) => "jdouble",
         Ty::TypedArray(TaKind::F32) => "jfloat",
+        Ty::TypedArray(TaKind::I64 | TaKind::U64) => "jlong",
         Ty::TypedArray(TaKind::I32 | TaKind::U32) => "jint",
         Ty::TypedArray(TaKind::I16 | TaKind::U16) => "jshort",
         _ => "jbyte",
@@ -890,6 +911,7 @@ fn jni_arr_getter(ty: Ty) -> &'static str {
     match ty {
         Ty::TypedArray(TaKind::F64) => "GetDoubleArrayElements",
         Ty::TypedArray(TaKind::F32) => "GetFloatArrayElements",
+        Ty::TypedArray(TaKind::I64 | TaKind::U64) => "GetLongArrayElements",
         Ty::TypedArray(TaKind::I32 | TaKind::U32) => "GetIntArrayElements",
         Ty::TypedArray(TaKind::I16 | TaKind::U16) => "GetShortArrayElements",
         _ => "GetByteArrayElements",
@@ -900,6 +922,7 @@ fn jni_arr_releaser(ty: Ty) -> &'static str {
     match ty {
         Ty::TypedArray(TaKind::F64) => "ReleaseDoubleArrayElements",
         Ty::TypedArray(TaKind::F32) => "ReleaseFloatArrayElements",
+        Ty::TypedArray(TaKind::I64 | TaKind::U64) => "ReleaseLongArrayElements",
         Ty::TypedArray(TaKind::I32 | TaKind::U32) => "ReleaseIntArrayElements",
         Ty::TypedArray(TaKind::I16 | TaKind::U16) => "ReleaseShortArrayElements",
         _ => "ReleaseByteArrayElements",

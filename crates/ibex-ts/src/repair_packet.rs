@@ -12,7 +12,10 @@ use crate::ir::*;
 use crate::repair_cti::{GoalCheck, build_buf_counter_dbm, is_valid_ts_patch};
 use crate::trap::sha256_hex;
 use crate::types::{SymId, Ty, TypeArena};
-use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
+use crate::verify_dbm::{
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
+    U32_MAX_128, U64_MAX_128,
+};
 use crate::verify_farkas::LinFactStore;
 use crate::verify_t1::{FnVarMap, FnVerifier, LinVal, ObligationStatus};
 use crate::verify_t1_eval::{
@@ -241,10 +244,10 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
             let l = pretty_ir_expr(left, ctx, true);
             let r = pretty_ir_expr(right, ctx, true);
             let name = match op {
-                IntDivOp::CheckedIdiv | IntDivOp::CheckedI53Div => "idiv",
-                IntDivOp::CheckedImod | IntDivOp::CheckedI53Mod => "imod",
-                IntDivOp::CheckedUdiv => "udiv",
-                IntDivOp::CheckedUmod => "umod",
+                IntDivOp::CheckedIdiv | IntDivOp::CheckedI53Div | IntDivOp::CheckedI64Div => "idiv",
+                IntDivOp::CheckedImod | IntDivOp::CheckedI53Mod | IntDivOp::CheckedI64Mod => "imod",
+                IntDivOp::CheckedUdiv | IntDivOp::CheckedU64Div => "udiv",
+                IntDivOp::CheckedUmod | IntDivOp::CheckedU64Mod => "umod",
             };
             format!("{name}({l}, {r})")
         }
@@ -257,6 +260,8 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 Ty::I32 => format!("i32({a})"),
                 Ty::U32 => format!("u32({a})"),
                 Ty::I53 => format!("i53({a})"),
+                Ty::I64 => format!("i64({a})"),
+                Ty::U64 => format!("u64({a})"),
                 Ty::F64 => format!("f64({a})"),
                 _ => a,
             }
@@ -286,12 +291,16 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 BinaryKind::I16 => "readI16LE",
                 BinaryKind::I32 => "readI32LE",
                 BinaryKind::U32 => "readU32LE",
+                BinaryKind::I64 => "readI64LE",
+                BinaryKind::U64 => "readU64LE",
                 BinaryKind::F32 => "readF32LE",
                 BinaryKind::F64 => "readF64LE",
                 BinaryKind::U16BE => "readU16BE",
                 BinaryKind::I16BE => "readI16BE",
                 BinaryKind::I32BE => "readI32BE",
                 BinaryKind::U32BE => "readU32BE",
+                BinaryKind::I64BE => "readI64BE",
+                BinaryKind::U64BE => "readU64BE",
                 BinaryKind::F32BE => "readF32BE",
                 BinaryKind::F64BE => "readF64BE",
             };
@@ -971,6 +980,9 @@ impl<'a> FnVerifier<'a> {
         let (tlo, thi) = match ty {
             Ty::I32 => (I32_MIN_128, I32_MAX_128),
             Ty::U32 => (0, U32_MAX_128),
+            Ty::I53 => (I53_MIN_128, I53_MAX_128),
+            Ty::I64 => (I64_MIN_128, I64_MAX_128),
+            Ty::U64 => (0, U64_MAX_128),
             _ => (I53_MIN_128, I53_MAX_128),
         };
         let l_s = self.pretty_expr(left, true);

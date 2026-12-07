@@ -20,10 +20,14 @@ impl Checker {
 
         // Method calls: `Math.<op>(...)`, `arr.push(v)`, `slab.rowRev(i)`
         if let Expression::StaticMemberExpression(m) = &c.callee {
-            if let Expression::Identifier(obj_id) = &m.object
-                && obj_id.name == "Math" {
+            if let Expression::Identifier(obj_id) = &m.object {
+                if obj_id.name == "Math" {
                     return self.check_math_call(m.property.name.as_str(), &c.arguments, span, ctx);
                 }
+                if obj_id.name == "BigInt" {
+                    return self.check_bigint_as_n(m.property.name.as_str(), &c.arguments, span, ctx);
+                }
+            }
             let obj = self.check_expr(&m.object, None, ctx);
             let method = m.property.name.as_str();
             match (obj.ty, method) {
@@ -258,12 +262,14 @@ impl Checker {
             };
         }
 
-        // Scalar conversions: `i32(x)`, `u32(x)`, `i53(x)`, `f64(x)`
-        if matches!(cname, "i32" | "u32" | "i53" | "f64") {
+        // Scalar conversions: `i32(x)`, `u32(x)`, `i53(x)`, `i64(x)`, `u64(x)`, `f64(x)`
+        if matches!(cname, "i32" | "u32" | "i53" | "i64" | "u64" | "f64") {
             let to = match cname {
                 "i32" => Ty::I32,
                 "u32" => Ty::U32,
                 "i53" => Ty::I53,
+                "i64" => Ty::I64,
+                "u64" => Ty::U64,
                 _ => Ty::F64,
             };
             if c.arguments.len() != 1 {
@@ -276,13 +282,15 @@ impl Checker {
                 );
                 return err_expr(span);
             }
-            // Propagate target scalar type only into bare numeric literals (`u32(10)`),
-            // NOT into compound expressions (`u32(10 + imod(i, 7) * 5)`).
+            // Propagate target scalar type only into bare numeric/BigInt literals.
             let arg_hint = match &c.arguments[0] {
-                Argument::NumericLiteral(_) => Some(to),
+                Argument::NumericLiteral(_) | Argument::BigIntLiteral(_) => Some(to),
                 Argument::UnaryExpression(u)
                     if u.operator == UnaryOperator::UnaryNegation
-                        && matches!(u.argument, Expression::NumericLiteral(_)) =>
+                        && matches!(
+                            u.argument,
+                            Expression::NumericLiteral(_) | Expression::BigIntLiteral(_)
+                        ) =>
                 {
                     Some(to)
                 }
@@ -302,7 +310,7 @@ impl Checker {
                     "IBX1003",
                     span,
                     format!("Cannot convert `{}` with `{cname}()`", arg.ty.display(&self.types)),
-                    "Only scalar types (`i32`, `u32`, `f64`, `boolean`) can be converted.",
+                    "Only scalar types (`i32`, `u32`, `i53`, `i64`, `u64`, `f64`, `boolean`) can be converted.",
                     "Pass a numeric or boolean value.",
                 );
                 return err_expr(span);
@@ -310,6 +318,8 @@ impl Checker {
             let mode = match (to, arg.ty) {
                 (Ty::F64, _) | (_, Ty::Bool) => CastMode::Wrap,
                 (Ty::I53, Ty::I32 | Ty::U32) => CastMode::Wrap,
+                (Ty::I64, Ty::I32 | Ty::U32 | Ty::I53) => CastMode::Wrap,
+                (Ty::U64, Ty::U32) => CastMode::Wrap,
                 _ => CastMode::Checked { unchecked: false },
             };
             return Expr {
@@ -322,6 +332,10 @@ impl Checker {
                     mode,
                 },
             };
+        }
+
+        if let Some(e) = self.try_check_i64_or_float_bits_call(cname, c, ctx) {
+            return e;
         }
 
         // Explicit integer division / modulo: `idiv`, `udiv`, `imod`, `umod`, `checkedDiv`, `checkedMod`
@@ -729,7 +743,7 @@ impl Checker {
             let e = self.check_arg(a, Some(arg_ty), ctx);
             self.expect_brand(None, self.infer_expr_brand(&e, ctx), e.ty, e.span, &format!("`Math.{name}`"));
             if is_int_op {
-                if !e.ty.is_int() && e.ty != Ty::Error {
+                if !e.ty.is_index_int() && e.ty != Ty::Error {
                     self.expect_type(Ty::I32, e.ty, e.span, &format!("`Math.{name}`"));
                 }
             } else {
@@ -787,8 +801,14 @@ impl Checker {
                 return self.check_const_table_call(name, kind, &n.arguments, span);
             }
             let len = self.check_arg(&n.arguments[0], Some(Ty::I32), ctx);
-            if !len.ty.is_int() && len.ty != Ty::Error {
-                self.expect_type(Ty::I32, len.ty, len.span, &format!("`new {name}(len)`"));
+            if !len.ty.is_index_int() && len.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1092",
+                    len.span,
+                    format!("`new {name}(len)` length must be `i32`/`u32`/`i53`, found `{}`", len.ty.display(&self.types)),
+                    "64-bit `i64`/`u64` values cannot be used directly as TypedArray lengths or indices.",
+                    "Convert explicitly with `i32(len)`.",
+                );
             }
             return Expr {
                 ty: Ty::TypedArray(kind),

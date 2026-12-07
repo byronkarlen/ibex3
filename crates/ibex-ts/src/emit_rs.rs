@@ -284,8 +284,11 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                 Ty::U32 => {
                     let _ = write!(out, "p_{idx}: u32");
                 }
-                Ty::I53 => {
+                Ty::I53 | Ty::I64 => {
                     let _ = write!(out, "p_{idx}: i64");
+                }
+                Ty::U64 => {
+                    let _ = write!(out, "p_{idx}: u64");
                 }
                 Ty::F64 => {
                     let _ = write!(out, "p_{idx}: f64");
@@ -454,7 +457,7 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
                 Ty::Bool => call_args.push(format!("u8::from({pname})")),
-                Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
+                Ty::I32 | Ty::U32 | Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64 => {
                     if p.brand.is_some() {
                         call_args.push(format!("{pname}.0"));
                     } else {
@@ -592,7 +595,8 @@ fn rust_ffi_ret_ty(module: &Module, ty: Ty) -> String {
         Ty::Bool => "u8".into(),
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
-        Ty::I53 => "i64".into(),
+        Ty::I53 | Ty::I64 => "i64".into(),
+        Ty::U64 => "u64".into(),
         Ty::F64 => "f64".into(),
         Ty::Struct(sid) => {
             let s = module.types.struct_def(sid);
@@ -611,7 +615,8 @@ fn rust_safe_param_ty(module: &Module, ty: Ty, is_written: bool) -> String {
         Ty::Bool => "bool".into(),
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
-        Ty::I53 => "i64".into(),
+        Ty::I53 | Ty::I64 => "i64".into(),
+        Ty::U64 => "u64".into(),
         Ty::F64 => "f64".into(),
         Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         Ty::TypedArray(k) => {
@@ -633,7 +638,8 @@ fn rust_safe_ret_ty(module: &Module, ty: Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
-        Ty::I53 => "i64".into(),
+        Ty::I53 | Ty::I64 => "i64".into(),
+        Ty::U64 => "u64".into(),
         Ty::F64 => "f64".into(),
         Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         _ => "()".into(),

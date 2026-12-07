@@ -9,12 +9,17 @@ pub const I32_MAX_128: i128 = i32::MAX as i128;
 pub const U32_MAX_128: i128 = u32::MAX as i128;
 pub const I53_MIN_128: i128 = -9_007_199_254_740_991;
 pub const I53_MAX_128: i128 = 9_007_199_254_740_991;
+pub const I64_MIN_128: i128 = i64::MIN as i128;
+pub const I64_MAX_128: i128 = i64::MAX as i128;
+pub const U64_MAX_128: i128 = u64::MAX as i128;
 
 /// Maximum tracked integer + buffer-length variables per function (including zero anchor `0`).
 pub const MAX_DBM_VARS: usize = 128;
 
 /// Sentinel for `+∞` (unconstrained). Chosen with huge headroom below `i128::MAX / 4`.
-const INF: i128 = 1i128 << 100;
+pub(crate) const INF: i128 = 1i128 << 100;
+/// Unbounded join sentinel for interprocedural summaries (`LLP 0020.016`); threshold gates use `±(SUMMARY_UNBOUNDED / 2)`.
+pub(crate) const SUMMARY_UNBOUNDED: i128 = INF / 2;
 
 /// Closed Difference-Bound Matrix over `n` variables (`0` is the constant zero anchor `V0`).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -253,6 +253,16 @@ impl<'a> JsEmitter<'a> {
             ExprKind::LitI53(v) => {
                 let _ = write!(self.out, "{v}");
             }
+            ExprKind::LitI64(v) => {
+                if *v < 0 {
+                    let _ = write!(self.out, "({v}n)");
+                } else {
+                    let _ = write!(self.out, "{v}n");
+                }
+            }
+            ExprKind::LitU64(v) => {
+                let _ = write!(self.out, "{v}n");
+            }
             ExprKind::LitBool(b) => {
                 self.out.push_str(if *b { "true" } else { "false" });
             }
@@ -328,7 +338,7 @@ impl<'a> JsEmitter<'a> {
                         self.out.push_str(", ");
                         self.emit_expr(right);
                         self.out.push_str(") >>> 0)");
-                    } else if *op == BinOp::Mul {
+                    } else if *op == BinOp::Mul && !e.ty.is_int64() {
                         self.out.push_str("((");
                         self.emit_expr(left);
                         self.out.push_str(" * ");
@@ -351,6 +361,14 @@ impl<'a> JsEmitter<'a> {
                             self.used.u32_check = true;
                             "__ibxU32Check"
                         }
+                        Ty::I64 => {
+                            self.used.i64.i64_check = true;
+                            "__ibxI64Check"
+                        }
+                        Ty::U64 => {
+                            self.used.i64.u64_check = true;
+                            "__ibxU64Check"
+                        }
                         _ => {
                             self.used.i53_check = true;
                             "__ibxI53Check"
@@ -362,6 +380,15 @@ impl<'a> JsEmitter<'a> {
                     self.emit_expr(right);
                     self.out.push(')');
                 }
+            }
+            ExprKind::Wrap64Bin { op, left, right } => {
+                self.emit_wrap64_bin_js(e.ty, *op, left, right);
+            }
+            ExprKind::Bit64Un { op, arg } => {
+                self.emit_bit64_un_js(e.ty, *op, arg);
+            }
+            ExprKind::FloatBits { op, args } => {
+                self.emit_float_bits_js(*op, args);
             }
             ExprKind::IntDiv {
                 op,
@@ -398,6 +425,22 @@ impl<'a> JsEmitter<'a> {
                             return;
                         }
                         IntDivOp::CheckedI53Div => {}
+                        IntDivOp::CheckedI64Div | IntDivOp::CheckedU64Div => {
+                            self.out.push('(');
+                            self.emit_expr_num(left);
+                            self.out.push_str(" / ");
+                            self.emit_expr_num(right);
+                            self.out.push(')');
+                            return;
+                        }
+                        IntDivOp::CheckedI64Mod | IntDivOp::CheckedU64Mod => {
+                            self.out.push('(');
+                            self.emit_expr_num(left);
+                            self.out.push_str(" % ");
+                            self.emit_expr_num(right);
+                            self.out.push(')');
+                            return;
+                        }
                     }
                 }
                 let helper = match op {
@@ -425,6 +468,22 @@ impl<'a> JsEmitter<'a> {
                         self.used.checked_i53_mod = true;
                         "__ibxCheckedI53Mod"
                     }
+                    IntDivOp::CheckedI64Div => {
+                        self.used.i64.checked_i64_div = true;
+                        "__ibxCheckedI64Div"
+                    }
+                    IntDivOp::CheckedI64Mod => {
+                        self.used.i64.checked_i64_mod = true;
+                        "__ibxCheckedI64Mod"
+                    }
+                    IntDivOp::CheckedU64Div => {
+                        self.used.i64.checked_u64_div = true;
+                        "__ibxCheckedU64Div"
+                    }
+                    IntDivOp::CheckedU64Mod => {
+                        self.used.i64.checked_u64_mod = true;
+                        "__ibxCheckedU64Mod"
+                    }
                 };
                 let _ = write!(self.out, "{helper}(");
                 self.emit_expr_num(left);
@@ -433,6 +492,10 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
             }
             ExprKind::Cast { to, arg, mode } => {
+                if to.is_int64() || arg.ty.is_int64() {
+                    self.emit_i64_cast_js(*to, arg, *mode);
+                    return;
+                }
                 if let CastMode::Checked { unchecked } = mode {
                     if *to == arg.ty
                         || (*unchecked

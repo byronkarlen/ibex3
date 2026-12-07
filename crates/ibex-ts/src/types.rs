@@ -64,6 +64,8 @@ pub enum TaKind {
     F32,
     I32,
     U32,
+    I64,
+    U64,
     I16,
     U16,
     I8,
@@ -77,6 +79,8 @@ impl TaKind {
             Self::F32 => "Float32Array",
             Self::I32 => "Int32Array",
             Self::U32 => "Uint32Array",
+            Self::I64 => "BigInt64Array",
+            Self::U64 => "BigUint64Array",
             Self::I16 => "Int16Array",
             Self::U16 => "Uint16Array",
             Self::I8 => "Int8Array",
@@ -90,6 +94,8 @@ impl TaKind {
             Self::F32 => "float",
             Self::I32 => "int32_t",
             Self::U32 => "uint32_t",
+            Self::I64 => "int64_t",
+            Self::U64 => "uint64_t",
             Self::I16 => "int16_t",
             Self::U16 => "uint16_t",
             Self::I8 => "int8_t",
@@ -103,6 +109,8 @@ impl TaKind {
             Self::F32 => "f32",
             Self::I32 => "i32",
             Self::U32 => "u32",
+            Self::I64 => "i64",
+            Self::U64 => "u64",
             Self::I16 => "i16",
             Self::U16 => "u16",
             Self::I8 => "i8",
@@ -116,6 +124,8 @@ impl TaKind {
             Self::F32 => "IbxF32Arr",
             Self::I32 => "IbxI32Arr",
             Self::U32 => "IbxU32Arr",
+            Self::I64 => "IbxI64Arr",
+            Self::U64 => "IbxU64Arr",
             Self::I16 => "IbxI16Arr",
             Self::U16 => "IbxU16Arr",
             Self::I8 => "IbxI8Arr",
@@ -125,7 +135,7 @@ impl TaKind {
 
     pub const fn elem_size(self) -> u32 {
         match self {
-            Self::F64 => 8,
+            Self::F64 | Self::I64 | Self::U64 => 8,
             Self::F32 | Self::I32 | Self::U32 => 4,
             Self::I16 | Self::U16 => 2,
             Self::I8 | Self::U8 => 1,
@@ -137,6 +147,8 @@ impl TaKind {
             Self::F64 | Self::F32 => Ty::F64,
             Self::I32 | Self::I16 | Self::I8 | Self::U16 | Self::U8 => Ty::I32,
             Self::U32 => Ty::U32,
+            Self::I64 => Ty::I64,
+            Self::U64 => Ty::U64,
         }
     }
 
@@ -146,6 +158,8 @@ impl TaKind {
             "Float32Array" => Some(Self::F32),
             "Int32Array" => Some(Self::I32),
             "Uint32Array" => Some(Self::U32),
+            "BigInt64Array" => Some(Self::I64),
+            "BigUint64Array" => Some(Self::U64),
             "Int16Array" => Some(Self::I16),
             "Uint16Array" => Some(Self::U16),
             "Int8Array" => Some(Self::I8),
@@ -200,6 +214,10 @@ pub enum Ty {
     U32,
     /// Exact signed 53-bit integer `[-(2^53-1), 2^53-1]`: exact JS `number`, C11 `int64_t`, SMT `QF_LIA`.
     I53,
+    /// Explicit signed 64-bit integer `[-2^63, 2^63 - 1]` (`BigInt` in JS/TS, `int64_t` in C11, `LLP 0020.016`).
+    I64,
+    /// Explicit unsigned 64-bit integer `[0, 2^64 - 1]` (`BigInt` in JS/TS, `uint64_t` in C11, `LLP 0020.016`).
+    U64,
     F64,
     /// Flat acyclic POD `Value<T>` struct.
     Struct(StructId),
@@ -224,24 +242,48 @@ pub enum Ty {
 impl Ty {
     #[inline]
     pub const fn is_numeric(self) -> bool {
-        matches!(self, Self::I32 | Self::U32 | Self::I53 | Self::F64)
+        matches!(
+            self,
+            Self::I32 | Self::U32 | Self::I53 | Self::I64 | Self::U64 | Self::F64
+        )
     }
 
     #[inline]
     pub const fn is_int(self) -> bool {
+        matches!(self, Self::I32 | Self::U32 | Self::I53 | Self::I64 | Self::U64)
+    }
+
+    #[inline]
+    pub const fn is_int64(self) -> bool {
+        matches!(self, Self::I64 | Self::U64)
+    }
+
+    #[inline]
+    pub const fn is_index_int(self) -> bool {
         matches!(self, Self::I32 | Self::U32 | Self::I53)
     }
 
     #[inline]
     pub const fn is_scalar(self) -> bool {
-        matches!(self, Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64)
+        matches!(
+            self,
+            Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::I64 | Self::U64 | Self::F64
+        )
     }
 
     #[inline]
     pub const fn is_pod(self) -> bool {
         matches!(
             self,
-            Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64 | Self::Struct(_) | Self::Union(_)
+            Self::Bool
+                | Self::I32
+                | Self::U32
+                | Self::I53
+                | Self::I64
+                | Self::U64
+                | Self::F64
+                | Self::Struct(_)
+                | Self::Union(_)
         )
     }
 
@@ -280,6 +322,8 @@ impl Ty {
                 | Self::I32
                 | Self::U32
                 | Self::I53
+                | Self::I64
+                | Self::U64
                 | Self::F64
                 | Self::TypedArray(_)
                 | Self::BytesView
@@ -295,7 +339,15 @@ impl Ty {
     pub const fn is_export_return(self) -> bool {
         matches!(
             self,
-            Self::Void | Self::Bool | Self::I32 | Self::U32 | Self::I53 | Self::F64 | Self::Error
+            Self::Void
+                | Self::Bool
+                | Self::I32
+                | Self::U32
+                | Self::I53
+                | Self::I64
+                | Self::U64
+                | Self::F64
+                | Self::Error
         )
     }
 
@@ -318,6 +370,8 @@ impl Ty {
             Self::I32 => "i32".into(),
             Self::U32 => "u32".into(),
             Self::I53 => "i53".into(),
+            Self::I64 => "i64".into(),
+            Self::U64 => "u64".into(),
             Self::F64 => "f64".into(),
             Self::Struct(id) => arena.struct_def(id).name.clone(),
             Self::Union(id) => arena.union_def(id).name.clone(),
@@ -600,7 +654,7 @@ impl TypeArena {
             Ty::Void | Ty::Error => (0, 1),
             Ty::Bool => (1, 1),
             Ty::I32 | Ty::U32 => (4, 4),
-            Ty::I53 | Ty::F64 => (8, 8),
+            Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64 => (8, 8),
             Ty::Struct(id) => {
                 let s = self.struct_def(id);
                 (s.c_size, s.c_align)
@@ -781,6 +835,8 @@ declare const __ibx_out: unique symbol;
 type i32 = number & { readonly [__ibx_num]?: "i32" };
 type u32 = number & { readonly [__ibx_num]?: "u32" };
 type i53 = number & { readonly [__ibx_num]?: "i53" };
+type i64 = bigint & { readonly [__ibx_num]?: "i64" };
+type u64 = bigint & { readonly [__ibx_num]?: "u64" };
 type f64 = number & { readonly [__ibx_num]?: "f64" };
 type IntIndex = i32 | u32 | i53;
 
@@ -808,11 +864,15 @@ interface OutBuffer<Elem> {
 type In<T> = Readonly<T>;
 type Out<T> = T extends Float64Array | Float32Array
   ? OutBuffer<f64>
-  : T extends Uint32Array
-    ? OutBuffer<u32>
-    : T extends Int32Array | Int16Array | Uint16Array | Int8Array | Uint8Array
-      ? OutBuffer<i32>
-      : T;
+  : T extends BigInt64Array
+    ? OutBuffer<i64>
+    : T extends BigUint64Array
+      ? OutBuffer<u64>
+      : T extends Uint32Array
+        ? OutBuffer<u32>
+        : T extends Int32Array | Int16Array | Uint16Array | Int8Array | Uint8Array
+          ? OutBuffer<i32>
+          : T;
 type InOut<T> = T;
 
 type Unbranded<T> = T extends Brand<number, string> ? never : T;
@@ -889,10 +949,39 @@ type BytesView = Bytes;
 type StrSlice = Bytes;
 
 /** Checked scalar conversions & trapping-unless-proven integer division/modulo. */
-declare function i32(x: number | boolean): i32;
-declare function u32(x: number | boolean): u32;
-declare function i53(x: number | boolean): i53;
-declare function f64(x: number | boolean): f64;
+declare function i32(x: number | bigint | boolean): i32;
+declare function u32(x: number | bigint | boolean): u32;
+declare function i53(x: number | bigint | boolean): i53;
+declare function i64(x: number | bigint | boolean): i64;
+declare function u64(x: number | bigint | boolean): u64;
+declare function f64(x: number | bigint | boolean): f64;
+declare function i32Wrap(x: number | bigint): i32;
+declare function u32Wrap(x: number | bigint): u32;
+declare function i64Wrap(x: number | bigint): i64;
+declare function u64Wrap(x: number | bigint): u64;
+declare function i64AddWrap(a: i64, b: i64): i64;
+declare function i64SubWrap(a: i64, b: i64): i64;
+declare function i64MulWrap(a: i64, b: i64): i64;
+declare function u64AddWrap(a: u64, b: u64): u64;
+declare function u64SubWrap(a: u64, b: u64): u64;
+declare function u64MulWrap(a: u64, b: u64): u64;
+declare function i64Shl(x: i64, shift: i32 | u32): i64;
+declare function i64Shr(x: i64, shift: i32 | u32): i64;
+declare function u64Shl(x: u64, shift: i32 | u32): u64;
+declare function u64Shr(x: u64, shift: i32 | u32): u64;
+declare function u64Rotl(x: u64, shift: i32 | u32): u64;
+declare function u64Rotr(x: u64, shift: i32 | u32): u64;
+declare function u64Not(x: u64): u64;
+declare function clz64(x: u64): i32;
+declare function ctz64(x: u64): i32;
+declare function popcnt64(x: u64): i32;
+declare function f32ToBits(x: f64): u32;
+declare function f32FromBits(bits: u32): f64;
+declare function f64ToBits(x: f64): u64;
+declare function f64FromBits(bits: u64): f64;
+declare function f64Hi(x: f64): u32;
+declare function f64Lo(x: f64): u32;
+declare function f64FromWords(hi: u32, lo: u32): f64;
 declare function idiv(a: i32, b: i32): i32;
 declare function idiv(a: i53, b: i53): i53;
 declare function idiv53(a: i53, b: i53): i53;
@@ -913,7 +1002,7 @@ declare function openSlab<Row>(
   buf: Uint8Array | Bytes,
   layout?: readonly SlabFieldSpec[],
 ): SlabView<Row>;
-declare function subview<T extends Float64Array | Float32Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number>>(buf: T, start: IntIndex, end: IntIndex): T;
+declare function subview<T extends Float64Array | Float32Array | BigInt64Array | BigUint64Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number | bigint>>(buf: T, start: IntIndex, end: IntIndex): T;
 
 type CertProperty =
   | "no-alloc"
@@ -938,7 +1027,7 @@ declare function ensures<T>(pred: (result: T) => boolean, label?: string): void;
 declare function invariant(cond: boolean, label?: string): void;
 declare function decreases(measure: i32 | u32 | i53): void;
 declare function assert(cond: boolean, label?: string): void;
-declare function print(...args: readonly (i32 | u32 | i53 | f64 | boolean | Bytes)[]): void;
+declare function print(...args: readonly (i32 | u32 | i53 | i64 | u64 | f64 | boolean | Bytes)[]): void;
 declare function fail(code: i32, message?: string): never;
 declare function old<T>(expr: T): T;
 declare function result<T = i32>(): T;
@@ -968,6 +1057,10 @@ declare function writeI32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex,
 declare function writeU32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u32): void;
 declare function writeF32BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
 declare function writeF64BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+declare function readI64BE(buf: Uint8Array | Bytes, offset: IntIndex): i64;
+declare function readU64BE(buf: Uint8Array | Bytes, offset: IntIndex): u64;
+declare function writeI64BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i64): void;
+declare function writeU64BE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u64): void;
 declare function readU16LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
 declare function readI16LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
 declare function readI32LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i32;
@@ -980,6 +1073,10 @@ declare function writeI32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex,
 declare function writeU32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u32): void;
 declare function writeF32LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
 declare function writeF64LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: f64): void;
+declare function readI64LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): i64;
+declare function readU64LE(buf: Uint8Array | BytesView | StrSlice, offset: IntIndex): u64;
+declare function writeI64LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: i64): void;
+declare function writeU64LE(buf: Uint8Array | Out<Uint8Array>, offset: IntIndex, value: u64): void;
 
 /** Stateless atomic buffer-formatting intrinsics returning updated byte cursor `i32` (LLP 0020.009 M1.5). */
 declare function writeBytes(

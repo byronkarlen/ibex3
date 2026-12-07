@@ -664,13 +664,13 @@ impl Checker {
 
     pub(crate) fn check_index_expr(&mut self, expr: &Expression<'_>, ctx: &mut FnCtx) -> Expr {
         let idx = self.check_expr(expr, Some(Ty::I32), ctx);
-        if !idx.ty.is_int() && idx.ty != Ty::Error {
+        if !idx.ty.is_index_int() && idx.ty != Ty::Error {
             self.diags.error(
-                "IBX1003",
+                if idx.ty.is_int64() { "IBX1092" } else { "IBX1003" },
                 idx.span,
-                format!("Buffer index must be `i32` or `u32`, found `{}`", idx.ty.display(&self.types)),
-                "Integer indices enable exact bounds proofs and zero float-to-int conversions inside loops.",
-                "Annotate the index variable as `i32` or wrap with `i32(idx)`.",
+                format!("Buffer index must be `i32`, `u32`, or `i53`, found `{}`", idx.ty.display(&self.types)),
+                "64-bit `i64`/`u64` and floating-point values cannot directly index TypedArrays or Views.",
+                "Annotate the index variable as `i32` or convert explicitly with `i32(idx)`.",
             );
         }
         idx

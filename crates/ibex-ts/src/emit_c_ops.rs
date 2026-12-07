@@ -53,6 +53,20 @@ impl<'a> FnCEmitter<'a> {
         }
         let l = self.emit_narrow_spec_i128(left, &l);
         let r = self.emit_narrow_spec_i128(right, &r);
+        if matches!(left.ty, Ty::I64 | Ty::U64)
+            && matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+        {
+            let sym = match op {
+                BinOp::BitAnd => "&",
+                BinOp::BitOr => "|",
+                _ => "^",
+            };
+            return if left.ty == Ty::I64 {
+                format!("ibx_u64_to_i64((uint64_t)({l}) {sym} (uint64_t)({r}))")
+            } else {
+                format!("((uint64_t)({l}) {sym} (uint64_t)({r}))")
+            };
+        }
         if matches!(left.ty, Ty::I32 | Ty::U32) {
             match op {
                 BinOp::Shl => {
@@ -181,6 +195,8 @@ impl<'a> FnCEmitter<'a> {
         match e.ty {
             Ty::I32 => self.emit_checked_cast("int32_t", "ibx_i128_checked_to_i32", val),
             Ty::U32 => self.emit_checked_cast("uint32_t", "ibx_i128_checked_to_u32", val),
+            Ty::I64 => self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i64", val),
+            Ty::U64 => self.emit_checked_cast("uint64_t", "ibx_i128_checked_to_u64", val),
             _ => self.emit_checked_cast("int64_t", "ibx_i128_checked_to_i53", val),
         }
     }
@@ -259,6 +275,8 @@ pub(crate) fn i128_spec_str(e: &Expr, val: &str) -> String {
         val.to_owned()
     } else if e.ty == Ty::U32 {
         format!("ibx_i128_u64((uint64_t)(uint32_t)({val}))")
+    } else if e.ty == Ty::U64 {
+        format!("ibx_i128_u64((uint64_t)({val}))")
     } else {
         format!("ibx_i128_i64((int64_t)({val}))")
     }

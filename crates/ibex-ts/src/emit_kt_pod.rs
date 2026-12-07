@@ -75,6 +75,8 @@ pub(crate) fn emit_kt_pod_classes(module: &Module, out: &mut String) {
             mk_params.push(format!("f{j}: {}", kt_jni_scalar_pod(fld.ty)));
             if fld.ty == Ty::U32 {
                 mk_args.push(format!("f{j}.toUInt()"));
+            } else if fld.ty == Ty::U64 {
+                mk_args.push(format!("f{j}.toULong()"));
             } else {
                 mk_args.push(format!("f{j}"));
             }
@@ -172,6 +174,8 @@ pub(crate) fn push_kt_pod_call_args(
         let fname = escape_kotlin_ident(&fld.name);
         if fld.ty == Ty::U32 {
             call.push(format!("{pname}.{fname}.toInt()"));
+        } else if fld.ty == Ty::U64 {
+            call.push(format!("{pname}.{fname}.toLong()"));
         } else {
             call.push(format!("{pname}.{fname}"));
         }
@@ -245,7 +249,7 @@ pub(crate) fn emit_jni_c_pod_return(
                 format!("(jboolean)(out_val.f_{} != 0u ? JNI_TRUE : JNI_FALSE)", fld.name),
             ),
             Ty::I32 | Ty::U32 => ('I', format!("(jint)out_val.f_{}", fld.name)),
-            Ty::I53 => ('J', format!("(jlong)out_val.f_{}", fld.name)),
+            Ty::I53 | Ty::I64 | Ty::U64 => ('J', format!("(jlong)out_val.f_{}", fld.name)),
             Ty::F64 => ('D', format!("(jdouble)out_val.f_{}", fld.name)),
             _ => ('I', format!("(jint)out_val.f_{}", fld.name)),
         };
@@ -283,7 +287,8 @@ pub(crate) fn jni_expr_to_c(ty: Ty, expr: &str) -> String {
         Ty::Bool => format!("(uint8_t)({expr} != JNI_FALSE ? 1u : 0u)"),
         Ty::I32 => format!("(int32_t){expr}"),
         Ty::U32 => format!("(uint32_t){expr}"),
-        Ty::I53 => format!("(int64_t){expr}"),
+        Ty::I53 | Ty::I64 => format!("(int64_t){expr}"),
+        Ty::U64 => format!("(uint64_t){expr}"),
         Ty::F64 => format!("(double){expr}"),
         _ => format!("(int32_t){expr}"),
     }
@@ -293,7 +298,7 @@ fn kt_jni_scalar_pod(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "Boolean",
         Ty::I32 | Ty::U32 => "Int",
-        Ty::I53 => "Long",
+        Ty::I53 | Ty::I64 | Ty::U64 => "Long",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -304,7 +309,8 @@ fn kt_pub_scalar_pod(ty: Ty) -> &'static str {
         Ty::Bool => "Boolean",
         Ty::I32 => "Int",
         Ty::U32 => "UInt",
-        Ty::I53 => "Long",
+        Ty::I53 | Ty::I64 => "Long",
+        Ty::U64 => "ULong",
         Ty::F64 => "Double",
         _ => "Int",
     }
@@ -314,7 +320,7 @@ fn jni_c_scalar_pod(ty: Ty) -> &'static str {
     match ty {
         Ty::Bool => "jboolean",
         Ty::I32 | Ty::U32 => "jint",
-        Ty::I53 => "jlong",
+        Ty::I53 | Ty::I64 | Ty::U64 => "jlong",
         Ty::F64 => "jdouble",
         _ => "jint",
     }

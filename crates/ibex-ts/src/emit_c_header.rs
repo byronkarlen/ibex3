@@ -279,7 +279,8 @@ pub(crate) fn emit_standalone_main(
                     Ty::F64 => "%.17g",
                     Ty::I32 => "%d",
                     Ty::U32 | Ty::Bool => "%u",
-                    Ty::I53 => "%\" PRId64 \"",
+                    Ty::I53 | Ty::I64 => "%\" PRId64 \"",
+                    Ty::U64 => "%\" PRIu64 \"",
                     _ => "%d",
                 };
                 let _ = writeln!(
@@ -294,7 +295,8 @@ pub(crate) fn emit_standalone_main(
                 Ty::F64 => "%.17g",
                 Ty::I32 => "%d",
                 Ty::U32 | Ty::Bool => "%u",
-                Ty::I53 => "%\" PRId64 \"",
+                Ty::I53 | Ty::I64 => "%\" PRId64 \"",
+                Ty::U64 => "%\" PRIu64 \"",
                 _ => "%d",
             };
             let _ = writeln!(out, "    {rty} res = 0;");

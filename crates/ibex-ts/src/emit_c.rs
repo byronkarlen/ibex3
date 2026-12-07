@@ -73,6 +73,8 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
         out.push_str(crate::emit_c_u128::IBX_UMUL128_H);
         out.push_str(crate::emit_c_f64::ibx_fmt_f64_h());
     }
+    out.push_str(crate::emit_c_u128::IBX_UMUL128_H);
+    out.push_str(crate::emit_c_u128::IBX_I64_RT_H);
     if uses_print_f64 {
         out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }
@@ -177,7 +179,8 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, prefix: &str, out: &mut St
         Ty::Bool => out.push_str("uint8_t"),
         Ty::I32 => out.push_str("int32_t"),
         Ty::U32 => out.push_str("uint32_t"),
-        Ty::I53 => out.push_str("int64_t"),
+        Ty::I53 | Ty::I64 => out.push_str("int64_t"),
+        Ty::U64 => out.push_str("uint64_t"),
         Ty::F64 => out.push_str("double"),
         Ty::Struct(id) => out.push_str(&c_pod_struct_name(&types.struct_def(id).name, prefix)),
         Ty::Union(id) => out.push_str(&c_pod_union_name(&types.union_def(id).name, prefix)),
@@ -641,7 +644,7 @@ impl<'a> FnCEmitter<'a> {
                     let has = self.fresh("dhas");
                     let prev = self.fresh("dprev");
                     self.write_indent();
-                    let _ = writeln!(self.out, "uint8_t {has} = 0u; IbxI128 {prev} = {{ 0, 0u }};");
+                    let _ = writeln!(self.out, "uint8_t {has} = 0u; IbxI128 {prev} = {{ 0u, 0u, 0u }};");
                     self.while_measures.push((has, prev));
                 }
                 if crate::emit_c_expr::expr_may_trap_or_call(cond) {
@@ -794,8 +797,11 @@ impl<'a> FnCEmitter<'a> {
                         Ty::U32 => {
                             let _ = write!(self.out, "printf(\"%u\", {v}); ");
                         }
-                        Ty::I53 => {
+                        Ty::I53 | Ty::I64 => {
                             let _ = write!(self.out, "printf(\"%lld\", (long long)({v})); ");
+                        }
+                        Ty::U64 => {
+                            let _ = write!(self.out, "printf(\"%llu\", (unsigned long long)({v})); ");
                         }
                         Ty::Bool => {
                             let _ = write!(self.out, "fputs(({v}) ? \"true\" : \"false\", stdout); ");

@@ -27,12 +27,16 @@ impl Checker {
             "writeI16LE" => Some(BinaryKind::I16),
             "writeI32LE" => Some(BinaryKind::I32),
             "writeU32LE" => Some(BinaryKind::U32),
+            "writeI64LE" => Some(BinaryKind::I64),
+            "writeU64LE" => Some(BinaryKind::U64),
             "writeF32LE" => Some(BinaryKind::F32),
             "writeF64LE" => Some(BinaryKind::F64),
             "writeU16BE" => Some(BinaryKind::U16BE),
             "writeI16BE" => Some(BinaryKind::I16BE),
             "writeI32BE" => Some(BinaryKind::I32BE),
             "writeU32BE" => Some(BinaryKind::U32BE),
+            "writeI64BE" => Some(BinaryKind::I64BE),
+            "writeU64BE" => Some(BinaryKind::U64BE),
             "writeF32BE" => Some(BinaryKind::F32BE),
             "writeF64BE" => Some(BinaryKind::F64BE),
             _ => None,
@@ -75,16 +79,16 @@ impl Checker {
             );
         }
         let offset = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
-        if !offset.ty.is_int() && offset.ty != Ty::Error {
+        if !offset.ty.is_index_int() && offset.ty != Ty::Error {
             self.diags.error(
-                "IBX1003",
+                "IBX1092",
                 offset.span,
                 format!(
-                    "`{name}` byte offset must be `i32` or `u32`, found `{}`",
+                    "`{name}` byte offset must be `i32`/`u32`/`i53`, found `{}`",
                     offset.ty.display(&self.types)
                 ),
-                "Binary codec offsets are integer byte indices.",
-                "Pass an `i32` or `u32` byte offset.",
+                "Binary codec offsets are 32/53-bit integer byte indices.",
+                "Pass an `i32` or `u32` byte offset (convert 64-bit offsets via `i32(off)`).",
             );
         }
         let val_ty = kind.val_ty();
@@ -161,15 +165,15 @@ impl Checker {
                 );
             }
             let offset = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
-            if !offset.ty.is_int() && offset.ty != Ty::Error {
+            if !offset.ty.is_index_int() && offset.ty != Ty::Error {
                 self.diags.error(
-                    "IBX1003",
+                    "IBX1092",
                     offset.span,
                     format!(
-                        "`{cname}` byte offset must be `i32` or `u32`, found `{}`",
+                        "`{cname}` byte offset must be `i32`/`u32`/`i53`, found `{}`",
                         offset.ty.display(&self.types)
                     ),
-                    "Formatting byte offsets must be integers.",
+                    "Formatting byte offsets must be 32/53-bit integers.",
                     "Pass an `i32` or `u32` byte offset.",
                 );
             }
@@ -389,12 +393,16 @@ impl Checker {
             "readI16LE" => Some(BinaryKind::I16),
             "readI32LE" => Some(BinaryKind::I32),
             "readU32LE" => Some(BinaryKind::U32),
+            "readI64LE" => Some(BinaryKind::I64),
+            "readU64LE" => Some(BinaryKind::U64),
             "readF32LE" => Some(BinaryKind::F32),
             "readF64LE" => Some(BinaryKind::F64),
             "readU16BE" => Some(BinaryKind::U16BE),
             "readI16BE" => Some(BinaryKind::I16BE),
             "readI32BE" => Some(BinaryKind::I32BE),
             "readU32BE" => Some(BinaryKind::U32BE),
+            "readI64BE" => Some(BinaryKind::I64BE),
+            "readU64BE" => Some(BinaryKind::U64BE),
             "readF32BE" => Some(BinaryKind::F32BE),
             "readF64BE" => Some(BinaryKind::F64BE),
             _ => None,
@@ -423,8 +431,17 @@ impl Checker {
                 );
             }
             let offset = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
-            if !offset.ty.is_int() && offset.ty != Ty::Error {
-                self.expect_type(Ty::I32, offset.ty, offset.span, "`read*LE` offset");
+            if !offset.ty.is_index_int() && offset.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1092",
+                    offset.span,
+                    format!(
+                        "`{cname}` byte offset must be `i32`/`u32`/`i53`, found `{}`",
+                        offset.ty.display(&self.types)
+                    ),
+                    "Binary codec offsets must be 32/53-bit integers.",
+                    "Pass an `i32` or `u32` byte offset.",
+                );
             }
             return Some(Expr {
                 ty: kind.val_ty(),

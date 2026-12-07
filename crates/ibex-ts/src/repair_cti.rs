@@ -392,6 +392,20 @@ pub(crate) fn eval_expr_at_vertex(e: &Expr, vals: &[i128], vmap: &FnVarMap) -> O
                 IntDivOp::CheckedUmod => Some(((l as u32) % (r as u32)) as i128),
                 IntDivOp::CheckedI53Div => Some(l / r),
                 IntDivOp::CheckedI53Mod => Some(l % r),
+                IntDivOp::CheckedI64Div => {
+                    if l == i64::MIN as i128 && r == -1 {
+                        return None;
+                    }
+                    Some(((l as i64) / (r as i64)) as i128)
+                }
+                IntDivOp::CheckedI64Mod => {
+                    if l == i64::MIN as i128 && r == -1 {
+                        return None;
+                    }
+                    Some(((l as i64) % (r as i64)) as i128)
+                }
+                IntDivOp::CheckedU64Div => Some(((l as u64) / (r as u64)) as i128),
+                IntDivOp::CheckedU64Mod => Some(((l as u64) % (r as u64)) as i128),
             }
         }
         ExprKind::Bin { op, left, right } => {

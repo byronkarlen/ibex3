@@ -269,44 +269,75 @@ IBX_INLINE uint32_t ibx_checked_f64_to_u32(double x, uint32_t *out, const char *
     *out = (uint32_t)t;
     return IBX_OK;
 }
-/* Portable strict ISO C11 exact signed 128-bit integers for mathematical contract arithmetic. */
-typedef struct { int64_t hi; uint64_t lo; } IbxI128;
-IBX_INLINE IbxI128 ibx_i128_i64(int64_t x) { return (IbxI128){ x < 0 ? -1 : 0, (uint64_t)x }; }
-IBX_INLINE IbxI128 ibx_i128_u64(uint64_t x) { return (IbxI128){ 0, x }; }
-IBX_INLINE IbxI128 ibx_i128_add(IbxI128 a, IbxI128 b) {
-    uint64_t lo = a.lo + b.lo;
-    int64_t hi = (int64_t)((uint64_t)a.hi + (uint64_t)b.hi + (lo < a.lo ? 1u : 0u));
-    return (IbxI128){ hi, lo };
+/* Portable strict ISO C11 exact 129-bit sign-magnitude integers `[-(2^128-1), +(2^128-1)]`
+   for mathematical contract arithmetic (handles `U64_MAX * U64_MAX` losslessly, LLP 0020.016). */
+typedef struct { uint64_t hi; uint64_t lo; uint8_t neg; } IbxI128;
+IBX_INLINE IbxI128 ibx_i128_i64(int64_t x) {
+    if (x < 0) return (IbxI128){ 0u, UINT64_C(0) - (uint64_t)x, 1u };
+    return (IbxI128){ 0u, (uint64_t)x, 0u };
 }
-IBX_INLINE IbxI128 ibx_i128_sub(IbxI128 a, IbxI128 b) {
-    uint64_t lo = a.lo - b.lo;
-    int64_t hi = (int64_t)((uint64_t)a.hi - (uint64_t)b.hi - (a.lo < b.lo ? 1u : 0u));
-    return (IbxI128){ hi, lo };
-}
-IBX_INLINE IbxI128 ibx_i128_neg(IbxI128 a) { return ibx_i128_sub((IbxI128){ 0, 0u }, a); }
-IBX_INLINE IbxI128 ibx_i128_mul(IbxI128 a, IbxI128 b) {
-    int neg = (a.hi < 0) != (b.hi < 0);
-    IbxI128 ua = a.hi < 0 ? ibx_i128_neg(a) : a;
-    IbxI128 ub = b.hi < 0 ? ibx_i128_neg(b) : b;
-    uint64_t a0 = ua.lo & 0xffffffffu, a1 = ua.lo >> 32;
-    uint64_t b0 = ub.lo & 0xffffffffu, b1 = ub.lo >> 32;
-    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
-    uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
-    uint64_t lo = (p00 & 0xffffffffu) | (mid << 32);
-    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
-                + (uint64_t)ua.hi * ub.lo + (uint64_t)ub.hi * ua.lo;
-    IbxI128 r = { (int64_t)hi, lo };
-    return neg ? ibx_i128_neg(r) : r;
-}
-IBX_INLINE int ibx_i128_cmp(IbxI128 a, IbxI128 b) {
+IBX_INLINE IbxI128 ibx_i128_u64(uint64_t x) { return (IbxI128){ 0u, x, 0u }; }
+IBX_INLINE int ibx_u128_cmp_mag(IbxI128 a, IbxI128 b) {
     if (a.hi != b.hi) return a.hi < b.hi ? -1 : 1;
     if (a.lo != b.lo) return a.lo < b.lo ? -1 : 1;
     return 0;
 }
+IBX_INLINE IbxI128 ibx_i128_neg(IbxI128 a) {
+    if (a.hi == 0u && a.lo == 0u) return (IbxI128){ 0u, 0u, 0u };
+    return (IbxI128){ a.hi, a.lo, a.neg ? 0u : 1u };
+}
+IBX_INLINE IbxI128 ibx_i128_add(IbxI128 a, IbxI128 b) {
+    if (a.neg == b.neg) {
+        uint64_t lo = a.lo + b.lo;
+        uint64_t hi = a.hi + b.hi + (lo < a.lo ? 1u : 0u);
+        return (IbxI128){ hi, lo, (hi == 0u && lo == 0u) ? 0u : a.neg };
+    }
+    int c = ibx_u128_cmp_mag(a, b);
+    if (c == 0) return (IbxI128){ 0u, 0u, 0u };
+    IbxI128 big = c > 0 ? a : b, sml = c > 0 ? b : a;
+    uint64_t lo = big.lo - sml.lo;
+    uint64_t hi = big.hi - sml.hi - (big.lo < sml.lo ? 1u : 0u);
+    return (IbxI128){ hi, lo, big.neg };
+}
+IBX_INLINE IbxI128 ibx_i128_sub(IbxI128 a, IbxI128 b) { return ibx_i128_add(a, ibx_i128_neg(b)); }
+IBX_INLINE IbxI128 ibx_i128_mul(IbxI128 a, IbxI128 b) {
+    uint64_t a0 = a.lo & 0xffffffffu, a1 = a.lo >> 32;
+    uint64_t b0 = b.lo & 0xffffffffu, b1 = b.lo >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+    uint64_t lo = (p00 & 0xffffffffu) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+                + a.hi * b.lo + b.hi * a.lo;
+    uint8_t neg = (hi == 0u && lo == 0u) ? 0u : (uint8_t)(a.neg != b.neg);
+    return (IbxI128){ hi, lo, neg };
+}
+IBX_INLINE int ibx_i128_cmp(IbxI128 a, IbxI128 b) {
+    if (a.neg != b.neg) return a.neg ? -1 : 1;
+    int c = ibx_u128_cmp_mag(a, b);
+    return a.neg ? -c : c;
+}
 IBX_INLINE uint32_t ibx_i128_checked_to_i53(IbxI128 a, int64_t *out, const char **ibx_msg) {
-    if (a.hi == 0 && a.lo <= (uint64_t)IBX_I53_MAX) { *out = (int64_t)a.lo; return IBX_OK; }
-    if (a.hi == -1 && a.lo >= UINT64_C(0xffe0000000000001)) { *out = -(int64_t)(UINT64_C(0) - a.lo); return IBX_OK; }
+    if (a.hi == 0u && a.lo <= (uint64_t)IBX_I53_MAX) {
+        *out = a.neg ? -(int64_t)a.lo : (int64_t)a.lo;
+        return IBX_OK;
+    }
     IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+}
+IBX_INLINE uint32_t ibx_i128_checked_to_i64(IbxI128 a, int64_t *out, const char **ibx_msg) {
+    if (a.hi != 0u) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+    if (a.neg) {
+        if (a.lo > UINT64_C(0x8000000000000000)) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+        *out = a.lo == UINT64_C(0x8000000000000000) ? INT64_MIN : -(int64_t)a.lo;
+        return IBX_OK;
+    }
+    if (a.lo > UINT64_C(0x7fffffffffffffff)) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+    *out = (int64_t)a.lo;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_i128_checked_to_u64(IbxI128 a, uint64_t *out, const char **ibx_msg) {
+    if (a.neg || a.hi != 0u) IBX_RET_TRAP(IBX_TRAP_ARITH, "contract integer overflow");
+    *out = a.lo;
+    return IBX_OK;
 }
 IBX_INLINE uint32_t ibx_i128_checked_to_i32(IbxI128 a, int32_t *out, const char **ibx_msg) {
     int64_t v = 0;
@@ -377,6 +408,8 @@ typedef struct { float *ptr; uint32_t len; } IbxF32Arr;
 typedef struct { int32_t *ptr; uint32_t len; } IbxI32Arr;
 typedef struct { uint32_t *ptr; uint32_t len; } IbxU32Arr;
 typedef struct { int16_t *ptr; uint32_t len; } IbxI16Arr;
+typedef struct { int64_t *ptr; uint32_t len; } IbxI64Arr;
+typedef struct { uint64_t *ptr; uint32_t len; } IbxU64Arr;
 typedef struct { uint16_t *ptr; uint32_t len; } IbxU16Arr;
 typedef struct { int8_t *ptr; uint32_t len; } IbxI8Arr;
 typedef struct { uint8_t *ptr; uint32_t len; } IbxU8Arr;
@@ -910,6 +943,24 @@ IBX_INLINE uint32_t ibx_new_u32_arr(int32_t n, IbxU32Arr *out, const char **ibx_
     *out = (IbxU32Arr){ p, len };
     return IBX_OK;
 }
+IBX_INLINE uint32_t ibx_new_i64_arr(int32_t n, IbxI64Arr *out, const char **ibx_msg) {
+    if (n < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, "negative BigInt64Array length");
+    uint32_t len = (uint32_t)n;
+    if ((uint64_t)len > (uint64_t)SIZE_MAX / sizeof(int64_t)) IBX_RET_TRAP(IBX_TRAP_ALLOC, "oom");
+    int64_t *p = len ? (int64_t *)calloc((size_t)len, sizeof(int64_t)) : NULL;
+    if (len && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, "oom");
+    *out = (IbxI64Arr){ p, len };
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_new_u64_arr(int32_t n, IbxU64Arr *out, const char **ibx_msg) {
+    if (n < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, "negative BigUint64Array length");
+    uint32_t len = (uint32_t)n;
+    if ((uint64_t)len > (uint64_t)SIZE_MAX / sizeof(uint64_t)) IBX_RET_TRAP(IBX_TRAP_ALLOC, "oom");
+    uint64_t *p = len ? (uint64_t *)calloc((size_t)len, sizeof(uint64_t)) : NULL;
+    if (len && !p) IBX_RET_TRAP(IBX_TRAP_ALLOC, "oom");
+    *out = (IbxU64Arr){ p, len };
+    return IBX_OK;
+}
 IBX_INLINE uint32_t ibx_new_i16_arr(int32_t n, IbxI16Arr *out, const char **ibx_msg) {
     if (n < 0) IBX_RET_TRAP(IBX_TRAP_ALLOC, "negative Int16Array length");
     uint32_t len = (uint32_t)n;
@@ -976,8 +1027,11 @@ pub(crate) fn emit_flat_export_sig(
             Ty::U32 => {
                 let _ = write!(out, "uint32_t p_{idx}");
             }
-            Ty::I53 => {
+            Ty::I53 | Ty::I64 => {
                 let _ = write!(out, "int64_t p_{idx}");
+            }
+            Ty::U64 => {
+                let _ = write!(out, "uint64_t p_{idx}");
             }
             Ty::F64 => {
                 let _ = write!(out, "double p_{idx}");
@@ -1046,8 +1100,11 @@ pub(crate) fn emit_flat_fueled_export_sig(
             Ty::U32 => {
                 let _ = write!(out, "uint32_t p_{idx}");
             }
-            Ty::I53 => {
+            Ty::I53 | Ty::I64 => {
                 let _ = write!(out, "int64_t p_{idx}");
+            }
+            Ty::U64 => {
+                let _ = write!(out, "uint64_t p_{idx}");
             }
             Ty::F64 => {
                 let _ = write!(out, "double p_{idx}");
@@ -1096,7 +1153,8 @@ pub(crate) fn c_scalar_ty(ty: Ty) -> &'static str {
         Ty::Bool => "uint8_t",
         Ty::I32 => "int32_t",
         Ty::U32 => "uint32_t",
-        Ty::I53 => "int64_t",
+        Ty::I53 | Ty::I64 => "int64_t",
+        Ty::U64 => "uint64_t",
         Ty::F64 => "double",
         _ => "int32_t",
     }

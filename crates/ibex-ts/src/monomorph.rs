@@ -458,14 +458,21 @@ impl<'a> RewriteCtx<'a> {
             }
             ExprKind::Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
-            | ExprKind::I53Bin { left, right, .. } => {
+            | ExprKind::I53Bin { left, right, .. }
+            | ExprKind::Wrap64Bin { left, right, .. } => {
                 self.rewrite_expr(left);
                 self.rewrite_expr(right);
             }
             ExprKind::Un { arg, .. }
+            | ExprKind::Bit64Un { arg, .. }
             | ExprKind::Cast { arg, .. }
             | ExprKind::Old(arg)
             | ExprKind::RangedCheck { expr: arg, .. } => self.rewrite_expr(arg),
+            ExprKind::FloatBits { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(a);
+                }
+            }
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 self.rewrite_expr(lo);
                 self.rewrite_expr(hi);
@@ -540,6 +547,8 @@ impl<'a> RewriteCtx<'a> {
             | ExprKind::LitI32(_)
             | ExprKind::LitU32(_)
             | ExprKind::LitI53(_)
+            | ExprKind::LitI64(_)
+            | ExprKind::LitU64(_)
             | ExprKind::LitBool(_)
             | ExprKind::Local(_)
             | ExprKind::Global(_)
@@ -726,10 +735,22 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
             remap_expr(offset, map);
             remap_expr(value, map);
         }
+        ExprKind::Wrap64Bin { left, right, .. } => {
+            remap_expr(left, map);
+            remap_expr(right, map);
+        }
+        ExprKind::Bit64Un { arg, .. } => remap_expr(arg, map),
+        ExprKind::FloatBits { args, .. } => {
+            for a in args {
+                remap_expr(a, map);
+            }
+        }
         ExprKind::LitF64(_)
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)

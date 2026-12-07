@@ -3,7 +3,8 @@
 use crate::ir::*;
 use crate::types::Ty;
 use crate::verify_dbm::{
-    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128,
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
+    U32_MAX_128, U64_MAX_128,
 };
 use crate::verify_farkas::{
     LinIneq, eval_lin_form, prove_2d_mul_no_overflow, prove_farkas, prove_farkas_buf_bytes,
@@ -140,6 +141,9 @@ impl<'a> FnVerifier<'a> {
                     let (tlo, thi) = match e.ty {
                         Ty::I32 => (I32_MIN_128, I32_MAX_128),
                         Ty::U32 => (0, U32_MAX_128),
+                        Ty::I53 => (I53_MIN_128, I53_MAX_128),
+                        Ty::I64 => (I64_MIN_128, I64_MAX_128),
+                        Ty::U64 => (0, U64_MAX_128),
                         _ => (I53_MIN_128, I53_MAX_128),
                     };
                     let iv_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
@@ -196,6 +200,8 @@ impl<'a> FnVerifier<'a> {
                         Ty::I32 => (I32_MIN_128, I32_MAX_128),
                         Ty::U32 => (0, U32_MAX_128),
                         Ty::I53 => (I53_MIN_128, I53_MAX_128),
+                        Ty::I64 => (I64_MIN_128, I64_MAX_128),
+                        Ty::U64 => (0, U64_MAX_128),
                         _ => (I53_MIN_128, I53_MAX_128),
                     };
                     if let Some((lo, hi)) = eval_interval(arg, state, self.vmap)
@@ -218,9 +224,17 @@ impl<'a> FnVerifier<'a> {
                     let l_iv = eval_interval(left, state, self.vmap);
                     let r_iv = eval_interval(right, state, self.vmap);
                     let nonzero = matches!(r_iv, Some((rl, rh)) if rl > 0 || rh < 0);
-                    let no_min_ovf = !matches!(op, IntDivOp::CheckedIdiv | IntDivOp::CheckedImod)
-                        || matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
-                        || matches!(l_iv, Some((ll, _)) if ll > I32_MIN_128);
+                    let no_min_ovf = match op {
+                        IntDivOp::CheckedIdiv | IntDivOp::CheckedImod => {
+                            matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
+                                || matches!(l_iv, Some((ll, _)) if ll > I32_MIN_128)
+                        }
+                        IntDivOp::CheckedI64Div | IntDivOp::CheckedI64Mod => {
+                            matches!(r_iv, Some((rl, rh)) if rl > -1 || rh < -1)
+                                || matches!(l_iv, Some((ll, _)) if ll > I64_MIN_128)
+                        }
+                        _ => true,
+                    };
                     let (line, col) = self.diags.line_col(span);
                     if nonzero && no_min_ovf {
                         *unchecked = true;
@@ -281,6 +295,18 @@ impl<'a> FnVerifier<'a> {
                         self.push_obligation("binary-bounds", line, col, ObligationStatus::Residual, "binary read", "");
                         self.emit_buf_residual("binary-bounds", "binary read", line, col, buf, offset, kind.byte_width(), state);
                     }
+                }
+            }
+            ExprKind::Wrap64Bin { left, right, .. } => {
+                self.check_expr(left, state);
+                self.check_expr(right, state);
+            }
+            ExprKind::Bit64Un { arg, .. } => {
+                self.check_expr(arg, state);
+            }
+            ExprKind::FloatBits { args, .. } => {
+                for a in args {
+                    self.check_expr(a, state);
                 }
             }
             ExprKind::BufFormatWrite {

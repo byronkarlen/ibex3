@@ -312,7 +312,7 @@ fn emit_swift_fn(
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
         match p.ty {
             Ty::Bool => call_args.push(format!("{pname} ? 1 : 0")),
-            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64 => {
                 if p.brand.is_some() {
                     call_args.push(format!("{pname}.rawValue"));
                 } else {
@@ -441,6 +441,8 @@ fn swift_ta_elem(k: TaKind) -> &'static str {
     match k {
         TaKind::F64 => "Double",
         TaKind::F32 => "Float",
+        TaKind::I64 => "Int64",
+        TaKind::U64 => "UInt64",
         TaKind::I32 => "Int32",
         TaKind::U32 => "UInt32",
         TaKind::I16 => "Int16",
@@ -455,7 +457,8 @@ fn swift_param_ty(module: &Module, ty: Ty, is_written: bool, raw_buffers: bool) 
         Ty::Bool => "Bool".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
-        Ty::I53 => "Int64".to_owned(),
+        Ty::I53 | Ty::I64 => "Int64".to_owned(),
+        Ty::U64 => "UInt64".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         Ty::TypedArray(k) => {
@@ -490,7 +493,8 @@ fn swift_ret_ty(module: &Module, ty: Ty) -> String {
         Ty::Bool => "Bool".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
-        Ty::I53 => "Int64".to_owned(),
+        Ty::I53 | Ty::I64 => "Int64".to_owned(),
+        Ty::U64 => "UInt64".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         _ => "Int32".to_owned(),
@@ -502,7 +506,8 @@ fn swift_c_ret_ty(module: &Module, ty: Ty, prefix: &str) -> String {
         Ty::Bool => "UInt8".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
-        Ty::I53 => "Int64".to_owned(),
+        Ty::I53 | Ty::I64 => "Int64".to_owned(),
+        Ty::U64 => "UInt64".to_owned(),
         Ty::F64 => "Double".to_owned(),
         Ty::Struct(sid) => c_pod_struct_name(&module.types.struct_def(sid).name, prefix),
         _ => "Int32".to_owned(),

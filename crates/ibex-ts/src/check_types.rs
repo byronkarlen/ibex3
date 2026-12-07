@@ -314,6 +314,8 @@ impl Checker {
                     "i32" => Ty::I32,
                     "u32" => Ty::U32,
                     "i53" => Ty::I53,
+                    "i64" => Ty::I64,
+                    "u64" => Ty::U64,
                     "f64" => Ty::F64,
                     "Bytes" | "BytesView" => Ty::BytesView,
                     "StrSlice" => Ty::StrSlice,

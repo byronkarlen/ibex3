@@ -156,6 +156,9 @@ impl Tnum {
 
 /// Evaluate a sound `Tnum` for a 32-bit integer expression `e`, seeding locals from DBM bounds.
 pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum {
+    if !matches!(e.ty, Ty::I32 | Ty::U32) {
+        return Tnum::UNKNOWN;
+    }
     match &e.kind {
         ExprKind::LitI32(v) => Tnum::constant(*v as u32),
         ExprKind::LitU32(v) => Tnum::constant(*v),
@@ -243,6 +246,9 @@ pub(crate) fn eval_expr_tnum_dbm(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Tnum
 
 /// Evaluate a sound `Tnum` for a 32-bit integer expression `e` from an explicit local map.
 pub fn eval_expr_tnum(e: &Expr, known: &BTreeMap<LocalId, Tnum>) -> Tnum {
+    if !matches!(e.ty, Ty::I32 | Ty::U32) {
+        return Tnum::UNKNOWN;
+    }
     match &e.kind {
         ExprKind::LitI32(v) => Tnum::constant(*v as u32),
         ExprKind::LitU32(v) => Tnum::constant(*v),
@@ -541,6 +547,8 @@ fn eval_finite_expr(
         ExprKind::LitI32(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitU32(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitI53(v) => FloatInterval::constant(*v as f64),
+        ExprKind::LitI64(v) => FloatInterval::constant(*v as f64),
+        ExprKind::LitU64(v) => FloatInterval::constant(*v as f64),
         ExprKind::LitBool(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
@@ -683,6 +691,7 @@ fn eval_finite_expr(
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
             let _ = eval_finite_expr(left, env, violations, false);
@@ -698,6 +707,7 @@ fn eval_finite_expr(
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Old(arg) => {
             let _ = eval_finite_expr(arg, env, violations, false);
             FloatInterval::TOP
@@ -715,6 +725,7 @@ fn eval_finite_expr(
         | ExprKind::CallParam { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::UnionLit { fields: args, .. } => {
             for a in args {
                 let _ = eval_finite_expr(a, env, violations, false);

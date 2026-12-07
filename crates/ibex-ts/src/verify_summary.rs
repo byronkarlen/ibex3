@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::types::Ty;
-use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
+use crate::verify_dbm::{
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, SUMMARY_UNBOUNDED, U32_MAX_128,
+};
 use crate::verify_t1::{FnVarMap, LinVal, sim_step_stmt, sim_step_stmts};
 use crate::verify_t1_eval::{
     eval_i53_bin_range, eval_interval, eval_lin_expr, is_cond_proved, refine_cond,
@@ -418,13 +420,16 @@ fn join_var_minus_var(
         let lo = dbm
             .diff_upper(target_var, var_a)
             .and_then(|c| c.checked_neg())
-            .unwrap_or(I53_MIN_128);
+            .unwrap_or(-SUMMARY_UNBOUNDED);
         min_lo = Some(min_lo.map_or(lo, |cur| cur.min(lo)));
         max_hi = Some(max_hi.map_or(hi, |cur| cur.max(hi)));
         seen = true;
     }
     if seen {
-        Some((min_lo.unwrap_or(I53_MIN_128), max_hi.unwrap_or(I53_MAX_128)))
+        Some((
+            min_lo.unwrap_or(-SUMMARY_UNBOUNDED),
+            max_hi.unwrap_or(SUMMARY_UNBOUNDED),
+        ))
     } else {
         None
     }
@@ -446,13 +451,16 @@ fn join_ret_minus_var(exits: &[ExitReturnState], target_var: usize) -> Option<(i
             .diff_upper(target_var, lv.var)
             .and_then(|c| c.checked_neg())
             .and_then(|neg| neg.checked_add(lv.off));
-        let lo_val = lo.unwrap_or(I53_MIN_128);
+        let lo_val = lo.unwrap_or(-SUMMARY_UNBOUNDED);
         min_lo = Some(min_lo.map_or(lo_val, |cur| cur.min(lo_val)));
         max_hi = Some(max_hi.map_or(hi, |cur| cur.max(hi)));
         seen = true;
     }
     if seen {
-        Some((min_lo.unwrap_or(I53_MIN_128), max_hi.unwrap_or(I53_MAX_128)))
+        Some((
+            min_lo.unwrap_or(-SUMMARY_UNBOUNDED),
+            max_hi.unwrap_or(SUMMARY_UNBOUNDED),
+        ))
     } else {
         None
     }
@@ -548,11 +556,11 @@ pub(crate) fn apply_call_return_summary(
         state.add_range(dv, lo, hi);
     }
     for (var, lo_off, hi_off) in rel_constraints {
-        if hi_off < I53_MAX_128 / 2 {
+        if hi_off < SUMMARY_UNBOUNDED / 2 {
             // `dv - var <= hi_off`
             state.add_diff(dv, var, hi_off);
         }
-        if lo_off > I53_MIN_128 / 2 {
+        if lo_off > -SUMMARY_UNBOUNDED / 2 {
             // `var - dv <= -lo_off`
             state.add_diff(var, dv, -lo_off);
         }
@@ -653,10 +661,10 @@ pub(crate) fn apply_call_return_struct_summary(
         }
     }
     for (fv, var, lo_off, hi_off) in pending_rels {
-        if hi_off < I53_MAX_128 / 2 {
+        if hi_off < SUMMARY_UNBOUNDED / 2 {
             state.add_diff(fv, var, hi_off);
         }
-        if lo_off > I53_MIN_128 / 2 {
+        if lo_off > -SUMMARY_UNBOUNDED / 2 {
             state.add_diff(var, fv, -lo_off);
         }
     }

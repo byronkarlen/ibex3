@@ -461,12 +461,12 @@ impl Checker {
 
         // Ordinary integer `switch (expr)`.
         let disc = self.check_expr(&sw.discriminant, Some(Ty::I32), ctx);
-        if !disc.ty.is_int() && disc.ty != Ty::Error {
+        if !disc.ty.is_index_int() && disc.ty != Ty::Error {
             self.diags.error(
-                "IBX1003",
+                if disc.ty.is_int64() { "IBX1090" } else { "IBX1003" },
                 sw.discriminant.span().start,
                 format!("`switch` discriminant must be `i32`/`u32` or `<union>.kind`, found `{}`", disc.ty.display(&self.types)),
-                "Ibex TS lowers `switch` to dense C integer jump tables.",
+                "Ibex TS lowers `switch` to dense 32-bit C integer jump tables (`i64`/`u64` switch is forbidden).",
                 "Switch on an `i32`/`u32` expression or a discriminated union's `.kind` tag.",
             );
         }

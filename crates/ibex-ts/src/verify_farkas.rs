@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::ir::*;
-use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
+use crate::verify_dbm::{
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
+    U32_MAX_128, U64_MAX_128,
+};
 use crate::verify_t1::FnVarMap;
 use crate::verify_t1_eval::{eval_interval, eval_lin_expr};
 
@@ -166,29 +169,42 @@ pub struct LinForm {
 
 impl LinForm {
     pub(crate) fn add(&self, other: &Self, sign: i128) -> Self {
+        self.checked_add(other, sign).unwrap_or_default()
+    }
+
+    pub(crate) fn checked_add(&self, other: &Self, sign: i128) -> Option<Self> {
         let mut coeffs = self.coeffs.clone();
         for (&v, &c) in &other.coeffs {
+            let delta = sign.checked_mul(c)?;
             let e = coeffs.entry(v).or_insert(0);
-            *e += sign * c;
+            *e = e.checked_add(delta)?;
             if *e == 0 {
                 coeffs.remove(&v);
             }
         }
-        Self {
+        let cdelta = sign.checked_mul(other.constant)?;
+        Some(Self {
             coeffs,
-            constant: self.constant + sign * other.constant,
-        }
+            constant: self.constant.checked_add(cdelta)?,
+        })
     }
 
     pub(crate) fn scale(&self, k: i128) -> Self {
+        self.checked_scale(k).unwrap_or_default()
+    }
+
+    pub(crate) fn checked_scale(&self, k: i128) -> Option<Self> {
         if k == 0 {
-            return Self::default();
+            return Some(Self::default());
         }
-        let coeffs = self.coeffs.iter().map(|(&v, &c)| (v, c * k)).collect();
-        Self {
+        let mut coeffs = BTreeMap::new();
+        for (&v, &c) in &self.coeffs {
+            coeffs.insert(v, c.checked_mul(k)?);
+        }
+        Some(Self {
             coeffs,
-            constant: self.constant * k,
-        }
+            constant: self.constant.checked_mul(k)?,
+        })
     }
 }
 
@@ -335,7 +351,12 @@ pub(crate) fn eval_lin_form(
         } => {
             let (ll, lh) = eval_interval(left, state, vmap)?;
             let (rl, rh) = eval_interval(right, state, vmap)?;
-            let cands = [ll * rl, ll * rh, lh * rl, lh * rh];
+            let cands = [
+                ll.checked_mul(rl)?,
+                ll.checked_mul(rh)?,
+                lh.checked_mul(rl)?,
+                lh.checked_mul(rh)?,
+            ];
             let rlo = *cands.iter().min().unwrap();
             let rhi = *cands.iter().max().unwrap();
             let (tlo, thi) = ty_int_bounds(e.ty)?;
@@ -343,10 +364,12 @@ pub(crate) fn eval_lin_form(
                 return None;
             }
             if ll == lh && (-64..=64).contains(&ll) {
-                return eval_lin_form(right, store, state, vmap).map(|rf| rf.scale(ll));
+                return eval_lin_form(right, store, state, vmap)
+                    .and_then(|rf| rf.checked_scale(ll));
             }
             if rl == rh && (-64..=64).contains(&rl) {
-                return eval_lin_form(left, store, state, vmap).map(|lf| lf.scale(rl));
+                return eval_lin_form(left, store, state, vmap)
+                    .and_then(|lf| lf.checked_scale(rl));
             }
             None
         }
@@ -359,6 +382,8 @@ fn ty_int_bounds(ty: crate::types::Ty) -> Option<(i128, i128)> {
         crate::types::Ty::I32 => Some((I32_MIN_128, I32_MAX_128)),
         crate::types::Ty::U32 => Some((0, U32_MAX_128)),
         crate::types::Ty::I53 => Some((I53_MIN_128, I53_MAX_128)),
+        crate::types::Ty::I64 => Some((I64_MIN_128, I64_MAX_128)),
+        crate::types::Ty::U64 => Some((0, U64_MAX_128)),
         _ => None,
     }
 }
@@ -614,7 +639,12 @@ fn unwrap_mul_vars(
     if require_no_wrap && (!is_checked_i53 || wrapped_by_outer || e.ty != inner.ty) {
         let (ll, lh) = eval_interval(l, dbm, vmap)?;
         let (rl, rh) = eval_interval(r, dbm, vmap)?;
-        let cands = [ll * rl, ll * rh, lh * rl, lh * rh];
+        let cands = [
+            ll.checked_mul(rl)?,
+            ll.checked_mul(rh)?,
+            lh.checked_mul(rl)?,
+            lh.checked_mul(rh)?,
+        ];
         let rlo = *cands.iter().min().unwrap();
         let rhi = *cands.iter().max().unwrap();
         if !is_checked_i53 {

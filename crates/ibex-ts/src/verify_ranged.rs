@@ -7,7 +7,8 @@ use crate::ir::*;
 use crate::repair_packet::{FnPacketMeta, RepairPacket};
 use crate::types::{StructId, Ty};
 use crate::verify_dbm::{
-    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, MAX_DBM_VARS, U32_MAX_128,
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
+    MAX_DBM_VARS, U32_MAX_128, U64_MAX_128,
 };
 use crate::verify_farkas::{LinFactStore, LinIneq, eval_lin_form, prove_farkas};
 use crate::verify_summary::FnSummary;
@@ -28,6 +29,8 @@ pub(crate) fn build_entry_dbm(
             Ty::I32 => d.add_range(v, I32_MIN_128, I32_MAX_128),
             Ty::U32 => d.add_range(v, 0, U32_MAX_128),
             Ty::I53 => d.add_range(v, I53_MIN_128, I53_MAX_128),
+            Ty::I64 => d.add_range(v, I64_MIN_128, I64_MAX_128),
+            Ty::U64 => d.add_range(v, 0, U64_MAX_128),
             _ => {}
         }
         if let Some((lo, hi)) = range {
@@ -291,6 +294,7 @@ fn expr_has_ranged_obligations(
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
@@ -482,6 +486,7 @@ fn verify_global_expr_ranged(
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
@@ -539,7 +544,11 @@ fn verify_global_expr_ranged(
                 }
             }
         }
+        ExprKind::Bit64Un { arg, .. } => {
+            verify_global_expr_ranged(types, gname, arg, state, facts, vmap, fn_summaries, diags);
+        }
         ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args.iter_mut() {
@@ -550,6 +559,8 @@ fn verify_global_expr_ranged(
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -585,6 +596,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
@@ -605,6 +617,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Old(arg) => check_ranged_in_contract(v, arg, state),
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
@@ -641,12 +654,14 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
             check_ranged_struct_fields(v, *struct_id, fields, state);
         }
         ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
                 check_ranged_in_contract(v, a, state);
             }
         }
+        ExprKind::LitI64(_) | ExprKind::LitU64(_) => {}
         ExprKind::LitF64(_)
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)

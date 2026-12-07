@@ -171,9 +171,16 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. } => {
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. } => {
             scan_expr_alloc_calls(left, alloc, calls);
             scan_expr_alloc_calls(right, alloc, calls);
+        }
+        ExprKind::Bit64Un { arg, .. } => scan_expr_alloc_calls(arg, alloc, calls),
+        ExprKind::FloatBits { args, .. } => {
+            for a in args {
+                scan_expr_alloc_calls(a, alloc, calls);
+            }
         }
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
@@ -248,6 +255,8 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -1128,6 +1137,7 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::NewValueArray { initial_cap: arg, .. }
             | ExprKind::ValueArrayPop { arr: arg }
             | ExprKind::ValueArrayClear { arr: arg }
+            | ExprKind::Bit64Un { arg, .. }
             | ExprKind::RangedCheck { expr: arg, .. }
             | ExprKind::Old(arg) => expr_uses(arg, target),
             ExprKind::Ternary { cond, then_expr, else_expr } => {
@@ -1141,8 +1151,12 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
                 expr_uses(cond, target) || expr_uses(then_expr, target) || expr_uses(else_expr, target)
             }
             ExprKind::Math { args, .. }
+            | ExprKind::FloatBits { args, .. }
             | ExprKind::StructLit { fields: args, .. }
             | ExprKind::UnionLit { fields: args, .. } => args.iter().any(|a| expr_uses(a, target)),
+            ExprKind::Wrap64Bin { left, right, .. } => {
+                expr_uses(left, target) || expr_uses(right, target)
+            }
             ExprKind::Quantifier { lo, hi, body, .. } => {
                 expr_uses(lo, target) || expr_uses(hi, target) || expr_uses(body, target)
             }
@@ -1150,6 +1164,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::LitI32(_)
             | ExprKind::LitU32(_)
             | ExprKind::LitI53(_)
+            | ExprKind::LitI64(_)
+            | ExprKind::LitU64(_)
             | ExprKind::LitF64(_)
             | ExprKind::Local(_)
             | ExprKind::Global(_)

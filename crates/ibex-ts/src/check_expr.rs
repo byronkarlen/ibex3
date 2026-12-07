@@ -75,6 +75,9 @@ impl Checker {
                     },
                 }
             }
+            Expression::BigIntLiteral(bl) => {
+                self.check_bigint_lit(bl.value.as_str(), false, expected, span)
+            }
             Expression::BooleanLiteral(b) => Expr {
                 ty: Ty::Bool,
                 span,
@@ -452,29 +455,42 @@ impl Checker {
                         kind: ExprKind::LitF64(v),
                     };
                 }
+                if let Expression::BigIntLiteral(bl) = &u.argument {
+                    return self.check_bigint_lit(bl.value.as_str(), true, expected, span);
+                }
                 let arg = self.check_expr(&u.argument, expected, ctx);
+                if arg.ty == Ty::U64 {
+                    self.diags.error(
+                        "IBX1090",
+                        span,
+                        "Unary `-` is forbidden on `u64`",
+                        "In JavaScript, `-x` on a positive `BigInt` yields a negative value outside `[0, 2^64 - 1]`.",
+                        "Use `u64SubWrap(0n, x)` for modular 64-bit negation or convert to `i64`.",
+                    );
+                    return err_expr(span);
+                }
                 if !arg.ty.is_numeric() && arg.ty != Ty::Error {
                     self.diags.error(
                         "IBX1003",
                         span,
                         format!("Unary `-` requires numeric operand, found `{}`", arg.ty.display(&self.types)),
-                        "Only `i32`, `u32`, `i53`, and `f64` support negation.",
+                        "Only `i32`, `u32`, `i53`, `i64`, and `f64` support negation.",
                         "Pass a numeric expression.",
                     );
                     return err_expr(span);
                 }
                 // Strict opaque nominal brands reject unary `-` without `unbrand(...)`.
                 self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "unary `-`");
-                // Exact-or-trap negation on `i32` / `i53` (`0 - x` traps on `-INT32_MIN` unless proven safe!).
-                if matches!(arg.ty, Ty::I32 | Ty::I53) {
+                // Exact-or-trap negation on `i32` / `i53` / `i64` (`0 - x` traps on `-MIN` unless proven safe!).
+                if matches!(arg.ty, Ty::I32 | Ty::I53 | Ty::I64) {
                     let zero = Expr {
                         ty: arg.ty,
                         span,
                         brand: None,
-                        kind: if arg.ty == Ty::I32 {
-                            ExprKind::LitI32(0)
-                        } else {
-                            ExprKind::LitI53(0)
+                        kind: match arg.ty {
+                            Ty::I32 => ExprKind::LitI32(0),
+                            Ty::I53 => ExprKind::LitI53(0),
+                            _ => ExprKind::LitI64(0),
                         },
                     };
                     return Expr {
@@ -502,6 +518,16 @@ impl Checker {
             }
             UnaryOperator::UnaryPlus => {
                 let arg = self.check_expr(&u.argument, Some(Ty::F64), ctx);
+                if arg.ty.is_int64() {
+                    self.diags.error(
+                        "IBX1090",
+                        span,
+                        "Unary `+` is forbidden on `i64`/`u64`",
+                        "In JavaScript, unary `+x` on a `BigInt` throws `TypeError`.",
+                        "Use `f64(x)` to convert a 64-bit integer to `f64`.",
+                    );
+                    return err_expr(span);
+                }
                 self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "unary `+`");
                 arg
             }
@@ -519,8 +545,33 @@ impl Checker {
                 }
             }
             UnaryOperator::BitwiseNot => {
-                let arg = self.check_expr(&u.argument, Some(Ty::I32), ctx);
+                let hint = match expected {
+                    Some(Ty::I64) => Some(Ty::I64),
+                    Some(Ty::U64) => Some(Ty::U64),
+                    _ => Some(Ty::I32),
+                };
+                let arg = self.check_expr(&u.argument, hint, ctx);
                 self.expect_brand(None, self.infer_expr_brand(&arg, ctx), arg.ty, span, "bitwise `~`");
+                if arg.ty == Ty::U64 {
+                    self.diags.error(
+                        "IBX1090",
+                        span,
+                        "Raw bitwise `~` is forbidden on `u64`",
+                        "In JavaScript, `~0n === -1n` (outside `[0, 2^64 - 1]`).",
+                        "Use `u64Not(x)` or `BigInt.asUintN(64, ~x)`.",
+                    );
+                    return err_expr(span);
+                }
+                if arg.ty == Ty::I64 {
+                    return Expr::unbranded(
+                        Ty::I64,
+                        span,
+                        ExprKind::Bit64Un {
+                            op: Bit64UnOp::Not,
+                            arg: Box::new(arg),
+                        },
+                    );
+                }
                 let coerced = if arg.ty == Ty::I32 || arg.ty == Ty::U32 {
                     arg
                 } else {
@@ -584,6 +635,16 @@ impl Checker {
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::I32), ctx);
+            if lhs.ty.is_int64() {
+                self.diags.error(
+                    "IBX1090",
+                    span,
+                    "Bitwise `x | 0` is forbidden on `i64`/`u64`",
+                    "In JavaScript, `BigInt | 0` throws `TypeError`.",
+                    "Use `i32Wrap(x)` or `i32(x)` to convert a 64-bit integer to `i32`.",
+                );
+                return err_expr(span);
+            }
             self.expect_brand(None, self.infer_expr_brand(&lhs, ctx), lhs.ty, span, "bitwise `| 0`");
             if lhs.ty == Ty::I32 {
                 return Expr::unbranded(lhs.ty, span, lhs.kind);
@@ -608,6 +669,16 @@ impl Checker {
                 return wrapped;
             }
             let lhs = self.check_expr(&b.left, Some(Ty::U32), ctx);
+            if lhs.ty.is_int64() {
+                self.diags.error(
+                    "IBX1091",
+                    span,
+                    "Bitwise `x >>> 0` is forbidden on `i64`/`u64`",
+                    "In JavaScript, `BigInt >>> 0` throws `TypeError`.",
+                    "Use `u32Wrap(x)` or `u32(x)` to convert a 64-bit integer to `u32`.",
+                );
+                return err_expr(span);
+            }
             self.expect_brand(None, self.infer_expr_brand(&lhs, ctx), lhs.ty, span, "bitwise `>>> 0`");
             if lhs.ty == Ty::U32 {
                 return lhs;
@@ -733,6 +804,8 @@ impl Checker {
         let hint = if is_bit {
             match expected {
                 Some(Ty::U32) => Some(Ty::U32),
+                Some(Ty::I64) => Some(Ty::I64),
+                Some(Ty::U64) => Some(Ty::U64),
                 _ => Some(Ty::I32),
             }
         } else if is_cmp {
@@ -741,14 +814,16 @@ impl Checker {
             expected.filter(|t| t.is_numeric())
         };
 
-        // Bidirectional check: if one side is an integer literal (positive or negative) and the other
+        // Bidirectional check: if one side is an integer/BigInt literal and the other
         // is a typed variable/expression, infer the literal's type from the typed side!
-        let left_is_lit = is_numeric_or_neg_lit(&b.left);
-        let right_is_lit = is_numeric_or_neg_lit(&b.right);
+        let left_is_lit = is_numeric_or_neg_lit(&b.left) || is_bigint_or_neg_lit(&b.left);
+        let right_is_lit = is_numeric_or_neg_lit(&b.right) || is_bigint_or_neg_lit(&b.right);
         let (left, right) = if left_is_lit && !right_is_lit && (hint.is_none() || is_bit) {
             let r = self.check_expr(&b.right, if is_bit { hint } else { None }, ctx);
             let l_hint = if is_bit {
-                if expected == Some(Ty::U32) || r.ty == Ty::U32 {
+                if r.ty.is_int64() {
+                    Some(r.ty)
+                } else if expected == Some(Ty::U32) || r.ty == Ty::U32 {
                     Some(Ty::U32)
                 } else {
                     Some(Ty::I32)
@@ -759,7 +834,15 @@ impl Checker {
             let l = self.check_expr(&b.left, l_hint, ctx);
             (l, r)
         } else {
-            let l = self.check_expr(&b.left, if is_bit { expected.filter(|t| matches!(t, Ty::I32 | Ty::U32)) } else { hint }, ctx);
+            let l = self.check_expr(
+                &b.left,
+                if is_bit {
+                    expected.filter(|t| matches!(t, Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64))
+                } else {
+                    hint
+                },
+                ctx,
+            );
             let r_hint = if right_is_lit || is_bit {
                 Some(l.ty)
             } else {
@@ -769,7 +852,28 @@ impl Checker {
             (l, r)
         };
 
-        if matches!(op, BinOp::Div | BinOp::Mod) && (left.ty.is_int() || right.ty.is_int()) {
+        if matches!(op, BinOp::Div | BinOp::Mod) && (left.ty.is_int64() || right.ty.is_int64()) {
+            self.expect_type(left.ty, right.ty, span, "64-bit integer division");
+            let div_op = match (left.ty, op) {
+                (Ty::I64, BinOp::Div) => IntDivOp::CheckedI64Div,
+                (Ty::I64, BinOp::Mod) => IntDivOp::CheckedI64Mod,
+                (Ty::U64, BinOp::Div) => IntDivOp::CheckedU64Div,
+                _ => IntDivOp::CheckedU64Mod,
+            };
+            return Expr::unbranded(
+                left.ty,
+                span,
+                ExprKind::IntDiv {
+                    op: div_op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    unchecked: false,
+                },
+            );
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod)
+            && (left.ty.is_index_int() || right.ty.is_index_int())
+        {
             let fn_name = match (op, left.ty) {
                 (BinOp::Div, Ty::U32) => "udiv",
                 (BinOp::Div, _) => "idiv",
@@ -1024,7 +1128,28 @@ impl Checker {
         }
 
         // Reject bare `/` and `%` on `i32`/`u32` (LLP 0020 §1.2 — panel unanimous amendment!).
-        if matches!(op, BinOp::Div | BinOp::Mod) && (left.ty.is_int() || right.ty.is_int()) {
+        if matches!(op, BinOp::Div | BinOp::Mod) && (left.ty.is_int64() || right.ty.is_int64()) {
+            self.expect_type(left.ty, right.ty, span, "64-bit integer division");
+            let div_op = match (left.ty, op) {
+                (Ty::I64, BinOp::Div) => IntDivOp::CheckedI64Div,
+                (Ty::I64, BinOp::Mod) => IntDivOp::CheckedI64Mod,
+                (Ty::U64, BinOp::Div) => IntDivOp::CheckedU64Div,
+                _ => IntDivOp::CheckedU64Mod,
+            };
+            return Expr::unbranded(
+                left.ty,
+                span,
+                ExprKind::IntDiv {
+                    op: div_op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    unchecked: false,
+                },
+            );
+        }
+        if matches!(op, BinOp::Div | BinOp::Mod)
+            && (left.ty.is_index_int() || right.ty.is_index_int())
+        {
             let fn_hint = match (op, left.ty) {
                 (BinOp::Div, Ty::U32) => "udiv(a, b)",
                 (BinOp::Div, _) => "idiv(a, b)",
@@ -1047,6 +1172,33 @@ impl Checker {
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr
         );
         if is_bit {
+            if left.ty.is_int64() || right.ty.is_int64() {
+                if matches!(op, BinOp::Shl | BinOp::Shr | BinOp::UShr) {
+                    let code = if op == BinOp::UShr && left.ty == Ty::U64 {
+                        "IBX1090"
+                    } else {
+                        "IBX1091"
+                    };
+                    self.diags.error(
+                        code,
+                        span,
+                        "Raw `<<`, `>>`, and `>>>` are forbidden on `i64`/`u64`",
+                        "JS BigInt shifts throw on `>>>` and do not mask shift counts mod 64.",
+                        "Use `i64Shl`, `i64Shr`, `u64Shl`, `u64Shr`, `u64Rotl`, or `u64Rotr`.",
+                    );
+                    return err_expr(span);
+                }
+                self.expect_type(left.ty, right.ty, span, "64-bit bitwise operation");
+                return Expr::unbranded(
+                    left.ty,
+                    span,
+                    ExprKind::Bin {
+                        op,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    },
+                );
+            }
             if !matches!(left.ty, Ty::I32 | Ty::U32) || !matches!(right.ty, Ty::I32 | Ty::U32) {
                 self.diags.error(
                     "IBX1003",
@@ -1106,7 +1258,7 @@ impl Checker {
         // Option A (v0.7.0): ALL integer `+`, `-`, `*` on `i32`, `u32`, `i53` are exact-or-trap
         // (and mathematical exact inside specs)! Explicit wrapping uses `| 0`, `>>> 0`, or `Math.imul`.
         if res_ty.is_int() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
-            return Expr {
+            let res = Expr {
                 ty: res_ty,
                 span,
                 brand: None,
@@ -1118,6 +1270,20 @@ impl Checker {
                     spec_exact: in_spec,
                 },
             };
+            if in_spec {
+                let (bits, has64) = crate::check_i64::spec_int_magnitude_bits(&res);
+                if has64 && bits > 128 {
+                    self.diags.error(
+                        "IBX1093",
+                        span,
+                        "64-bit contract expression exceeds exact 128-bit magnitude representability",
+                        "Mathematical contract arithmetic (`IbxI128`) represents exact signed values up to `±(2^128 - 1)`; wider chains cannot preserve exact BigInt parity.",
+                        "Simplify the contract or split into bounded sub-properties.",
+                    );
+                    return err_expr(span);
+                }
+            }
+            return res;
         }
         Expr {
             ty: res_ty,
@@ -1131,6 +1297,19 @@ impl Checker {
         }
     }
 
+}
+
+fn is_bigint_or_neg_lit(e: &Expression<'_>) -> bool {
+    match e {
+        Expression::BigIntLiteral(_) => true,
+        Expression::UnaryExpression(u)
+            if u.operator == UnaryOperator::UnaryNegation
+                && matches!(u.argument, Expression::BigIntLiteral(_)) =>
+        {
+            true
+        }
+        _ => false,
+    }
 }
 
 fn is_numeric_or_neg_lit(e: &Expression<'_>) -> bool {

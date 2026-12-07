@@ -16,6 +16,10 @@ function _trap(msg) {
 
 // --- Checked scalar casts (Option A exact-or-trap) ---
 export function i32(x) {
+  if (typeof x === "bigint") {
+    if (x < -2147483648n || x > 2147483647n) _trap("i32: overflow");
+    return Number(x) | 0;
+  }
   const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
   if (!Number.isFinite(v)) _trap("i32: non-finite");
   const t = Math.trunc(v);
@@ -24,6 +28,10 @@ export function i32(x) {
 }
 
 export function u32(x) {
+  if (typeof x === "bigint") {
+    if (x < 0n || x > 4294967295n) _trap("u32: overflow");
+    return Number(x) >>> 0;
+  }
   const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
   if (!Number.isFinite(v)) _trap("u32: non-finite");
   const t = Math.trunc(v);
@@ -32,6 +40,10 @@ export function u32(x) {
 }
 
 export function i53(x) {
+  if (typeof x === "bigint") {
+    if (x < -9007199254740991n || x > 9007199254740991n) _trap("i53: overflow");
+    return Number(x);
+  }
   const v = typeof x === "boolean" ? (x ? 1 : 0) : x;
   if (!Number.isFinite(v)) _trap("i53: non-finite");
   const t = Math.trunc(v);
@@ -39,16 +51,131 @@ export function i53(x) {
   return t === 0 ? 0 : t;
 }
 
+export function i64(x) {
+  if (typeof x === "bigint") {
+    if (x < -9223372036854775808n || x > 9223372036854775807n) _trap("i64: overflow");
+    return x;
+  }
+  if (typeof x === "boolean") return x ? 1n : 0n;
+  if (!Number.isFinite(x)) _trap("i64: non-finite");
+  const t = Math.trunc(x);
+  if (t < -9223372036854775808.0 || t >= 9223372036854775808.0) _trap("i64: overflow");
+  return BigInt(t);
+}
+
+export function u64(x) {
+  if (typeof x === "bigint") {
+    if (x < 0n || x > 18446744073709551615n) _trap("u64: overflow");
+    return x;
+  }
+  if (typeof x === "boolean") return x ? 1n : 0n;
+  if (!Number.isFinite(x)) _trap("u64: non-finite");
+  const t = Math.trunc(x);
+  if (t < 0.0 || t >= 18446744073709551616.0) _trap("u64: overflow");
+  return BigInt(t);
+}
+
 export function f64(x) {
-  return +x;
+  return Number(x);
 }
 
 export function i32Wrap(x) {
-  return x | 0;
+  return typeof x === "bigint" ? (Number(BigInt.asIntN(32, x)) | 0) : (x | 0);
 }
 
 export function u32Wrap(x) {
-  return x >>> 0;
+  return typeof x === "bigint" ? (Number(BigInt.asUintN(32, x)) >>> 0) : (x >>> 0);
+}
+
+export function i64Wrap(x) {
+  return BigInt.asIntN(64, typeof x === "bigint" ? x : BigInt(Math.trunc(x)));
+}
+
+export function u64Wrap(x) {
+  return BigInt.asUintN(64, typeof x === "bigint" ? x : BigInt(Math.trunc(x)));
+}
+
+export function i64AddWrap(a, b) { return BigInt.asIntN(64, a + b); }
+export function i64SubWrap(a, b) { return BigInt.asIntN(64, a - b); }
+export function i64MulWrap(a, b) { return BigInt.asIntN(64, a * b); }
+export function u64AddWrap(a, b) { return BigInt.asUintN(64, a + b); }
+export function u64SubWrap(a, b) { return BigInt.asUintN(64, a - b); }
+export function u64MulWrap(a, b) { return BigInt.asUintN(64, a * b); }
+export function i64Shl(x, s) { return BigInt.asIntN(64, x << BigInt(s & 63)); }
+export function i64Shr(x, s) { return x >> BigInt(s & 63); }
+export function u64Shl(x, s) { return BigInt.asUintN(64, x << BigInt(s & 63)); }
+export function u64Shr(x, s) { return x >> BigInt(s & 63); }
+export function u64Rotl(x, s) {
+  const n = BigInt(s & 63);
+  return n === 0n ? x : BigInt.asUintN(64, (x << n) | (x >> (64n - n)));
+}
+export function u64Rotr(x, s) {
+  const n = BigInt(s & 63);
+  return n === 0n ? x : BigInt.asUintN(64, (x >> n) | (x << (64n - n)));
+}
+export function u64Not(x) { return x ^ 18446744073709551615n; }
+export function clz64(x) {
+  const hi = Number((x >> 32n) & 4294967295n) >>> 0;
+  if (hi !== 0) return Math.clz32(hi);
+  const lo = Number(x & 4294967295n) >>> 0;
+  return (32 + Math.clz32(lo)) | 0;
+}
+export function ctz64(x) {
+  if (x === 0n) return 64;
+  const lo = Number(x & 4294967295n) >>> 0;
+  if (lo !== 0) return (31 - Math.clz32((lo & -lo) >>> 0)) | 0;
+  const hi = Number((x >> 32n) & 4294967295n) >>> 0;
+  return (63 - Math.clz32((hi & -hi) >>> 0)) | 0;
+}
+export function popcnt64(x) {
+  let lo = Number(x & 4294967295n) >>> 0;
+  let hi = Number((x >> 32n) & 4294967295n) >>> 0;
+  lo -= (lo >>> 1) & 1431655765;
+  lo = (lo & 858993459) + ((lo >>> 2) & 858993459);
+  lo = Math.imul((lo + (lo >>> 4)) & 252645135, 16843009) >>> 24;
+  hi -= (hi >>> 1) & 1431655765;
+  hi = (hi & 858993459) + ((hi >>> 2) & 858993459);
+  hi = Math.imul((hi + (hi >>> 4)) & 252645135, 16843009) >>> 24;
+  return (lo + hi) | 0;
+}
+
+// --- Canonical IEEE-754 float bit-reinterpretation ---
+export function f32ToBits(x) {
+  if (Number.isNaN(x)) return 2143289344;
+  _convDv.setFloat32(0, x, true);
+  return _convDv.getUint32(0, true);
+}
+export function f32FromBits(bits) {
+  _convDv.setUint32(0, bits >>> 0, true);
+  const v = _convDv.getFloat32(0, true);
+  return Number.isNaN(v) ? NaN : v;
+}
+export function f64ToBits(x) {
+  if (Number.isNaN(x)) return 9221120237041090560n;
+  _convDv.setFloat64(0, x, true);
+  return (BigInt(_convDv.getUint32(4, true)) << 32n) | BigInt(_convDv.getUint32(0, true));
+}
+export function f64FromBits(bits) {
+  _convDv.setUint32(0, Number(bits & 4294967295n) >>> 0, true);
+  _convDv.setUint32(4, Number((bits >> 32n) & 4294967295n) >>> 0, true);
+  const v = _convDv.getFloat64(0, true);
+  return Number.isNaN(v) ? NaN : v;
+}
+export function f64Hi(x) {
+  if (Number.isNaN(x)) return 2146959360;
+  _convDv.setFloat64(0, x, true);
+  return _convDv.getUint32(4, true);
+}
+export function f64Lo(x) {
+  if (Number.isNaN(x)) return 0;
+  _convDv.setFloat64(0, x, true);
+  return _convDv.getUint32(0, true);
+}
+export function f64FromWords(hi, lo) {
+  _convDv.setUint32(0, lo >>> 0, true);
+  _convDv.setUint32(4, hi >>> 0, true);
+  const v = _convDv.getFloat64(0, true);
+  return Number.isNaN(v) ? NaN : v;
 }
 
 // --- Zero-cost nominal brand constructors/unwrappers & clamp ---
@@ -443,6 +570,34 @@ export function writeF64BE(b, o, v) {
   _convDv.setFloat64(0, v, false);
   for (let i = 0; i < 8; i++) b[o + i] = _convU8[i];
 }
+export function readU64LE(b, o) {
+  _chkBin(b, o, 8);
+  const lo = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  const hi = (b[o + 4] | (b[o + 5] << 8) | (b[o + 6] << 16) | (b[o + 7] << 24)) >>> 0;
+  return (BigInt(hi) << 32n) | BigInt(lo);
+}
+export function readI64LE(b, o) { return BigInt.asIntN(64, readU64LE(b, o)); }
+export function writeU64LE(b, o, v) {
+  _chkBin(b, o, 8);
+  const lo = Number(v & 4294967295n) >>> 0, hi = Number((v >> 32n) & 4294967295n) >>> 0;
+  b[o] = lo & 255; b[o + 1] = (lo >>> 8) & 255; b[o + 2] = (lo >>> 16) & 255; b[o + 3] = (lo >>> 24) & 255;
+  b[o + 4] = hi & 255; b[o + 5] = (hi >>> 8) & 255; b[o + 6] = (hi >>> 16) & 255; b[o + 7] = (hi >>> 24) & 255;
+}
+export function writeI64LE(b, o, v) { writeU64LE(b, o, v); }
+export function readU64BE(b, o) {
+  _chkBin(b, o, 8);
+  const hi = ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const lo = ((b[o + 4] << 24) | (b[o + 5] << 16) | (b[o + 6] << 8) | b[o + 7]) >>> 0;
+  return (BigInt(hi) << 32n) | BigInt(lo);
+}
+export function readI64BE(b, o) { return BigInt.asIntN(64, readU64BE(b, o)); }
+export function writeU64BE(b, o, v) {
+  _chkBin(b, o, 8);
+  const lo = Number(v & 4294967295n) >>> 0, hi = Number((v >> 32n) & 4294967295n) >>> 0;
+  b[o] = (hi >>> 24) & 255; b[o + 1] = (hi >>> 16) & 255; b[o + 2] = (hi >>> 8) & 255; b[o + 3] = hi & 255;
+  b[o + 4] = (lo >>> 24) & 255; b[o + 5] = (lo >>> 16) & 255; b[o + 6] = (lo >>> 8) & 255; b[o + 7] = lo & 255;
+}
+export function writeI64BE(b, o, v) { writeU64BE(b, o, v); }
 
 // --- ROM tables & ValueArray ---
 export function f64Table(values) { return new Float64Array(values); }

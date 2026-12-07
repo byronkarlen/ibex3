@@ -910,6 +910,8 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
@@ -948,6 +950,7 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             index: right,
             ..
         }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::BinaryRead {
             buf: left,
             offset: right,
@@ -1001,9 +1004,11 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             collect_va_temps_expr(hi, false, out);
             collect_va_temps_expr(body, false, out);
         }
+        ExprKind::Bit64Un { arg, .. } => collect_va_temps_expr(arg, false, out),
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. } => {
             for a in args {
                 collect_va_temps_expr(a, false, out);

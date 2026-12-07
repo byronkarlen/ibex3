@@ -17,6 +17,7 @@ mod check_assign;
 mod check_call;
 mod check_const;
 mod check_expr;
+mod check_i64;
 mod check_member;
 mod check_refine;
 mod check_spec;
@@ -40,6 +41,7 @@ mod emit_c_old;
 mod emit_c_ops;
 pub mod emit_c_rt;
 pub mod emit_js;
+mod emit_js_i64;
 mod emit_js_stmt;
 mod emit_js_rt;
 pub mod emit_kt;
@@ -262,3 +264,5 @@ mod v0107_tests;
 mod v01010_tests;
 #[cfg(test)]
 mod v011_tests;
+#[cfg(test)]
+mod v012_i64_tests;

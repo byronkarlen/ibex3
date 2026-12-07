@@ -166,10 +166,10 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
     }
     out.push_str("unsafe extern \"C\" {\n");
     for f in &exports {
-        if matches!(f.ret_ty, Ty::Struct(_))
+        if matches!(f.ret_ty, Ty::Struct(_) | Ty::I64 | Ty::U64)
             || f.params
                 .iter()
-                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)))
+                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_) | Ty::I64 | Ty::U64))
         {
             continue;
         }
@@ -256,10 +256,10 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         );
         out.push_str("            }\n");
         out.push_str("            let decline = args[0];\n");
-        if matches!(f.ret_ty, Ty::Struct(_))
+        if matches!(f.ret_ty, Ty::Struct(_) | Ty::I64 | Ty::U64)
             || f.params
                 .iter()
-                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)))
+                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_) | Ty::I64 | Ty::U64))
         {
             out.push_str("            return Ok(decline);\n        }\n");
             continue;
@@ -566,6 +566,8 @@ fn ta_kind_rust(k: TaKind) -> &'static str {
     match k {
         TaKind::F64 => "TypedArrayKind::Float64",
         TaKind::F32 => "TypedArrayKind::Float32",
+        TaKind::I64 => "TypedArrayKind::BigInt64",
+        TaKind::U64 => "TypedArrayKind::BigUint64",
         TaKind::I32 => "TypedArrayKind::Int32",
         TaKind::U32 => "TypedArrayKind::Uint32",
         TaKind::I16 => "TypedArrayKind::Int16",

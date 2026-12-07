@@ -7,6 +7,7 @@
 use std::fmt::Write as _;
 
 use crate::emit_js::{JsEmitter, js_local_name};
+use crate::emit_js_i64::{UsedI64Helpers, emit_js_i64_helpers};
 use crate::ir::{
     BinOp, BinaryKind, CertReq, ConstTableData, ContractKind, ContractMode, Expr, ExprKind,
     Function, LocalId, Module, Stmt, StrOp,
@@ -73,6 +74,7 @@ pub(crate) struct UsedHelpers {
     pub bin_write_u32_be: bool,
     pub bin_write_f32_be: bool,
     pub bin_write_f64_be: bool,
+    pub i64: UsedI64Helpers,
 }
 
 impl UsedHelpers {
@@ -86,6 +88,7 @@ impl UsedHelpers {
             || self.bin_write_f32_be
             || self.bin_write_f64_be
             || self.f64_total_cmp
+            || self.i64.needs_float_conv()
     }
 
     fn needs_trap(&self) -> bool {
@@ -142,6 +145,7 @@ impl UsedHelpers {
             || self.bin_write_u32_be
             || self.bin_write_f32_be
             || self.bin_write_f64_be
+            || self.i64.needs_trap()
     }
 }
 
@@ -394,6 +398,7 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.fmt_write_f64_dec {
         out.push_str("function __ibxWriteF64Dec(b, o, v) { const s = String(v); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
     }
+    emit_js_i64_helpers(&u.i64, out);
     for (idx, bytes) in byte_lits.iter().enumerate() {
         let _ = write!(out, "const __ibxB{idx} = new Uint8Array([");
         for (i, &b) in bytes.iter().enumerate() {
@@ -465,6 +470,7 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IndexGet {
             buf: left,
             index: right,
@@ -489,6 +495,7 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
             js_collect_old_expr(right, out);
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -525,7 +532,8 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
         }
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. } => {
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::FloatBits { args, .. } => {
             for a in args {
                 js_collect_old_expr(a, out);
             }
@@ -586,6 +594,20 @@ pub(crate) fn emit_js_export_domain_checks(
                     );
                 }
             }
+            Ty::I64 => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"bigint\" || {name} < -9223372036854775808n || {name} > 9223372036854775807n) __ibxTrap(\"expected exact i64 for `{name}`\");"
+                );
+            }
+            Ty::U64 => {
+                used.trap = true;
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"bigint\" || {name} < 0n || {name} > 18446744073709551615n) __ibxTrap(\"expected exact u64 for `{name}`\");"
+                );
+            }
             Ty::Bool => {
                 used.trap = true;
                 let _ = writeln!(
@@ -640,6 +662,18 @@ pub(crate) fn emit_js_export_domain_checks(
                                 "  if (typeof {tmp} !== \"number\" || !Number.isSafeInteger({tmp})) __ibxTrap(\"expected exact i53 for `{name}.{fnm}`\");"
                             );
                         }
+                        Ty::I64 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {tmp} !== \"bigint\" || {tmp} < -9223372036854775808n || {tmp} > 9223372036854775807n) __ibxTrap(\"expected exact i64 for `{name}.{fnm}`\");"
+                            );
+                        }
+                        Ty::U64 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {tmp} !== \"bigint\" || {tmp} < 0n || {tmp} > 18446744073709551615n) __ibxTrap(\"expected exact u64 for `{name}.{fnm}`\");"
+                            );
+                        }
                         Ty::F64 => {
                             let _ = writeln!(
                                 out,
@@ -675,6 +709,7 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         ExprKind::Bin { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
         | ExprKind::IndexGet {
             buf: left,
             index: right,
@@ -696,6 +731,7 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
             ..
         } => js_expr_uses_non_param_local(left, func) || js_expr_uses_non_param_local(right, func),
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -737,7 +773,8 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         }
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. } => args.iter().any(|a| js_expr_uses_non_param_local(a, func)),
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::FloatBits { args, .. } => args.iter().any(|a| js_expr_uses_non_param_local(a, func)),
         _ => false,
     }
 }
@@ -822,6 +859,14 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
             used.bin_read_f64 = true;
             "__ibxReadF64LE"
         }
+        BinaryKind::I64 => {
+            used.i64.bin_read_i64 = true;
+            "__ibxReadI64LE"
+        }
+        BinaryKind::U64 => {
+            used.i64.bin_read_u64 = true;
+            "__ibxReadU64LE"
+        }
         BinaryKind::U16BE => {
             used.bin_read_u16_be = true;
             "__ibxReadU16BE"
@@ -845,6 +890,14 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
         BinaryKind::F64BE => {
             used.bin_read_f64_be = true;
             "__ibxReadF64BE"
+        }
+        BinaryKind::I64BE => {
+            used.i64.bin_read_i64_be = true;
+            "__ibxReadI64BE"
+        }
+        BinaryKind::U64BE => {
+            used.i64.bin_read_u64_be = true;
+            "__ibxReadU64BE"
         }
     }
 }
@@ -926,7 +979,7 @@ pub(crate) fn is_spec_bigint(e: &Expr) -> bool {
 
 impl<'a> JsEmitter<'a> {
     pub(crate) fn emit_expr_bigint(&mut self, e: &Expr) {
-        if is_spec_bigint(e) {
+        if is_spec_bigint(e) || e.ty.is_int64() {
             self.emit_expr(e);
         } else {
             self.out.push_str("BigInt(");
@@ -945,6 +998,14 @@ impl<'a> JsEmitter<'a> {
                 Ty::U32 => {
                     self.used.narrow_u32 = true;
                     self.out.push_str("__ibxNarrowU32(");
+                }
+                Ty::I64 => {
+                    self.used.i64.narrow_i64 = true;
+                    self.out.push_str("__ibxNarrowI64(");
+                }
+                Ty::U64 => {
+                    self.used.i64.narrow_u64 = true;
+                    self.out.push_str("__ibxNarrowU64(");
                 }
                 _ => {
                     self.used.narrow_i53 = true;

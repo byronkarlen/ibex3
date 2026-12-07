@@ -219,6 +219,14 @@ impl<'a> FnCEmitter<'a> {
             }
             ExprKind::LitU32(v) => format!("{v}u"),
             ExprKind::LitI53(v) => format!("INT64_C({v})"),
+            ExprKind::LitI64(v) => {
+                if *v == i64::MIN {
+                    "(-INT64_C(9223372036854775807) - INT64_C(1))".to_owned()
+                } else {
+                    format!("INT64_C({v})")
+                }
+            }
+            ExprKind::LitU64(v) => format!("UINT64_C({v})"),
             ExprKind::LitBool(b) => {
                 if *b { "1u".to_owned() } else { "0u".to_owned() }
             }
@@ -296,6 +304,12 @@ impl<'a> FnCEmitter<'a> {
                         (Ty::U32, BinOp::Add) => ("uint32_t", "ibx_checked_u32_add"),
                         (Ty::U32, BinOp::Sub) => ("uint32_t", "ibx_checked_u32_sub"),
                         (Ty::U32, BinOp::Mul) => ("uint32_t", "ibx_checked_u32_mul"),
+                        (Ty::I64, BinOp::Add) => ("int64_t", "ibx_checked_i64_add"),
+                        (Ty::I64, BinOp::Sub) => ("int64_t", "ibx_checked_i64_sub"),
+                        (Ty::I64, BinOp::Mul) => ("int64_t", "ibx_checked_i64_mul"),
+                        (Ty::U64, BinOp::Add) => ("uint64_t", "ibx_checked_u64_add"),
+                        (Ty::U64, BinOp::Sub) => ("uint64_t", "ibx_checked_u64_sub"),
+                        (Ty::U64, BinOp::Mul) => ("uint64_t", "ibx_checked_u64_mul"),
                         (_, BinOp::Add) => ("int64_t", "ibx_i53_add"),
                         (_, BinOp::Sub) => ("int64_t", "ibx_i53_sub"),
                         (_, BinOp::Mul) => ("int64_t", "ibx_i53_mul"),
@@ -327,7 +341,11 @@ impl<'a> FnCEmitter<'a> {
                 let r = self.emit_narrow_spec_i128(right, &r_raw);
                 let is_div = matches!(
                     op,
-                    IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div
+                    IntDivOp::CheckedIdiv
+                        | IntDivOp::CheckedUdiv
+                        | IntDivOp::CheckedI53Div
+                        | IntDivOp::CheckedI64Div
+                        | IntDivOp::CheckedU64Div
                 );
                 if *unchecked && self.allow_unchecked() {
                     let sym = if is_div { "/" } else { "%" };
@@ -340,6 +358,10 @@ impl<'a> FnCEmitter<'a> {
                         IntDivOp::CheckedUmod => ("uint32_t", "ibx_checked_u32_mod"),
                         IntDivOp::CheckedI53Div => ("int64_t", "ibx_checked_i53_div"),
                         IntDivOp::CheckedI53Mod => ("int64_t", "ibx_checked_i53_mod"),
+                        IntDivOp::CheckedI64Div => ("int64_t", "ibx_checked_i64_div"),
+                        IntDivOp::CheckedI64Mod => ("int64_t", "ibx_checked_i64_mod"),
+                        IntDivOp::CheckedU64Div => ("uint64_t", "ibx_checked_u64_div"),
+                        IntDivOp::CheckedU64Mod => ("uint64_t", "ibx_checked_u64_mod"),
                     };
                     let res = self.fresh("div");
                     let st = self.fresh("st");
@@ -365,18 +387,31 @@ impl<'a> FnCEmitter<'a> {
                     let eff_unchecked = *unchecked && self.allow_unchecked();
                     match (*to, arg.ty) {
                         (Ty::I32, Ty::U32) if eff_unchecked => format!("(int32_t)({a})"),
-                        (Ty::I32, Ty::I53) if eff_unchecked => format!("(int32_t)({a})"),
-                        (Ty::U32, Ty::I32) if eff_unchecked => format!("(uint32_t)({a})"),
-                        (Ty::U32, Ty::I53) if eff_unchecked => format!("(uint32_t)({a})"),
+                        (Ty::I32, Ty::I53 | Ty::I64 | Ty::U64) if eff_unchecked => format!("(int32_t)({a})"),
+                        (Ty::U32, Ty::I32 | Ty::I53 | Ty::I64 | Ty::U64) if eff_unchecked => format!("(uint32_t)({a})"),
+                        (Ty::I53, Ty::I64 | Ty::U64) if eff_unchecked => format!("(int64_t)({a})"),
+                        (Ty::I64, Ty::U64) if eff_unchecked => format!("(int64_t)({a})"),
+                        (Ty::U64, Ty::I32 | Ty::I53 | Ty::I64) if eff_unchecked => format!("(uint64_t)({a})"),
                         (Ty::I32, Ty::U32) => self.emit_checked_cast("int32_t", "ibx_checked_u32_to_i32", &a),
-                        (Ty::I32, Ty::I53) => self.emit_checked_cast("int32_t", "ibx_checked_i53_to_i32", &a),
+                        (Ty::I32, Ty::I53 | Ty::I64) => self.emit_checked_cast("int32_t", "ibx_checked_i53_to_i32", &a),
+                        (Ty::I32, Ty::U64) => self.emit_checked_cast("int32_t", "ibx_checked_u64_to_i32", &a),
                         (Ty::I32, Ty::F64) => self.emit_checked_cast("int32_t", "ibx_checked_f64_to_i32", &a),
                         (Ty::U32, Ty::I32) => self.emit_checked_cast("uint32_t", "ibx_checked_i32_to_u32", &a),
-                        (Ty::U32, Ty::I53) => self.emit_checked_cast("uint32_t", "ibx_checked_i53_to_u32", &a),
+                        (Ty::U32, Ty::I53 | Ty::I64) => self.emit_checked_cast("uint32_t", "ibx_checked_i53_to_u32", &a),
+                        (Ty::U32, Ty::U64) => self.emit_checked_cast("uint32_t", "ibx_checked_u64_to_u32", &a),
                         (Ty::U32, Ty::F64) => self.emit_checked_cast("uint32_t", "ibx_checked_f64_to_u32", &a),
                         (Ty::I53, Ty::F64) => self.emit_checked_cast("int64_t", "ibx_f64_to_i53", &a),
+                        (Ty::I53, Ty::I64) => self.emit_checked_cast("int64_t", "ibx_i53_check", &a),
+                        (Ty::I53, Ty::U64) => self.emit_checked_cast("int64_t", "ibx_checked_u64_to_i53", &a),
                         (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
                         (Ty::I53, _) => format!("(int64_t)({a})"),
+                        (Ty::I64, Ty::F64) => self.emit_checked_cast("int64_t", "ibx_checked_f64_to_i64", &a),
+                        (Ty::I64, Ty::U64) => self.emit_checked_cast("int64_t", "ibx_checked_u64_to_i64", &a),
+                        (Ty::I64, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
+                        (Ty::I64, _) => format!("(int64_t)({a})"),
+                        (Ty::U64, Ty::F64) => self.emit_checked_cast("uint64_t", "ibx_checked_f64_to_u64", &a),
+                        (Ty::U64, Ty::I32 | Ty::I53 | Ty::I64) => self.emit_checked_cast("uint64_t", "ibx_checked_i64_to_u64", &format!("(int64_t)({a})")),
+                        (Ty::U64, _) => format!("(uint64_t)({a})"),
                         (Ty::I32, _) => format!("(int32_t)({a})"),
                         (Ty::U32, _) => format!("(uint32_t)({a})"),
                         (Ty::F64, _) => format!("(double)({a})"),
@@ -390,7 +425,13 @@ impl<'a> FnCEmitter<'a> {
                         (Ty::I53, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
                         (Ty::I53, Ty::I53) => a,
                         (Ty::I53, _) => format!("(int64_t)({a})"),
-                        (Ty::I32, Ty::I53) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
+                        (Ty::I64, Ty::U64) => format!("ibx_u64_to_i64({a})"),
+                        (Ty::I64, Ty::I64) => a,
+                        (Ty::I64, Ty::U32) => format!("(int64_t)(uint32_t)({a})"),
+                        (Ty::I64, _) => format!("(int64_t)({a})"),
+                        (Ty::U64, Ty::U64) => a,
+                        (Ty::U64, _) => format!("(uint64_t)({a})"),
+                        (Ty::I32, Ty::I53 | Ty::I64 | Ty::U64) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
                         (Ty::I32, Ty::U32) => format!("ibx_u32_to_i32({a})"),
                         (Ty::I32, Ty::I32) => a,
                         (Ty::I32, _) => format!("ibx_u32_to_i32((uint32_t)({a}))"),
@@ -402,6 +443,55 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             ExprKind::Math { op, args } => self.eval_math(*op, args, e.ty),
+            ExprKind::Wrap64Bin { op, left, right } => {
+                let l = self.eval_expr_for_lhs(left, &[right]);
+                let r = self.eval_expr(right);
+                match (e.ty, op) {
+                    (Ty::I64, Wrap64Op::Add) => format!("ibx_i64_add_wrap({l}, {r})"),
+                    (Ty::I64, Wrap64Op::Sub) => format!("ibx_i64_sub_wrap({l}, {r})"),
+                    (Ty::I64, Wrap64Op::Mul) => format!("ibx_i64_mul_wrap({l}, {r})"),
+                    (Ty::I64, Wrap64Op::Shl) => format!("ibx_i64_shl({l}, (uint32_t)({r}))"),
+                    (Ty::I64, Wrap64Op::Shr) => format!("ibx_i64_shr({l}, (uint32_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Add) => format!("((uint64_t)({l}) + (uint64_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Sub) => format!("((uint64_t)({l}) - (uint64_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Mul) => format!("((uint64_t)({l}) * (uint64_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Shl) => format!("ibx_u64_shl({l}, (uint32_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Shr) => format!("ibx_u64_shr({l}, (uint32_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Rotl) => format!("ibx_u64_rotl({l}, (uint32_t)({r}))"),
+                    (Ty::U64, Wrap64Op::Rotr) => format!("ibx_u64_rotr({l}, (uint32_t)({r}))"),
+                    _ => format!("({l})"),
+                }
+            }
+            ExprKind::Bit64Un { op, arg } => {
+                let a = self.eval_expr(arg);
+                match op {
+                    Bit64UnOp::Not if e.ty == Ty::I64 => format!("ibx_u64_to_i64(~(uint64_t)({a}))"),
+                    Bit64UnOp::Not => format!("(~(uint64_t)({a}))"),
+                    Bit64UnOp::Clz => format!("ibx_clz64((uint64_t)({a}))"),
+                    Bit64UnOp::Ctz => format!("ibx_ctz64((uint64_t)({a}))"),
+                    Bit64UnOp::Popcnt => format!("ibx_popcnt64((uint64_t)({a}))"),
+                }
+            }
+            ExprKind::FloatBits { op, args } => {
+                let mut vs = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    if i + 1 < args.len() {
+                        let rest: Vec<&Expr> = args[i + 1..].iter().collect();
+                        vs.push(self.eval_expr_for_lhs(a, &rest));
+                    } else {
+                        vs.push(self.eval_expr(a));
+                    }
+                }
+                match op {
+                    FloatBitsOp::F32ToBits => format!("ibx_f32_to_bits({})", vs[0]),
+                    FloatBitsOp::F32FromBits => format!("ibx_f32_from_bits({})", vs[0]),
+                    FloatBitsOp::F64ToBits => format!("ibx_f64_to_bits({})", vs[0]),
+                    FloatBitsOp::F64FromBits => format!("ibx_f64_from_bits({})", vs[0]),
+                    FloatBitsOp::F64Hi => format!("ibx_f64_hi({})", vs[0]),
+                    FloatBitsOp::F64Lo => format!("ibx_f64_lo({})", vs[0]),
+                    FloatBitsOp::F64FromWords => format!("ibx_f64_from_words({}, {})", vs[0], vs[1]),
+                }
+            }
             ExprKind::Ternary {
                 cond,
                 then_expr,
@@ -909,6 +999,8 @@ impl<'a> FnCEmitter<'a> {
                     TaKind::F32 => "ibx_new_f32_arr",
                     TaKind::I32 => "ibx_new_i32_arr",
                     TaKind::U32 => "ibx_new_u32_arr",
+                    TaKind::I64 => "ibx_new_i64_arr",
+                    TaKind::U64 => "ibx_new_u64_arr",
                     TaKind::I16 => "ibx_new_i16_arr",
                     TaKind::U16 => "ibx_new_u16_arr",
                     TaKind::I8 => "ibx_new_i8_arr",

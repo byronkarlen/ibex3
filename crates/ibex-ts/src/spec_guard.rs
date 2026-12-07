@@ -693,6 +693,8 @@ fn canonical_expr_rec(
         ExprKind::LitI32(v) => format!("i32({v})"),
         ExprKind::LitU32(v) => format!("u32({v})"),
         ExprKind::LitI53(v) => format!("i53({v})"),
+        ExprKind::LitI64(v) => format!("i64({v})"),
+        ExprKind::LitU64(v) => format!("u64({v})"),
         ExprKind::LitF64(v) => format!("f64({:x})", v.to_bits()),
         ExprKind::LitBool(b) => format!("{b}"),
         ExprKind::BytesLit(b) => {
@@ -720,6 +722,22 @@ fn canonical_expr_rec(
         }
         ExprKind::FnRef(fid) | ExprKind::Closure { fn_id: fid, .. } => format!("fn:{}", module.functions[fid.0 as usize].name),
         ExprKind::ResultVal => "result()".to_owned(),
+        ExprKind::Wrap64Bin { op, left, right } => format!(
+            "wrap64:{op:?}({}, {})",
+            canonical_expr_rec(left, func, module, visited),
+            canonical_expr_rec(right, func, module, visited)
+        ),
+        ExprKind::Bit64Un { op, arg } => format!(
+            "bit64:{op:?}({})",
+            canonical_expr_rec(arg, func, module, visited)
+        ),
+        ExprKind::FloatBits { op, args } => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| canonical_expr_rec(a, func, module, visited))
+                .collect();
+            format!("fbits:{op:?}({})", parts.join(", "))
+        }
         ExprKind::Old(inner) => format!("old({})", canonical_expr_rec(inner, func, module, visited)),
         ExprKind::RangedCheck {
             expr,

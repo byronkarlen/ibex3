@@ -941,8 +941,14 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
             reset_runtime_unchecked_expr(then_expr);
             reset_runtime_unchecked_expr(else_expr);
         }
+        ExprKind::Wrap64Bin { left, right, .. } => {
+            reset_runtime_unchecked_expr(left);
+            reset_runtime_unchecked_expr(right);
+        }
+        ExprKind::Bit64Un { arg, .. } => reset_runtime_unchecked_expr(arg),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
@@ -955,6 +961,8 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -1073,10 +1081,22 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
                 taint_callees_in_expr(a, summaries);
             }
         }
+        ExprKind::Wrap64Bin { left, right, .. } => {
+            taint_callees_in_expr(left, summaries);
+            taint_callees_in_expr(right, summaries);
+        }
+        ExprKind::Bit64Un { arg, .. } => taint_callees_in_expr(arg, summaries),
+        ExprKind::FloatBits { args, .. } => {
+            for a in args {
+                taint_callees_in_expr(a, summaries);
+            }
+        }
         ExprKind::LitF64(_)
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Local(_)
         | ExprKind::Global(_)
@@ -1112,6 +1132,8 @@ fn subst_expr_checked_inner(
         | ExprKind::LitI32(_)
         | ExprKind::LitU32(_)
         | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
         | ExprKind::LitBool(_)
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
@@ -1298,6 +1320,19 @@ fn subst_expr_checked_inner(
                 .map(|a| subst_expr_checked_inner(a, map))
                 .collect::<Option<Vec<_>>>()?,
             eval_order: eval_order.clone(),
+        },
+        ExprKind::Wrap64Bin { op, left, right } => ExprKind::Wrap64Bin {
+            op: *op,
+            left: Box::new(subst_expr_checked_inner(left, map)?),
+            right: Box::new(subst_expr_checked_inner(right, map)?),
+        },
+        ExprKind::Bit64Un { op, arg } => ExprKind::Bit64Un {
+            op: *op,
+            arg: Box::new(subst_expr_checked_inner(arg, map)?),
+        },
+        ExprKind::FloatBits { op, args } => ExprKind::FloatBits {
+            op: *op,
+            args: args.iter().map(|a| subst_expr_checked_inner(a, map)).collect::<Option<Vec<_>>>()?,
         },
         ExprKind::CallParam { .. } | ExprKind::Quantifier { .. } => return None,
     };

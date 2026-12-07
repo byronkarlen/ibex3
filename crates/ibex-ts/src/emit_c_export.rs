@@ -50,7 +50,7 @@ impl<'a> FnCEmitter<'a> {
             let p = &f.locals[pid.0 as usize];
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
             match p.ty {
-                Ty::Bool | Ty::I32 | Ty::U32 | Ty::F64 => {
+                Ty::Bool | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F64 => {
                     if let Some(r) = p.range {
                         crate::verify_ranged::emit_c_ranged_check(&format!("p_{idx}"), p.ty, r, self.out);
                     }

@@ -208,3 +208,210 @@ IBX_INLINE int32_t ibx_popcnt64(uint64_t x) {
 }
 #endif
 "#;
+
+/// Portable strict ISO C11 64-bit arithmetic, codecs, and canonical IEEE-754 float bit-reinterpretation
+/// helpers (`LLP 0020.016`). Zero `__uint128_t`, zero `__multi3`, `-std=c11 -pedantic-errors` &
+/// freestanding `wasm32-unknown-unknown -nostdlib` clean.
+pub(crate) const IBX_I64_RT_H: &str = r#"#ifndef IBX_I64_RT_DEFINED
+#define IBX_I64_RT_DEFINED
+IBX_INLINE int64_t ibx_u64_to_i64(uint64_t u) {
+    return u < UINT64_C(0x8000000000000000) ? (int64_t)u : (-(int64_t)(~u) - INT64_C(1));
+}
+IBX_INLINE int64_t ibx_i64_add_wrap(int64_t a, int64_t b) { return ibx_u64_to_i64((uint64_t)a + (uint64_t)b); }
+IBX_INLINE int64_t ibx_i64_sub_wrap(int64_t a, int64_t b) { return ibx_u64_to_i64((uint64_t)a - (uint64_t)b); }
+IBX_INLINE int64_t ibx_i64_mul_wrap(int64_t a, int64_t b) { return ibx_u64_to_i64((uint64_t)a * (uint64_t)b); }
+IBX_INLINE int64_t ibx_i64_shl(int64_t a, uint32_t s) { return ibx_u64_to_i64((uint64_t)a << (s & 63u)); }
+IBX_INLINE int64_t ibx_i64_shr(int64_t a, uint32_t s) {
+    uint32_t sh = s & 63u;
+    if (a >= 0) return (int64_t)((uint64_t)a >> sh);
+    return ibx_u64_to_i64(~((~(uint64_t)a) >> sh));
+}
+IBX_INLINE uint64_t ibx_u64_shl(uint64_t a, uint32_t s) { return a << (s & 63u); }
+IBX_INLINE uint64_t ibx_u64_shr(uint64_t a, uint32_t s) { return a >> (s & 63u); }
+IBX_INLINE uint64_t ibx_u64_rotl(uint64_t a, uint32_t s) {
+    uint32_t sh = s & 63u;
+    return sh == 0u ? a : ((a << sh) | (a >> (64u - sh)));
+}
+IBX_INLINE uint64_t ibx_u64_rotr(uint64_t a, uint32_t s) {
+    uint32_t sh = s & 63u;
+    return sh == 0u ? a : ((a >> sh) | (a << (64u - sh)));
+}
+IBX_INLINE uint32_t ibx_checked_i64_add(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)))
+        IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+    *out = ibx_u64_to_i64((uint64_t)a + (uint64_t)b);
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i64_sub(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)))
+        IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+    *out = ibx_u64_to_i64((uint64_t)a - (uint64_t)b);
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i64_mul(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    int neg = (a < 0) != (b < 0);
+    uint64_t ua = a < 0 ? (UINT64_C(0) - (uint64_t)a) : (uint64_t)a;
+    uint64_t ub = b < 0 ? (UINT64_C(0) - (uint64_t)b) : (uint64_t)b;
+    uint64_t hi = 0u, lo = 0u;
+    ibx_umul128(ua, ub, &hi, &lo);
+    if (IBX_UNLIKELY(hi != 0u)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+    if (neg) {
+        if (IBX_UNLIKELY(lo > UINT64_C(0x8000000000000000))) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+        *out = ibx_u64_to_i64(UINT64_C(0) - lo);
+    } else {
+        if (IBX_UNLIKELY(lo > UINT64_C(0x7fffffffffffffff))) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+        *out = (int64_t)lo;
+    }
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i64_div(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 division by zero");
+    if (IBX_UNLIKELY(a == INT64_MIN && b == -1)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 division overflow");
+    *out = a / b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i64_mod(int64_t a, int64_t b, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 modulo by zero");
+    if (IBX_UNLIKELY(a == INT64_MIN && b == -1)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 modulo overflow");
+    *out = a % b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_add(uint64_t a, uint64_t b, uint64_t *out, const char **ibx_msg) {
+    uint64_t r = a + b;
+    if (IBX_UNLIKELY(r < a)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 overflow");
+    *out = r;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_sub(uint64_t a, uint64_t b, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(a < b)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 underflow");
+    *out = a - b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_mul(uint64_t a, uint64_t b, uint64_t *out, const char **ibx_msg) {
+    uint64_t hi = 0u, lo = 0u;
+    ibx_umul128(a, b, &hi, &lo);
+    if (IBX_UNLIKELY(hi != 0u)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 overflow");
+    *out = lo;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_div(uint64_t a, uint64_t b, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0u)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 division by zero");
+    *out = a / b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_mod(uint64_t a, uint64_t b, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(b == 0u)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 modulo by zero");
+    *out = a % b;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_f64_to_i64(double x, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(!isfinite(x))) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 non-finite");
+    double t = trunc(x);
+    if (IBX_UNLIKELY(t < -9223372036854775808.0 || t >= 9223372036854775808.0))
+        IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+    *out = (int64_t)t;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_f64_to_u64(double x, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(!isfinite(x))) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 non-finite");
+    double t = trunc(x);
+    if (IBX_UNLIKELY(t < 0.0 || t >= 18446744073709551616.0))
+        IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 overflow");
+    *out = (uint64_t)t;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_i64_to_u64(int64_t x, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(x < 0)) IBX_RET_TRAP(IBX_TRAP_ARITH, "u64 underflow");
+    *out = (uint64_t)x;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_to_i64(uint64_t x, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(x > UINT64_C(0x7fffffffffffffff))) IBX_RET_TRAP(IBX_TRAP_ARITH, "i64 overflow");
+    *out = (int64_t)x;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_to_i32(uint64_t x, int32_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(x > UINT64_C(2147483647))) IBX_RET_TRAP(IBX_TRAP_ARITH, "i32 overflow");
+    *out = (int32_t)x;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_to_u32(uint64_t x, uint32_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(x > UINT64_C(4294967295))) IBX_RET_TRAP(IBX_TRAP_ARITH, "u32 overflow");
+    *out = (uint32_t)x;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_checked_u64_to_i53(uint64_t x, int64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(x > (uint64_t)IBX_I53_MAX)) IBX_RET_TRAP(IBX_TRAP_ARITH, "i53 overflow");
+    *out = (int64_t)x;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_u64_le(const uint8_t *p, uint32_t len, int64_t off, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    uint64_t u; memcpy(&u, p + (size_t)off, 8u); *out = u; return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_i64_le(const uint8_t *p, uint32_t len, int64_t off, int64_t *out, const char **ibx_msg) {
+    uint64_t u = 0u; uint32_t st = ibx_read_u64_le(p, len, off, &u, ibx_msg); if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    *out = ibx_u64_to_i64(u); return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_u64_be(const uint8_t *p, uint32_t len, int64_t off, uint64_t *out, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary read out of bounds");
+    size_t o = (size_t)off;
+    *out = ((uint64_t)p[o] << 56u) | ((uint64_t)p[o + 1u] << 48u) | ((uint64_t)p[o + 2u] << 40u) | ((uint64_t)p[o + 3u] << 32u)
+         | ((uint64_t)p[o + 4u] << 24u) | ((uint64_t)p[o + 5u] << 16u) | ((uint64_t)p[o + 6u] << 8u) | (uint64_t)p[o + 7u];
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_read_i64_be(const uint8_t *p, uint32_t len, int64_t off, int64_t *out, const char **ibx_msg) {
+    uint64_t u = 0u; uint32_t st = ibx_read_u64_be(p, len, off, &u, ibx_msg); if (IBX_UNLIKELY(st != IBX_OK)) return st;
+    *out = ibx_u64_to_i64(u); return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_u64_le(uint8_t *p, uint32_t len, int64_t off, uint64_t val, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary write out of bounds");
+    memcpy(p + (size_t)off, &val, 8u); return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_i64_le(uint8_t *p, uint32_t len, int64_t off, int64_t val, const char **ibx_msg) {
+    return ibx_write_u64_le(p, len, off, (uint64_t)val, ibx_msg);
+}
+IBX_INLINE uint32_t ibx_write_u64_be(uint8_t *p, uint32_t len, int64_t off, uint64_t u, const char **ibx_msg) {
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + 8u > (uint64_t)len)) IBX_RET_TRAP(IBX_TRAP_CODEC, "binary write out of bounds");
+    size_t o = (size_t)off;
+    p[o] = (uint8_t)(u >> 56u); p[o + 1u] = (uint8_t)(u >> 48u); p[o + 2u] = (uint8_t)(u >> 40u); p[o + 3u] = (uint8_t)(u >> 32u);
+    p[o + 4u] = (uint8_t)(u >> 24u); p[o + 5u] = (uint8_t)(u >> 16u); p[o + 6u] = (uint8_t)(u >> 8u); p[o + 7u] = (uint8_t)u;
+    return IBX_OK;
+}
+IBX_INLINE uint32_t ibx_write_i64_be(uint8_t *p, uint32_t len, int64_t off, int64_t val, const char **ibx_msg) {
+    return ibx_write_u64_be(p, len, off, (uint64_t)val, ibx_msg);
+}
+/* Canonical IEEE-754 float bit-reinterpretation intrinsics (LLP 0020.016 §4). */
+IBX_INLINE uint32_t ibx_f32_to_bits(double x) {
+    if (isnan(x)) return 0x7fc00000u;
+    float f = (float)x;
+    uint32_t u = 0u;
+    memcpy(&u, &f, 4u);
+    return u;
+}
+IBX_INLINE double ibx_f32_from_bits(uint32_t bits) {
+    if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0u) return (double)NAN;
+    float f = 0.0f;
+    memcpy(&f, &bits, 4u);
+    return (double)f;
+}
+IBX_INLINE uint64_t ibx_f64_to_bits(double x) {
+    if (isnan(x)) return UINT64_C(0x7ff8000000000000);
+    uint64_t u = 0u;
+    memcpy(&u, &x, 8u);
+    return u;
+}
+IBX_INLINE double ibx_f64_from_bits(uint64_t bits) {
+    if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)
+        && (bits & UINT64_C(0x000fffffffffffff)) != 0u) return (double)NAN;
+    double d = 0.0;
+    memcpy(&d, &bits, 8u);
+    return d;
+}
+IBX_INLINE uint32_t ibx_f64_hi(double x) { return (uint32_t)(ibx_f64_to_bits(x) >> 32u); }
+IBX_INLINE uint32_t ibx_f64_lo(double x) { return (uint32_t)ibx_f64_to_bits(x); }
+IBX_INLINE double ibx_f64_from_words(uint32_t hi, uint32_t lo) {
+    return ibx_f64_from_bits(((uint64_t)hi << 32u) | (uint64_t)lo);
+}
+#endif
+"#;

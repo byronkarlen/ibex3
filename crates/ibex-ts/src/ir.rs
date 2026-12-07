@@ -225,6 +225,60 @@ pub enum IntDivOp {
     CheckedUmod,
     CheckedI53Div,
     CheckedI53Mod,
+    CheckedI64Div,
+    CheckedI64Mod,
+    CheckedU64Div,
+    CheckedU64Mod,
+}
+
+/// Explicit 64-bit wrapping arithmetic and shift/rotate binary ops (`LLP 0020.016`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Wrap64Op {
+    Add,
+    Sub,
+    Mul,
+    Shl,
+    Shr,
+    Rotl,
+    Rotr,
+}
+
+/// Explicit 64-bit unary bit operations (`LLP 0020.016`): `u64Not`, `clz64`, `ctz64`, `popcnt64`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Bit64UnOp {
+    Not,
+    Clz,
+    Ctz,
+    Popcnt,
+}
+
+/// Canonical IEEE-754 float bit-reinterpretation intrinsics (`LLP 0020.016 §4`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum FloatBitsOp {
+    F32ToBits,
+    F32FromBits,
+    F64ToBits,
+    F64FromBits,
+    F64Hi,
+    F64Lo,
+    F64FromWords,
+}
+
+impl FloatBitsOp {
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::F64FromWords => 2,
+            _ => 1,
+        }
+    }
+
+    pub const fn ret_ty(self) -> Ty {
+        match self {
+            Self::F32ToBits | Self::F64Hi | Self::F64Lo => Ty::U32,
+            Self::F64ToBits => Ty::U64,
+            Self::F32FromBits | Self::F64FromBits | Self::F64FromWords => Ty::F64,
+        }
+    }
 }
 
 /// Scalar conversion policy: `Checked` traps on out-of-range/NaN (discharged by Tier 1 when proven),
@@ -241,12 +295,16 @@ pub enum BinaryKind {
     I16,
     I32,
     U32,
+    I64,
+    U64,
     F32,
     F64,
     U16BE,
     I16BE,
     I32BE,
     U32BE,
+    I64BE,
+    U64BE,
     F32BE,
     F64BE,
 }
@@ -256,13 +314,15 @@ impl BinaryKind {
         match self {
             Self::U16 | Self::I16 | Self::U16BE | Self::I16BE => 2,
             Self::I32 | Self::U32 | Self::F32 | Self::I32BE | Self::U32BE | Self::F32BE => 4,
-            Self::F64 | Self::F64BE => 8,
+            Self::I64 | Self::U64 | Self::F64 | Self::I64BE | Self::U64BE | Self::F64BE => 8,
         }
     }
 
     pub const fn val_ty(self) -> Ty {
         match self {
             Self::U32 | Self::U32BE => Ty::U32,
+            Self::I64 | Self::I64BE => Ty::I64,
+            Self::U64 | Self::U64BE => Ty::U64,
             Self::U16 | Self::I16 | Self::I32 | Self::U16BE | Self::I16BE | Self::I32BE => Ty::I32,
             Self::F32 | Self::F64 | Self::F32BE | Self::F64BE => Ty::F64,
         }
@@ -274,12 +334,16 @@ impl BinaryKind {
             Self::I16 => "ibx_read_i16_le",
             Self::I32 => "ibx_read_i32_le",
             Self::U32 => "ibx_read_u32_le",
+            Self::I64 => "ibx_read_i64_le",
+            Self::U64 => "ibx_read_u64_le",
             Self::F32 => "ibx_read_f32_le",
             Self::F64 => "ibx_read_f64_le",
             Self::U16BE => "ibx_read_u16_be",
             Self::I16BE => "ibx_read_i16_be",
             Self::I32BE => "ibx_read_i32_be",
             Self::U32BE => "ibx_read_u32_be",
+            Self::I64BE => "ibx_read_i64_be",
+            Self::U64BE => "ibx_read_u64_be",
             Self::F32BE => "ibx_read_f32_be",
             Self::F64BE => "ibx_read_f64_be",
         }
@@ -291,12 +355,16 @@ impl BinaryKind {
             Self::I16 => "ibx_write_i16_le",
             Self::I32 => "ibx_write_i32_le",
             Self::U32 => "ibx_write_u32_le",
+            Self::I64 => "ibx_write_i64_le",
+            Self::U64 => "ibx_write_u64_le",
             Self::F32 => "ibx_write_f32_le",
             Self::F64 => "ibx_write_f64_le",
             Self::U16BE => "ibx_write_u16_be",
             Self::I16BE => "ibx_write_i16_be",
             Self::I32BE => "ibx_write_i32_be",
             Self::U32BE => "ibx_write_u32_be",
+            Self::I64BE => "ibx_write_i64_be",
+            Self::U64BE => "ibx_write_u64_be",
             Self::F32BE => "ibx_write_f32_be",
             Self::F64BE => "ibx_write_f64_be",
         }
@@ -444,6 +512,8 @@ pub enum ExprKind {
     LitI32(i32),
     LitU32(u32),
     LitI53(i64),
+    LitI64(i64),
+    LitU64(u64),
     LitBool(bool),
     Local(LocalId),
     Global(GlobalId),
@@ -479,6 +549,22 @@ pub enum ExprKind {
     },
     Math {
         op: MathOp,
+        args: Vec<Expr>,
+    },
+    /// Explicit 64-bit wrapping arithmetic / shift / rotate (`LLP 0020.016`).
+    Wrap64Bin {
+        op: Wrap64Op,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    /// Explicit 64-bit unary bit operations (`u64Not`, `clz64`, `ctz64`, `popcnt64`, `LLP 0020.016`).
+    Bit64Un {
+        op: Bit64UnOp,
+        arg: Box<Expr>,
+    },
+    /// Canonical IEEE-754 float bit-reinterpretation (`LLP 0020.016 §4`).
+    FloatBits {
+        op: FloatBitsOp,
         args: Vec<Expr>,
     },
     Ternary {

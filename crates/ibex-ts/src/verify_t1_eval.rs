@@ -2,7 +2,10 @@
 
 use crate::ir::*;
 use crate::types::{TaKind, Ty};
-use crate::verify_dbm::{Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
+use crate::verify_dbm::{
+    Dbm, I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, I64_MAX_128, I64_MIN_128,
+    U32_MAX_128, U64_MAX_128,
+};
 use crate::verify_t1::{FnVarMap, LinVal};
 use crate::verify_t15::eval_expr_tnum_dbm;
 
@@ -22,6 +25,14 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
             off: *v as i128,
         }),
         ExprKind::LitI53(v) => Some(LinVal {
+            var: 0,
+            off: *v as i128,
+        }),
+        ExprKind::LitI64(v) => Some(LinVal {
+            var: 0,
+            off: *v as i128,
+        }),
+        ExprKind::LitU64(v) => Some(LinVal {
             var: 0,
             off: *v as i128,
         }),
@@ -120,6 +131,8 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
                 Ty::I32 => res_lo >= I32_MIN_128 && res_hi <= I32_MAX_128,
                 Ty::U32 => res_lo >= 0 && res_hi <= U32_MAX_128,
                 Ty::I53 => res_lo >= I53_MIN_128 && res_hi <= I53_MAX_128,
+                Ty::I64 => res_lo >= I64_MIN_128 && res_hi <= I64_MAX_128,
+                Ty::U64 => res_lo >= 0 && res_hi <= U64_MAX_128,
                 _ => false,
             };
             if !no_wrap {
@@ -201,6 +214,8 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             Ty::I32 => Some((I32_MIN_128, I32_MAX_128)),
             Ty::U32 => Some((0, U32_MAX_128)),
             Ty::I53 => Some((I53_MIN_128, I53_MAX_128)),
+            Ty::I64 => Some((I64_MIN_128, I64_MAX_128)),
+            Ty::U64 => Some((0, U64_MAX_128)),
             _ => None,
         }
     };
@@ -235,6 +250,8 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         ExprKind::LitI32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitU32(v) => Some((*v as i128, *v as i128)),
         ExprKind::LitI53(v) => Some((*v as i128, *v as i128)),
+        ExprKind::LitI64(v) => Some((*v as i128, *v as i128)),
+        ExprKind::LitU64(v) => Some((*v as i128, *v as i128)),
         ExprKind::Local(l) => {
             let &v = vmap.local_var.get(l)?;
             let (lo, hi) = state.bounds(v);
@@ -461,16 +478,24 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             if let (Some((ll, lh)), Some((rl, rh))) =
                 (eval_interval(left, state, vmap), eval_interval(right, &r_state, vmap))
             {
-                let (lo, hi) = match op {
-                    BinOp::Add => (ll + rl, lh + rh),
-                    BinOp::Sub => (ll - rh, lh - rl),
-                    BinOp::Mul => {
-                        let c = [ll * rl, ll * rh, lh * rl, lh * rh];
-                        (*c.iter().min().unwrap(), *c.iter().max().unwrap())
-                    }
+                let res = match op {
+                    BinOp::Add => ll.checked_add(rl).zip(lh.checked_add(rh)),
+                    BinOp::Sub => ll.checked_sub(rh).zip(lh.checked_sub(rl)),
+                    BinOp::Mul => (|| {
+                        let c = [
+                            ll.checked_mul(rl)?,
+                            ll.checked_mul(rh)?,
+                            lh.checked_mul(rl)?,
+                            lh.checked_mul(rh)?,
+                        ];
+                        Some((*c.iter().min().unwrap(), *c.iter().max().unwrap()))
+                    })(),
                     _ => unreachable!(),
                 };
-                if lo >= tlo && hi <= thi {
+                if let Some((lo, hi)) = res
+                    && lo >= tlo
+                    && hi <= thi
+                {
                     return Some((lo, hi));
                 }
             }
@@ -491,6 +516,10 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 } else {
                     Some((lo, hi))
                 }
+            } else if *spec_exact {
+                // Soundness (LLP 0020.016): mathematical contract expressions whose intermediate
+                // range overflows `i128` MUST remain unknown (`None`), never clamped to `type_bounds`!
+                None
             } else {
                 type_bounds(e.ty)
             }
@@ -542,11 +571,19 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             {
                 let (tlo, thi) = type_bounds(e.ty)?;
                 let (lo, hi) = match op {
-                    IntDivOp::CheckedIdiv | IntDivOp::CheckedUdiv | IntDivOp::CheckedI53Div => {
+                    IntDivOp::CheckedIdiv
+                    | IntDivOp::CheckedUdiv
+                    | IntDivOp::CheckedI53Div
+                    | IntDivOp::CheckedI64Div
+                    | IntDivOp::CheckedU64Div => {
                         let c = [ll / rl, ll / rh, lh / rl, lh / rh];
                         (*c.iter().min().unwrap(), *c.iter().max().unwrap())
                     }
-                    IntDivOp::CheckedImod | IntDivOp::CheckedUmod | IntDivOp::CheckedI53Mod => {
+                    IntDivOp::CheckedImod
+                    | IntDivOp::CheckedUmod
+                    | IntDivOp::CheckedI53Mod
+                    | IntDivOp::CheckedI64Mod
+                    | IntDivOp::CheckedU64Mod => {
                         let m = rl.abs().max(rh.abs()) - 1;
                         if ll >= 0 {
                             (0, lh.min(m))
@@ -589,7 +626,18 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
             BinaryKind::I16 | BinaryKind::I16BE => Some((-32768, 32767)),
             BinaryKind::I32 | BinaryKind::I32BE => Some((I32_MIN_128, I32_MAX_128)),
             BinaryKind::U32 | BinaryKind::U32BE => Some((0, U32_MAX_128)),
+            BinaryKind::I64 | BinaryKind::I64BE => Some((I64_MIN_128, I64_MAX_128)),
+            BinaryKind::U64 | BinaryKind::U64BE => Some((0, U64_MAX_128)),
             _ => type_bounds(e.ty),
+        },
+        ExprKind::Bit64Un { op, .. } => match op {
+            Bit64UnOp::Clz | Bit64UnOp::Ctz | Bit64UnOp::Popcnt => Some((0, 64)),
+            Bit64UnOp::Not => type_bounds(e.ty),
+        },
+        ExprKind::FloatBits { op, .. } => match op {
+            FloatBitsOp::F32ToBits | FloatBitsOp::F64Hi | FloatBitsOp::F64Lo => Some((0, U32_MAX_128)),
+            FloatBitsOp::F64ToBits => Some((0, U64_MAX_128)),
+            _ => None,
         },
         _ => type_bounds(e.ty),
     }
@@ -608,8 +656,8 @@ pub(crate) fn eval_i53_bin_range(
         && !crate::verify_v010::expr_has_va_havoc(right)
         && let (Some(ll), Some(rl)) = (eval_lin_expr(left, state, vmap), eval_lin_expr(right, state, vmap))
     {
-        let d_hi = state.diff_upper(ll.var, rl.var).map(|c| c + ll.off - rl.off);
-        let d_lo = state.diff_upper(rl.var, ll.var).map(|c| -(c + rl.off - ll.off));
+        let d_hi = state.diff_upper(ll.var, rl.var).and_then(|c| c.checked_add(ll.off)?.checked_sub(rl.off));
+        let d_lo = state.diff_upper(rl.var, ll.var).and_then(|c| c.checked_add(rl.off)?.checked_sub(ll.off)?.checked_neg());
         if let (Some(lo), Some(hi)) = (d_lo, d_hi) {
             return Some((lo, hi));
         }
@@ -624,10 +672,15 @@ pub(crate) fn eval_i53_bin_range(
     };
     let (rl, rh) = eval_interval(right, &r_state, vmap)?;
     match op {
-        BinOp::Add => Some((ll + rl, lh + rh)),
-        BinOp::Sub => Some((ll - rh, lh - rl)),
+        BinOp::Add => Some((ll.checked_add(rl)?, lh.checked_add(rh)?)),
+        BinOp::Sub => Some((ll.checked_sub(rh)?, lh.checked_sub(rl)?)),
         BinOp::Mul => {
-            let c = [ll * rl, ll * rh, lh * rl, lh * rh];
+            let c = [
+                ll.checked_mul(rl)?,
+                ll.checked_mul(rh)?,
+                lh.checked_mul(rl)?,
+                lh.checked_mul(rh)?,
+            ];
             Some((*c.iter().min().unwrap(), *c.iter().max().unwrap()))
         }
         _ => None,
@@ -962,6 +1015,8 @@ fn extract_var_plus_interval(
             Ty::I32 => rlo >= I32_MIN_128 && rhi <= I32_MAX_128,
             Ty::U32 => rlo >= 0 && rhi <= U32_MAX_128,
             Ty::I53 => rlo >= I53_MIN_128 && rhi <= I53_MAX_128,
+            Ty::I64 => rlo >= I64_MIN_128 && rhi <= I64_MAX_128,
+            Ty::U64 => rlo >= 0 && rhi <= U64_MAX_128,
             _ => false,
         };
         let no_wrap = fits_ty(inner.ty) && fits_ty(rhs.ty);
