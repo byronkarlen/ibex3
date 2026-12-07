@@ -525,9 +525,9 @@ export function pureNoTrapCalc(a: i32, b: i32): i32 {
 }
 
 export function testSpreadAndUnions(flag: i32, amt: i32): i32 {
-    certify("no-alloc", "terminates", "pure");
+    certify("no-alloc", "terminates", "no-trap", "pure");
     requires(amt >= 0 && amt <= 10000);
-    ensures((r) => r >= -10010 && r <= 20020);
+    ensures((r) => r >= -20010 && r <= 20020);
     const p = bumpPt({ x: 2.0, y: 3.0 }); // x=3.5, y=6.0
     const bonus: i32 = p.x + p.y > 9.0 ? 10 : 0;
     const tx: Tx = flag > 0

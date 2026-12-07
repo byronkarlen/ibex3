@@ -968,6 +968,9 @@ pub(crate) fn emit_flat_export_sig(
                     "const uint8_t *{nl} p_{idx}_ptr, uint32_t p_{idx}_len"
                 );
             }
+            Ty::Struct(sid) => {
+                let _ = write!(out, "IbxS_{} p_{idx}", types.struct_def(sid).name);
+            }
             _ => {
                 let _ = write!(out, "int32_t p_{idx}");
             }
@@ -1027,6 +1030,9 @@ pub(crate) fn emit_flat_fueled_export_sig(
             }
             Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
                 let _ = write!(out, "const uint8_t * p_{idx}_ptr, uint32_t p_{idx}_len");
+            }
+            Ty::Struct(sid) => {
+                let _ = write!(out, "IbxS_{} p_{idx}", types.struct_def(sid).name);
             }
             _ => {
                 let _ = write!(out, "int32_t p_{idx}");
@@ -1121,13 +1127,25 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
             let _ = writeln!(out, "#define {upper}_SLAB_STRIDE_{su} {stride}u");
         }
     }
-    let mut emitted_ret_structs = Vec::new();
+    let mut emitted_pod_structs = Vec::new();
     for f in &module.functions {
-        if f.exported
-            && let Ty::Struct(sid) = f.ret_ty
-            && !emitted_ret_structs.contains(&sid)
-        {
-            emitted_ret_structs.push(sid);
+        if !f.exported {
+            continue;
+        }
+        let mut sids = Vec::new();
+        for &pid in &f.params {
+            if let Ty::Struct(sid) = f.locals[pid.0 as usize].ty {
+                sids.push(sid);
+            }
+        }
+        if let Ty::Struct(sid) = f.ret_ty {
+            sids.push(sid);
+        }
+        for sid in sids {
+            if emitted_pod_structs.contains(&sid) {
+                continue;
+            }
+            emitted_pod_structs.push(sid);
             let s = module.types.struct_def(sid);
             let su = sanitize_c_stem(&s.name).to_ascii_uppercase();
             let _ = writeln!(out, "#ifndef IBX_S_{su}_DEFINED\n#define IBX_S_{su}_DEFINED\ntypedef struct {{");

@@ -553,6 +553,38 @@ impl<'a> FnCEmitter<'a> {
                     buf_ranges.push((idx, format!("p_{idx}_ptr"), 1u32, false));
                     impl_args.push(format!("a_{idx}"));
                 }
+                Ty::Struct(sid) => {
+                    let s = self.module.types.struct_def(sid);
+                    let needs_san = s
+                        .fields
+                        .iter()
+                        .any(|fld| matches!(fld.ty, Ty::I53 | Ty::Bool));
+                    if needs_san {
+                        let _ = writeln!(self.out, "    IbxS_{} a_{idx} = p_{idx};", s.name);
+                        for fld in &s.fields {
+                            match fld.ty {
+                                Ty::I53 => {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "    ibx_st = ibx_i53_check(p_{idx}.f_{0}, &a_{idx}.f_{0}, &ibx_err); if (ibx_st != IBX_OK) {{ if (out_trap_msg) {{ *out_trap_msg = ibx_err; }} return ibx_st; }}",
+                                        fld.name
+                                    );
+                                }
+                                Ty::Bool => {
+                                    let _ = writeln!(
+                                        self.out,
+                                        "    a_{idx}.f_{0} = p_{idx}.f_{0} ? 1u : 0u;",
+                                        fld.name
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        impl_args.push(format!("a_{idx}"));
+                    } else {
+                        impl_args.push(format!("p_{idx}"));
+                    }
+                }
                 _ => {
                     impl_args.push(format!("p_{idx}"));
                 }

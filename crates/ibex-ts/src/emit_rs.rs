@@ -189,15 +189,28 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
 "#,
     );
 
-    // Emit public POD structs returned by value from exported functions (with a private #[repr(C)]
-    // raw shadow whenever any field is `bool`, so Rust never reads an unvalidated C byte as `bool`).
-    let mut emitted_pod_rets = Vec::new();
+    // Emit public POD structs passed or returned by value across exported functions (with a
+    // private #[repr(C)] raw shadow whenever any field is `bool`, so Rust never reads an
+    // unvalidated C byte as `bool`).
+    let mut emitted_pod_structs = Vec::new();
     for f in &module.functions {
-        if f.exported
-            && let Ty::Struct(sid) = f.ret_ty
-            && !emitted_pod_rets.contains(&sid)
-        {
-            emitted_pod_rets.push(sid);
+        if !f.exported {
+            continue;
+        }
+        let mut sids = Vec::new();
+        for &pid in &f.params {
+            if let Ty::Struct(sid) = f.locals[pid.0 as usize].ty {
+                sids.push(sid);
+            }
+        }
+        if let Ty::Struct(sid) = f.ret_ty {
+            sids.push(sid);
+        }
+        for sid in sids {
+            if emitted_pod_structs.contains(&sid) {
+                continue;
+            }
+            emitted_pod_structs.push(sid);
             let s = module.types.struct_def(sid);
             let has_bool = s.fields.iter().any(|fld| fld.ty == Ty::Bool);
             if has_bool {
@@ -271,6 +284,9 @@ fn make_trap(status: u32, msg_ptr: *const c_char) -> TrapError {
                 }
                 Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
                     let _ = write!(out, "p_{idx}_ptr: *const u8, p_{idx}_len: u32");
+                }
+                Ty::Struct(_) => {
+                    let _ = write!(out, "p_{idx}: {}", rust_ffi_ret_ty(module, p.ty));
                 }
                 _ => {
                     let _ = write!(out, "p_{idx}: i32");
@@ -387,7 +403,7 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             let p = &f.locals[pid.0 as usize];
             let pname = to_snake_case(&p.name);
             let is_written = f.written_params.get(idx).copied().unwrap_or(false);
-            let pty = rust_safe_param_ty(p.ty, is_written);
+            let pty = rust_safe_param_ty(module, p.ty, is_written);
             let _ = write!(out, "{pname}: {pty}");
         }
         let _ = writeln!(out, ") -> Result<{}, TrapError> {{", rust_safe_ret_ty(module, f.ret_ty));
@@ -444,6 +460,24 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
                     );
                     call_args.push(format!("ptr_{idx}"));
                     call_args.push(format!("len_{idx}"));
+                }
+                Ty::Struct(sid) => {
+                    let s = module.types.struct_def(sid);
+                    if s.fields.iter().any(|fld| fld.ty == Ty::Bool) {
+                        let _ = writeln!(out, "    let raw_{idx} = IbxRaw{} {{", s.name);
+                        for field in &s.fields {
+                            let fname = to_snake_case(&field.name);
+                            if field.ty == Ty::Bool {
+                                let _ = writeln!(out, "        {fname}: u8::from({pname}.{fname}),");
+                            } else {
+                                let _ = writeln!(out, "        {fname}: {pname}.{fname},");
+                            }
+                        }
+                        out.push_str("    };\n");
+                        call_args.push(format!("raw_{idx}"));
+                    } else {
+                        call_args.push(pname);
+                    }
                 }
                 _ => call_args.push(pname),
             }
@@ -510,11 +544,17 @@ pub fn emit_dts(module: &Module) -> String {
             continue;
         }
         for &pid in &f.params {
-            if let Ty::SlabView(sid) = f.locals[pid.0 as usize].ty {
-                needed_slab = true;
-                if !emitted_structs.contains(&sid) {
+            match f.locals[pid.0 as usize].ty {
+                Ty::SlabView(sid) => {
+                    needed_slab = true;
+                    if !emitted_structs.contains(&sid) {
+                        emitted_structs.push(sid);
+                    }
+                }
+                Ty::Struct(sid) if !emitted_structs.contains(&sid) => {
                     emitted_structs.push(sid);
                 }
+                _ => {}
             }
         }
         if let Ty::Struct(sid) = f.ret_ty
@@ -587,13 +627,14 @@ fn rust_ffi_ret_ty(module: &Module, ty: Ty) -> String {
     }
 }
 
-fn rust_safe_param_ty(ty: Ty, is_written: bool) -> String {
+fn rust_safe_param_ty(module: &Module, ty: Ty, is_written: bool) -> String {
     match ty {
         Ty::Bool => "bool".into(),
         Ty::I32 => "i32".into(),
         Ty::U32 => "u32".into(),
         Ty::I53 => "i64".into(),
         Ty::F64 => "f64".into(),
+        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
         Ty::TypedArray(k) => {
             let elem = k.rust_elem();
             if is_written {

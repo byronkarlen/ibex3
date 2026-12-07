@@ -232,12 +232,7 @@ impl<'a> FnVerifier<'a> {
             modified.insert(cf.iv);
             collect_assigned_locals(&cf.body, &mut modified);
             for l in modified {
-                if let Some(&v) = self.vmap.local_var.get(&l) {
-                    fallback.forget(v);
-                }
-                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
-                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
-                }
+                forget_local_dbm(&mut fallback, l, self.vmap);
             }
             fallback
         };
@@ -271,17 +266,7 @@ impl<'a> FnVerifier<'a> {
         collect_assigned_locals(&cf.body, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
         for l in &loop_mod_locals {
-            if let Some(&v) = self.vmap.local_var.get(l) {
-                loop_mod_vars.insert(v);
-            }
-            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l)) {
-                loop_mod_vars.insert(lv);
-            }
-            for (&(sl, _), &fv) in &self.vmap.struct_field_var {
-                if sl == *l {
-                    loop_mod_vars.insert(fv);
-                }
-            }
+            collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
@@ -428,12 +413,7 @@ impl<'a> FnVerifier<'a> {
             let mut modified = BTreeSet::new();
             collect_assigned_locals(body, &mut modified);
             for l in modified {
-                if let Some(&v) = self.vmap.local_var.get(&l) {
-                    fallback.forget(v);
-                }
-                if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
-                    fallback.assign_interval(lv, Some(0), Some(I32_MAX_128));
-                }
+                forget_local_dbm(&mut fallback, l, self.vmap);
             }
             fallback
         };
@@ -518,17 +498,7 @@ impl<'a> FnVerifier<'a> {
         collect_assigned_locals(body, &mut loop_mod_locals);
         let mut loop_mod_vars = BTreeSet::new();
         for l in &loop_mod_locals {
-            if let Some(&v) = self.vmap.local_var.get(l) {
-                loop_mod_vars.insert(v);
-            }
-            if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(*l)) {
-                loop_mod_vars.insert(lv);
-            }
-            for (&(sl, _), &fv) in &self.vmap.struct_field_var {
-                if sl == *l {
-                    loop_mod_vars.insert(fv);
-                }
-            }
+            collect_local_dbm_vars(*l, self.vmap, &mut loop_mod_vars);
         }
         let mut loop_inv_facts = self.facts.clone();
         loop_inv_facts.kill_vars(&loop_mod_vars);
@@ -557,6 +527,8 @@ impl FnVarMap {
         let mut old_local_var = BTreeMap::new();
         let mut for_lim_var = BTreeMap::new();
         let mut struct_field_var = BTreeMap::new();
+        let mut union_tag_var = BTreeMap::new();
+        let mut union_field_var = BTreeMap::new();
 
         for (idx, l) in func.locals.iter().enumerate() {
             let lid = LocalId(idx as u32);
@@ -578,6 +550,25 @@ impl FnVarMap {
                     if f.ty.is_int() && names.len() + 2 < MAX_DBM_VARS {
                         struct_field_var.insert((lid, fi), names.len());
                         names.push(format!("{}.{}", l.name, f.name));
+                    }
+                }
+            } else if let Ty::Union(uid) = l.ty {
+                let udef = module.types.union_def(uid);
+                if names.len() + 2 < MAX_DBM_VARS {
+                    union_tag_var.insert(lid, names.len());
+                    names.push(format!("{}.kind", l.name));
+                    for arm in &udef.arms {
+                        let sdef = module.types.struct_def(arm.struct_id);
+                        let arm_lbl = arm.tag_str.as_deref().unwrap_or("arm");
+                        for (fi, f) in sdef.fields.iter().enumerate() {
+                            if f.sym != udef.tag_field
+                                && f.ty.is_int()
+                                && names.len() + 2 < MAX_DBM_VARS
+                            {
+                                union_field_var.insert((lid, arm.tag, fi), names.len());
+                                names.push(format!("{}.{arm_lbl}.{}", l.name, f.name));
+                            }
+                        }
                     }
                 }
             }
@@ -627,10 +618,190 @@ impl FnVarMap {
             old_local_var,
             for_lim_var,
             struct_field_var,
+            union_tag_var,
+            union_field_var,
             result_var,
             names,
             thresholds,
         })
+    }
+}
+
+fn forget_local_dbm(d: &mut Dbm, l: LocalId, vmap: &FnVarMap) {
+    if let Some(&v) = vmap.local_var.get(&l) {
+        d.forget(v);
+    }
+    if let Some(&lv) = vmap.len_var.get(&BufRef::Local(l)) {
+        d.assign_interval(lv, Some(0), Some(I32_MAX_128));
+    }
+    for (&(sl, _), &fv) in &vmap.struct_field_var {
+        if sl == l {
+            d.forget(fv);
+        }
+    }
+    if let Some(&tv) = vmap.union_tag_var.get(&l) {
+        d.forget(tv);
+    }
+    for (&(ul, _, _), &fv) in &vmap.union_field_var {
+        if ul == l {
+            d.forget(fv);
+        }
+    }
+}
+
+fn collect_local_dbm_vars(l: LocalId, vmap: &FnVarMap, out: &mut BTreeSet<usize>) {
+    if let Some(&v) = vmap.local_var.get(&l) {
+        out.insert(v);
+    }
+    if let Some(&lv) = vmap.len_var.get(&BufRef::Local(l)) {
+        out.insert(lv);
+    }
+    for (&(sl, _), &fv) in &vmap.struct_field_var {
+        if sl == l {
+            out.insert(fv);
+        }
+    }
+    if let Some(&tv) = vmap.union_tag_var.get(&l) {
+        out.insert(tv);
+    }
+    for (&(ul, _, _), &fv) in &vmap.union_field_var {
+        if ul == l {
+            out.insert(fv);
+        }
+    }
+}
+
+fn arm_feasible(st: &Dbm, tag_v: usize, arm_tag: i32) -> bool {
+    let (lo, hi) = st.bounds(tag_v);
+    let t = arm_tag as i128;
+    lo.is_none_or(|l| l <= t) && hi.is_none_or(|h| t <= h)
+}
+
+/// Sound DBM join that preserves per-arm unary bounds `[lo, hi]` for union arms feasible on only one side.
+/// Because each preserved field variable is isolated to `(0, fv)` and `(fv, 0)` with `lo <= hi`,
+/// Floyd-Warshall closure can never introduce spurious constraints between any other variables.
+pub(crate) fn join_preserving_union_arms(a: &Dbm, b: &Dbm, vmap: &FnVarMap) -> Dbm {
+    if a.is_bottom() {
+        return b.clone();
+    }
+    if b.is_bottom() {
+        return a.clone();
+    }
+    let mut j = a.join(b);
+    if vmap.union_field_var.is_empty() {
+        return j;
+    }
+    for (&(lid, arm_tag, _), &fv) in &vmap.union_field_var {
+        let Some(&tag_v) = vmap.union_tag_var.get(&lid) else {
+            continue;
+        };
+        let a_ok = arm_feasible(a, tag_v, arm_tag);
+        let b_ok = arm_feasible(b, tag_v, arm_tag);
+        let side = if a_ok && !b_ok {
+            Some(a)
+        } else if b_ok && !a_ok {
+            Some(b)
+        } else {
+            None
+        };
+        if let Some(src) = side {
+            let (lo, hi) = src.bounds(fv);
+            if (lo.is_some() || hi.is_some()) && lo.zip(hi).is_none_or(|(l, h)| l <= h) {
+                j.forget(fv);
+                j.assign_interval(fv, lo, hi);
+            }
+        }
+    }
+    j
+}
+
+/// Apply union local assignment `dst = rhs` (supporting `UnionLit`, `Ternary`, and `Local` copy).
+pub(crate) fn apply_union_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnVarMap) {
+    if state.is_bottom() {
+        return;
+    }
+    let Some(&tag_v) = vmap.union_tag_var.get(&dst) else {
+        return;
+    };
+    match &rhs.kind {
+        ExprKind::UnionLit {
+            arm_tag, fields, ..
+        } => {
+            let active_vars: Vec<(usize, usize)> = vmap
+                .union_field_var
+                .iter()
+                .filter_map(|(&(l, t, fi), &v)| (l == dst && t == *arm_tag).then_some((fi, v)))
+                .collect();
+            let mut updates = Vec::with_capacity(active_vars.len());
+            for (fi, fv) in active_vars {
+                if let Some(fe) = fields.get(fi) {
+                    updates.push((
+                        fv,
+                        eval_lin_expr(fe, state, vmap),
+                        eval_interval(fe, state, vmap),
+                    ));
+                }
+            }
+            state.assign_const(tag_v, *arm_tag as i128);
+            for (&(l, t, _), &fv) in &vmap.union_field_var {
+                if l == dst && t != *arm_tag {
+                    state.forget(fv);
+                }
+            }
+            for (fv, lin, iv) in updates {
+                if let Some(lv) = lin {
+                    if lv.var == 0 {
+                        state.assign_const(fv, lv.off);
+                    } else if lv.var != fv {
+                        state.assign_var_plus_const(fv, lv.var, lv.off);
+                    } else if lv.off != 0 {
+                        state.assign_var_plus_const(fv, fv, lv.off);
+                    }
+                } else if let Some((lo, hi)) = iv {
+                    state.assign_interval(fv, Some(lo), Some(hi));
+                } else {
+                    state.forget(fv);
+                }
+            }
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let mut s_t = refine_cond(state, cond, true, vmap);
+            let mut s_f = refine_cond(state, cond, false, vmap);
+            apply_union_assign(&mut s_t, dst, then_expr, vmap);
+            apply_union_assign(&mut s_f, dst, else_expr, vmap);
+            *state = join_preserving_union_arms(&s_t, &s_f, vmap);
+        }
+        ExprKind::Local(src) if *src != dst => {
+            if let Some(&stag) = vmap.union_tag_var.get(src) {
+                state.assign_var_plus_const(tag_v, stag, 0);
+            } else {
+                state.forget(tag_v);
+            }
+            let dst_fields: Vec<(i32, usize, usize)> = vmap
+                .union_field_var
+                .iter()
+                .filter_map(|(&(l, t, fi), &v)| (l == dst).then_some((t, fi, v)))
+                .collect();
+            for (t, fi, fv) in dst_fields {
+                if let Some(&sfv) = vmap.union_field_var.get(&(*src, t, fi)) {
+                    state.assign_var_plus_const(fv, sfv, 0);
+                } else {
+                    state.forget(fv);
+                }
+            }
+        }
+        _ => {
+            state.forget(tag_v);
+            for (&(l, _, _), &fv) in &vmap.union_field_var {
+                if l == dst {
+                    state.forget(fv);
+                }
+            }
+        }
     }
 }
 

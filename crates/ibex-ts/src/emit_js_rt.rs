@@ -525,6 +525,50 @@ pub(crate) fn emit_js_export_domain_checks(
                     "  if ({name} instanceof Uint8Array) {name} = __ibxOpenSlab({name}, {stride});"
                 );
             }
+            Ty::Struct(sid) => {
+                used.trap = true;
+                let s = module.types.struct_def(sid);
+                let _ = writeln!(
+                    out,
+                    "  if (typeof {name} !== \"object\" || {name} === null) __ibxTrap(\"expected object for `{name}`\");"
+                );
+                for fld in &s.fields {
+                    let fnm = &fld.name;
+                    match fld.ty {
+                        Ty::I32 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {name}.{fnm} !== \"number\" || ({name}.{fnm} | 0) !== {name}.{fnm}) __ibxTrap(\"expected exact i32 for `{name}.{fnm}`\");"
+                            );
+                        }
+                        Ty::U32 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {name}.{fnm} !== \"number\" || ({name}.{fnm} >>> 0) !== {name}.{fnm}) __ibxTrap(\"expected exact u32 for `{name}.{fnm}`\");"
+                            );
+                        }
+                        Ty::I53 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {name}.{fnm} !== \"number\" || !Number.isSafeInteger({name}.{fnm})) __ibxTrap(\"expected exact i53 for `{name}.{fnm}`\");"
+                            );
+                        }
+                        Ty::F64 => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {name}.{fnm} !== \"number\") __ibxTrap(\"expected number for `{name}.{fnm}`\");"
+                            );
+                        }
+                        Ty::Bool => {
+                            let _ = writeln!(
+                                out,
+                                "  if (typeof {name}.{fnm} !== \"boolean\") __ibxTrap(\"expected boolean for `{name}.{fnm}`\");"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }

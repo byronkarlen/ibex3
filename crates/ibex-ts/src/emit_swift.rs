@@ -124,7 +124,7 @@ fn emit_swift_fn(
         let p = &f.locals[pid.0 as usize];
         let pname = escape_swift_ident(&p.name);
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
-        let pty = swift_param_ty(p.ty, is_written, raw_buffers);
+        let pty = swift_param_ty(module, p.ty, is_written, raw_buffers);
         let _ = write!(out, "_ {pname}: {pty}");
     }
     if has_ret {
@@ -202,7 +202,7 @@ fn emit_swift_fn(
         let is_written = f.written_params.get(idx).copied().unwrap_or(false);
         match p.ty {
             Ty::Bool => call_args.push(format!("{pname} ? 1 : 0")),
-            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => call_args.push(pname),
+            Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 | Ty::Struct(_) => call_args.push(pname),
             Ty::TypedArray(_) if raw_buffers => {
                 call_args.push(format!("{pname}.baseAddress"));
                 call_args.push(format!("len_{idx}"));
@@ -294,13 +294,14 @@ fn swift_ta_elem(k: TaKind) -> &'static str {
     }
 }
 
-fn swift_param_ty(ty: Ty, is_written: bool, raw_buffers: bool) -> String {
+fn swift_param_ty(module: &Module, ty: Ty, is_written: bool, raw_buffers: bool) -> String {
     match ty {
         Ty::Bool => "Bool".to_owned(),
         Ty::I32 => "Int32".to_owned(),
         Ty::U32 => "UInt32".to_owned(),
         Ty::I53 => "Int64".to_owned(),
         Ty::F64 => "Double".to_owned(),
+        Ty::Struct(sid) => format!("IbxS_{}", module.types.struct_def(sid).name),
         Ty::TypedArray(k) => {
             let elem = swift_ta_elem(k);
             if raw_buffers {

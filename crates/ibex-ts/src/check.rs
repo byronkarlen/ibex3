@@ -845,7 +845,7 @@ impl Checker {
                         );
                         Ty::Error
                     }
-                    "Readonly" | "In" | "Out" | "InOut" => {
+                    "Readonly" | "In" | "Out" | "InOut" | "Value" => {
                         if let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) {
                             self.resolve_type(arg)
                         } else {
@@ -1085,7 +1085,7 @@ impl Checker {
                     (Ty::Error, ParamMode::In)
                 }
             };
-            if exported && !pty.is_export_param() {
+            if exported && !pty.is_export_param() && !pty.is_flat_pod_struct(&self.types) {
                 self.diags.error(
                     "IBX1014",
                     p.span.start,
@@ -1093,8 +1093,8 @@ impl Checker {
                         "Exported kernel parameter `{pname}` of `{name}` cannot have type `{}` (LLP 0017.001 §2.1)",
                         pty.display(&self.types)
                     ),
-                    "Exported kernel ABIs allow only scalars and flat caller-owned buffer views (`TypedArray`, `BytesView`, `SlabView<Row>`) so C11 and JS share one zero-GC representation.",
-                    "Pass caller-owned `TypedArray`s or `SlabView<Row>` instead of `Value<T>` structs/unions or `ValueArray<T>` across exports.",
+                    "Exported kernel ABIs allow scalars, flat scalar-only POD structs, and flat caller-owned buffer views (`TypedArray`, `Bytes`, `SlabView<Row>`) so C11 and JS share one zero-GC representation.",
+                    "Pass a flat scalar-only POD struct, `TypedArray`, or `SlabView<Row>` instead of nested structs, unions, or `ValueArray<T>` across exports.",
                 );
             }
             params.push((pname, psym, pty, pmode, p.span.start));

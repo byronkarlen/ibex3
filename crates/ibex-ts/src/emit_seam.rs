@@ -166,7 +166,11 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
     }
     out.push_str("unsafe extern \"C\" {\n");
     for f in &exports {
-        if matches!(f.ret_ty, Ty::Struct(_)) {
+        if matches!(f.ret_ty, Ty::Struct(_))
+            || f.params
+                .iter()
+                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)))
+        {
             continue;
         }
         let sym = c_fueled_fn_symbol(f, prefix);
@@ -252,7 +256,11 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         );
         out.push_str("            }\n");
         out.push_str("            let decline = args[0];\n");
-        if matches!(f.ret_ty, Ty::Struct(_)) {
+        if matches!(f.ret_ty, Ty::Struct(_))
+            || f.params
+                .iter()
+                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)))
+        {
             out.push_str("            return Ok(decline);\n        }\n");
             continue;
         }

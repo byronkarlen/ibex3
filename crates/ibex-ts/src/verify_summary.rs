@@ -1344,6 +1344,8 @@ fn prove_diff_measure_decreases(
         old_local_var: vmap.old_local_var.clone(),
         for_lim_var: vmap.for_lim_var.clone(),
         struct_field_var: vmap.struct_field_var.clone(),
+        union_tag_var: vmap.union_tag_var.clone(),
+        union_field_var: vmap.union_field_var.clone(),
         result_var: vmap.result_var,
         names: ext_names,
         thresholds: vmap.thresholds.clone(),

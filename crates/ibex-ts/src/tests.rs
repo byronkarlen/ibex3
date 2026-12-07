@@ -526,11 +526,11 @@ export function portMe(a: Float64Array, scale: any): f64 {
 
 #[test]
 fn step0_pure_2a_export_rejections_decoupled_safety_and_alias_trap_parity() {
-    // 1. Exported kernels must reject Value<T> params, ValueArray<T>, buffer returns, non-POD returns, and any transitive alloc!
+    // 1. Exported kernels must reject non-flat struct params (containing slices), ValueArray<T>, buffer returns, non-POD returns, and any transitive alloc!
     let bad_exports = r#"
 type Pt = Value<{ readonly x: f64; readonly y: f64 }>;
 type Named = Value<{ readonly label: StrSlice; readonly x: f64 }>;
-export function badParam(p: Pt, arr: ValueArray<Pt>): Named {
+export function badParam(p: Named, arr: ValueArray<Pt>): Named {
     return { label: bytes("x"), x: p.x };
 }
 export function badRet(n: i32): Float64Array {

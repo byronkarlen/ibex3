@@ -116,6 +116,10 @@ pub(crate) struct FnVarMap {
     pub(crate) for_lim_var: BTreeMap<u32, usize>,
     /// POD struct SROA integer fields `(struct_local, field_idx) -> dbm_var`.
     pub(crate) struct_field_var: BTreeMap<(LocalId, usize), usize>,
+    /// Discriminant tag DBM variable for `Ty::Union` locals (`l.kind`).
+    pub(crate) union_tag_var: BTreeMap<LocalId, usize>,
+    /// Narrowed union-arm integer fields `(union_local, arm_tag, field_idx) -> dbm_var`.
+    pub(crate) union_field_var: BTreeMap<(LocalId, i32, usize), usize>,
     /// Synthetic `result()` DBM variable for compound `ensures(...)` checks.
     pub(crate) result_var: Option<usize>,
     pub(crate) names: Vec<String>,
@@ -199,7 +203,7 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
             continue;
         };
         let fn_name = module.functions[fi].name.clone();
-        let entry = build_entry_dbm(&module.functions[fi], &vmap, &global_const_lens);
+        let entry = build_entry_dbm(module, &module.functions[fi], &vmap, &global_const_lens);
 
         // Step 1: <1 ms vacuity check on leading `requires(...)` preconditions (LLP 0017.005 §5.3).
         let mut after_req = entry.clone();
@@ -386,23 +390,54 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
     summary
 }
 
-fn build_entry_dbm(func: &Function, vmap: &FnVarMap, global_const_lens: &[Option<i128>]) -> Dbm {
+fn build_entry_dbm(
+    module: &Module,
+    func: &Function,
+    vmap: &FnVarMap,
+    global_const_lens: &[Option<i128>],
+) -> Dbm {
     let mut d = Dbm::top(vmap.n());
+    let add_ty_range = |d: &mut Dbm, v: usize, ty: Ty| match ty {
+        Ty::I32 => d.add_range(v, I32_MIN_128, I32_MAX_128),
+        Ty::U32 => d.add_range(v, 0, U32_MAX_128),
+        Ty::I53 => d.add_range(v, I53_MIN_128, I53_MAX_128),
+        _ => {}
+    };
     for &pid in &func.params {
         let ty = func.locals[pid.0 as usize].ty;
         if let Some(&v) = vmap.local_var.get(&pid) {
-            match ty {
-                Ty::I32 => d.add_range(v, I32_MIN_128, I32_MAX_128),
-                Ty::U32 => d.add_range(v, 0, U32_MAX_128),
-                Ty::I53 => d.add_range(v, I53_MIN_128, I53_MAX_128),
-                _ => {}
-            }
+            add_ty_range(&mut d, v, ty);
             if let Some(&ov) = vmap.old_local_var.get(&pid) {
                 d.add_eq_offset(ov, v, 0);
             }
         } else if let Some(&lv) = vmap.len_var.get(&BufRef::Local(pid)) {
             // Exact-i32 ABI length invariant (`ibx_check_buf` & `extract_ta_raw` cap len <= 2^31 - 1).
             d.add_range(lv, 0, I32_MAX_128);
+        } else if let Ty::Struct(sid) = ty {
+            let sdef = module.types.struct_def(sid);
+            for (fi, fld) in sdef.fields.iter().enumerate() {
+                if let Some(&fv) = vmap.struct_field_var.get(&(pid, fi)) {
+                    add_ty_range(&mut d, fv, fld.ty);
+                }
+            }
+        } else if let Ty::Union(uid) = ty {
+            let udef = module.types.union_def(uid);
+            if let Some(&tv) = vmap.union_tag_var.get(&pid)
+                && let (Some(lo), Some(hi)) = (
+                    udef.arms.iter().map(|a| a.tag as i128).min(),
+                    udef.arms.iter().map(|a| a.tag as i128).max(),
+                )
+            {
+                d.add_range(tv, lo, hi);
+            }
+            for arm in &udef.arms {
+                let sdef = module.types.struct_def(arm.struct_id);
+                for (fi, fld) in sdef.fields.iter().enumerate() {
+                    if let Some(&fv) = vmap.union_field_var.get(&(pid, arm.tag, fi)) {
+                        add_ty_range(&mut d, fv, fld.ty);
+                    }
+                }
+            }
         }
     }
     for (&bref, &lv) in &vmap.len_var {
@@ -456,6 +491,14 @@ impl<'a> FnVerifier<'a> {
         }
         for (&(sl, _), &fv) in &self.vmap.struct_field_var {
             if sl == local {
+                self.facts.kill_var(fv);
+            }
+        }
+        if let Some(&tv) = self.vmap.union_tag_var.get(&local) {
+            self.facts.kill_var(tv);
+        }
+        for (&(ul, _, _), &fv) in &self.vmap.union_field_var {
+            if ul == local {
                 self.facts.kill_var(fv);
             }
         }
@@ -819,14 +862,21 @@ impl<'a> FnVerifier<'a> {
                 let mut returns = o_then.returns;
                 returns.extend(o_else.returns);
                 FlowOut {
-                    normal: o_then.normal.join(&o_else.normal),
+                    normal: crate::verify_t1_loops::join_preserving_union_arms(
+                        &o_then.normal,
+                        &o_else.normal,
+                        self.vmap,
+                    ),
                     breaks: o_then.breaks.join(&o_else.breaks),
                     continues: o_then.continues.join(&o_else.continues),
                     returns,
                 }
             }
             Stmt::SwitchUnion {
-                arms, default_body, ..
+                scrutinee,
+                arms,
+                default_body,
+                ..
             } => {
                 let mut normal = Dbm::bottom(n);
                 let breaks = Dbm::bottom(n);
@@ -835,8 +885,12 @@ impl<'a> FnVerifier<'a> {
                 let base_facts = self.facts.clone();
                 let mut merged_facts: Option<LinFactStore> = None;
                 for a in arms {
+                    let mut arm_s = state.clone();
+                    if let Some(&tv) = self.vmap.union_tag_var.get(scrutinee) {
+                        arm_s.add_range(tv, a.tag as i128, a.tag as i128);
+                    }
                     self.facts = base_facts.clone();
-                    let o = self.exec_stmts(&mut a.body, state.clone());
+                    let o = self.exec_stmts(&mut a.body, arm_s);
                     let arm_exit = o.normal.join(&o.breaks);
                     if !arm_exit.is_bottom() {
                         merged_facts = Some(match merged_facts {
@@ -844,7 +898,11 @@ impl<'a> FnVerifier<'a> {
                             None => self.facts.clone(),
                         });
                     }
-                    normal = normal.join(&arm_exit);
+                    normal = crate::verify_t1_loops::join_preserving_union_arms(
+                        &normal,
+                        &arm_exit,
+                        self.vmap,
+                    );
                     continues = continues.join(&o.continues);
                     returns.extend(o.returns);
                 }

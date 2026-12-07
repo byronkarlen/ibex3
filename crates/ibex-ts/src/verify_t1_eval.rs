@@ -69,6 +69,27 @@ pub(crate) fn eval_lin_expr(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<Li
                 None
             }
         }
+        ExprKind::UnionTag { base, .. } => {
+            if let ExprKind::Local(l) = base.kind {
+                vmap.union_tag_var.get(&l).map(|&v| LinVal { var: v, off: 0 })
+            } else {
+                None
+            }
+        }
+        ExprKind::UnionFieldGet {
+            base,
+            arm_tag,
+            field_idx,
+            ..
+        } => {
+            if let ExprKind::Local(l) = base.kind {
+                vmap.union_field_var
+                    .get(&(l, *arm_tag, *field_idx))
+                    .map(|&v| LinVal { var: v, off: 0 })
+            } else {
+                None
+            }
+        }
         ExprKind::Old(inner) => {
             if let ExprKind::Local(l) = inner.kind {
                 vmap.old_local_var.get(&l).map(|&v| LinVal { var: v, off: 0 })
@@ -232,6 +253,31 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
         } => {
             if let ExprKind::Local(l) = base.kind
                 && let Some(&v) = vmap.struct_field_var.get(&(l, *field_idx))
+            {
+                let (lo, hi) = state.bounds(v);
+                let (tlo, thi) = type_bounds(e.ty)?;
+                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+            }
+            type_bounds(e.ty)
+        }
+        ExprKind::UnionTag { base, .. } => {
+            if let ExprKind::Local(l) = base.kind
+                && let Some(&v) = vmap.union_tag_var.get(&l)
+            {
+                let (lo, hi) = state.bounds(v);
+                let (tlo, thi) = type_bounds(e.ty)?;
+                return Some((lo.unwrap_or(tlo).max(tlo), hi.unwrap_or(thi).min(thi)));
+            }
+            type_bounds(e.ty)
+        }
+        ExprKind::UnionFieldGet {
+            base,
+            arm_tag,
+            field_idx,
+            ..
+        } => {
+            if let ExprKind::Local(l) = base.kind
+                && let Some(&v) = vmap.union_field_var.get(&(l, *arm_tag, *field_idx))
             {
                 let (lo, hi) = state.bounds(v);
                 let (tlo, thi) = type_bounds(e.ty)?;
@@ -643,6 +689,12 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                 }
             }
         }
+        return;
+    }
+
+    // Discriminated union SROA assignment (tracks tag + per-arm integer fields).
+    if vmap.union_tag_var.contains_key(&dst) {
+        crate::verify_t1_loops::apply_union_assign(state, dst, rhs, vmap);
         return;
     }
 
