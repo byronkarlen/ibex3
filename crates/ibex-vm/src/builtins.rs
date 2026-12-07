@@ -42,13 +42,23 @@ fn parse_inline_ascii_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> 
             core::ptr::copy_nonoverlapping(raw_ptr, dst, byte_len);
             core::slice::from_raw_parts(dst, byte_len)
         };
-        crate::json::json_parse_bytes(vm, bytes)
+        if crate::simd::is_ascii_simd(bytes) {
+            crate::json::json_parse_bytes(vm, bytes)
+        } else {
+            let s: String = bytes.iter().map(|&b| b as char).collect();
+            crate::json::json_parse_bytes(vm, s.as_bytes())
+        }
     } else {
         let mut owned = vec![0u8; byte_len];
         unsafe {
             core::ptr::copy_nonoverlapping(raw_ptr, owned.as_mut_ptr(), byte_len);
         }
-        crate::json::json_parse_bytes(vm, &owned)
+        if crate::simd::is_ascii_simd(&owned) {
+            crate::json::json_parse_bytes(vm, &owned)
+        } else {
+            let s: String = owned.iter().map(|&b| b as char).collect();
+            crate::json::json_parse_bytes(vm, s.as_bytes())
+        }
     }
 }
 
@@ -575,7 +585,12 @@ pub fn call_builtin(
                         .map(|(p, l)| (p, byte_len.min(l)))
                         .unwrap_or((core::ptr::NonNull::dangling().as_ptr(), 0));
                     let bytes = unsafe { core::slice::from_raw_parts(data_ptr, copy_len) };
-                    let res = crate::json::json_parse_bytes(vm, bytes);
+                    let res = if crate::simd::is_ascii_simd(bytes) {
+                        crate::json::json_parse_bytes(vm, bytes)
+                    } else {
+                        let s: String = bytes.iter().map(|&b| b as char).collect();
+                        crate::json::json_parse_bytes(vm, s.as_bytes())
+                    };
                     vm.pop_roots(r_s);
                     res
                 } else if hdr.kind() == Some(CellKind::StringInline)
@@ -643,7 +658,12 @@ pub fn call_builtin(
             }
             let ptr = arg1.as_ptr().unwrap();
             let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() == Some(CellKind::Array) {
+            if hdr.kind() == Some(CellKind::Array)
+                && (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) == 0
+                && (hdr.aux() == ElementsKind::PackedDouble as u16
+                    || hdr.aux() == ElementsKind::PackedValues as u16)
+                && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props.is_null() }
+            {
                 let len = apply_arg_count(vm, array_len(vm, ptr) as u64)?;
                 if len <= 8 {
                     let mut buf = [Value::UNDEFINED; 8];
@@ -960,7 +980,7 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
         && !scope.vm_ref().shapes.is_frozen(hdr.extra)
         && !scope.vm_ref().shapes.is_immutable_proto(hdr.extra)
         && !scope.vm_ref().shapes.is_dict(hdr.extra)
-        && crate::es2024_ops::boxed_string_atom(scope.vm_ref(), obj_live, atom).is_none()
+        && crate::es2024_ops::boxed_string_key(scope.vm_ref(), obj_live, atom).is_none()
     {
         let shape_id = hdr.extra;
         let is_proto = scope.vm_ref().shapes.is_proto(shape_id);
@@ -999,9 +1019,29 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
             let v_live = scope.get(h_val);
             let proto = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
             let can_cache_add = !is_proto
+                && atom != scope.vm_ref().wk.proto_key
                 && scope.get(h_key).is_string()
-                && (proto.is_null()
-                    || !crate::object::has_prop_by_atom(scope.vm(), Value::from_object(proto), atom));
+                && {
+                    let vm_r = scope.vm_ref();
+                    let mut cur = proto;
+                    let mut clean = true;
+                    for _ in 0..32 {
+                        if cur.is_null() {
+                            break;
+                        }
+                        let craw = vm_r.heap.ptr_to_raw(cur);
+                        let chdr = unsafe { *(craw as *const CellHeader) };
+                        if chdr.kind() != Some(CellKind::Object)
+                            || vm_r.shapes.lookup(chdr.extra, atom).is_some()
+                            || crate::es2024_ops::boxed_string_key(vm_r, Value::from_object(cur), atom).is_some()
+                        {
+                            clean = false;
+                            break;
+                        }
+                        cur = unsafe { (*(craw as *const ibex_heap::ObjectCell)).proto };
+                    }
+                    clean && cur.is_null()
+                };
             crate::object::put_own_prop_unchecked(scope.vm(), ptr, atom, v_live)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if is_proto {
@@ -1084,7 +1124,12 @@ pub(crate) fn create_list_from_array_like(
     let ptr = arg_array.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     match hdr.kind() {
-        Some(CellKind::Array) => {
+        Some(CellKind::Array)
+            if (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) == 0
+                && (hdr.aux() == ElementsKind::PackedDouble as u16
+                    || hdr.aux() == ElementsKind::PackedValues as u16)
+                && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props.is_null() } =>
+        {
             let len = apply_arg_count(vm, array_len(vm, ptr) as u64)?;
             let mut out = Vec::with_capacity(len);
             for i in 0..len {

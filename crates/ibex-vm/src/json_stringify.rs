@@ -623,11 +623,37 @@ fn write_escaped_atom(vm: &Vm, atom: u32, out: &mut Vec<u8>, all_ascii: &mut boo
     }
 }
 
+#[cold]
+fn write_escaped_latin1(out: &mut Vec<u8>, raw: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    for &b in raw {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x09 => out.extend_from_slice(b"\\t"),
+            0x0a => out.extend_from_slice(b"\\n"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0d => out.extend_from_slice(b"\\r"),
+            0x00..=0x1f => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]),
+            0x20..=0x7f => out.push(b),
+            0x80..=0xff => { out.push(0xC0 | (b >> 6)); out.push(0x80 | (b & 0x3F)); }
+        }
+    }
+    out.push(b'"');
+}
+
 #[inline(always)]
 fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
     let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_tb {
-        write_escaped_ascii(out, raw);
+        if crate::simd::is_ascii_simd(raw) {
+            write_escaped_ascii(out, raw);
+        } else {
+            *all_ascii = false;
+            write_escaped_latin1(out, raw);
+        }
     } else {
         *all_ascii = false;
         write_escaped_utf16(out, raw);
@@ -1229,7 +1255,11 @@ fn stringify_prop_general(
         let ptr = val.as_ptr().unwrap();
         let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
         if !is_tb {
-            write_escaped_ascii(out, raw);
+            if crate::simd::is_ascii_simd(raw) {
+                write_escaped_ascii(out, raw);
+            } else {
+                write_escaped_latin1(out, raw);
+            }
         } else {
             write_escaped_utf16(out, raw);
         }
@@ -1251,7 +1281,11 @@ fn stringify_prop_general(
             let p = crate::coerce::to_primitive(vm, val, crate::coerce::PrimHint::String)?;
             if p.is_string() {
                 let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, p.as_ptr().unwrap()) };
-                if !is_tb { write_escaped_ascii(out, raw); } else { write_escaped_utf16(out, raw); }
+                if !is_tb {
+                    if crate::simd::is_ascii_simd(raw) { write_escaped_ascii(out, raw); } else { write_escaped_latin1(out, raw); }
+                } else {
+                    write_escaped_utf16(out, raw);
+                }
             } else {
                 let s = crate::coerce::to_string_val(vm, p)?;
                 write_escaped_ascii(out, s.as_bytes());

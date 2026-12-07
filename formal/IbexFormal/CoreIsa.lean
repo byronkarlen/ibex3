@@ -410,6 +410,18 @@ def evalStep (st : CoreState) : StepResult :=
             | .bitAndI8N =>
               let imm := readI8 fn.code (pcNat + 3)
               execUnary st fn.code pcNat 4 (fun v => evalBitAndI8N v imm)
+            | .shlI8 =>
+              let imm := Int.ofNat (byteAt fn.code (pcNat + 3))
+              execUnary st fn.code pcNat 4 (fun v => evalShl v (.num imm))
+            | .shrI8 =>
+              let imm := Int.ofNat (byteAt fn.code (pcNat + 3))
+              execUnary st fn.code pcNat 4 (fun v => evalShr v (.num imm))
+            | .ushrI8 =>
+              let imm := Int.ofNat (byteAt fn.code (pcNat + 3))
+              execUnary st fn.code pcNat 4 (fun v => evalUShr v (.num imm))
+            | .bitAndU16N =>
+              let imm := Int.ofNat (byteAt fn.code (pcNat + 3) + byteAt fn.code (pcNat + 4) * 256)
+              execUnary st fn.code pcNat 5 (fun v => evalBitAndI8N v imm)
 
             -- Comparisons
             | .eq =>
@@ -454,6 +466,14 @@ def evalStep (st : CoreState) : StepResult :=
             | .jstrictNeq =>
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump2 st fn.code pcNat 5 tgt (fun a b => !evalStrictEq a b)
+            | .jstrictEqI8 =>
+              let imm := readI8 fn.code (pcNat + 2)
+              let tgt := st.pc + readI16 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 5 tgt (fun v => evalStrictEq v (.num imm))
+            | .jstrictNeqI8 =>
+              let imm := readI8 fn.code (pcNat + 2)
+              let tgt := st.pc + readI16 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 5 tgt (fun v => !evalStrictEq v (.num imm))
             | .incAndJLessN =>
               let ra := byteAt fn.code (pcNat + 1)
               let rb := byteAt fn.code (pcNat + 2)
@@ -797,8 +817,13 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hfall rfl)
-  | addI8N | bitAndI8N =>
+  | addI8N | bitAndI8N | shlI8 | shrI8 | ushrI8 =>
     exact execUnary_safe st hfn hver hsz hstack st.pc.toNat 4 _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hfall rfl)
+  | bitAndU16N =>
+    exact execUnary_safe st hfn hver hsz hstack st.pc.toNat 5 _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hfall rfl)
@@ -825,6 +850,12 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
   | jtrue | jfalse =>
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 4 _ _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hjump _ (by simp [jumpTarget?, hpcEq]))
+      (hfall rfl)
+  | jstrictEqI8 | jstrictNeqI8 =>
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 5 _ _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hjump _ (by simp [jumpTarget?, hpcEq]))
       (hfall rfl)
@@ -908,7 +939,7 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
   | newArray | newArrayWithBuffer | arrayPush | getLength
   | putOwnBySlot | newObjectWithProto | deleteById | deleteByVal
   | setClosureUpval | getUpval | newCell | loadCell | storeCell
-  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | newRestArray
+  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | callProp1 | callProp2 | newRestArray
   | instanceOf | inOp =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 

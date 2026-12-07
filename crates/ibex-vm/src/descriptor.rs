@@ -835,7 +835,7 @@ pub fn builtin_define_property(
                 } else if was_dict {
                     vm.sync_epoch_and_caches();
                 }
-            } else if is_proto && new_is_acc {
+            } else if is_proto {
                 vm.shapes.bump_proto_epoch();
                 vm.sync_epoch_and_caches();
             }

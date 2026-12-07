@@ -142,11 +142,12 @@ pub(crate) fn is_plain_fast_regexp_replace(vm: &mut Vm, rx: Value) -> bool {
         return false;
     }
     let ptr = rx.as_ptr().unwrap();
-    let (proto, props, cid, flags, last_index) = unsafe {
+    let (proto, props, cid, flags, last_index, frozen) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
-        (c.proto, c.props, c.header.extra, c.flags, c.last_index)
+        (c.proto, c.props, c.header.extra, c.flags, c.last_index, c.header.is_frozen_cell())
     };
-    if proto != vm.roots.intrinsics.regexp_proto
+    if frozen
+        || proto != vm.roots.intrinsics.regexp_proto
         || !props.is_null()
         || ((flags & crate::regexp::FLAG_Y) != 0 && last_index.as_smi().is_none())
     {
@@ -166,11 +167,11 @@ fn is_plain_fast_regexp(vm: &mut Vm, rx: Value) -> bool {
         return false;
     }
     let ptr = rx.as_ptr().unwrap();
-    let (proto, props) = unsafe {
+    let (proto, props, frozen) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
-        (c.proto, c.props)
+        (c.proto, c.props, c.header.is_frozen_cell())
     };
-    if proto != vm.roots.intrinsics.regexp_proto || !props.is_null() {
+    if frozen || proto != vm.roots.intrinsics.regexp_proto || !props.is_null() {
         return false;
     }
     let rp = Value::from_object(proto);

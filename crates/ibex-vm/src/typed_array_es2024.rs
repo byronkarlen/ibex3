@@ -764,8 +764,14 @@ pub fn regexp_define_own_prop(
 }
 
 pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Result<(), Value> {
-    let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).props };
+    let (hdr, props) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell);
+        (c.header, c.props)
+    };
     if vm.roots.atoms.get_str(atom) == "lastIndex" {
+        if hdr.is_frozen_cell() {
+            return Err(vm.make_type_error("Cannot assign to read only property 'lastIndex'"));
+        }
         if !props.is_null() {
             let ps = unsafe {
                 (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))

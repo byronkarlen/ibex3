@@ -690,17 +690,17 @@ pub(crate) fn fast_object_assign_object(
             let s_raw = cage.add(src_live.raw() as usize);
             let s_ov_ptr = (*(s_raw as *const ObjectCell)).overflow;
             let s_inline = s_raw.add(core::mem::size_of::<ObjectCell>()) as *const SmallValue;
-            let s_ov = if !s_ov_ptr.is_null() {
-                cage.add(s_ov_ptr.raw() as usize)
-                    .add(core::mem::size_of::<SmallValueArrayCell>())
-                    as *const SmallValue
+            let (s_ov, s_ov_len) = if !s_ov_ptr.is_null() {
+                let p = cage.add(s_ov_ptr.raw() as usize);
+                let len = (*(p as *const SmallValueArrayCell)).len as usize;
+                (p.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue, len)
             } else {
-                core::ptr::null()
+                (core::ptr::null(), 0)
             };
             for i in 0..prop_count {
                 let sv = if i < src_icap {
                     *s_inline.add(i)
-                } else if !s_ov.is_null() {
+                } else if !s_ov.is_null() && (i - src_icap) < s_ov_len {
                     *s_ov.add(i - src_icap)
                 } else {
                     SmallValue::EMPTY

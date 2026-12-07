@@ -276,6 +276,7 @@ pub(crate) fn assign_cache_precheck(
         || tgt_hdr.is_frozen_cell()
         || vm.shapes.is_dict(tgt_hdr.extra)
         || vm.shapes.has_accessor(tgt_hdr.extra)
+        || crate::es2024_ops::boxed_string_indices(vm, tgt_val).is_some()
     {
         return None;
     }
@@ -1438,7 +1439,7 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         return Some(res);
     }
     // target != recv: fast-path non-accessor own / plain-proto-chain / absent reads (receiver unused).
-    if crate::es2024_ops::boxed_string_atom(vm, target, atom).is_some() {
+    if crate::es2024_ops::boxed_string_key(vm, target, atom).is_some() {
         return None;
     }
     if let Some(desc) = vm.shapes.lookup(sh, atom) {
@@ -1462,7 +1463,7 @@ pub(crate) fn try_reflect_get_fast_and_cache(
         }
         let chdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const ibex_heap::CellHeader) };
         if chdr.kind() != Some(ibex_heap::CellKind::Object)
-            || crate::es2024_ops::boxed_string_atom(vm, Value::from_object(cur), atom).is_some()
+            || crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom).is_some()
         {
             return None;
         }

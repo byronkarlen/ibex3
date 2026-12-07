@@ -312,7 +312,7 @@ static int ibex_try_object_assign_fast(
         if (sv_arg == ETAG_UNDEFINED || sv_arg == ETAG_NULL) continue;
         if (__builtin_expect((sv_arg & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
         uint32_t src_off = (uint32_t)sv_arg;
-        if (src_off == dst_off) continue;
+        if (src_off == dst_off) { if (cur_dsh == vm->empty_shape_id) continue; return 0; }
         const uint8_t *src = cage + src_off;
         uint64_t shdr; memcpy(&shdr, src, 8);
         uint32_t smeta = (uint32_t)shdr;
@@ -772,7 +772,7 @@ int ibex_try_array_append_dense_array(
                 memcpy(dst, &nmeta, 4);
                 memcpy(dst + 4, &slen, 4);
                 memcpy(dst + 12, &np, 4);
-                if (dst_off < vm->nursery_start) check_write_barrier(vm, cage, dst_off, np);
+                check_write_barrier(vm, cage, dst_off, np);
                 *out_len = slen;
                 return 1;
             }
@@ -816,7 +816,7 @@ int ibex_try_array_append_dense_array(
                 memcpy(nds + dlen, ss, (size_t)slen * 8u);
                 memcpy(dst + 12, &np, 4);
                 memcpy(dst + 4, &nlen, 4);
-                if (dst_off < vm->nursery_start) check_write_barrier(vm, cage, dst_off, np);
+                check_write_barrier(vm, cage, dst_off, np);
                 *out_len = nlen;
                 return 1;
             }

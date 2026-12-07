@@ -294,10 +294,10 @@ static int ibex_try_str_substr_fast(
         if (slow_args[0] >= FIRST_TAG_BITS) return 0;
         double d = u64_to_f64(slow_args[0]);
         if (isnan(d)) start = 0;
-        else if (!isfinite(d)) start = (d < 0.0) ? 0 : (int64_t)slen;
-        else start = (int64_t)trunc(d);
+        else if (d <= -(double)slen) start = 0;
+        else if (d >= (double)slen) start = (int64_t)slen;
+        else { start = (int64_t)trunc(d); if (start < 0) start += (int64_t)slen; }
     }
-    if (start < 0) { start += (int64_t)slen; if (start < 0) start = 0; }
     if (start >= (int64_t)slen) {
         if (vm->empty_str == 0u) return 0;
         *out_res = PTAG_STRING | (uint64_t)vm->empty_str;
@@ -308,10 +308,7 @@ static int ibex_try_str_substr_fast(
         if (slow_args[1] >= FIRST_TAG_BITS) return 0;
         double d = u64_to_f64(slow_args[1]);
         if (isnan(d) || d <= 0.0) cnt = 0;
-        else if (isfinite(d)) {
-            int64_t req = (int64_t)trunc(d);
-            if (req < cnt) cnt = req;
-        }
+        else if (d < (double)cnt) cnt = (int64_t)trunc(d);
     }
     if (cnt <= 0) {
         if (vm->empty_str == 0u) return 0;
@@ -355,6 +352,8 @@ static int ibex_try_str_last_index_of_fast(
     const uint8_t *hd, *nd; uint32_t hlen, hb, nlen, nb;
     if (!str_raw_view(vm, cage, hc, hm, &hd, &hlen, &hb)
         || !str_raw_view(vm, cage, nc, nm, &nd, &nlen, &nb)) return 0;
+    if ((vm->fuel_remaining_u64 != UINT64_MAX && hlen > 256u) || hlen > 65536u
+        || (nlen > 1u && (uint64_t)hlen * (uint64_t)nlen > 65536ull)) return 0;
     uint32_t max_pos = hlen;
     if (slow_argc >= 2u && slow_args[1] != ETAG_UNDEFINED) {
         if (slow_args[1] >= FIRST_TAG_BITS) return 0;
@@ -398,6 +397,7 @@ static int ibex_try_regexp_test_global_fast(
     uint64_t *out_res
 ) {
     if (__builtin_expect(vm->fuel_remaining_u64 != UINT64_MAX
+                         || vm->regexp_replace_valid_epoch != vm->proto_epoch
                          || slow_argc < 1u
                          || (slow_this & PTAG_MASK) != PTAG_OBJECT
                          || (slow_args[0] & PTAG_MASK) != PTAG_STRING, 0)) return 0;
@@ -407,7 +407,7 @@ static int ibex_try_regexp_test_global_fast(
     memcpy(&rproto, re + 8, 4); memcpy(&rflags, re + 16, 4);
     memcpy(&rli, re + 20, 4); memcpy(&rprops, re + 24, 4);
     uint32_t cid = (uint32_t)(rhdr >> 32);
-    if (((uint32_t)rhdr & 0xffu) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
+    if (((uint32_t)rhdr & (0xffu | FLAG_FROZEN)) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
         || (rli & 7u) != STAG_SMI || (rflags & 1u) == 0u || (rflags & 32u) != 0u
         || cid >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[cid];
@@ -729,21 +729,21 @@ static int ibex_try_number_to_fixed_fast(
 ) {
     if (__builtin_expect(vm->gc_stress != 0u || slow_this >= FIRST_TAG_BITS, 0)) return 0;
     double x = u64_to_f64(slow_this);
-    if (!isfinite(x) || fabs(x) >= 1e12) return 0;
+    if (!isfinite(x) || fabs(x) >= 1e9) return 0;
     int32_t d = 0;
     if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
         if (slow_args[0] >= FIRST_TAG_BITS) return 0;
         double dd = u64_to_f64(slow_args[0]);
-        if (!isfinite(dd)) return 0;
+        if (!(dd > -1.0 && dd < 7.0)) return 0;
         d = (int32_t)trunc(dd);
-        if (d < 0 || d > 6) return 0;
     }
     static const double POW10_D[7] = { 1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6 };
     static const uint64_t POW10_U[7] = { 1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull, 1000000ull };
     double scaled = fabs(x) * POW10_D[d];
+    if (scaled >= 1e9) return 0;
     double fl = floor(scaled);
     double frac = scaled - fl;
-    if (fabs(frac - 0.5) < 1e-7) return 0;
+    if (fabs(frac - 0.5) < 1e-6) return 0;
     uint64_t iv = (uint64_t)(fl + (frac >= 0.5 ? 1.0 : 0.0));
     if (x < 0.0 && iv == 0ull) return 0;
     uint8_t buf[32];
@@ -799,7 +799,7 @@ static int ibex_try_str_search_fast(
     uint32_t rproto, rflags, rprops;
     memcpy(&rproto, re + 8, 4); memcpy(&rflags, re + 16, 4); memcpy(&rprops, re + 24, 4);
     uint32_t cid = (uint32_t)(rhdr >> 32);
-    if (((uint32_t)rhdr & 0xffu) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
+    if (((uint32_t)rhdr & (0xffu | FLAG_FROZEN)) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
         || (rflags & 32u) != 0u || cid >= vm->num_regexp_fast) return 0;
     const RegExpFastEntry *fe = &vm->regexp_fast[cid];
     if (fe->kind != 1u && fe->kind != 3u && fe->kind != 6u && fe->kind != 7u) return 0;
@@ -849,6 +849,7 @@ static int ibex_try_str_locale_compare_fast(
     const uint8_t *da, *db; uint32_t la, ba, lb, bb;
     if (!str_raw_view(vm, cage, sa, ma, &da, &la, &ba)
         || !str_raw_view(vm, cage, sb, mb, &db, &lb, &bb)) return 0;
+    if (vm->fuel_remaining_u64 != UINT64_MAX && (la > 256u || lb > 256u)) return 0;
     uint32_t ml = la < lb ? la : lb;
     int c = (ml > 0u) ? memcmp(da, db, ml) : 0;
     if (c < 0) *out_res = f64_to_u64(-1.0);
@@ -870,6 +871,7 @@ static int ibex_try_str_trim_start_fast(
     if ((sm & FLAG_TWO_BYTE) != 0u) return 0;
     const uint8_t *sd; uint32_t sl, sb;
     if (!str_raw_view(vm, cage, sc, sm, &sd, &sl, &sb)) return 0;
+    if (vm->fuel_remaining_u64 != UINT64_MAX && sl > 256u) return 0;
     uint32_t i = 0u;
     while (i < sl) {
         uint8_t c = sd[i];
@@ -928,8 +930,7 @@ int ibex_try_call_w16_fast(
             if (vm->dataview_shape_id != 0u && sh == vm->dataview_shape_id) {
                 *out_res = ETAG_TRUE; return 1;
             }
-            uint32_t proto; memcpy(&proto, o + 12, 4);
-            if (proto == vm->object_proto || proto == 0u) { *out_res = ETAG_FALSE; return 1; }
+            if (sh == vm->empty_shape_id) { *out_res = ETAG_FALSE; return 1; }
             return 0;
         }
         if (ck == CELL_ARRAY || ck == CELL_MAP || ck == CELL_SET || ck == CELL_WEAKMAP

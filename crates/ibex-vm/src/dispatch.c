@@ -645,8 +645,9 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         uint64_t ahdr; memcpy(&ahdr, arr, 8);
         uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
         if ((ameta & 0xffu) == CELL_ARRAY) {
-            uint32_t st_off, aprops; memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-            if (aprops != 0u) return 0;
+            uint32_t aproto, st_off, aprops;
+            memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+            if (aprops != 0u || (ameta & FLAG_ARRAY_HAS_INDEX_PROPS) != 0u || aproto != vm->array_proto) return 0;
             if (alen > 16u) {
                 return ibex_try_apply_from_char_code_fast(vm, cage, target, call_args[1], out_native_res) ? 2 : 0;
             }
@@ -682,8 +683,9 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
             for (uint32_t _ak = 0u; _ak <= 8u; _ak++) {
                 if (vm->args_shapes[_ak] == alen) { ak_found = _ak; break; }
             }
-            if (ak_found > 8u || ak_found > (ameta >> 16)) return 0;
+            if (ak_found > 8u || ak_found + 1u > (ameta >> 16)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
+            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
             new_args = apply_buf;
             new_argc = ak_found;
@@ -1257,7 +1259,8 @@ L_call_native_slow: {
                     NEXT_AT(slow_ret_ip);
                 }
             } else if (__builtin_expect(((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT)
-                || (nbid == 254u && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT), 0)) {
+                || (nbid == 254u && slow_argc == 3u && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT
+                    && (slow_args[2] & PTAG_MASK) == PTAG_OBJECT), 0)) {
                 /* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — C closure forwarding for call/apply/Reflect.apply */
                 uint64_t ftgt = (nbid == 254u) ? slow_args[0] : slow_this;
                 const uint64_t *fargs = (nbid == 254u) ? (slow_args + 1) : slow_args;

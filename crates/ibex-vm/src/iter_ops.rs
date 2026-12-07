@@ -1134,9 +1134,13 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
         vm.regexp_test_ok
     } else {
         let a_test = vm.roots.atoms.intern("test");
-        let rp = Value::from_object(vm.roots.intrinsics.regexp_proto);
-        let tfn = get_prop_by_atom(vm, rp, a_test);
-        let ok = is_builtin_fn(vm, tfn, BuiltinId::RegExpTest);
+        let rp_ptr = vm.roots.intrinsics.regexp_proto;
+        let rp_sh = unsafe { (*(vm.heap.ptr_to_raw(rp_ptr) as *const ObjectCell)).header.extra };
+        let test_builtin_ok = vm.shapes.lookup(rp_sh, a_test).is_some_and(|d| {
+            (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+                && is_builtin_fn(vm, crate::object::read_own_slot(vm, rp_ptr, d.slot), BuiltinId::RegExpTest)
+        });
+        let ok = test_builtin_ok && crate::regexp_es2024::refresh_regexp_proto_clean_epoch(vm);
         vm.regexp_test_epoch = cur_epoch;
         vm.regexp_test_ok = ok;
         ok

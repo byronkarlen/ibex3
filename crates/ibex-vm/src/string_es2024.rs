@@ -348,11 +348,32 @@ pub fn builtin_string_last_index_of(
     if nu.len() > su.len() {
         return Ok(Value::from_f64(-1.0));
     }
-    let start = max_start.min(su.len() - nu.len());
+    let nlen = nu.len();
+    let start = max_start.min(su.len() - nlen);
+    if nlen == 0 {
+        return Ok(Value::from_f64(start as f64));
+    }
+    let first = nu[0];
+    let last = nu[nlen - 1];
+    let mut cmp_budget = 0u64;
     for i in (0..=start).rev() {
-        if su[i..i + nu.len()] == nu[..] {
-            return Ok(Value::from_f64(i as f64));
+        cmp_budget += 1;
+        if su[i] == first && su[i + nlen - 1] == last {
+            cmp_budget += (nlen as u64) >> 2;
+            if nlen <= 2 || su[i + 1..i + nlen - 1] == nu[1..nlen - 1] {
+                if cmp_budget >= 64 {
+                    scope.vm().charge_runtime_fuel(cmp_budget >> 4).map_err(|_| Value::UNDEFINED)?;
+                }
+                return Ok(Value::from_f64(i as f64));
+            }
         }
+        if cmp_budget >= 4096 {
+            scope.vm().charge_runtime_fuel(cmp_budget >> 4).map_err(|_| Value::UNDEFINED)?;
+            cmp_budget = 0;
+        }
+    }
+    if cmp_budget >= 64 {
+        scope.vm().charge_runtime_fuel(cmp_budget >> 4).map_err(|_| Value::UNDEFINED)?;
     }
     Ok(Value::from_f64(-1.0))
 }
