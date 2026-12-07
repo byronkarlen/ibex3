@@ -979,12 +979,7 @@ impl<'a> Lower<'_, '_, 'a> {
             match operator.as_str() {
                 "&&" => self.ir.branch(Opcode::JFalse, &[old], end),
                 "||" => self.ir.branch(Opcode::JTrue, &[old], end),
-                "??" => {
-                    let rhs = self.ir.label();
-                    self.branch_nullish(old, rhs)?;
-                    self.ir.jump(end);
-                    self.ir.bind(rhs);
-                }
+                "??" => self.branch_not_nullish(old, end)?,
                 _ => unreachable!(),
             }
             self.expr_into(&expression.right, dst)?;

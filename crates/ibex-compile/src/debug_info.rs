@@ -1,7 +1,7 @@
 //! Source byte-offset to 1-based `(line, col)` index, optional Source Map v3 remapping,
 //! and compact `.ibc` line-table builder.
 
-use ibex_bc::LineEntry;
+use ibex_bc::{LineEntry, Opcode};
 use oxc_ast::ast::ClassElement;
 use oxc_span::GetSpan;
 
@@ -151,16 +151,56 @@ fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
     }
 }
 
+fn instruction_is_observable(instruction: &Instruction, pc: usize, labels: &[usize]) -> bool {
+    match instruction {
+        Instruction::Label(_) => false,
+        Instruction::Branch { op, target, .. } => {
+            let f = op.spec().flags;
+            if f.may_throw {
+                return true;
+            }
+            // Only backward branches trigger a fuel check at runtime.
+            f.has_fuel_check && labels.get(target.0).is_some_and(|&tgt| tgt <= pc)
+        }
+        Instruction::Bytes(b) => {
+            let mut off = 0usize;
+            while off < b.len() {
+                let Some(op) = Opcode::from_u8(b[off]) else {
+                    return true;
+                };
+                let spec = op.spec();
+                if spec.flags.may_throw || spec.flags.has_fuel_check {
+                    return true;
+                }
+                off += spec.byte_len as usize;
+            }
+            false
+        }
+    }
+}
+
 /// Materialize a deduplicated, sorted `Vec<LineEntry>` from finalized IR positions and spans.
+///
+/// Seeds PC 0 from `unit_start` (when present) and preserves exact `(line, col)` at every
+/// observable instruction (any instruction that may throw, call, or trigger a fuel/backedge
+/// check), omitting entries on pure non-throwing moves/loads/forward branches.
 pub(crate) fn build_line_table(
     positions: &[usize],
+    labels: &[usize],
     instructions: &[Instruction],
     spans: &[Option<u32>],
+    unit_start: Option<u32>,
     line_index: &LineIndex<'_>,
 ) -> Vec<LineEntry> {
     let mut entries: Vec<LineEntry> = Vec::new();
     let mut last_offset = u32::MAX;
     let mut last_lc = (0u32, 0u32);
+    if let Some(start_off) = unit_start {
+        let (line, col) = line_index.line_col(start_off);
+        last_offset = start_off;
+        last_lc = (line, col);
+        entries.push(LineEntry { pc: 0, line, col });
+    }
     for (index, instruction) in instructions.iter().enumerate() {
         let emits_code = match instruction {
             Instruction::Label(_) => false,
@@ -174,6 +214,9 @@ pub(crate) fn build_line_table(
             continue;
         };
         let pc = positions[index] as u32;
+        if !entries.is_empty() && !instruction_is_observable(instruction, pc as usize, labels) {
+            continue;
+        }
         let (line, col) = if offset == last_offset {
             last_lc
         } else {

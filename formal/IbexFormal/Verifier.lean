@@ -115,6 +115,58 @@ inductive Opcode where
   | bitAndU16N
   | callProp1
   | callProp2
+  -- Compact narrow encodings & fused density opcodes (IBC v2, 0x70..=0xA2)
+  | loadOne
+  | loadI16
+  | loadStr8
+  | loadStr16
+  | jmp8
+  | jtrue8
+  | jfalse8
+  | jless8
+  | jlessN8
+  | jleN8
+  | jstrictEq8
+  | jstrictNeq8
+  | incAndJLessN8
+  | jstrictEqI8_8
+  | jstrictNeqI8_8
+  | getById8
+  | putById8
+  | getGlobalById8
+  | putGlobalById8
+  | callProp0_8
+  | callProp1_8
+  | callProp2_8
+  | newObjectWithBuffer8
+  | newArrayWithBuffer8
+  | newArray8
+  | newClosure0
+  | newClosure0_8
+  | newClosure8
+  | newClosure1_8
+  | getUpvals
+  | jTypeOf
+  | jTypeOf8
+  | throwError
+  | throwError8
+  | iterOpen
+  | iterNext
+  | iterNext8
+  | iterClose
+  | requireObject
+  | getByIdx
+  | getByIdx16
+  | putByIdx
+  | putByIdx16
+  | jNullish
+  | jNullish8
+  | jNotNullish
+  | jNotNullish8
+  | callThis0
+  | callThis1
+  | callThis2
+  | defineOwn
   deriving DecidableEq, Repr
 
 /-- Exact byte-to-opcode decoding matching `Opcode::from_u8`. -/
@@ -216,34 +268,94 @@ def Opcode.fromUInt8 (b : UInt8) : Option Opcode :=
   | 0x63 => some .bitAndU16N
   | 0x64 => some .callProp1
   | 0x65 => some .callProp2
+  | 0x70 => some .loadOne
+  | 0x71 => some .loadI16
+  | 0x72 => some .loadStr8
+  | 0x73 => some .loadStr16
+  | 0x74 => some .jmp8
+  | 0x75 => some .jtrue8
+  | 0x76 => some .jfalse8
+  | 0x77 => some .jless8
+  | 0x78 => some .jlessN8
+  | 0x79 => some .jleN8
+  | 0x7A => some .jstrictEq8
+  | 0x7B => some .jstrictNeq8
+  | 0x7C => some .incAndJLessN8
+  | 0x7D => some .jstrictEqI8_8
+  | 0x7E => some .jstrictNeqI8_8
+  | 0x7F => some .getById8
+  | 0x80 => some .putById8
+  | 0x81 => some .getGlobalById8
+  | 0x82 => some .putGlobalById8
+  | 0x83 => some .callProp0_8
+  | 0x84 => some .callProp1_8
+  | 0x85 => some .callProp2_8
+  | 0x86 => some .newObjectWithBuffer8
+  | 0x87 => some .newArrayWithBuffer8
+  | 0x88 => some .newArray8
+  | 0x89 => some .newClosure0
+  | 0x8A => some .newClosure0_8
+  | 0x8B => some .newClosure8
+  | 0x8C => some .newClosure1_8
+  | 0x8D => some .getUpvals
+  | 0x8E => some .jTypeOf
+  | 0x8F => some .jTypeOf8
+  | 0x90 => some .throwError
+  | 0x91 => some .throwError8
+  | 0x92 => some .iterOpen
+  | 0x93 => some .iterNext
+  | 0x94 => some .iterNext8
+  | 0x95 => some .iterClose
+  | 0x96 => some .requireObject
+  | 0x97 => some .getByIdx
+  | 0x98 => some .getByIdx16
+  | 0x99 => some .putByIdx
+  | 0x9A => some .putByIdx16
+  | 0x9B => some .jNullish
+  | 0x9C => some .jNullish8
+  | 0x9D => some .jNotNullish
+  | 0x9E => some .jNotNullish8
+  | 0x9F => some .callThis0
+  | 0xA0 => some .callThis1
+  | 0xA1 => some .callThis2
+  | 0xA2 => some .defineOwn
   | _ => none
 
 /-- Exact encoded byte width (including 1-byte opcode), matching `Opcode::byte_len`. -/
 def Opcode.byteLen : Opcode → Nat
   | .retUndef => 1
-  | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero
-  | .loadGlobal | .loadThis | .throw => 2
-  | .mov | .loadI8 | .neg | .bitNot | .not | .typeOf | .jmp | .newObject
+  | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero | .loadOne
+  | .loadGlobal | .loadThis | .throw | .jmp8 | .requireObject => 2
+  | .mov | .loadI8 | .loadStr8 | .neg | .bitNot | .not | .typeOf | .jmp | .newObject
+  | .jtrue8 | .jfalse8 | .jNullish8 | .jNotNullish8
+  | .newObjectWithBuffer8 | .newArrayWithBuffer8 | .newArray8 | .newClosure0_8
+  | .throwError8 | .iterOpen | .iterClose
   | .arrayPush | .getLength | .getUpval | .newCell | .loadCell | .storeCell
   | .call0 | .newRestArray => 3
-  | .loadConstF64 | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN
+  | .loadI16 | .loadStr16 | .loadConstF64 | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN
   | .mod | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr | .addI8N
   | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
-  | .jtrue | .jfalse | .newObjectWithBuffer | .getByVal | .putByVal | .newArray
+  | .jtrue | .jfalse | .jNullish | .jNotNullish
+  | .jless8 | .jlessN8 | .jleN8 | .jstrictEq8 | .jstrictNeq8 | .incAndJLessN8
+  | .jstrictEqI8_8 | .jstrictNeqI8_8 | .jTypeOf8
+  | .getGlobalById8 | .putGlobalById8
+  | .newObjectWithBuffer | .getByVal | .putByVal | .getByIdx | .putByIdx | .newArray
   | .newArrayWithBuffer | .putOwnBySlot | .newObjectWithProto | .deleteByVal
-  | .setClosureUpval | .call | .call1 | .construct | .instanceOf | .inOp => 4
+  | .newClosure0 | .newClosure8 | .newClosure1_8 | .getUpvals | .throwError
+  | .setClosureUpval | .call | .call1 | .callThis0 | .construct | .instanceOf | .inOp => 4
   | .jmp32 | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
-  | .jstrictEqI8 | .jstrictNeqI8 | .bitAndU16N
+  | .jstrictEqI8 | .jstrictNeqI8 | .jTypeOf | .iterNext8 | .bitAndU16N
+  | .getById8 | .putById8 | .callProp0_8 | .getByIdx16 | .putByIdx16 | .defineOwn
   | .getGlobalById | .putGlobalById | .deleteById | .newClosure
-  | .newClosure1 | .call2 => 5
+  | .newClosure1 | .call2 | .callThis1 => 5
   | .loadI32 | .loadStr | .getById | .putById | .callBuiltin
-  | .call3 | .callProp0 => 6
-  | .callProp1 => 7
+  | .call3 | .callThis2 | .callProp0 | .callProp1_8 | .iterNext => 6
+  | .callProp1 | .callProp2_8 => 7
   | .callProp2 => 8
 
 /-- Instructions that do not fall through to `pc + op.byteLen`. -/
 def Opcode.isTerminator : Opcode → Bool
-  | .ret | .retUndef | .throw | .jmp | .jmp32 => true
+  | .ret | .retUndef | .throw | .throwError | .throwError8 | .jmp | .jmp8 | .jmp32 => true
   | _ => false
 
 theorem Opcode.byteLen_pos (op : Opcode) : 0 < op.byteLen := by
@@ -264,35 +376,51 @@ inductive RegPattern where
   | r12345
   | callWin
   | builtinWin
+  | rangeWin
   deriving DecidableEq, Repr
 
 def Opcode.regPattern : Opcode → RegPattern
-  | .retUndef | .jmp | .jmp32 => .none
-  | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero
-  | .loadGlobal | .loadThis | .throw | .loadI8 | .newObject | .loadI32
-  | .loadConstF64 | .loadStr | .jtrue | .jfalse | .jstrictEqI8 | .jstrictNeqI8
-  | .newObjectWithBuffer | .newArray | .newArrayWithBuffer | .getGlobalById | .putGlobalById
-  | .newClosure | .getUpval | .newRestArray => .r1
-  | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength
+  | .retUndef | .jmp | .jmp8 | .jmp32 | .throwError | .throwError8 => .none
+  | .ret | .loadUndef | .loadNull | .loadTrue | .loadFalse | .loadZero | .loadOne
+  | .loadGlobal | .loadThis | .throw | .requireObject | .iterClose
+  | .loadI8 | .loadI16 | .newObject | .loadI32
+  | .loadConstF64 | .loadStr | .loadStr8 | .loadStr16
+  | .jtrue | .jtrue8 | .jfalse | .jfalse8 | .jNullish | .jNullish8 | .jNotNullish | .jNotNullish8
+  | .jstrictEqI8 | .jstrictEqI8_8 | .jstrictNeqI8 | .jstrictNeqI8_8 | .jTypeOf | .jTypeOf8
+  | .newObjectWithBuffer | .newObjectWithBuffer8 | .newArray | .newArray8
+  | .newArrayWithBuffer | .newArrayWithBuffer8
+  | .getGlobalById | .getGlobalById8 | .putGlobalById | .putGlobalById8
+  | .newClosure | .newClosure8 | .newClosure0 | .newClosure0_8 | .getUpval | .newRestArray => .r1
+  | .mov | .neg | .bitNot | .not | .typeOf | .arrayPush | .getLength | .iterOpen
   | .newCell | .loadCell | .storeCell | .addI8N | .bitAndI8N | .shlI8 | .shrI8 | .ushrI8 | .bitAndU16N
-  | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
-  | .getById | .putById | .newObjectWithProto | .deleteById
-  | .call0 | .callProp0 => .r12
-  | .putOwnBySlot | .setClosureUpval => .r13
+  | .jless | .jless8 | .jlessN | .jlessN8 | .jleN | .jleN8
+  | .jstrictEq | .jstrictEq8 | .jstrictNeq | .jstrictNeq8 | .incAndJLessN | .incAndJLessN8
+  | .getById | .getById8 | .putById | .putById8
+  | .getByIdx | .getByIdx16 | .putByIdx | .putByIdx16
+  | .newObjectWithProto | .deleteById
+  | .call0 | .callProp0 | .callProp0_8 => .r12
+  | .putOwnBySlot | .setClosureUpval | .newClosure1_8 => .r13
   | .newClosure1 => .r14
   | .add | .addN | .sub | .subN | .mul | .mulN | .div | .divN | .mod
   | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr
   | .eq | .neq | .strictEq | .strictNeq | .lt | .le | .gt | .ge
   | .getByVal | .putByVal | .deleteByVal | .instanceOf | .inOp
-  | .call1 | .callProp1 => .r123
-  | .call2 | .callProp2 => .r1234
-  | .call3 => .r12345
+  | .iterNext | .iterNext8 | .defineOwn
+  | .call1 | .callThis0 | .callProp1 | .callProp1_8 => .r123
+  | .call2 | .callThis1 | .callProp2 | .callProp2_8 => .r1234
+  | .call3 | .callThis2 => .r12345
   | .call | .construct => .callWin
   | .callBuiltin => .builtinWin
+  | .getUpvals => .rangeWin
 
 /-- Read byte at `idx` as `Nat`, returning `0` if out of bounds. -/
 def byteAt (code : Array UInt8) (idx : Nat) : Nat :=
   (code.getD idx 0).toNat
+
+/-- Decode signed 8-bit integer at `off` in `code`. -/
+def readI8 (code : Array UInt8) (off : Nat) : Int :=
+  let b := byteAt code off
+  if b < 128 then (b : Int) else (b : Int) - 256
 
 /-- Decode little-endian signed 16-bit integer at `off` in `code`. -/
 def readI16 (code : Array UInt8) (off : Nat) : Int :=
@@ -335,6 +463,10 @@ def decodedRegs (code : Array UInt8) (pc : Nat) (op : Opcode) : List Nat :=
       let base := byteAt code (pc + 4)
       let argc := byteAt code (pc + 5)
       dst :: (List.range argc).map (base + ·)
+  | .rangeWin =>
+      let dst := byteAt code (pc + 1)
+      let count := byteAt code (pc + 3)
+      dst :: (List.range count).map (dst + ·)
 
 /-- O(1) per-instruction register bounds check matching `verify_function` in `verify.rs`. -/
 def checkInstRegs (code : Array UInt8) (pc : Nat) (op : Opcode) (numRegs : Nat) : Bool :=
@@ -365,6 +497,10 @@ def checkInstRegs (code : Array UInt8) (pc : Nat) (op : Opcode) (numRegs : Nat) 
   | .builtinWin =>
       byteAt code (pc + 1) < numRegs &&
       byteAt code (pc + 4) + byteAt code (pc + 5) ≤ numRegs
+  | .rangeWin =>
+      byteAt code (pc + 1) < numRegs &&
+      0 < byteAt code (pc + 3) &&
+      byteAt code (pc + 1) + byteAt code (pc + 3) ≤ numRegs
 
 /-- Soundness of the O(1) register check: every decoded register (including call windows) is `< numRegs`. -/
 theorem checkInstRegs_sound (code : Array UInt8) (pc : Nat) (op : Opcode) (numRegs : Nat)
@@ -420,15 +556,28 @@ theorem checkInstRegs_sound (code : Array UInt8) (pc : Nat) (op : Opcode) (numRe
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     simp only [List.mem_cons, List.mem_map, List.mem_range] at hr
     rcases hr with rfl | ⟨i, hi, rfl⟩ <;> omega
+  | rangeWin =>
+    intro h r hr
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [List.mem_cons, List.mem_map, List.mem_range] at hr
+    rcases hr with rfl | ⟨i, hi, rfl⟩ <;> omega
 
 /-- Decoded jump target (relative to instruction start `pc`), matching `verify.rs`. -/
 def jumpTarget? (code : Array UInt8) (pc : Nat) (op : Opcode) : Option Int :=
   match op with
   | .jmp => some ((pc : Int) + readI16 code (pc + 1))
+  | .jmp8 => some ((pc : Int) + readI8 code (pc + 1))
   | .jmp32 => some ((pc : Int) + readI32 code (pc + 1))
-  | .jtrue | .jfalse => some ((pc : Int) + readI16 code (pc + 2))
-  | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN | .jstrictEqI8 | .jstrictNeqI8 =>
+  | .jtrue | .jfalse | .jNullish | .jNotNullish => some ((pc : Int) + readI16 code (pc + 2))
+  | .jtrue8 | .jfalse8 | .jNullish8 | .jNotNullish8 => some ((pc : Int) + readI8 code (pc + 2))
+  | .jless | .jlessN | .jleN | .jstrictEq | .jstrictNeq | .incAndJLessN
+  | .jstrictEqI8 | .jstrictNeqI8 | .jTypeOf =>
       some ((pc : Int) + readI16 code (pc + 3))
+  | .jless8 | .jlessN8 | .jleN8 | .jstrictEq8 | .jstrictNeq8 | .incAndJLessN8
+  | .jstrictEqI8_8 | .jstrictNeqI8_8 | .jTypeOf8 =>
+      some ((pc : Int) + readI8 code (pc + 3))
+  | .iterNext => some ((pc : Int) + readI16 code (pc + 4))
+  | .iterNext8 => some ((pc : Int) + readI8 code (pc + 4))
   | _ => none
 
 /-- Structurally recursive linear instruction-stream boundary decoder.
@@ -517,9 +666,11 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   | 571 => argc == 3
   | 572 => argc == 2 || argc == 3
   | 574 => argc == 2
+  | 575 => argc == 2
   | _ => false
 
-/-- Check that any `CallBuiltin` instruction at boundary `pc` targets an allowlisted `(bid, argc)`. -/
+/-- Check that any `CallBuiltin` instruction at boundary `pc` targets an allowlisted `(bid, argc)`,
+    and that `JTypeOf`/`ThrowError`/`IterClose`/`DefineOwn` immediate tags/flags are in range. -/
 def checkBuiltinAt (code : Array UInt8) (pc : Nat) : Bool :=
   if hlt : pc < code.size then
     match Opcode.fromUInt8 code[pc] with
@@ -528,6 +679,10 @@ def checkBuiltinAt (code : Array UInt8) (pc : Nat) : Bool :=
       isAllowedCallBuiltin
         (byteAt code (pc + 2) + byteAt code (pc + 3) * 256)
         (byteAt code (pc + 5))
+    | some .jTypeOf | some .jTypeOf8 => byteAt code (pc + 2) % 128 ≤ 8
+    | some .throwError | some .throwError8 => byteAt code (pc + 1) < 5
+    | some .iterClose => byteAt code (pc + 2) ≤ 1
+    | some .defineOwn => byteAt code (pc + 4) < 64 && byteAt code (pc + 4) % 4 != 3
     | some _ => true
   else false
 

@@ -62,14 +62,23 @@ def CoreVal.toInt32 (v : CoreVal) : Int32 :=
   | some n => Int32.ofInt n
   | none => 0
 
-/-- Decode a signed 8-bit immediate byte from `code` at `off`. -/
-def readI8 (code : Array UInt8) (off : Nat) : Int :=
-  let b := byteAt code off
-  if b < 128 then (b : Int) else (b : Int) - 256
-
 /-- Decode a little-endian unsigned 16-bit immediate from `code` at `off`. -/
 def readU16 (code : Array UInt8) (off : Nat) : Nat :=
   byteAt code off + byteAt code (off + 1) * 256
+
+/-- Evaluate `JTypeOf` tag matching over `CoreVal` (matching `inline_typeof_matches`). -/
+def evalTypeOfMatches (v : CoreVal) (tag : Nat) : Bool :=
+  let raw := tag % 128
+  let neg := tag ≥ 128
+  let hit := match raw with
+    | 0 => match v with | .undef => true | _ => false
+    | 1 => match v with | .null => true | _ => false
+    | 2 => match v with | .bool _ => true | _ => false
+    | 3 => match v with | .num _ | .nan => true | _ => false
+    | 7 => match v with | .closure _ => true | _ => false
+    | 8 => match v with | .closure _ => true | _ => false
+    | _ => false
+  if neg then !hit else hit
 
 def evalAdd (a b : CoreVal) : CoreVal :=
   match a.toNum, b.toNum with
@@ -362,8 +371,12 @@ def evalStep (st : CoreState) : StepResult :=
               execLoad st fn.code pcNat 2 (.bool false)
             | .loadZero =>
               execLoad st fn.code pcNat 2 (.num 0)
+            | .loadOne =>
+              execLoad st fn.code pcNat 2 (.num 1)
             | .loadI8 =>
               execLoad st fn.code pcNat 3 (.num (readI8 fn.code (pcNat + 2)))
+            | .loadI16 =>
+              execLoad st fn.code pcNat 4 (.num (readI16 fn.code (pcNat + 2)))
             | .loadI32 =>
               execLoad st fn.code pcNat 6 (.num (readI32 fn.code (pcNat + 2)))
             | .loadConstF64 =>
@@ -445,35 +458,84 @@ def evalStep (st : CoreState) : StepResult :=
             | .jmp =>
               let tgt := st.pc + readI16 fn.code (pcNat + 1)
               .cont { st with pc := tgt }
+            | .jmp8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 1)
+              .cont { st with pc := tgt }
             | .jmp32 =>
               let tgt := st.pc + readI32 fn.code (pcNat + 1)
               .cont { st with pc := tgt }
             | .jtrue =>
               let tgt := st.pc + readI16 fn.code (pcNat + 2)
               execCondJump1 st fn.code pcNat 4 tgt CoreVal.isTruthy
+            | .jtrue8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 3 tgt CoreVal.isTruthy
             | .jfalse =>
               let tgt := st.pc + readI16 fn.code (pcNat + 2)
               execCondJump1 st fn.code pcNat 4 tgt (fun v => !v.isTruthy)
+            | .jfalse8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 3 tgt (fun v => !v.isTruthy)
+            | .jNullish =>
+              let tgt := st.pc + readI16 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 4 tgt (fun v => v == .undef || v == .null)
+            | .jNullish8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 3 tgt (fun v => v == .undef || v == .null)
+            | .jNotNullish =>
+              let tgt := st.pc + readI16 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 4 tgt (fun v => v != .undef && v != .null)
+            | .jNotNullish8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 2)
+              execCondJump1 st fn.code pcNat 3 tgt (fun v => v != .undef && v != .null)
             | .jless | .jlessN =>
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump2 st fn.code pcNat 5 tgt evalLt
+            | .jless8 | .jlessN8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump2 st fn.code pcNat 4 tgt evalLt
             | .jleN =>
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump2 st fn.code pcNat 5 tgt evalLe
+            | .jleN8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump2 st fn.code pcNat 4 tgt evalLe
             | .jstrictEq =>
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump2 st fn.code pcNat 5 tgt evalStrictEq
+            | .jstrictEq8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump2 st fn.code pcNat 4 tgt evalStrictEq
             | .jstrictNeq =>
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump2 st fn.code pcNat 5 tgt (fun a b => !evalStrictEq a b)
+            | .jstrictNeq8 =>
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump2 st fn.code pcNat 4 tgt (fun a b => !evalStrictEq a b)
             | .jstrictEqI8 =>
               let imm := readI8 fn.code (pcNat + 2)
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump1 st fn.code pcNat 5 tgt (fun v => evalStrictEq v (.num imm))
+            | .jstrictEqI8_8 =>
+              let imm := readI8 fn.code (pcNat + 2)
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 4 tgt (fun v => evalStrictEq v (.num imm))
             | .jstrictNeqI8 =>
               let imm := readI8 fn.code (pcNat + 2)
               let tgt := st.pc + readI16 fn.code (pcNat + 3)
               execCondJump1 st fn.code pcNat 5 tgt (fun v => !evalStrictEq v (.num imm))
+            | .jstrictNeqI8_8 =>
+              let imm := readI8 fn.code (pcNat + 2)
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 4 tgt (fun v => !evalStrictEq v (.num imm))
+            | .jTypeOf =>
+              let tag := byteAt fn.code (pcNat + 2)
+              let tgt := st.pc + readI16 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 5 tgt (fun v => evalTypeOfMatches v tag)
+            | .jTypeOf8 =>
+              let tag := byteAt fn.code (pcNat + 2)
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              execCondJump1 st fn.code pcNat 4 tgt (fun v => evalTypeOfMatches v tag)
             | .incAndJLessN =>
               let ra := byteAt fn.code (pcNat + 1)
               let rb := byteAt fn.code (pcNat + 2)
@@ -489,6 +551,22 @@ def evalStep (st : CoreState) : StepResult :=
                   | .error e => .error e
                   | .ok regs' =>
                     let nextPc := if evalLt va' vb then tgt else st.pc + 5
+                    .cont { st with pc := nextPc, regs := regs' }
+            | .incAndJLessN8 =>
+              let ra := byteAt fn.code (pcNat + 1)
+              let rb := byteAt fn.code (pcNat + 2)
+              let tgt := st.pc + readI8 fn.code (pcNat + 3)
+              match readReg st.regs ra with
+              | .error e => .error e
+              | .ok va =>
+                match readReg st.regs rb with
+                | .error e => .error e
+                | .ok vb =>
+                  let va' := evalAddI8N va 1
+                  match writeReg st.regs ra va' with
+                  | .error e => .error e
+                  | .ok regs' =>
+                    let nextPc := if evalLt va' vb then tgt else st.pc + 4
                     .cont { st with pc := nextPc, regs := regs' }
 
             -- Closures & calls across frames
@@ -785,12 +863,16 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hfall rfl)
-  | loadUndef | loadNull | loadTrue | loadFalse | loadZero | loadThis =>
+  | loadUndef | loadNull | loadTrue | loadFalse | loadZero | loadOne | loadThis =>
     exact execLoad_safe st hfn hver hsz hstack st.pc.toNat 2 _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hfall rfl)
   | loadI8 =>
     exact execLoad_safe st hfn hver hsz hstack st.pc.toNat 3 _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hfall rfl)
+  | loadI16 =>
+    exact execLoad_safe st hfn hver hsz hstack st.pc.toNat 4 _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hfall rfl)
   | loadI32 =>
@@ -837,6 +919,16 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     rw [hpcEq] at htgt
     exact ⟨hver, ⟨hfn, hsz, hjump _ htgt⟩, hstack⟩
+  | jmp8 =>
+    refine ⟨(by intro e h; cases h), ?_⟩
+    intro st' h
+    injection h with heq
+    subst heq
+    have htgt : jumpTarget? st.funcs[st.fnId].code st.pc.toNat .jmp8 =
+        some ((st.pc.toNat : Int) + readI8 st.funcs[st.fnId].code (st.pc.toNat + 1)) := rfl
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    rw [hpcEq] at htgt
+    exact ⟨hver, ⟨hfn, hsz, hjump _ htgt⟩, hstack⟩
   | jmp32 =>
     refine ⟨(by intro e h; cases h), ?_⟩
     intro st' h
@@ -847,21 +939,40 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     rw [hpcEq] at htgt
     exact ⟨hver, ⟨hfn, hsz, hjump _ htgt⟩, hstack⟩
-  | jtrue | jfalse =>
+  | jtrue | jfalse | jNullish | jNotNullish =>
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 4 _ _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hjump _ (by simp [jumpTarget?, hpcEq]))
       (hfall rfl)
-  | jstrictEqI8 | jstrictNeqI8 =>
+  | jtrue8 | jfalse8 | jNullish8 | jNotNullish8 =>
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 3 _ _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hjump _ (by simp [jumpTarget?, hpcEq]))
+      (hfall rfl)
+  | jstrictEqI8 | jstrictNeqI8 | jTypeOf =>
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 5 _ _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hjump _ (by simp [jumpTarget?, hpcEq]))
+      (hfall rfl)
+  | jstrictEqI8_8 | jstrictNeqI8_8 | jTypeOf8 =>
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    exact execCondJump1_safe st hfn hver hsz hstack st.pc.toNat 4 _ _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hjump _ (by simp [jumpTarget?, hpcEq]))
       (hfall rfl)
   | jless | jlessN | jleN | jstrictEq | jstrictNeq =>
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     exact execCondJump2_safe st hfn hver hsz hstack st.pc.toNat 5 _ _
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
+      (hjump _ (by simp [jumpTarget?, hpcEq]))
+      (hfall rfl)
+  | jless8 | jlessN8 | jleN8 | jstrictEq8 | jstrictNeq8 =>
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    exact execCondJump2_safe st hfn hver hsz hstack st.pc.toNat 4 _ _
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hreg_lt _ (by simp [decodedRegs, Opcode.regPattern]))
       (hjump _ (by simp [jumpTarget?, hpcEq]))
@@ -873,6 +984,24 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
       hreg_lt _ (by simp [decodedRegs, Opcode.regPattern])
     have htgt : jumpTarget? st.funcs[st.fnId].code st.pc.toNat .incAndJLessN =
         some ((st.pc.toNat : Int) + readI16 st.funcs[st.fnId].code (st.pc.toNat + 3)) := rfl
+    have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
+    rw [hpcEq] at htgt
+    simp only [readReg_ok st.regs _ hra, readReg_ok st.regs _ hrb, writeReg_ok st.regs _ _ hra]
+    refine ⟨(by intro e h; cases h), ?_⟩
+    intro st' h
+    injection h with heq
+    subst heq
+    refine ⟨hver, ⟨hfn, by simp [hsz], ?_⟩, hstack⟩
+    split
+    · exact hjump _ htgt
+    · exact hfall rfl
+  | incAndJLessN8 =>
+    have hra : byteAt st.funcs[st.fnId].code (st.pc.toNat + 1) < st.regs.size :=
+      hreg_lt _ (by simp [decodedRegs, Opcode.regPattern])
+    have hrb : byteAt st.funcs[st.fnId].code (st.pc.toNat + 2) < st.regs.size :=
+      hreg_lt _ (by simp [decodedRegs, Opcode.regPattern])
+    have htgt : jumpTarget? st.funcs[st.fnId].code st.pc.toNat .incAndJLessN8 =
+        some ((st.pc.toNat : Int) + readI8 st.funcs[st.fnId].code (st.pc.toNat + 3)) := rfl
     have hpcEq : (st.pc.toNat : Int) = st.pc := by omega
     rw [hpcEq] at htgt
     simp only [readReg_ok st.regs _ hra, readReg_ok st.regs _ hrb, writeReg_ok st.regs _ _ hra]
@@ -933,13 +1062,20 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
       hreg_lt _ (by simp [decodedRegs, Opcode.regPattern])
     simp only [readReg_ok st.regs _ hr]
     exact thrown_safe _
-  | loadStr | loadGlobal | typeOf
-  | newObject | newObjectWithBuffer | getById | putById
-  | getGlobalById | putGlobalById | getByVal | putByVal
-  | newArray | newArrayWithBuffer | arrayPush | getLength
+  | loadStr | loadStr8 | loadStr16 | loadGlobal | typeOf
+  | newObject | newObjectWithBuffer | newObjectWithBuffer8
+  | getById | getById8 | putById | putById8
+  | getGlobalById | getGlobalById8 | putGlobalById | putGlobalById8
+  | getByVal | putByVal | getByIdx | getByIdx16 | putByIdx | putByIdx16
+  | newArray | newArray8 | newArrayWithBuffer | newArrayWithBuffer8 | arrayPush | getLength
   | putOwnBySlot | newObjectWithProto | deleteById | deleteByVal
-  | setClosureUpval | getUpval | newCell | loadCell | storeCell
-  | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | callProp1 | callProp2 | newRestArray
+  | newClosure0 | newClosure0_8 | newClosure8 | newClosure1 | newClosure1_8
+  | setClosureUpval | getUpval | getUpvals | newCell | loadCell | storeCell
+  | construct | callBuiltin | call0 | call1 | call2 | call3
+  | callThis0 | callThis1 | callThis2
+  | callProp0 | callProp0_8 | callProp1 | callProp1_8 | callProp2 | callProp2_8 | newRestArray
+  | throwError | throwError8 | iterOpen | iterNext | iterNext8 | iterClose
+  | requireObject | defineOwn
   | instanceOf | inOp =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 

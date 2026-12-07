@@ -317,24 +317,40 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::LoadTrue
         | Opcode::LoadFalse
         | Opcode::LoadZero
+        | Opcode::LoadOne
         | Opcode::LoadI8
+        | Opcode::LoadI16
         | Opcode::LoadI32
         | Opcode::LoadConstF64
         | Opcode::LoadGlobal
         | Opcode::LoadThis
         | Opcode::Jmp
+        | Opcode::Jmp8
         | Opcode::Jmp32 => (false, false, false),
 
         Opcode::Not
         | Opcode::TypeOf
+        | Opcode::JTypeOf
+        | Opcode::JTypeOf8
         | Opcode::JTrue
+        | Opcode::JTrue8
         | Opcode::JFalse
+        | Opcode::JFalse8
+        | Opcode::JNullish
+        | Opcode::JNullish8
+        | Opcode::JNotNullish
+        | Opcode::JNotNullish8
         | Opcode::GetUpval
+        | Opcode::GetUpvals
         | Opcode::LoadCell => (true, false, false),
 
-        Opcode::Throw => (false, true, false),
+        Opcode::Throw | Opcode::RequireObject => (false, true, false),
 
         Opcode::LoadStr
+        | Opcode::LoadStr8
+        | Opcode::LoadStr16
+        | Opcode::ThrowError
+        | Opcode::ThrowError8
         | Opcode::Add
         | Opcode::AddN
         | Opcode::Sub
@@ -367,22 +383,40 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Gt
         | Opcode::Ge
         | Opcode::JLess
+        | Opcode::JLess8
         | Opcode::JLessN
+        | Opcode::JLessN8
         | Opcode::JLeN
+        | Opcode::JLeN8
         | Opcode::JStrictEq
+        | Opcode::JStrictEq8
         | Opcode::JStrictNeq
+        | Opcode::JStrictNeq8
         | Opcode::JStrictEqI8
+        | Opcode::JStrictEqI8_8
         | Opcode::JStrictNeqI8
+        | Opcode::JStrictNeqI8_8
         | Opcode::NewObject
         | Opcode::NewObjectWithBuffer
+        | Opcode::NewObjectWithBuffer8
         | Opcode::GetById
+        | Opcode::GetById8
         | Opcode::PutById
+        | Opcode::PutById8
         | Opcode::GetGlobalById
+        | Opcode::GetGlobalById8
         | Opcode::PutGlobalById
+        | Opcode::PutGlobalById8
         | Opcode::GetByVal
         | Opcode::PutByVal
+        | Opcode::GetByIdx
+        | Opcode::PutByIdx
+        | Opcode::GetByIdx16
+        | Opcode::PutByIdx16
         | Opcode::NewArray
+        | Opcode::NewArray8
         | Opcode::NewArrayWithBuffer
+        | Opcode::NewArrayWithBuffer8
         | Opcode::ArrayPush
         | Opcode::GetLength
         | Opcode::PutOwnBySlot
@@ -390,15 +424,25 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::DeleteById
         | Opcode::DeleteByVal
         | Opcode::NewClosure
+        | Opcode::NewClosure8
+        | Opcode::NewClosure0
+        | Opcode::NewClosure0_8
         | Opcode::SetClosureUpval
         | Opcode::NewCell
         | Opcode::StoreCell
         | Opcode::NewClosure1
+        | Opcode::NewClosure1_8
         | Opcode::NewRestArray
         | Opcode::InstanceOf
-        | Opcode::In => (true, true, false),
+        | Opcode::In
+        | Opcode::IterOpen
+        | Opcode::IterNext
+        | Opcode::IterNext8
+        | Opcode::IterClose
+        | Opcode::DefineOwn => (true, true, false),
 
         Opcode::IncAndJLessN
+        | Opcode::IncAndJLessN8
         | Opcode::Call
         | Opcode::Construct
         | Opcode::CallBuiltin
@@ -406,9 +450,15 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Call1
         | Opcode::Call2
         | Opcode::Call3
+        | Opcode::CallThis0
+        | Opcode::CallThis1
+        | Opcode::CallThis2
         | Opcode::CallProp0
+        | Opcode::CallProp0_8
         | Opcode::CallProp1
-        | Opcode::CallProp2 => (true, true, true),
+        | Opcode::CallProp1_8
+        | Opcode::CallProp2
+        | Opcode::CallProp2_8 => (true, true, true),
     }
 }
 
@@ -439,7 +489,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         if spec.operands.iter().any(|o| o.kind == OperandKind::IcU8) {
             needs_ics = true;
         }
-        if decoded.opcode == Opcode::IncAndJLessN {
+        if matches!(decoded.opcode, Opcode::IncAndJLessN | Opcode::IncAndJLessN8) {
             has_loops = true;
         }
         if let Some(target) = decoded.op.jump_target() {
@@ -458,12 +508,9 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         pc += decoded.len;
     }
 
-    let mut handlers = Vec::with_capacity(meta.exc_count as usize);
-    for i in 0..meta.exc_count {
-        if let Some(h) = view.exception_handler(meta.exc_start + (i as u32)) {
-            label_pcs.insert(h.handler_pc as usize);
-            handlers.push(h);
-        }
+    let handlers = view.function_handlers(fn_id).unwrap_or_default();
+    for h in &handlers {
+        label_pcs.insert(h.handler_pc as usize);
     }
     if !handlers.is_empty() {
         needs_fm = true;
@@ -509,10 +556,37 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
     let mut u = RegSet::EMPTY;
     let mut d = RegSet::EMPTY;
     match op {
-        DecodedOp::Ret(reg) | DecodedOp::Throw(reg) => {
+        DecodedOp::Ret(reg)
+        | DecodedOp::Throw(reg)
+        | DecodedOp::RequireObject { src: reg }
+        | DecodedOp::IterClose { iter: reg, .. } => {
             u.insert(reg);
         }
-        DecodedOp::RetUndef | DecodedOp::Jmp { .. } | DecodedOp::Jmp32 { .. } => {}
+        DecodedOp::RetUndef
+        | DecodedOp::Jmp { .. }
+        | DecodedOp::Jmp32 { .. }
+        | DecodedOp::ThrowError { .. } => {}
+        DecodedOp::GetUpvals { dst, count, .. } => {
+            for i in 0..count {
+                d.insert(dst + i);
+            }
+        }
+        DecodedOp::IterOpen { dst, src } => {
+            u.insert(src);
+            d.insert(dst);
+        }
+        DecodedOp::IterNext {
+            dst, iter, next, ..
+        } => {
+            u.insert(iter);
+            u.insert(next);
+            d.insert(dst);
+        }
+        DecodedOp::DefineOwn { obj, key, val, .. } => {
+            u.insert(obj);
+            u.insert(key);
+            u.insert(val);
+        }
         DecodedOp::Mov { dst, src }
         | DecodedOp::Neg { dst, src }
         | DecodedOp::BitNot { dst, src }
@@ -578,6 +652,9 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         }
         DecodedOp::JTrue { cond, .. }
         | DecodedOp::JFalse { cond, .. }
+        | DecodedOp::JNullish { cond, .. }
+        | DecodedOp::JNotNullish { cond, .. }
+        | DecodedOp::JTypeOf { src: cond, .. }
         | DecodedOp::JStrictEqI8 { a: cond, .. }
         | DecodedOp::JStrictNeqI8 { a: cond, .. } => {
             u.insert(cond);
@@ -596,6 +673,7 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             d.insert(ra);
         }
         DecodedOp::GetById { dst, obj, .. }
+        | DecodedOp::GetByIdx { dst, obj, .. }
         | DecodedOp::GetLength { dst, obj }
         | DecodedOp::DeleteById { dst, obj, .. }
         | DecodedOp::CallProp0 { dst, obj, .. } => {
@@ -613,7 +691,9 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             u.insert(a1);
             d.insert(dst);
         }
-        DecodedOp::PutById { obj, val, .. } | DecodedOp::PutOwnBySlot { obj, val, .. } => {
+        DecodedOp::PutById { obj, val, .. }
+        | DecodedOp::PutByIdx { obj, val, .. }
+        | DecodedOp::PutOwnBySlot { obj, val, .. } => {
             u.insert(obj);
             u.insert(val);
         }
@@ -714,6 +794,35 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             u.insert(a2);
             d.insert(dst);
         }
+        DecodedOp::CallThis0 { dst, callee, this_r } => {
+            u.insert(callee);
+            u.insert(this_r);
+            d.insert(dst);
+        }
+        DecodedOp::CallThis1 {
+            dst,
+            callee,
+            this_r,
+            a0,
+        } => {
+            u.insert(callee);
+            u.insert(this_r);
+            u.insert(a0);
+            d.insert(dst);
+        }
+        DecodedOp::CallThis2 {
+            dst,
+            callee,
+            this_r,
+            a0,
+            a1,
+        } => {
+            u.insert(callee);
+            u.insert(this_r);
+            u.insert(a0);
+            u.insert(a1);
+            d.insert(dst);
+        }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
             u.insert(lhs);
             u.insert(rhs);
@@ -736,12 +845,19 @@ pub(crate) fn op_normal_succs(
 ) -> [Option<usize>; 2] {
     let fallthrough = (idx + 1 < len).then_some(idx + 1);
     match op {
-        DecodedOp::Ret(_) | DecodedOp::RetUndef | DecodedOp::Throw(_) => [None, None],
+        DecodedOp::Ret(_)
+        | DecodedOp::RetUndef
+        | DecodedOp::Throw(_)
+        | DecodedOp::ThrowError { .. } => [None, None],
         DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
             [pc_to_idx.get(&target).copied(), None]
         }
         DecodedOp::JTrue { target, .. }
         | DecodedOp::JFalse { target, .. }
+        | DecodedOp::JNullish { target, .. }
+        | DecodedOp::JNotNullish { target, .. }
+        | DecodedOp::JTypeOf { target, .. }
+        | DecodedOp::IterNext { target, .. }
         | DecodedOp::JLess { target, .. }
         | DecodedOp::JLessN { target, .. }
         | DecodedOp::JLeN { target, .. }

@@ -53,6 +53,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::LoadGlobal(_)
         | DecodedOp::LoadThis(_)
         | DecodedOp::GetUpval { .. }
+        | DecodedOp::GetUpvals { .. }
         | DecodedOp::LoadCell { .. }
         | DecodedOp::Add { .. }
         | DecodedOp::AddN { .. }
@@ -90,6 +91,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::GetById { .. }
         | DecodedOp::PutById { .. }
         | DecodedOp::GetByVal { .. }
+        | DecodedOp::GetByIdx { .. }
         | DecodedOp::GetLength { .. }
         | DecodedOp::NewObjectWithBuffer { .. }
         | DecodedOp::PutOwnBySlot { .. } => true,
@@ -100,6 +102,9 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Jmp32 { target }
         | DecodedOp::JTrue { target, .. }
         | DecodedOp::JFalse { target, .. }
+        | DecodedOp::JNullish { target, .. }
+        | DecodedOp::JNotNullish { target, .. }
+        | DecodedOp::JTypeOf { target, .. }
         | DecodedOp::JLess { target, .. }
         | DecodedOp::JLessN { target, .. }
         | DecodedOp::JLeN { target, .. }
@@ -379,6 +384,16 @@ pub fn emit_fast_leaf_helper(
                     "    {{ uint32_t _sv; memcpy(&_sv, cage + cl_off + 24u + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}"
                 );
             }
+            DecodedOp::GetUpvals { dst, start, count } => {
+                for i in 0..count {
+                    let _ = writeln!(
+                        out,
+                        "    {{ uint32_t _sv; memcpy(&_sv, cage + cl_off + 24u + (size_t){}u * 4u, 4); r{} = unpack_sv(cage, _sv); }}",
+                        start + i,
+                        dst + i
+                    );
+                }
+            }
             DecodedOp::LoadCell { dst, cell } => {
                 let _ = writeln!(
                     out,
@@ -527,6 +542,24 @@ pub fn emit_fast_leaf_helper(
                 emit_fast_truthy(out, cond, "_jf");
                 let _ = writeln!(out, "    if (!_jf) goto L_fl_pc_{target}; }}");
             }
+            DecodedOp::JNullish { cond, target } => {
+                let _ = writeln!(
+                    out,
+                    "    if (r{cond} == ETAG_UNDEFINED || r{cond} == ETAG_NULL) goto L_fl_pc_{target};"
+                );
+            }
+            DecodedOp::JNotNullish { cond, target } => {
+                let _ = writeln!(
+                    out,
+                    "    if (r{cond} != ETAG_UNDEFINED && r{cond} != ETAG_NULL) goto L_fl_pc_{target};"
+                );
+            }
+            DecodedOp::JTypeOf { src, tag, target } => {
+                let _ = writeln!(
+                    out,
+                    "    if (inline_typeof_matches(cage, r{src}, {tag}u)) goto L_fl_pc_{target};"
+                );
+            }
             DecodedOp::JLess { a, b, target } | DecodedOp::JLessN { a, b, target } => {
                 let _ = writeln!(
                     out,
@@ -602,6 +635,16 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      }} else if (_vk == CELL_TYPED_ARRAY && _idx < _vlen) {{");
                 let _ = writeln!(out, "          uint64_t _tv; if (!inline_ta_get(vm, cage, _vo, _vm, _idx, &_tv)) FL_BAIL(); r{dst} = _tv;");
                 let _ = writeln!(out, "      }} else FL_BAIL(); }}");
+            }
+
+            DecodedOp::GetByIdx { dst, obj, idx } => {
+                let _ = writeln!(out, "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();");
+                let _ = writeln!(out, "    {{ const uint8_t *_vo = cage + (uint32_t)r{obj}; uint64_t _vh; memcpy(&_vh, _vo, 8); uint32_t _vm = (uint32_t)_vh, _vl = (uint32_t)(_vh >> 32);");
+                let _ = writeln!(out, "      if (__builtin_expect((_vm & 0xffu) != CELL_ARRAY || {idx}u >= _vl, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      uint32_t _st; memcpy(&_st, _vo + 12, 4); if (__builtin_expect(_st == 0u, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      uint32_t _sl; memcpy(&_sl, cage + _st + 8, 4); if (__builtin_expect({idx}u >= _sl, 0)) FL_BAIL();");
+                let _ = writeln!(out, "      if ((_vm >> 16) == 0u) {{ double _dv; memcpy(&_dv, cage + _st + 16 + (size_t){idx}u * 8u, 8); r{dst} = f64_to_u64(_dv); }}");
+                let _ = writeln!(out, "      else {{ uint32_t _sv; memcpy(&_sv, cage + _st + 16 + (size_t){idx}u * 4u, 4); if (__builtin_expect(_sv == SV_EMPTY, 0)) FL_BAIL(); r{dst} = unpack_sv(cage, _sv); }} }}");
             }
 
             DecodedOp::GetById { dst, obj, ic, .. } => {

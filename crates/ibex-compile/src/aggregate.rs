@@ -208,8 +208,7 @@ impl<'a> Lower<'_, '_, 'a> {
                                     reg
                                 }
                             };
-                            let ignored = self.alloc()?;
-                            self.call_builtin(ignored, 571, &[dst, key_reg, value])?;
+                            self.define_class_prop(dst, key_reg, "value", value, true, Some(true))?;
                         }
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {
@@ -238,10 +237,6 @@ impl<'a> Lower<'_, '_, 'a> {
         value: u8,
         get: bool,
     ) -> Result<()> {
-        let object = self.alloc()?;
-        self.get_global(object, "Object")?;
-        let define = self.alloc()?;
-        self.get_id(define, object, "defineProperty")?;
         let key = match key {
             Key::Register(reg) => reg,
             Key::Id(atom) => {
@@ -251,16 +246,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 reg
             }
         };
-        let descriptor = self.alloc()?;
-        self.emit(Opcode::NewObject, &[descriptor, 3]);
-        self.put_id(descriptor, if get { "get" } else { "set" }, value)?;
-        let flag = self.alloc()?;
-        self.emit(Opcode::LoadTrue, &[flag]);
-        self.put_id(descriptor, "enumerable", flag)?;
-        self.put_id(descriptor, "configurable", flag)?;
-        let ignored = self.alloc()?;
-        self.call_registers(ignored, define, Some(object), &[dst, key, descriptor])?;
-        Ok(())
+        self.define_class_prop(dst, key, if get { "get" } else { "set" }, value, true, None)
     }
 
     pub fn array(&mut self, array: &ArrayExpression<'a>, dst: u8) -> Result<()> {

@@ -82,6 +82,7 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub finalizers: Vec<Finally>,
     pub pending_labels: Vec<String>,
     pub resumable: Option<ResumableCtx>,
+    pub inlining_depth: u8,
     pub active_enum: Option<(u8, HashSet<String>)>,
     pub needs_argc: bool,
     pub(crate) boundary: Option<&'s crate::boundary_check::BoundaryCtx<'s, 'a>>,
@@ -151,6 +152,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             finalizers: Vec::new(),
             pending_labels: Vec::new(),
             resumable: None,
+            inlining_depth: 0,
             active_enum: None,
             needs_argc: false,
             boundary: None,
@@ -220,6 +222,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 | Unit::AsyncGenStep => self.compile_async_gen_helper(unit)?,
                 _ => unreachable!(),
             }
+            self.ir.typeof_strs = typeof_string_ids(self.module);
             let (code, handlers, lines) = self.ir.finish(
                 self.local_top,
                 self.num_params,
@@ -276,6 +279,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             },
             _ => None,
         };
+        self.ir.set_unit_start(unit_start);
         self.ir.set_span(unit_start);
         self.init_boundary_unit(unit)?;
         let mark = self.mark();
@@ -310,36 +314,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::LoadUndef, &[reg]);
             }
         }
-        let locals = self.analysis.owned_by_fn[self.id as usize]
-            .iter()
-            .filter_map(|&s| self.locals.get(&s).map(|&r| (s, r)))
-            .collect::<Vec<_>>();
-        for (symbol, reg) in locals {
-            let boxed = self.is_array_boxed(symbol);
-            if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                let box_reg = self.alloc()?;
-                self.emit_u16(Opcode::NewArray, box_reg, 1);
-                self.emit_cell_new(reg, box_reg, boxed)?;
-                self.release(mark);
-            } else if self.analysis.is_cell(symbol) {
-                let undefined = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit_cell_new(reg, undefined, boxed)?;
-                self.release(mark);
-            } else if reg as u16 >= self.num_params {
-                self.emit(Opcode::LoadUndef, &[reg]);
-            }
-            if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
-                if self.analysis.is_cell(symbol) {
-                    let flag = self.alloc()?;
-                    self.emit(Opcode::LoadFalse, &[flag]);
-                    self.emit_cell_new(tdz_reg, flag, boxed)?;
-                    self.release(mark);
-                } else {
-                    self.emit(Opcode::LoadFalse, &[tdz_reg]);
-                }
-            }
-        }
+        self.init_local_regs_prologue(mark)?;
         self.init_spilled_locals_prologue()?;
         if let Unit::ResumableDriver(outer_id) = unit {
             self.compile_resumable_driver(outer_id)?;
@@ -423,6 +398,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
+        self.ir.typeof_strs = typeof_string_ids(self.module);
         let (code, handlers, lines) = self.ir.finish_with_module(
             self.local_top,
             self.num_params,
@@ -436,6 +412,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.analysis.is_derived_ctor(self.id),
             self.analysis.non_constructors.contains(&self.id),
             self.needs_argc,
+            self.num_params,
         );
         Ok((
             FuncBuild {
@@ -509,8 +486,33 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Some(slot)
     }
 
+    /// Intern `name` as a property key: `Ok(atom)` when it fits 16-bit atom operands,
+    /// otherwise `Err(string_id)` for the `LoadStr` + by-value fallback.
+    pub(crate) fn named_key(&mut self, name: &str) -> std::result::Result<u16, u32> {
+        let sid = self.module.intern_string(name);
+        u16::try_from(sid).map_err(|_| sid)
+    }
+
+    fn load_wide_key(&mut self, sid: u32) -> Result<u8> {
+        let key = self.alloc()?;
+        let [a, b, c, d] = sid.to_le_bytes();
+        self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
+        Ok(key)
+    }
+
     pub fn get_global(&mut self, dst: u8, name: &str) -> Result<()> {
-        let atom = self.atom(name)?;
+        let atom = match self.named_key(name) {
+            Ok(atom) => atom,
+            Err(sid) => {
+                let mark = self.mark();
+                let global = self.alloc()?;
+                self.emit(Opcode::LoadGlobal, &[global]);
+                let key = self.load_wide_key(sid)?;
+                self.emit(Opcode::GetByVal, &[dst, global, key]);
+                self.release(mark);
+                return Ok(());
+            }
+        };
         if let Some(ic) = self.try_ic() {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::GetGlobalById, &[dst, a, b, ic]);
@@ -528,7 +530,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn put_global(&mut self, value: u8, name: &str) -> Result<()> {
-        let atom = self.atom(name)?;
+        let atom = match self.named_key(name) {
+            Ok(atom) => atom,
+            Err(sid) => {
+                let mark = self.mark();
+                let global = self.alloc()?;
+                self.emit(Opcode::LoadGlobal, &[global]);
+                let key = self.load_wide_key(sid)?;
+                self.emit(Opcode::PutByVal, &[global, key, value]);
+                self.release(mark);
+                return Ok(());
+            }
+        };
         if let Some(ic) = self.try_ic() {
             let [a, b] = atom.to_le_bytes();
             self.emit(Opcode::PutGlobalById, &[value, a, b, ic]);
@@ -578,8 +591,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::GetLength, &[dst, obj]);
             return Ok(());
         }
-        let key = Key::Id(self.atom(name)?);
-        self.get_key(dst, obj, &key)
+        match self.named_key(name) {
+            Ok(atom) => self.get_key(dst, obj, &Key::Id(atom)),
+            Err(sid) => {
+                let mark = self.mark();
+                let key = self.load_wide_key(sid)?;
+                self.emit(Opcode::GetByVal, &[dst, obj, key]);
+                self.release(mark);
+                Ok(())
+            }
+        }
     }
 
     pub fn get_key(&mut self, dst: u8, obj: u8, key: &Key) -> Result<()> {
@@ -628,8 +649,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn put_id(&mut self, obj: u8, name: &str, value: u8) -> Result<()> {
-        let key = Key::Id(self.atom(name)?);
-        self.put_key(obj, &key, value)
+        match self.named_key(name) {
+            Ok(atom) => self.put_key(obj, &Key::Id(atom), value),
+            Err(sid) => {
+                let mark = self.mark();
+                let key = self.load_wide_key(sid)?;
+                self.emit(Opcode::PutByVal, &[obj, key, value]);
+                self.release(mark);
+                Ok(())
+            }
+        }
     }
 
     pub fn cell(&self, symbol: SymbolId) -> Result<u8> {
@@ -711,6 +740,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub(crate) fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+        if self.inlining_depth == 0
+            && !self.is_resumable()
+            && self.analysis.owners.get(&symbol) == Some(&self.id)
+            && let Some(&init_done) = self.analysis.tdz_init_done.get(&symbol)
+            && self.ir.current_span.is_some_and(|pos| pos >= init_done)
+        {
+            return Ok(());
+        }
         if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol) {
             return self.check_tdz_spilled(symbol, tdz_slot, name);
         }
@@ -1328,6 +1365,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit(Opcode::Call, &[dst, callee, args.len() as u8]);
             return Ok(());
         }
+        if let Some(this) = receiver
+            && args.len() <= 2
+        {
+            match args.len() {
+                0 => self.emit(Opcode::CallThis0, &[dst, callee, this]),
+                1 => self.emit(Opcode::CallThis1, &[dst, callee, this, args[0]]),
+                2 => self.emit(Opcode::CallThis2, &[dst, callee, this, args[0], args[1]]),
+                _ => unreachable!(),
+            }
+            return Ok(());
+        }
         let mark = self.mark();
         let base = self.alloc_n(args.len() + 2)?;
         self.mov(base, callee);
@@ -1400,4 +1448,14 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
         Ok(())
     }
+}
+
+/// Module string ids of the `typeof` result names that this module already interned.
+fn typeof_string_ids(module: &ModuleBuilder) -> crate::pool::FxHashMap<u32, u8> {
+    [
+        "undefined", "object", "boolean", "number", "string", "symbol", "bigint", "function",
+    ]
+    .into_iter()
+    .filter_map(|name| Some((module.string_id(name)?, ibex_bc::spec::typeof_tag(name)?)))
+    .collect()
 }

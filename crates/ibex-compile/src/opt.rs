@@ -41,10 +41,15 @@ fn encode_literal_const(dst: u8, lit: LiteralConst, module: &mut ModuleBuilder) 
             }
         }
         LiteralConst::Str(sid) => {
-            let sid16 = u16::try_from(sid).ok()?;
-            let mut out = vec![Opcode::LoadStr as u8, dst];
-            out.extend_from_slice(&sid16.to_le_bytes());
-            Some(out)
+            if let Ok(sid16) = u16::try_from(sid) {
+                let mut out = vec![Opcode::LoadStr16 as u8, dst];
+                out.extend_from_slice(&sid16.to_le_bytes());
+                Some(out)
+            } else {
+                let mut out = vec![Opcode::LoadStr as u8, dst];
+                out.extend_from_slice(&sid.to_le_bytes());
+                Some(out)
+            }
         }
     }
 }
@@ -90,7 +95,14 @@ pub(crate) fn scalar_replace_dead_literals(
                 Instruction::Bytes(b) if !b.is_empty() => {
                     let op = Opcode::from_u8(b[0]).unwrap();
                     blk_end += 1;
-                    if matches!(op, Opcode::Ret | Opcode::RetUndef | Opcode::Throw) {
+                    if matches!(
+                        op,
+                        Opcode::Ret
+                            | Opcode::RetUndef
+                            | Opcode::Throw
+                            | Opcode::ThrowError
+                            | Opcode::ThrowError8
+                    ) {
                         break;
                     }
                 }
@@ -307,10 +319,14 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
                     | Opcode::LoadTrue
                     | Opcode::LoadFalse
                     | Opcode::LoadZero
+                    | Opcode::LoadOne
                     | Opcode::LoadI8
+                    | Opcode::LoadI16
                     | Opcode::LoadI32
                     | Opcode::LoadConstF64
                     | Opcode::LoadStr
+                    | Opcode::LoadStr8
+                    | Opcode::LoadStr16
                     | Opcode::Not
                     | Opcode::TypeOf
                     | Opcode::StrictEq
@@ -319,11 +335,18 @@ pub(crate) fn property_cse(ir: &mut Ir, max_regs: &mut u16) {
                     | Opcode::LoadThis
                     | Opcode::NewObject
                     | Opcode::NewObjectWithBuffer
+                    | Opcode::NewObjectWithBuffer8
                     | Opcode::NewArray
+                    | Opcode::NewArray8
                     | Opcode::NewArrayWithBuffer
+                    | Opcode::NewArrayWithBuffer8
                     | Opcode::NewObjectWithProto
                     | Opcode::NewClosure
+                    | Opcode::NewClosure0
+                    | Opcode::NewClosure0_8
+                    | Opcode::NewClosure8
                     | Opcode::NewClosure1
+                    | Opcode::NewClosure1_8
                     | Opcode::NewCell
                     | Opcode::LoadCell
                     | Opcode::GetUpval
@@ -472,6 +495,261 @@ fn cse_block(
     }
 }
 
+/// Per basic block: fuse `typeof x === "<type>"` branches into `JTypeOf`, and element accesses
+/// with a known non-negative integer key (`0..=65535`) into `GetByIdx`/`GetByIdx16` and
+/// `PutByIdx`/`PutByIdx16`. Producers that become unused are swept by [`peephole`].
+///
+/// @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — compact fused forms
+pub(crate) fn fuse(ir: &mut Ir) {
+    use ibex_bc::spec::TYPEOF_TAG_NEGATE;
+    let mut typeof_of: FxHashMap<u8, u8> = FxHashMap::default();
+    let mut str_of: FxHashMap<u8, u32> = FxHashMap::default();
+    let mut const_of: [Option<u16>; 256] = [None; 256];
+    let invalidate = |r: u8,
+                      typeof_of: &mut FxHashMap<u8, u8>,
+                      str_of: &mut FxHashMap<u8, u32>,
+                      const_of: &mut [Option<u16>; 256]| {
+        typeof_of.retain(|&t, &mut x| t != r && x != r);
+        str_of.remove(&r);
+        const_of[r as usize] = None;
+    };
+    for instruction in &mut ir.instructions {
+        match instruction {
+            Instruction::Label(_) => {
+                typeof_of.clear();
+                str_of.clear();
+                const_of = [None; 256];
+            }
+            Instruction::Branch { op, regs, imm, .. } => {
+                if matches!(*op, Opcode::JStrictEq | Opcode::JStrictNeq) && imm.is_none() {
+                    let hit = [(regs[0], regs[1]), (regs[1], regs[0])]
+                        .into_iter()
+                        .find_map(|(t, s)| {
+                            Some((*typeof_of.get(&t)?, *ir.typeof_strs.get(str_of.get(&s)?)?))
+                        });
+                    if let Some((x, tag)) = hit {
+                        let neg = if *op == Opcode::JStrictNeq {
+                            TYPEOF_TAG_NEGATE
+                        } else {
+                            0
+                        };
+                        *op = Opcode::JTypeOf;
+                        *regs = vec![x];
+                        *imm = Some(tag | neg);
+                    }
+                }
+                if matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext) {
+                    invalidate(regs[0], &mut typeof_of, &mut str_of, &mut const_of);
+                }
+            }
+            Instruction::Bytes(b) if !b.is_empty() => {
+                let op = Opcode::from_u8(b[0]).unwrap();
+                match op {
+                    Opcode::GetByVal => {
+                        let (dst, obj, key) = (b[1], b[2], b[3]);
+                        if let Some(k) = const_of[key as usize] {
+                            if k <= u8::MAX as u16 {
+                                *b = vec![Opcode::GetByIdx as u8, dst, obj, k as u8];
+                            } else {
+                                let [lo, hi] = k.to_le_bytes();
+                                *b = vec![Opcode::GetByIdx16 as u8, dst, obj, lo, hi];
+                            }
+                        }
+                    }
+                    Opcode::PutByVal => {
+                        // PutByVal: [op, obj, key, val] -> PutByIdx(16): [op, obj, val, idx]
+                        let (obj, key, val) = (b[1], b[2], b[3]);
+                        if let Some(k) = const_of[key as usize] {
+                            if k <= u8::MAX as u16 {
+                                *b = vec![Opcode::PutByIdx as u8, obj, val, k as u8];
+                            } else {
+                                let [lo, hi] = k.to_le_bytes();
+                                *b = vec![Opcode::PutByIdx16 as u8, obj, val, lo, hi];
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let (_, write) = operands(b);
+                let Some(w) = write.map(|p| b[p]) else {
+                    continue;
+                };
+                let prev_const = if op == Opcode::Mov {
+                    const_of[b[2] as usize]
+                } else {
+                    None
+                };
+                let prev_str = if op == Opcode::Mov {
+                    str_of.get(&b[2]).copied()
+                } else {
+                    None
+                };
+                let prev_typeof = if op == Opcode::Mov {
+                    typeof_of.get(&b[2]).copied()
+                } else {
+                    None
+                };
+                invalidate(w, &mut typeof_of, &mut str_of, &mut const_of);
+                match Opcode::from_u8(b[0]).unwrap() {
+                    Opcode::Mov => {
+                        const_of[w as usize] = prev_const;
+                        if let Some(s) = prev_str {
+                            str_of.insert(w, s);
+                        }
+                        if let Some(t) = prev_typeof
+                            && t != w
+                        {
+                            typeof_of.insert(w, t);
+                        }
+                    }
+                    Opcode::TypeOf if b[2] != w => {
+                        typeof_of.insert(w, b[2]);
+                    }
+                    Opcode::LoadStr => {
+                        str_of.insert(w, u32::from_le_bytes([b[2], b[3], b[4], b[5]]));
+                    }
+                    Opcode::LoadStr16 => {
+                        str_of.insert(w, u32::from(u16::from_le_bytes([b[2], b[3]])));
+                    }
+                    Opcode::LoadStr8 => {
+                        str_of.insert(w, u32::from(b[2]));
+                    }
+                    Opcode::LoadZero => {
+                        const_of[w as usize] = Some(0);
+                    }
+                    Opcode::LoadOne => {
+                        const_of[w as usize] = Some(1);
+                    }
+                    Opcode::LoadI8 => {
+                        let v = b[2] as i8;
+                        const_of[w as usize] = u16::try_from(v).ok();
+                    }
+                    Opcode::LoadI16 => {
+                        let v = i16::from_le_bytes([b[2], b[3]]);
+                        const_of[w as usize] = u16::try_from(v).ok();
+                    }
+                    Opcode::LoadI32 => {
+                        let v = i32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+                        const_of[w as usize] = u16::try_from(v).ok();
+                    }
+                    _ => {}
+                }
+            }
+            Instruction::Bytes(_) => {}
+        }
+    }
+}
+
+/// Drop a constant load (`LoadUndef`, `LoadNull`, `LoadTrue`, `LoadFalse`, `LoadZero`, `LoadOne`,
+/// `LoadI8`) whose register already holds that constant from an earlier load in the same
+/// straight-line run.
+pub(crate) fn dedupe_constant_loads(ir: &mut Ir) {
+    use ibex_bc::spec::OperandKind;
+    let mut known: [Option<[u8; 2]>; 256] = [None; 256];
+    for instruction in &mut ir.instructions {
+        let Instruction::Bytes(b) = instruction else {
+            known = [None; 256];
+            continue;
+        };
+        let Some(op) = b.first().and_then(|&o| Opcode::from_u8(o)) else {
+            continue;
+        };
+        let constant = match op {
+            Opcode::LoadUndef
+            | Opcode::LoadNull
+            | Opcode::LoadTrue
+            | Opcode::LoadFalse
+            | Opcode::LoadZero
+            | Opcode::LoadOne => Some([op as u8, 0]),
+            Opcode::LoadI8 => Some([op as u8, b[2]]),
+            _ => None,
+        };
+        if let Some(c) = constant {
+            let dst = b[1] as usize;
+            if known[dst] == Some(c) {
+                b.clear();
+            } else {
+                known[dst] = Some(c);
+            }
+            continue;
+        }
+        let writes_declared_only = matches!(
+            op,
+            Opcode::NewCell
+                | Opcode::StoreCell
+                | Opcode::LoadCell
+                | Opcode::GetUpval
+                | Opcode::SetClosureUpval
+                | Opcode::NewClosure
+                | Opcode::NewClosure0
+                | Opcode::NewClosure1
+                | Opcode::Mov
+                | Opcode::LoadStr
+                | Opcode::LoadStr8
+                | Opcode::LoadStr16
+                | Opcode::LoadI16
+                | Opcode::LoadI32
+                | Opcode::NewObject
+                | Opcode::NewObjectWithBuffer
+                | Opcode::NewArray
+                | Opcode::NewArrayWithBuffer
+                | Opcode::ArrayPush
+                | Opcode::PutById
+                | Opcode::PutByIdx
+                | Opcode::PutByIdx16
+                | Opcode::PutOwnBySlot
+                | Opcode::GetById
+                | Opcode::GetByIdx
+                | Opcode::GetByIdx16
+                | Opcode::DefineOwn
+        );
+        if !writes_declared_only {
+            known = [None; 256];
+            continue;
+        }
+        for opnd in op.spec().operands {
+            if matches!(opnd.kind, OperandKind::RegDst | OperandKind::RegInOut) {
+                known[b[opnd.byte_offset as usize] as usize] = None;
+            }
+        }
+    }
+}
+
+/// Fuse straight-line runs of `GetUpval r(d+i), uv#(u+i)` (closure prologue) into one
+/// 4-byte `GetUpvals d, u, n`. Runs after register counting and never across a label.
+pub(crate) fn fuse_upval_runs(ir: &mut Ir) {
+    let mut run: Option<(usize, u8, u8, u8)> = None;
+    for i in 0..ir.instructions.len() {
+        let Instruction::Bytes(b) = &ir.instructions[i] else {
+            run = None;
+            continue;
+        };
+        if b.is_empty() {
+            continue;
+        }
+        if b[0] != Opcode::GetUpval as u8 {
+            run = None;
+            continue;
+        }
+        let (dst, idx) = (b[1], b[2]);
+        if let Some((first, d0, u0, n)) = run
+            && n < u8::MAX
+            && u16::from(d0) + u16::from(n) == u16::from(dst)
+            && u16::from(u0) + u16::from(n) == u16::from(idx)
+        {
+            if let Instruction::Bytes(f) = &mut ir.instructions[first] {
+                *f = vec![Opcode::GetUpvals as u8, d0, u0, n + 1];
+            }
+            if let Instruction::Bytes(b) = &mut ir.instructions[i] {
+                b.clear();
+            }
+            run = Some((first, d0, u0, n + 1));
+        } else {
+            run = Some((i, dst, idx, 1));
+        }
+    }
+}
+
 pub(crate) fn peephole(ir: &mut Ir, temp_start: u16) {
     let live = ir.liveness();
     for i in 1..ir.instructions.len() {
@@ -521,7 +799,9 @@ fn pure(op: Opcode) -> bool {
     matches!(
         op,
         Mov | LoadZero
+            | LoadOne
             | LoadI8
+            | LoadI16
             | LoadI32
             | LoadConstF64
             | LoadUndef
@@ -529,6 +809,8 @@ fn pure(op: Opcode) -> bool {
             | LoadTrue
             | LoadFalse
             | LoadStr
+            | LoadStr8
+            | LoadStr16
             | AddN
             | SubN
             | MulN
@@ -933,4 +1215,84 @@ pub(crate) fn binary_opcode(op: &str, numeric: bool) -> Option<Opcode> {
         "in" => In,
         _ => return None,
     })
+}
+
+pub(crate) fn args_write_local(arguments: &[Argument<'_>]) -> bool {
+    arguments
+        .iter()
+        .any(|a| a.as_expression().is_none_or(expr_writes_local))
+}
+
+/// Conservative check: could evaluating `expr` mutate an un-captured local register
+/// in the *current* function?
+pub(crate) fn expr_writes_local(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::ThisExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_) => false,
+        Expression::AssignmentExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::YieldExpression(_)
+        | Expression::AwaitExpression(_) => true,
+        Expression::ParenthesizedExpression(e) => expr_writes_local(&e.expression),
+        Expression::TSAsExpression(e) => expr_writes_local(&e.expression),
+        Expression::TSSatisfiesExpression(e) => expr_writes_local(&e.expression),
+        Expression::TSTypeAssertion(e) => expr_writes_local(&e.expression),
+        Expression::TSNonNullExpression(e) => expr_writes_local(&e.expression),
+        Expression::TSInstantiationExpression(e) => expr_writes_local(&e.expression),
+        Expression::UnaryExpression(e) => expr_writes_local(&e.argument),
+        Expression::BinaryExpression(e) => expr_writes_local(&e.left) || expr_writes_local(&e.right),
+        Expression::LogicalExpression(e) => {
+            expr_writes_local(&e.left) || expr_writes_local(&e.right)
+        }
+        Expression::ConditionalExpression(e) => {
+            expr_writes_local(&e.test)
+                || expr_writes_local(&e.consequent)
+                || expr_writes_local(&e.alternate)
+        }
+        Expression::SequenceExpression(e) => e.expressions.iter().any(expr_writes_local),
+        Expression::StaticMemberExpression(e) => expr_writes_local(&e.object),
+        Expression::ComputedMemberExpression(e) => {
+            expr_writes_local(&e.object) || expr_writes_local(&e.expression)
+        }
+        Expression::PrivateFieldExpression(e) => expr_writes_local(&e.object),
+        Expression::TemplateLiteral(t) => t.expressions.iter().any(expr_writes_local),
+        Expression::ArrayExpression(a) => a.elements.iter().any(|el| match el {
+            ArrayExpressionElement::SpreadElement(s) => expr_writes_local(&s.argument),
+            ArrayExpressionElement::Elision(_) => false,
+            other => other.as_expression().is_none_or(expr_writes_local),
+        }),
+        Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+                prop.key.as_expression().is_some_and(expr_writes_local)
+                    || expr_writes_local(&prop.value)
+            }
+            ObjectPropertyKind::SpreadProperty(s) => expr_writes_local(&s.argument),
+        }),
+        Expression::CallExpression(c) => {
+            expr_writes_local(&c.callee) || args_write_local(&c.arguments)
+        }
+        Expression::NewExpression(c) => {
+            expr_writes_local(&c.callee) || args_write_local(&c.arguments)
+        }
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::CallExpression(call) => {
+                expr_writes_local(&call.callee) || args_write_local(&call.arguments)
+            }
+            ChainElement::StaticMemberExpression(m) => expr_writes_local(&m.object),
+            ChainElement::ComputedMemberExpression(m) => {
+                expr_writes_local(&m.object) || expr_writes_local(&m.expression)
+            }
+            ChainElement::PrivateFieldExpression(m) => expr_writes_local(&m.object),
+            ChainElement::TSNonNullExpression(e) => expr_writes_local(&e.expression),
+        },
+        _ => true,
+    }
 }

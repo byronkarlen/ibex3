@@ -1158,6 +1158,10 @@ int32_t ibex_dispatch_enter(
     IbexAotFn slow_aot_fn = NULL;
     CallFrame *slow_aot_nxt = NULL;
     const uint8_t *slow_aot_code = NULL;
+    uint32_t sh_u32 = 0u;
+    uint8_t sh_u8 = 0u;
+    int32_t sh_rel = 0;
+    const uint8_t *sh_next = NULL;
 #ifndef IBEX_PORTABLE_SWITCH
     /* @ref LLP 0005.002#step-2--build-time-c-header-generation-cratesibex-vmbuildrs---out_diribex_isa_genh — generated dispatch table */
     static void *const jt[256] = IBEX_DISPATCH_TABLE_INIT;
@@ -1185,6 +1189,8 @@ int32_t ibex_dispatch_enter(
         }
     }
 #endif
+
+#include "dispatch_shared.inc.c"
 
 L_handle_throw: {
     const uint8_t *_hip = ibex_slow_throw(vm, vm->exception);
@@ -1229,7 +1235,9 @@ L_call_getter_slow: {
         }
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint64_t gr = ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]]);
+    uint16_t gatom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t gic = (*ip == OP_GET_BY_ID8) ? ip[4] : ip[5];
+    uint64_t gr = ibex_slow_get_by_id(vm, slow_this, gatom, &ics[gic]);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = gr;
     NEXT_AT(slow_ret_ip);
@@ -1248,7 +1256,9 @@ L_call_setter_slow: {
         NEXT_AT(scode);
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    int32_t serr = ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], rd_u16(ip + 3), &ics[ip[5]]);
+    uint16_t satom = (*ip == OP_PUT_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    uint8_t sic = (*ip == OP_PUT_BY_ID8) ? ip[4] : ip[5];
+    int32_t serr = ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], satom, &ics[sic]);
     cage = vm->cage_base; budget = vm->fuel_budget_left;
     if (__builtin_expect(serr != 0, 0)) {
         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
@@ -1269,9 +1279,11 @@ L_call_proxy_get_slow: {
         NEXT_AT(pcode);
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint64_t pr = (slow_argc == OP_LEN_GET_BY_ID)
+    uint64_t pr = (*ip == OP_GET_BY_ID)
         ? ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]])
-        : ibex_slow_get_by_val(vm, slow_this, slow_callee);
+        : (*ip == OP_GET_BY_ID8)
+            ? ibex_slow_get_by_id(vm, slow_this, (uint16_t)ip[3], &ics[ip[4]])
+            : ibex_slow_get_by_val(vm, slow_this, slow_callee);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = pr;
     NEXT_AT(slow_ret_ip);
@@ -1286,9 +1298,11 @@ L_call_proxy_set_slow: {
         return vm->status;
     }
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    int32_t pserr = (slow_argc == OP_LEN_PUT_BY_ID)
+    int32_t pserr = (*ip == OP_PUT_BY_ID)
         ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], rd_u16(ip + 3), &ics[ip[5]])
-        : ibex_slow_put_by_val(vm, slow_this, slow_callee, slow_abuf[0]);
+        : (*ip == OP_PUT_BY_ID8)
+            ? ibex_slow_put_by_id(vm, slow_this, slow_abuf[0], (uint16_t)ip[3], &ics[ip[4]])
+            : ibex_slow_put_by_val(vm, slow_this, slow_callee, slow_abuf[0]);
     cage = vm->cage_base; budget = vm->fuel_budget_left;
     if (__builtin_expect(pserr != 0, 0)) {
         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);

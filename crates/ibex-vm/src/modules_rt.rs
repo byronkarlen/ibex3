@@ -682,10 +682,9 @@ impl Vm {
         pc: u32,
     ) -> Option<ExceptionHandler> {
         let m = self.modules.get(mod_id as usize)?;
-        let meta = m.func_metas.get(fn_id as usize)?;
         let view = m.view();
-        (0..meta.exc_count)
-            .filter_map(|i| view.exception_handler(meta.exc_start + (i as u32)))
+        view.function_handlers(fn_id)?
+            .into_iter()
             .find(|h| pc >= h.try_start && pc < h.try_end)
     }
 }

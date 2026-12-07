@@ -760,6 +760,7 @@ pub fn call_builtin(
         BuiltinId::HardenExportGraph => crate::lockdown::builtin_harden_export_graph(vm, args),
         BuiltinId::CreateDataProperty => builtin_create_data_property(vm, args),
         BuiltinId::CopyDataProperties => builtin_copy_data_properties(vm, args),
+        BuiltinId::IterRest => crate::compact_slow::builtin_iter_rest(vm, args),
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }

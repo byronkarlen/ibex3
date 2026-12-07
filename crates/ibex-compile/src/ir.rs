@@ -15,6 +15,8 @@ pub(crate) enum Instruction {
     Branch {
         op: Opcode,
         regs: Vec<u8>,
+        /// Optional non-register immediate encoded right after `regs` (e.g. `JTypeOf` tag).
+        imm: Option<u8>,
         target: Label,
         wide: bool,
     },
@@ -35,16 +37,23 @@ pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
     pub(crate) spans: Vec<Option<u32>>,
     pub(crate) current_span: Option<u32>,
+    pub(crate) unit_start: Option<u32>,
     pub(crate) labels: usize,
     pub(crate) handlers: Vec<(Label, Label, Label, u8)>,
     /// Instruction index of proven-pure `GetById` -> whether the own data property value is provably primitive.
     pub(crate) pure_prop_reads: crate::pool::FxHashMap<usize, bool>,
     pub(crate) private_cells: Registers,
+    /// Module string ids of `typeof` result names, mapped to their `JTypeOf` tags.
+    pub(crate) typeof_strs: crate::pool::FxHashMap<u32, u8>,
 }
 
 impl Ir {
     pub fn set_span(&mut self, span: Option<u32>) -> Option<u32> {
         std::mem::replace(&mut self.current_span, span)
+    }
+
+    pub fn set_unit_start(&mut self, span: Option<u32>) {
+        self.unit_start = span;
     }
 
     pub fn label(&mut self) -> Label {
@@ -70,6 +79,24 @@ impl Ir {
         self.instructions.push(Instruction::Branch {
             op,
             regs: regs.to_vec(),
+            imm: None,
+            target,
+            wide: false,
+        });
+        self.spans.push(self.current_span);
+    }
+
+    /// `IterNext dst, iterator, next` branch to `done` (see `ibex_bc::Opcode::IterNext`).
+    pub fn branch_iter_next(&mut self, dst: u8, iterator: u8, next: u8, done: Label) {
+        self.branch(Opcode::IterNext, &[dst, iterator, next], done);
+    }
+
+    /// `JTypeOf value, tag` branch (see `ibex_bc::spec::TYPEOF_TAG_*`).
+    pub fn branch_typeof(&mut self, value: u8, tag: u8, target: Label) {
+        self.instructions.push(Instruction::Branch {
+            op: Opcode::JTypeOf,
+            regs: vec![value],
+            imm: Some(tag),
             target,
             wide: false,
         });
@@ -130,14 +157,26 @@ impl Ir {
         }
         let private_cells = self.private_cells;
         crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
+        let hoisted_this = self.hoist_load_this(temp_start, max_regs);
         self.forward_moves(temp_start);
+        if let Some(r_this) = hoisted_this {
+            self.revert_unforwarded_load_this(r_this);
+        }
         if let Some(module) = module {
             crate::opt::scalar_replace_dead_literals(&mut self, module, max_regs);
             self.forward_moves(temp_start);
         }
+        crate::opt::fuse(&mut self);
         crate::opt::peephole(&mut self, temp_start);
-        self.remove_fallthrough_jumps();
+        crate::opt::dedupe_constant_loads(&mut self);
+        if self.fold_const_branches_and_dce() {
+            self.remove_fallthrough_jumps();
+            crate::opt::peephole(&mut self, temp_start);
+        } else {
+            self.remove_fallthrough_jumps();
+        }
         *max_regs = self.compute_max_regs(num_params);
+        crate::opt::fuse_upval_runs(&mut self);
         loop {
             let (positions, labels) = self.positions();
             let mut changed = false;
@@ -171,6 +210,7 @@ impl Ir {
                 Instruction::Branch {
                     op,
                     regs,
+                    imm,
                     target: Label(target),
                     wide,
                 } => {
@@ -178,17 +218,19 @@ impl Ir {
                     if !wide {
                         code.push(*op as u8);
                         code.extend_from_slice(regs);
+                        code.extend(*imm);
                         code.extend_from_slice(
                             &((labels[*target] as i64 - start as i64) as i16).to_le_bytes(),
                         );
                     } else {
                         // Conditional branches have no wide encoding. A nearby trampoline
-                        // preserves even the side effect of IncAndJLessN exactly once.
+                        // preserves even the side effect of IncAndJLessN / IterNext exactly once.
                         let long_start = if *op == Opcode::Jmp {
                             start
                         } else {
                             code.push(*op as u8);
                             code.extend_from_slice(regs);
+                            code.extend(*imm);
                             code.extend_from_slice(&((op.byte_len() + 3) as i16).to_le_bytes());
                             code.extend_from_slice(&[Opcode::Jmp as u8, 8, 0]);
                             start + op.byte_len() + 3
@@ -219,7 +261,14 @@ impl Ir {
                 pad: 0,
             })
             .collect();
-        let lines = build_line_table(&positions, &self.instructions, &self.spans, line_index);
+        let lines = build_line_table(
+            &positions,
+            &labels,
+            &self.instructions,
+            &self.spans,
+            self.unit_start,
+            line_index,
+        );
         Ok((code, handlers, lines))
     }
 
@@ -305,7 +354,13 @@ impl Ir {
                         }
                         if matches!(
                             Opcode::from_u8(b[0]),
-                            Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)
+                            Some(
+                                Opcode::Ret
+                                    | Opcode::RetUndef
+                                    | Opcode::Throw
+                                    | Opcode::ThrowError
+                                    | Opcode::ThrowError8
+                            )
                         ) {
                             break;
                         }
@@ -318,14 +373,22 @@ impl Ir {
                         ..
                     } => {
                         let reg_n = branch_reg_count(*op, regs.len());
-                        let branch_regs = &regs[..reg_n];
-                        let writes_dst = *op == Opcode::IncAndJLessN && regs[0] == dst;
+                        let branch_reads = if *op == Opcode::IterNext {
+                            &regs[1..reg_n]
+                        } else {
+                            &regs[..reg_n]
+                        };
+                        let writes_dst =
+                            matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext) && regs[0] == dst;
                         let live_after = live[labels[*target]].contains(dst)
                             || (*op != Opcode::Jmp
                                 && live.get(j + 1).is_some_and(|l| l.contains(dst)));
-                        if live_after || writes_dst || (branch_regs.contains(&dst) && crossed_edge) {
+                        if live_after
+                            || writes_dst
+                            || (branch_reads.contains(&dst) && crossed_edge)
+                        {
                             unsafe_move = true;
-                        } else if branch_regs.contains(&dst) {
+                        } else if branch_reads.contains(&dst) {
                             uses.push(j);
                         }
                         break;
@@ -351,7 +414,8 @@ impl Ir {
                     }
                 } else if let Instruction::Branch { op, regs, .. } = &mut self.instructions[j] {
                     let reg_n = branch_reg_count(*op, regs.len());
-                    for reg in &mut regs[..reg_n] {
+                    let start = if *op == Opcode::IterNext { 1 } else { 0 };
+                    for reg in &mut regs[start..reg_n] {
                         if *reg == dst {
                             *reg = src;
                         }
@@ -360,6 +424,237 @@ impl Ir {
             }
             self.instructions[i] = Instruction::Bytes(Vec::new());
         }
+    }
+
+    fn hoist_load_this(&mut self, temp_start: u16, max_regs: &mut u16) -> Option<u8> {
+        if *max_regs >= 256 {
+            return None;
+        }
+        let mut count = 0usize;
+        for inst in &self.instructions {
+            if let Instruction::Bytes(b) = inst
+                && b.len() == 2
+                && b[0] == Opcode::LoadThis as u8
+                && b[1] as u16 >= temp_start
+            {
+                count += 1;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        let r_this = *max_regs as u8;
+        *max_regs += 1;
+        let mut ins_at = 0usize;
+        while ins_at < self.instructions.len() {
+            match &self.instructions[ins_at] {
+                Instruction::Bytes(b) if b.first() == Some(&(Opcode::NewRestArray as u8)) => {
+                    ins_at += 1;
+                }
+                Instruction::Bytes(b) if b.is_empty() => {
+                    ins_at += 1;
+                }
+                _ => break,
+            }
+        }
+        for inst in &mut self.instructions {
+            if let Instruction::Bytes(b) = inst
+                && b.len() == 2
+                && b[0] == Opcode::LoadThis as u8
+                && b[1] as u16 >= temp_start
+            {
+                let dst = b[1];
+                *b = vec![Opcode::Mov as u8, dst, r_this];
+            }
+        }
+        self.instructions
+            .insert(ins_at, Instruction::Bytes(vec![Opcode::LoadThis as u8, r_this]));
+        if ins_at <= self.spans.len() {
+            self.spans.insert(ins_at, None);
+        }
+        Some(r_this)
+    }
+
+    fn revert_unforwarded_load_this(&mut self, r_this: u8) {
+        for inst in &mut self.instructions {
+            if let Instruction::Bytes(b) = inst
+                && b.len() == 3
+                && b[0] == Opcode::Mov as u8
+                && b[2] == r_this
+            {
+                let dst = b[1];
+                *b = vec![Opcode::LoadThis as u8, dst];
+            }
+        }
+    }
+
+    fn fold_const_branches_and_dce(&mut self) -> bool {
+        let mut changed = false;
+        let mut known = [None::<bool>; 256];
+        for inst in &mut self.instructions {
+            match inst {
+                Instruction::Label(_) => {
+                    known = [None; 256];
+                }
+                Instruction::Bytes(b) if !b.is_empty() => {
+                    let op = Opcode::from_u8(b[0]).unwrap();
+                    if let (_, Some(wpos)) = operands(b) {
+                        let wreg = b[wpos] as usize;
+                        known[wreg] = match op {
+                            Opcode::LoadTrue | Opcode::LoadOne => Some(true),
+                            Opcode::LoadFalse
+                            | Opcode::LoadZero
+                            | Opcode::LoadNull
+                            | Opcode::LoadUndef => Some(false),
+                            Opcode::LoadI8 => Some(b[2] != 0),
+                            Opcode::Mov => known[b[2] as usize],
+                            _ => None,
+                        };
+                    }
+                }
+                Instruction::Bytes(_) => {}
+                Instruction::Branch { op, regs, target, .. } => match *op {
+                    Opcode::JTrue => {
+                        if let Some(val) = known[regs[0] as usize] {
+                            let tgt = *target;
+                            if val {
+                                *inst = Instruction::Branch {
+                                    op: Opcode::Jmp,
+                                    regs: Vec::new(),
+                                    imm: None,
+                                    target: tgt,
+                                    wide: false,
+                                };
+                            } else {
+                                *inst = Instruction::Bytes(Vec::new());
+                            }
+                            changed = true;
+                        }
+                    }
+                    Opcode::JFalse => {
+                        if let Some(val) = known[regs[0] as usize] {
+                            let tgt = *target;
+                            if !val {
+                                *inst = Instruction::Branch {
+                                    op: Opcode::Jmp,
+                                    regs: Vec::new(),
+                                    imm: None,
+                                    target: tgt,
+                                    wide: false,
+                                };
+                            } else {
+                                *inst = Instruction::Bytes(Vec::new());
+                            }
+                            changed = true;
+                        }
+                    }
+                    Opcode::IncAndJLessN | Opcode::IterNext => {
+                        known[regs[0] as usize] = None;
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        let count = self.instructions.len();
+        if count == 0 {
+            return changed;
+        }
+        let mut label_pos = vec![usize::MAX; self.labels];
+        for (idx, inst) in self.instructions.iter().enumerate() {
+            if let Instruction::Label(Label(l)) = inst {
+                label_pos[*l] = idx;
+            }
+        }
+        let mut reachable = vec![false; count];
+        let mut worklist = vec![0usize];
+        let mut handler_added = vec![false; self.handlers.len()];
+        loop {
+            while let Some(mut idx) = worklist.pop() {
+                while idx < count && !reachable[idx] {
+                    reachable[idx] = true;
+                    match &self.instructions[idx] {
+                        Instruction::Bytes(b) if !b.is_empty() => {
+                            if matches!(
+                                Opcode::from_u8(b[0]),
+                                Some(
+                                    Opcode::Ret
+                                        | Opcode::RetUndef
+                                        | Opcode::Throw
+                                        | Opcode::ThrowError
+                                        | Opcode::ThrowError8
+                                )
+                            ) {
+                                break;
+                            }
+                        }
+                        Instruction::Branch { op, target, .. } => {
+                            let tgt = label_pos[target.0];
+                            if tgt < count && !reachable[tgt] {
+                                worklist.push(tgt);
+                            }
+                            if *op == Opcode::Jmp {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx += 1;
+                }
+            }
+            let mut added_any = false;
+            for (hi, &(s, e, h, _)) in self.handlers.iter().enumerate() {
+                if handler_added[hi] {
+                    continue;
+                }
+                let sp = label_pos[s.0];
+                let ep = label_pos[e.0];
+                let hp = label_pos[h.0];
+                if sp < ep
+                    && ep <= count
+                    && hp < count
+                    && (sp..ep).any(|i| {
+                        reachable[i]
+                            && match &self.instructions[i] {
+                                Instruction::Bytes(b) => !b.is_empty(),
+                                Instruction::Branch { .. } => true,
+                                Instruction::Label(_) => false,
+                            }
+                    })
+                {
+                    handler_added[hi] = true;
+                    if !reachable[hp] {
+                        worklist.push(hp);
+                        added_any = true;
+                    }
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+
+        for (inst, &is_reach) in self.instructions.iter_mut().zip(&reachable) {
+            if !is_reach && !matches!(inst, Instruction::Label(_)) {
+                let was_nonempty = match inst {
+                    Instruction::Bytes(b) => !b.is_empty(),
+                    _ => true,
+                };
+                if was_nonempty {
+                    *inst = Instruction::Bytes(Vec::new());
+                    changed = true;
+                }
+            }
+        }
+        if !self.handlers.is_empty() {
+            let mut idx = 0usize;
+            self.handlers.retain(|_| {
+                let keep = handler_added[idx];
+                idx += 1;
+                keep
+            });
+        }
+        changed
     }
 
     fn remove_fallthrough_jumps(&mut self) {
@@ -470,16 +765,31 @@ impl Ir {
                     if tgt <= index {
                         has_backedge = true;
                     }
-                    if *op == Opcode::IncAndJLessN {
+                    if matches!(*op, Opcode::IncAndJLessN | Opcode::IterNext) {
                         def = regs[0] as u16;
                     }
-                    for &reg in &regs[..branch_reg_count(*op, regs.len())] {
+                    let reg_n = branch_reg_count(*op, regs.len());
+                    let reads = if *op == Opcode::IterNext {
+                        &regs[1..reg_n]
+                    } else {
+                        &regs[..reg_n]
+                    };
+                    for &reg in reads {
                         uses.insert(reg);
                     }
                 }
                 Instruction::Bytes(bytes) if !bytes.is_empty() => {
                     let op = Opcode::from_u8(bytes[0]);
-                    if matches!(op, Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)) {
+                    if matches!(
+                        op,
+                        Some(
+                            Opcode::Ret
+                                | Opcode::RetUndef
+                                | Opcode::Throw
+                                | Opcode::ThrowError
+                                | Opcode::ThrowError8
+                        )
+                    ) {
                         fallthrough = false;
                     }
                     let (reads, write) = operands(bytes);

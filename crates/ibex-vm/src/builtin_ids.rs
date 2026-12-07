@@ -485,6 +485,7 @@ pub enum BuiltinId {
     AwaitPromiseThen = 572,
     AsyncFromSyncFulfill = 573,
     CopyDataProperties = 574,
+    IterRest = 575,
 }
 
 impl BuiltinId {
@@ -949,6 +950,7 @@ impl BuiltinId {
             572 => Self::AwaitPromiseThen,
             573 => Self::AsyncFromSyncFulfill,
             574 => Self::CopyDataProperties,
+            575 => Self::IterRest,
             _ => Self::Noop,
         }
     }

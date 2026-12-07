@@ -38,26 +38,44 @@ fn op_can_throw_catchable(op: Opcode) -> bool {
             | Opcode::LoadTrue
             | Opcode::LoadFalse
             | Opcode::LoadZero
+            | Opcode::LoadOne
             | Opcode::LoadThis
             | Opcode::LoadI8
+            | Opcode::LoadI16
             | Opcode::LoadI32
             | Opcode::LoadConstF64
             | Opcode::LoadStr
+            | Opcode::LoadStr8
+            | Opcode::LoadStr16
             | Opcode::LoadGlobal
             | Opcode::Mov
             | Opcode::Jmp
+            | Opcode::Jmp8
             | Opcode::Jmp32
             | Opcode::JTrue
+            | Opcode::JTrue8
             | Opcode::JFalse
+            | Opcode::JFalse8
+            | Opcode::JNullish
+            | Opcode::JNullish8
+            | Opcode::JNotNullish
+            | Opcode::JNotNullish8
+            | Opcode::JTypeOf
+            | Opcode::JTypeOf8
             | Opcode::Ret
             | Opcode::RetUndef
             | Opcode::LoadCell
             | Opcode::StoreCell
             | Opcode::GetUpval
+            | Opcode::GetUpvals
             | Opcode::SetClosureUpval
             | Opcode::NewCell
             | Opcode::NewClosure
+            | Opcode::NewClosure0
+            | Opcode::NewClosure0_8
+            | Opcode::NewClosure8
             | Opcode::NewClosure1
+            | Opcode::NewClosure1_8
     )
 }
 
@@ -452,7 +470,7 @@ fn analyze_fn_types(
             let mut falls_through = true;
 
             match op {
-                Opcode::RetUndef => {
+                Opcode::RetUndef | Opcode::ThrowError | Opcode::ThrowError8 => {
                     falls_through = false;
                 }
                 Opcode::Ret | Opcode::Throw => {
@@ -464,19 +482,30 @@ fn analyze_fn_types(
                 | Opcode::LoadTrue
                 | Opcode::LoadFalse
                 | Opcode::LoadZero
+                | Opcode::LoadOne
                 | Opcode::LoadThis
                 | Opcode::LoadI8
+                | Opcode::LoadI16
                 | Opcode::LoadI32
                 | Opcode::LoadConstF64
-                | Opcode::GetGlobalById => {
+                | Opcode::GetGlobalById
+                | Opcode::GetGlobalById8 => {
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::LoadStr => {
                     state.set(ins[1] as usize, RegType::ConstStr(rd_u32(ins, 2)));
                 }
+                Opcode::LoadStr16 => {
+                    state.set(ins[1] as usize, RegType::ConstStr(rd_u16(ins, 2) as u32));
+                }
+                Opcode::LoadStr8 => {
+                    state.set(ins[1] as usize, RegType::ConstStr(ins[2] as u32));
+                }
                 Opcode::LoadGlobal
                 | Opcode::NewArray
-                | Opcode::NewArrayWithBuffer => {
+                | Opcode::NewArray8
+                | Opcode::NewArrayWithBuffer
+                | Opcode::NewArrayWithBuffer8 => {
                     state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::NewRestArray => {
@@ -489,7 +518,9 @@ fn analyze_fn_types(
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::NewObject | Opcode::NewObjectWithBuffer => {
+                Opcode::NewObject
+                | Opcode::NewObjectWithBuffer
+                | Opcode::NewObjectWithBuffer8 => {
                     state.set(ins[1] as usize, RegType::Object);
                 }
                 Opcode::NewObjectWithProto => {
@@ -506,18 +537,38 @@ fn analyze_fn_types(
                 | Opcode::TypeOf
                 | Opcode::GetLength
                 | Opcode::AddI8N
-                | Opcode::BitAndI8N | Opcode::ShlI8 | Opcode::ShrI8 | Opcode::UShrI8 | Opcode::BitAndU16N
+                | Opcode::BitAndI8N
+                | Opcode::ShlI8
+                | Opcode::ShrI8
+                | Opcode::UShrI8
+                | Opcode::BitAndU16N
                 | Opcode::GetById
-                | Opcode::DeleteById => {
+                | Opcode::GetById8
+                | Opcode::DeleteById
+                | Opcode::IterOpen
+                | Opcode::GetByIdx
+                | Opcode::GetByIdx16 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::ArrayPush | Opcode::PutById => {
+                Opcode::ArrayPush
+                | Opcode::PutById
+                | Opcode::PutById8
+                | Opcode::PutByIdx
+                | Opcode::PutByIdx16 => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                 }
-                Opcode::PutGlobalById => {
+                Opcode::PutGlobalById
+                | Opcode::PutGlobalById8
+                | Opcode::IterClose
+                | Opcode::RequireObject => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                }
+                Opcode::DefineOwn => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                 }
                 Opcode::PutOwnBySlot => {
                     let obj_ty = state.get(ins[1] as usize);
@@ -573,15 +624,27 @@ fn analyze_fn_types(
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
+                Opcode::Jmp8 => {
+                    let rel = (ins[1] as i8) as isize;
+                    let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                    falls_through = false;
+                }
                 Opcode::Jmp32 => {
                     let rel = i32::from_le_bytes([ins[1], ins[2], ins[3], ins[4]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
-                Opcode::JTrue | Opcode::JFalse => {
+                Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
+                    let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    let rel = (ins[2] as i8) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
@@ -591,9 +654,20 @@ fn analyze_fn_types(
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
-                Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 => {
+                Opcode::JLess8 | Opcode::JLessN8 | Opcode::JLeN8 | Opcode::JStrictEq8 | Opcode::JStrictNeq8 => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::JStrictEqI8 | Opcode::JStrictNeqI8 | Opcode::JTypeOf => {
                     check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
                     let tgt = ((pc as isize) + i16::from_le_bytes([ins[3], ins[4]]) as isize) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::JStrictEqI8_8 | Opcode::JStrictNeqI8_8 | Opcode::JTypeOf8 => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IncAndJLessN => {
@@ -601,6 +675,26 @@ fn analyze_fn_types(
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                     let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
+                    let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::IncAndJLessN8 => {
+                    check_js_val(state.get(ins[1] as usize), &mut my_demands)?;
+                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    state.set(ins[1] as usize, RegType::Any);
+                    let rel = (ins[3] as i8) as isize;
+                    let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::IterNext | Opcode::IterNext8 => {
+                    check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
+                    check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
+                    state.set(ins[1] as usize, RegType::Any);
+                    let rel = if op == Opcode::IterNext {
+                        i16::from_le_bytes([ins[4], ins[5]]) as isize
+                    } else {
+                        (ins[4] as i8) as isize
+                    };
                     let tgt = ((pc as isize) + rel) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
@@ -619,9 +713,24 @@ fn analyze_fn_types(
                 Opcode::GetUpval => {
                     state.set(ins[1] as usize, RegType::Upval(ins[2]));
                 }
-                Opcode::NewClosure => {
-                    let target_fn = rd_u16(ins, 2) as u32;
-                    let nuv = ins[4];
+                Opcode::GetUpvals => {
+                    let dst = ins[1];
+                    let start = ins[2];
+                    for i in 0..ins[3] {
+                        state.set((dst + i) as usize, RegType::Upval(start + i));
+                    }
+                }
+                Opcode::NewClosure
+                | Opcode::NewClosure0
+                | Opcode::NewClosure0_8
+                | Opcode::NewClosure8 => {
+                    let (target_fn, nuv) = match op {
+                        Opcode::NewClosure => (rd_u16(ins, 2) as u32, ins[4]),
+                        Opcode::NewClosure0 => (rd_u16(ins, 2) as u32, 0),
+                        Opcode::NewClosure0_8 => (ins[2] as u32, 0),
+                        Opcode::NewClosure8 => (ins[2] as u32, ins[3]),
+                        _ => unreachable!(),
+                    };
                     state.set(
                         ins[1] as usize,
                         RegType::Closure {
@@ -631,9 +740,13 @@ fn analyze_fn_types(
                         },
                     );
                 }
-                Opcode::NewClosure1 => {
-                    let target_fn = rd_u16(ins, 2) as u32;
-                    let uv_ty = state.get(ins[4] as usize);
+                Opcode::NewClosure1 | Opcode::NewClosure1_8 => {
+                    let (target_fn, uv_reg) = if op == Opcode::NewClosure1 {
+                        (rd_u16(ins, 2) as u32, ins[4] as usize)
+                    } else {
+                        (ins[2] as u32, ins[3] as usize)
+                    };
+                    let uv_ty = state.get(uv_reg);
                     let req = child_demands.get(&target_fn).copied().unwrap_or_default();
                     let mut cell_init = UpvalMask::default();
                     if req.cell.contains(0) {
@@ -713,22 +826,22 @@ fn analyze_fn_types(
                     }
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call0 | Opcode::CallProp0 => {
+                Opcode::Call0 | Opcode::CallProp0 | Opcode::CallProp0_8 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call1 | Opcode::CallProp1 => {
+                Opcode::Call1 | Opcode::CallProp1 | Opcode::CallProp1_8 | Opcode::CallThis0 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call2 | Opcode::CallProp2 => {
+                Opcode::Call2 | Opcode::CallProp2 | Opcode::CallProp2_8 | Opcode::CallThis1 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[4] as usize), &mut my_demands)?;
                     state.set(ins[1] as usize, RegType::Any);
                 }
-                Opcode::Call3 => {
+                Opcode::Call3 | Opcode::CallThis2 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[4] as usize), &mut my_demands)?;

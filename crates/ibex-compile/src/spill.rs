@@ -274,12 +274,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn emit_cell_new(&mut self, dst: u8, init_val: u8, array_boxed: bool) -> Result<()> {
         if array_boxed {
-            let mark = self.mark();
-            let zero = self.alloc()?;
             self.emit_u16(Opcode::NewArray, dst, 1);
-            self.emit(Opcode::LoadZero, &[zero]);
-            self.emit(Opcode::PutByVal, &[dst, zero, init_val]);
-            self.release(mark);
+            self.emit(Opcode::ArrayPush, &[dst, init_val]);
         } else {
             self.emit(Opcode::NewCell, &[dst, init_val]);
         }
@@ -288,11 +284,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn emit_cell_load(&mut self, dst: u8, cell: u8, array_boxed: bool) -> Result<()> {
         if array_boxed {
-            let mark = self.mark();
-            let zero = self.alloc()?;
-            self.emit(Opcode::LoadZero, &[zero]);
-            self.emit(Opcode::GetByVal, &[dst, cell, zero]);
-            self.release(mark);
+            self.emit(Opcode::GetByIdx, &[dst, cell, 0]);
         } else {
             self.emit(Opcode::LoadCell, &[dst, cell]);
         }
@@ -301,11 +293,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn emit_cell_store(&mut self, cell: u8, value: u8, array_boxed: bool) -> Result<()> {
         if array_boxed {
-            let mark = self.mark();
-            let zero = self.alloc()?;
-            self.emit(Opcode::LoadZero, &[zero]);
-            self.emit(Opcode::PutByVal, &[cell, zero, value]);
-            self.release(mark);
+            self.emit(Opcode::PutByIdx, &[cell, value, 0]);
         } else {
             self.emit(Opcode::StoreCell, &[cell, value]);
         }
@@ -413,6 +401,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         let direct_len = layout.direct.len();
+        // Collect hoisted immutable-cell loads until AFTER all `GetUpval` instructions so
+        // `opt::fuse_upval_runs` collapses the entire closure prologue into a single `GetUpvals`.
+        let mut pending_hoists: Vec<(SymbolId, u8, bool)> = Vec::new();
         for (index, slot) in layout.direct.into_iter().enumerate() {
             let spill_uv = self.frame_spill.array_reg.is_some()
                 && self.next_reg + 4 >= MAX_FIXED_REGS
@@ -446,8 +437,6 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 match slot {
                     CaptureSlot::Binding(symbol) => {
                         self.upvalue_regs.insert(symbol, reg);
-                        // Hoist `LoadCell` to function entry for immutable captured upvalues in
-                        // non-resumable functions so inner loops read the value directly from a register.
                         if !analysis.resumable.contains_key(&id)
                             && !matches!(unit, Unit::ResumableDriver(_))
                             && analysis.is_cell(symbol)
@@ -463,14 +452,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                                         && analysis.parent_function(fid as u16) == Some(id)
                                         && uvs.contains(&symbol)
                                 });
-                            if !forwarded_to_child {
-                                self.emit(Opcode::LoadCell, &[reg, reg]);
-                                self.bindings.insert(symbol, reg);
-                            } else if self.next_reg < 160 {
-                                let vreg = self.alloc()?;
-                                self.emit(Opcode::LoadCell, &[vreg, reg]);
-                                self.bindings.insert(symbol, vreg);
-                            }
+                            pending_hoists.push((symbol, reg, forwarded_to_child));
                         }
                     }
                     CaptureSlot::TdzCell(symbol) => {
@@ -514,6 +496,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 }
             }
         }
+        for (symbol, reg, forwarded_to_child) in pending_hoists {
+            if !forwarded_to_child {
+                self.emit(Opcode::LoadCell, &[reg, reg]);
+                self.bindings.insert(symbol, reg);
+            } else if self.next_reg < 160 {
+                let vreg = self.alloc()?;
+                self.emit(Opcode::LoadCell, &[vreg, reg]);
+                self.bindings.insert(symbol, vreg);
+            }
+        }
         Ok(())
     }
 
@@ -532,6 +524,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 s,
             ),
         };
+        if slot <= u8::MAX as u32 {
+            self.emit(Opcode::GetByIdx, &[dst, arr, slot as u8]);
+            return Ok(());
+        }
+        if slot <= u16::MAX as u32 {
+            let [lo, hi] = (slot as u16).to_le_bytes();
+            self.emit(Opcode::GetByIdx16, &[dst, arr, lo, hi]);
+            return Ok(());
+        }
         let mark = self.mark();
         let idx = self.alloc()?;
         self.number(idx, slot as f64)?;
@@ -548,10 +549,74 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .frame_spill
             .array_reg
             .ok_or_else(|| CompileError::new("missing frame spill array"))?;
+        if slot <= u8::MAX as u32 {
+            self.emit(Opcode::PutByIdx, &[arr, value, slot as u8]);
+            return Ok(());
+        }
+        if slot <= u16::MAX as u32 {
+            let [lo, hi] = (slot as u16).to_le_bytes();
+            self.emit(Opcode::PutByIdx16, &[arr, value, lo, hi]);
+            return Ok(());
+        }
         let mark = self.mark();
         let idx = self.alloc()?;
         self.number(idx, slot as f64)?;
         self.emit(Opcode::PutByVal, &[arr, idx, value]);
+        self.release(mark);
+        Ok(())
+    }
+
+    pub(crate) fn init_local_regs_prologue(&mut self, mark: u16) -> Result<()> {
+        let locals = self.analysis.owned_by_fn[self.id as usize]
+            .iter()
+            .filter_map(|&s| self.locals.get(&s).map(|&r| (s, r)))
+            .collect::<Vec<_>>();
+        let mut shared_undef: Option<u8> = None;
+        let mut shared_false: Option<u8> = None;
+        for (symbol, reg) in locals {
+            let boxed = self.is_array_boxed(symbol);
+            if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                let box_reg = self.alloc()?;
+                self.emit_u16(Opcode::NewArray, box_reg, 1);
+                self.emit_cell_new(reg, box_reg, boxed)?;
+            } else if self.analysis.is_cell(symbol) {
+                let undefined = match shared_undef {
+                    Some(r) => r,
+                    None => {
+                        let r = self.alloc()?;
+                        self.emit(Opcode::LoadUndef, &[r]);
+                        shared_undef = Some(r);
+                        r
+                    }
+                };
+                self.emit_cell_new(reg, undefined, boxed)?;
+            } else if reg as u16 >= self.num_params {
+                self.emit(Opcode::LoadUndef, &[reg]);
+            }
+            if let Some(&tdz_reg) = self.tdz_regs.get(&symbol) {
+                if self.analysis.is_cell(symbol) {
+                    let flag = match shared_false {
+                        Some(r) => r,
+                        None => {
+                            let r = self.alloc()?;
+                            self.emit(Opcode::LoadFalse, &[r]);
+                            shared_false = Some(r);
+                            r
+                        }
+                    };
+                    self.emit_cell_new(tdz_reg, flag, boxed)?;
+                } else {
+                    self.emit(Opcode::LoadFalse, &[tdz_reg]);
+                }
+            }
+            let keep = shared_undef
+                .into_iter()
+                .chain(shared_false)
+                .map(|r| r as u16 + 1)
+                .max()
+                .unwrap_or(mark);
+            self.release(mark.max(keep));
+        }
         self.release(mark);
         Ok(())
     }
@@ -563,64 +628,256 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         {
             return Ok(());
         }
-        let mark = self.mark();
-        let mut spilled_synths: Vec<(SynthId, u32)> =
-            self.frame_spill.synths.iter().map(|(&s, &sl)| (s, sl)).collect();
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SpillInit {
+            Undef,
+            False,
+            ArrayBoxUndef,
+            ArrayBoxFalse,
+            CellUndef,
+            CellFalse,
+            ResumableBoxedLet(bool),
+        }
+        let mut items: Vec<(u32, SpillInit)> = Vec::new();
+        let mut spilled_synths: Vec<(SynthId, u32)> = self
+            .frame_spill
+            .synths
+            .iter()
+            .map(|(&s, &sl)| (s, sl))
+            .collect();
         spilled_synths.sort_by_key(|(s, _)| *s);
         for (synth, slot) in spilled_synths {
-            if self.analysis.is_synth_cell(synth) {
-                let undefined = self.alloc()?;
-                let cell = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit_cell_new(cell, undefined, self.is_synth_array_boxed(synth))?;
-                self.write_frame_spill(slot, cell)?;
-                self.release(mark);
+            let kind = if self.analysis.is_synth_cell(synth) {
+                if self.is_synth_array_boxed(synth) {
+                    SpillInit::ArrayBoxUndef
+                } else {
+                    SpillInit::CellUndef
+                }
             } else {
-                let undefined = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.write_frame_spill(slot, undefined)?;
-                self.release(mark);
-            }
+                SpillInit::Undef
+            };
+            items.push((slot, kind));
         }
-        let spilled = self.analysis.owned_by_fn[self.id as usize]
-            .iter()
-            .filter_map(|&s| self.frame_spill.locals.get(&s).map(|&slot| (s, slot)))
-            .collect::<Vec<_>>();
-        for (symbol, slot) in spilled {
-            let boxed = self.is_array_boxed(symbol);
-            if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                let box_reg = self.alloc()?;
-                let cell = self.alloc()?;
-                self.emit_u16(Opcode::NewArray, box_reg, 1);
-                self.emit_cell_new(cell, box_reg, boxed)?;
-                self.write_frame_spill(slot, cell)?;
-                self.release(mark);
-            } else if self.analysis.is_cell(symbol) {
-                let undefined = self.alloc()?;
-                let cell = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.emit_cell_new(cell, undefined, boxed)?;
-                self.write_frame_spill(slot, cell)?;
-                self.release(mark);
-            } else {
-                let undefined = self.alloc()?;
-                self.emit(Opcode::LoadUndef, &[undefined]);
-                self.write_frame_spill(slot, undefined)?;
-                self.release(mark);
+        for &symbol in &self.analysis.owned_by_fn[self.id as usize] {
+            if let Some(&slot) = self.frame_spill.locals.get(&symbol) {
+                let boxed = self.is_array_boxed(symbol);
+                let kind = if self.analysis.resumable_boxed_lets.contains(&symbol) {
+                    SpillInit::ResumableBoxedLet(boxed)
+                } else if self.analysis.is_cell(symbol) {
+                    if boxed {
+                        SpillInit::ArrayBoxUndef
+                    } else {
+                        SpillInit::CellUndef
+                    }
+                } else {
+                    SpillInit::Undef
+                };
+                items.push((slot, kind));
             }
             if let Some(&tdz_slot) = self.frame_spill.tdz.get(&symbol) {
-                let flag = self.alloc()?;
-                self.emit(Opcode::LoadFalse, &[flag]);
-                if self.analysis.is_cell(symbol) {
-                    let cell = self.alloc()?;
-                    self.emit_cell_new(cell, flag, boxed)?;
-                    self.write_frame_spill(tdz_slot, cell)?;
+                let boxed = self.is_array_boxed(symbol);
+                let kind = if self.analysis.is_cell(symbol) {
+                    if boxed {
+                        SpillInit::ArrayBoxFalse
+                    } else {
+                        SpillInit::CellFalse
+                    }
                 } else {
-                    self.write_frame_spill(tdz_slot, flag)?;
-                }
-                self.release(mark);
+                    SpillInit::False
+                };
+                items.push((tdz_slot, kind));
             }
         }
+        items.sort_by_key(|&(slot, _)| slot);
+
+        let arr = self
+            .frame_spill
+            .array_reg
+            .ok_or_else(|| CompileError::new("missing frame spill array"))?;
+        let outer_mark = self.mark();
+        let mut undefined_reg: Option<u8> = None;
+        let mut false_reg: Option<u8> = None;
+        let mut undef_box_tmpl: Option<u16> = None;
+        let mut false_box_tmpl: Option<u16> = None;
+
+        let mut i = 0usize;
+        while i < items.len() {
+            let (start_slot, kind) = items[i];
+            let mut run = 1usize;
+            while i + run < items.len()
+                && items[i + run].1 == kind
+                && items[i + run].0 == start_slot + run as u32
+            {
+                run += 1;
+            }
+            let can_loop = run >= 4
+                && matches!(
+                    kind,
+                    SpillInit::Undef
+                        | SpillInit::False
+                        | SpillInit::ArrayBoxUndef
+                        | SpillInit::ArrayBoxFalse
+                );
+            if can_loop {
+                let val_reg = match kind {
+                    SpillInit::Undef => {
+                        let r = match undefined_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadUndef, &[r]);
+                                undefined_reg = Some(r);
+                                r
+                            }
+                        };
+                        Some(r)
+                    }
+                    SpillInit::False => {
+                        let r = match false_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadFalse, &[r]);
+                                false_reg = Some(r);
+                                r
+                            }
+                        };
+                        Some(r)
+                    }
+                    _ => None,
+                };
+                let mark = self.mark();
+                let idx = self.alloc()?;
+                let end = self.alloc()?;
+                self.number(idx, start_slot as f64)?;
+                self.number(end, (start_slot + run as u32) as f64)?;
+                let top = self.ir.label();
+                self.ir.bind(top);
+                match kind {
+                    SpillInit::Undef | SpillInit::False => {
+                        self.emit(Opcode::PutByVal, &[arr, idx, val_reg.unwrap()]);
+                    }
+                    SpillInit::ArrayBoxUndef => {
+                        let tid = *undef_box_tmpl.get_or_insert_with(|| {
+                            self.module
+                                .add_arr_template(vec![ibex_bc::LiteralConst::Undefined])
+                        });
+                        let cell = self.alloc()?;
+                        self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
+                        self.emit(Opcode::PutByVal, &[arr, idx, cell]);
+                    }
+                    SpillInit::ArrayBoxFalse => {
+                        let tid = *false_box_tmpl.get_or_insert_with(|| {
+                            self.module
+                                .add_arr_template(vec![ibex_bc::LiteralConst::Bool(false)])
+                        });
+                        let cell = self.alloc()?;
+                        self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
+                        self.emit(Opcode::PutByVal, &[arr, idx, cell]);
+                    }
+                    _ => unreachable!(),
+                }
+                self.ir.branch(Opcode::IncAndJLessN, &[idx, end], top);
+                self.release(mark);
+                i += run;
+                continue;
+            }
+            for &(slot, k) in &items[i..i + run] {
+                let mark = self.mark();
+                match k {
+                    SpillInit::Undef => {
+                        let r = match undefined_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadUndef, &[r]);
+                                undefined_reg = Some(r);
+                                r
+                            }
+                        };
+                        self.write_frame_spill(slot, r)?;
+                    }
+                    SpillInit::False => {
+                        let r = match false_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadFalse, &[r]);
+                                false_reg = Some(r);
+                                r
+                            }
+                        };
+                        self.write_frame_spill(slot, r)?;
+                    }
+                    SpillInit::ArrayBoxUndef => {
+                        let tid = *undef_box_tmpl.get_or_insert_with(|| {
+                            self.module
+                                .add_arr_template(vec![ibex_bc::LiteralConst::Undefined])
+                        });
+                        let cell = self.alloc()?;
+                        self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
+                        self.write_frame_spill(slot, cell)?;
+                    }
+                    SpillInit::ArrayBoxFalse => {
+                        let tid = *false_box_tmpl.get_or_insert_with(|| {
+                            self.module
+                                .add_arr_template(vec![ibex_bc::LiteralConst::Bool(false)])
+                        });
+                        let cell = self.alloc()?;
+                        self.emit_u16(Opcode::NewArrayWithBuffer, cell, tid);
+                        self.write_frame_spill(slot, cell)?;
+                    }
+                    SpillInit::CellUndef => {
+                        let u = match undefined_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadUndef, &[r]);
+                                undefined_reg = Some(r);
+                                r
+                            }
+                        };
+                        let cell = self.alloc()?;
+                        self.emit(Opcode::NewCell, &[cell, u]);
+                        self.write_frame_spill(slot, cell)?;
+                    }
+                    SpillInit::CellFalse => {
+                        let f = match false_reg {
+                            Some(r) => r,
+                            None => {
+                                let r = self.alloc()?;
+                                self.emit(Opcode::LoadFalse, &[r]);
+                                false_reg = Some(r);
+                                r
+                            }
+                        };
+                        let cell = self.alloc()?;
+                        self.emit(Opcode::NewCell, &[cell, f]);
+                        self.write_frame_spill(slot, cell)?;
+                    }
+                    SpillInit::ResumableBoxedLet(boxed) => {
+                        let box_reg = self.alloc()?;
+                        let cell = self.alloc()?;
+                        self.emit_u16(Opcode::NewArray, box_reg, 1);
+                        self.emit_cell_new(cell, box_reg, boxed)?;
+                        self.write_frame_spill(slot, cell)?;
+                    }
+                }
+                if undefined_reg.is_none() && false_reg.is_none() {
+                    self.release(mark);
+                } else {
+                    let keep = undefined_reg
+                        .into_iter()
+                        .chain(false_reg)
+                        .map(|r| r as u16 + 1)
+                        .max()
+                        .unwrap_or(mark);
+                    self.release(mark.max(keep));
+                }
+            }
+            i += run;
+        }
+        self.release(outer_mark);
         Ok(())
     }
 

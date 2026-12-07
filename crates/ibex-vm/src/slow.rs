@@ -37,11 +37,11 @@ pub(crate) unsafe fn vm_from_state<'a>(state: *mut VmState) -> &'a mut Vm {
 }
 
 #[inline(always)]
-fn set_throw(vm: &mut Vm, exc: Value) {
+pub(crate) fn set_throw(vm: &mut Vm, exc: Value) {
     vm.record_throw(exc);
 }
 
-fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
+pub(crate) fn settle_slow_call(vm: &mut Vm, res: Result<Value, Value>) -> u64 {
     if vm.heap.remembered_overflow {
         vm.state.nursery_end = vm.state.nursery_ptr;
     }

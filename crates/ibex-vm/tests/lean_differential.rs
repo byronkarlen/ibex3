@@ -168,6 +168,25 @@ fn differential_ibex_vm_matches_lean4_verified_oracle() {
         cases.push(("fact_10", 4, e.finish(), true));
     }
 
+    // Case 6b: Compact IBC v2 narrow & fused opcodes (LoadOne, LoadI16, JNullish8, JNotNullish8, JTypeOf8, IncAndJLessN8, Jmp8)
+    {
+        let mut c = Vec::new();
+        c.extend_from_slice(&[Opcode::LoadOne as u8, 0]); // 0..2: r0 = 1
+        c.extend_from_slice(&[Opcode::LoadI16 as u8, 1, 10, 0]); // 2..6: r1 = 10
+        c.extend_from_slice(&[Opcode::LoadNull as u8, 2]); // 6..8: r2 = null
+        c.extend_from_slice(&[Opcode::JNullish8 as u8, 2, 5]); // 8..11 -> 13
+        c.extend_from_slice(&[Opcode::LoadZero as u8, 0]); // 11..13 (skipped)
+        c.extend_from_slice(&[Opcode::JTypeOf8 as u8, 0, ibex_bc::spec::TYPEOF_TAG_NUMBER, 6]); // 13..17 -> 19
+        c.extend_from_slice(&[Opcode::LoadZero as u8, 0]); // 17..19 (skipped)
+        c.extend_from_slice(&[Opcode::JNotNullish8 as u8, 1, 5]); // 19..22 -> 24
+        c.extend_from_slice(&[Opcode::LoadZero as u8, 0]); // 22..24 (skipped)
+        c.extend_from_slice(&[Opcode::IncAndJLessN8 as u8, 0, 1, 0]); // 24..28: loop until r0 == 10
+        c.extend_from_slice(&[Opcode::Jmp8 as u8, 4]); // 28..30 -> 32
+        c.extend_from_slice(&[Opcode::LoadZero as u8, 0]); // 30..32 (skipped)
+        c.extend_from_slice(&[Opcode::Ret as u8, 0]); // 32..34 -> returns 10
+        cases.push(("compact_ibc_v2_ops", 4, c, true));
+    }
+
     // Case 7: Negative verifier test — out-of-bounds register MUST be rejected by BOTH!
     {
         let mut e = Emitter::new();
@@ -321,6 +340,27 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
             vec![Opcode::NewClosure1 as u8, 0, 0, 0, 1, Opcode::Ret as u8, 0],
             false,
         ),
+        ("jtypeof_isobj_neg", 1, vec![Opcode::JTypeOf as u8, 0, 0x88, 5, 0, Opcode::RetUndef as u8], true),
+        ("jtypeof_bad_tag", 1, vec![Opcode::JTypeOf as u8, 0, 9, 5, 0, Opcode::RetUndef as u8], false),
+        ("jtypeof8_valid", 1, vec![Opcode::JTypeOf8 as u8, 0, 0x88, 4, Opcode::RetUndef as u8], true),
+        ("jtypeof8_bad_tag", 1, vec![Opcode::JTypeOf8 as u8, 0, 9, 4, Opcode::RetUndef as u8], false),
+        ("throwerror_syntax", 1, vec![Opcode::ThrowError as u8, 4, 0, 0], true),
+        ("throwerror_bad_kind", 1, vec![Opcode::ThrowError as u8, 5, 0, 0], false),
+        ("throwerror8_valid", 1, vec![Opcode::ThrowError8 as u8, 1, 0], true),
+        ("throwerror8_bad_kind", 1, vec![Opcode::ThrowError8 as u8, 5, 0], false),
+        ("iterclose_valid_0", 1, vec![Opcode::IterClose as u8, 0, 0, Opcode::RetUndef as u8], true),
+        ("iterclose_valid_1", 1, vec![Opcode::IterClose as u8, 0, 1, Opcode::RetUndef as u8], true),
+        ("iterclose_bad_flags", 1, vec![Opcode::IterClose as u8, 0, 2, Opcode::RetUndef as u8], false),
+        ("defineown_accessor", 3, vec![Opcode::DefineOwn as u8, 0, 1, 2, 0x05, Opcode::RetUndef as u8], true),
+        ("defineown_nonconfig", 3, vec![Opcode::DefineOwn as u8, 0, 1, 2, 0x20, Opcode::RetUndef as u8], true),
+        ("defineown_bad_kind", 3, vec![Opcode::DefineOwn as u8, 0, 1, 2, 0x03, Opcode::RetUndef as u8], false),
+        ("defineown_bad_flags", 3, vec![Opcode::DefineOwn as u8, 0, 1, 2, 0x40, Opcode::RetUndef as u8], false),
+        ("iternext_valid", 3, vec![Opcode::IterNext as u8, 0, 1, 2, 6, 0, Opcode::RetUndef as u8], true),
+        ("iternext_oob", 2, vec![Opcode::IterNext as u8, 0, 1, 2, 6, 0, Opcode::RetUndef as u8], false),
+        ("iternext8_mid_jump", 3, vec![Opcode::IterNext8 as u8, 0, 1, 2, 4, Opcode::RetUndef as u8], false),
+        ("getupvals_valid", 4, vec![Opcode::GetUpvals as u8, 1, 0, 3, Opcode::RetUndef as u8], true),
+        ("getupvals_zero_count", 4, vec![Opcode::GetUpvals as u8, 1, 0, 0, Opcode::RetUndef as u8], false),
+        ("getupvals_reg_overflow", 3, vec![Opcode::GetUpvals as u8, 1, 0, 3, Opcode::RetUndef as u8], false),
     ];
 
     // Cover every single valid opcode byte in 0x00..=0xFF!
@@ -354,11 +394,17 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
                     Opcode::Jmp => {
                         code.extend_from_slice(&[b, 3, 0, Opcode::RetUndef as u8]);
                     }
+                    Opcode::Jmp8 => {
+                        code.extend_from_slice(&[b, 2, Opcode::RetUndef as u8]);
+                    }
                     Opcode::Jmp32 => {
                         code.extend_from_slice(&[b, 5, 0, 0, 0, Opcode::RetUndef as u8]);
                     }
-                    Opcode::JTrue | Opcode::JFalse => {
+                    Opcode::JTrue | Opcode::JFalse | Opcode::JNullish | Opcode::JNotNullish => {
                         code.extend_from_slice(&[b, 0, 4, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::JTrue8 | Opcode::JFalse8 | Opcode::JNullish8 | Opcode::JNotNullish8 => {
+                        code.extend_from_slice(&[b, 0, 3, Opcode::RetUndef as u8]);
                     }
                     Opcode::JLess
                     | Opcode::JLessN
@@ -367,10 +413,35 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
                     | Opcode::JStrictNeq
                     | Opcode::JStrictEqI8
                     | Opcode::JStrictNeqI8
+                    | Opcode::JTypeOf
                     | Opcode::IncAndJLessN => {
                         code.extend_from_slice(&[b, 0, 1, 5, 0, Opcode::RetUndef as u8]);
                     }
-                    Opcode::Ret | Opcode::RetUndef | Opcode::Throw => {
+                    Opcode::JLess8
+                    | Opcode::JLessN8
+                    | Opcode::JLeN8
+                    | Opcode::JStrictEq8
+                    | Opcode::JStrictNeq8
+                    | Opcode::JStrictEqI8_8
+                    | Opcode::JStrictNeqI8_8
+                    | Opcode::JTypeOf8
+                    | Opcode::IncAndJLessN8 => {
+                        code.extend_from_slice(&[b, 0, 1, 4, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::IterNext => {
+                        code.extend_from_slice(&[b, 0, 0, 0, 6, 0, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::IterNext8 => {
+                        code.extend_from_slice(&[b, 0, 0, 0, 5, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::GetUpvals => {
+                        code.extend_from_slice(&[b, 0, 0, 1, Opcode::RetUndef as u8]);
+                    }
+                    Opcode::Ret
+                    | Opcode::RetUndef
+                    | Opcode::Throw
+                    | Opcode::ThrowError
+                    | Opcode::ThrowError8 => {
                         let mut ins = vec![0u8; op.byte_len()];
                         ins[0] = b;
                         code.extend_from_slice(&ins);
@@ -465,7 +536,8 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
 
     let num_cases = cases.len();
     for ((name, nr, code, expect), lean_out) in cases.into_iter().zip(&lean_lines[..num_cases]) {
-        let rust_ok = rust_verify(nr, code, 0);
+        let num_uv = if name.starts_with("getupvals") { 4 } else { 0 };
+        let rust_ok = rust_verify(nr, code, num_uv);
         let lean_ok = lean_out == "OK verified";
         assert_eq!(rust_ok, expect, "Rust verifier mismatch on {name}");
         assert_eq!(
@@ -476,7 +548,11 @@ fn lean_and_rust_verifiers_agree_on_entire_production_opcode_inventory() {
     for ((b, nr, code, expect), lean_out) in
         all_valid_op_cases.into_iter().zip(&lean_lines[num_cases..])
     {
-        let num_uv = if b == Opcode::GetUpval as u8 { 1 } else { 0 };
+        let num_uv = if b == Opcode::GetUpval as u8 || b == Opcode::GetUpvals as u8 {
+            1
+        } else {
+            0
+        };
         let rust_ok = rust_verify(nr, code, num_uv);
         let lean_ok = lean_out == "OK verified";
         assert_eq!(
@@ -714,6 +790,9 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
         if spec.op == Opcode::NewClosure {
             ins[4] = 1;
         }
+        if spec.op == Opcode::GetUpvals {
+            ins[3] = 1;
+        }
         if spec.op == Opcode::CallBuiltin {
             let bid = 170u16.to_le_bytes();
             ins[2] = bid[0];
@@ -724,6 +803,9 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
             match opnd.kind {
                 OperandKind::RegCell | OperandKind::RegClosure => {
                     ins[off] = 1;
+                }
+                OperandKind::Rel8 => {
+                    ins[off] = (len as i8) as u8;
                 }
                 OperandKind::Rel16 => {
                     let rel = (len as i16).to_le_bytes();
@@ -787,7 +869,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
             _ => {}
         }
         code.extend_from_slice(&ins);
-        if !spec.flags.terminator || matches!(spec.op, Opcode::Jmp | Opcode::Jmp32) {
+        if !spec.flags.terminator || matches!(spec.op, Opcode::Jmp | Opcode::Jmp8 | Opcode::Jmp32) {
             code.push(Opcode::RetUndef as u8);
         }
         code
@@ -803,11 +885,11 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
         for i in 0..NUM_CONSTS {
             let _ = mb.add_const_f64(i as f64 + 0.5);
         }
-        for _ in 0..NUM_OBJ_TMPLS {
-            let _ = mb.add_obj_template(vec![]);
+        for i in 0..NUM_OBJ_TMPLS {
+            let _ = mb.add_obj_template(vec![(s_ids[0], ibex_bc::LiteralConst::F64(i as f64))]);
         }
-        for _ in 0..NUM_ARR_TMPLS {
-            let _ = mb.add_arr_template(vec![]);
+        for i in 0..NUM_ARR_TMPLS {
+            let _ = mb.add_arr_template(vec![ibex_bc::LiteralConst::F64(i as f64)]);
         }
         for i in 0..NUM_HELPER_FUNCS {
             let _ = mb.add_function(FuncBuild {
@@ -974,6 +1056,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("allow_572_argc2", 572u16, 2u8, true),
                         ("allow_572_argc3", 572u16, 3u8, true),
                         ("allow_574_argc2", 574u16, 2u8, true),
+                        ("allow_575_argc2", 575u16, 2u8, true),
                         ("forbid_0_argc0", 0u16, 0u8, false),
                         ("forbid_host_cap_7", 7u16, 0u8, false),
                         ("forbid_eval_333", 333u16, 1u8, false),
@@ -990,6 +1073,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("forbid_573_argc1", 573u16, 1u8, false),
                         ("bad_arity_574_argc1", 574u16, 1u8, false),
                         ("bad_arity_574_argc3", 574u16, 3u8, false),
+                        ("bad_arity_575_argc1", 575u16, 1u8, false),
                     ] {
                         cases.push(LeanCase {
                             desc: format!("{}.{label}", spec.name),
@@ -1004,6 +1088,23 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             } else {
                                 Some("inst.forbidden_builtin")
                             },
+                        });
+                    }
+                }
+                OperandKind::Rel8 => {
+                    let len = spec.byte_len as i8;
+                    for (tag, val, ok, err) in [
+                        ("rel8_valid", len, true, None),
+                        ("rel8_mid_inst", 1i8, false, Some("inst.jump_target")),
+                        ("rel8_past_end", len + 1, false, Some("inst.jump_target")),
+                        ("rel8_negative", -1i8, false, Some("inst.jump_target")),
+                    ] {
+                        cases.push(LeanCase {
+                            desc: format!("{}.{tag}", spec.name),
+                            code: build_stream(spec, &[(off, vec![val as u8])]),
+                            expect_rust_ok: ok,
+                            expect_lean_ok: ok,
+                            expect_rust_err_kind: err,
                         });
                     }
                 }
@@ -1085,109 +1186,99 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_err_kind: Some("inst.const"),
                     });
                 }
-                OperandKind::StrU32 => {
+                OperandKind::StrU8 | OperandKind::StrU16 | OperandKind::StrU32 => {
+                    let enc = |v: u32| match opnd.kind {
+                        OperandKind::StrU8 => vec![v as u8],
+                        OperandKind::StrU16 => (v as u16).to_le_bytes().to_vec(),
+                        _ => v.to_le_bytes().to_vec(),
+                    };
                     cases.push(LeanCase {
                         desc: format!("{}.str_max", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, ((NUM_STRINGS - 1) as u32).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc((NUM_STRINGS - 1) as u32))]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.str_oob", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_STRINGS as u32).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_STRINGS as u32))]),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.str"),
                     });
-                    cases.push(LeanCase {
-                        desc: format!("{}.str_high_u32_oob", spec.name),
-                        code: build_stream(spec, &[(off, 0x0001_0000u32.to_le_bytes().to_vec())]),
-                        expect_rust_ok: false,
-                        expect_lean_ok: true,
-                        expect_rust_err_kind: Some("inst.str"),
-                    });
+                    if opnd.kind == OperandKind::StrU32 {
+                        cases.push(LeanCase {
+                            desc: format!("{}.str_high_u32_oob", spec.name),
+                            code: build_stream(spec, &[(off, 0x0001_0000u32.to_le_bytes().to_vec())]),
+                            expect_rust_ok: false,
+                            expect_lean_ok: true,
+                            expect_rust_err_kind: Some("inst.str"),
+                        });
+                    }
                 }
-                OperandKind::AtomU16 => {
+                OperandKind::AtomU8 | OperandKind::AtomU16 => {
+                    let enc = |v: u16| if opnd.kind == OperandKind::AtomU8 { vec![v as u8] } else { v.to_le_bytes().to_vec() };
                     cases.push(LeanCase {
                         desc: format!("{}.atom_max", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_STRINGS - 1).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_STRINGS - 1))]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.atom_oob", spec.name),
-                        code: build_stream(spec, &[(off, NUM_STRINGS.to_le_bytes().to_vec())]),
+                        code: build_stream(spec, &[(off, enc(NUM_STRINGS))]),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.atom"),
                     });
                 }
-                OperandKind::ObjTmplU16 => {
+                OperandKind::ObjTmplU8 | OperandKind::ObjTmplU16 => {
+                    let enc = |v: u16| if opnd.kind == OperandKind::ObjTmplU8 { vec![v as u8] } else { v.to_le_bytes().to_vec() };
                     cases.push(LeanCase {
                         desc: format!("{}.obj_tmpl_max", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_OBJ_TMPLS - 1).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_OBJ_TMPLS - 1))]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.obj_tmpl_oob", spec.name),
-                        code: build_stream(spec, &[(off, NUM_OBJ_TMPLS.to_le_bytes().to_vec())]),
+                        code: build_stream(spec, &[(off, enc(NUM_OBJ_TMPLS))]),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.obj_tmpl"),
                     });
                 }
-                OperandKind::ArrTmplU16 => {
+                OperandKind::ArrTmplU8 | OperandKind::ArrTmplU16 => {
+                    let enc = |v: u16| if opnd.kind == OperandKind::ArrTmplU8 { vec![v as u8] } else { v.to_le_bytes().to_vec() };
                     cases.push(LeanCase {
                         desc: format!("{}.arr_tmpl_max", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_ARR_TMPLS - 1).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_ARR_TMPLS - 1))]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.arr_tmpl_oob", spec.name),
-                        code: build_stream(spec, &[(off, NUM_ARR_TMPLS.to_le_bytes().to_vec())]),
+                        code: build_stream(spec, &[(off, enc(NUM_ARR_TMPLS))]),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.arr_tmpl"),
                     });
                 }
-                OperandKind::FuncU16 => {
+                OperandKind::FuncU8 | OperandKind::FuncU16 => {
+                    let enc = |v: u16| if opnd.kind == OperandKind::FuncU8 { vec![v as u8] } else { v.to_le_bytes().to_vec() };
                     cases.push(LeanCase {
                         desc: format!("{}.fn_max_helper", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_HELPER_FUNCS - 1).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_HELPER_FUNCS - 1))]),
                         expect_rust_ok: true,
                         expect_lean_ok: true,
                         expect_rust_err_kind: None,
                     });
                     cases.push(LeanCase {
                         desc: format!("{}.fn_oob", spec.name),
-                        code: build_stream(
-                            spec,
-                            &[(off, (NUM_HELPER_FUNCS + 1).to_le_bytes().to_vec())],
-                        ),
+                        code: build_stream(spec, &[(off, enc(NUM_HELPER_FUNCS + 1))]),
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.fn"),
@@ -1247,6 +1338,8 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             (573u16, 1u8, false, "async_from_sync_fulfill_forbidden"),
                             (574u16, 2u8, true, "copy_data_properties_argc2_allowed"),
                             (574u16, 1u8, false, "copy_data_properties_argc1_forbidden"),
+                            (575u16, 2u8, true, "iter_rest_argc2_allowed"),
+                            (575u16, 1u8, false, "iter_rest_argc1_forbidden"),
                         ] {
                             cases.push(LeanCase {
                                 desc: format!("{}.{}", spec.name, label),
@@ -1265,7 +1358,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         }
                     }
                 }
-                OperandKind::U8 | OperandKind::I8 | OperandKind::I32 => {}
+                OperandKind::U8 | OperandKind::I8 | OperandKind::I16 | OperandKind::I32 => {}
             }
         }
 

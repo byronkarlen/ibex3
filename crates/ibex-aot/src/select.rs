@@ -206,6 +206,8 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::UShr { .. }
                     | DecodedOp::GetByVal { .. }
                     | DecodedOp::PutByVal { .. }
+                    | DecodedOp::GetByIdx { .. }
+                    | DecodedOp::PutByIdx { .. }
             ) {
                 compute += 10;
             } else if matches!(
@@ -224,6 +226,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::StrictNeq { .. }
                     | DecodedOp::JStrictEqI8 { .. }
                     | DecodedOp::JStrictNeqI8 { .. }
+                    | DecodedOp::JTypeOf { .. }
+                    | DecodedOp::JNullish { .. }
+                    | DecodedOp::JNotNullish { .. }
             ) {
                 compute += 6;
             } else if matches!(
@@ -233,6 +238,9 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
                     | DecodedOp::Call1 { .. }
                     | DecodedOp::Call2 { .. }
                     | DecodedOp::Call3 { .. }
+                    | DecodedOp::CallThis0 { .. }
+                    | DecodedOp::CallThis1 { .. }
+                    | DecodedOp::CallThis2 { .. }
                     | DecodedOp::CallProp0 { .. }
                     | DecodedOp::CallProp1 { .. }
                     | DecodedOp::CallProp2 { .. }

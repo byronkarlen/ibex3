@@ -303,6 +303,14 @@ pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<V
 
 /// `BuiltinId::IteratorNext` — step a built-in heap iterator (`Array`, `String`, `Map`, `Set`).
 pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
+    match step_iterator_raw(vm, this)? {
+        Some(v) => make_iter_result_obj(vm, v, false),
+        None => make_iter_result_obj(vm, Value::UNDEFINED, true),
+    }
+}
+
+/// Step a built-in heap iterator without allocating a `{ value, done }` result object.
+pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("Invalid iterator"));
     }
@@ -317,7 +325,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
     };
     let kind_raw = kind_sv.as_smi().unwrap_or(ITER_EXHAUSTED_BIT);
     if (kind_raw & ITER_EXHAUSTED_BIT) != 0 {
-        return make_iter_result_obj(vm, Value::UNDEFINED, true);
+        return Ok(None);
     }
     let Some(kind) = iter_kind_from_u8((kind_raw & 0xff) as u8) else {
         return Err(vm.make_type_error("Invalid iterator"));
@@ -341,7 +349,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             if (idx as u64) >= len {
                 mark_exhausted(vm, iter_live, kind_raw);
                 vm.pop_roots(saved);
-                return make_iter_result_obj(vm, Value::UNDEFINED, true);
+                return Ok(None);
             }
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_live);
@@ -394,7 +402,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                 _ => Value::UNDEFINED,
             };
             vm.pop_roots(saved);
-            make_iter_result_obj(vm, v, false)
+            Ok(Some(v))
         }
         IterKind::StringChars => {
             let sp = target.as_ptr().unwrap();
@@ -421,7 +429,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             };
             let Some((u0, u1_opt)) = step_char else {
                 mark_exhausted(vm, iter_ptr, kind_raw);
-                return make_iter_result_obj(vm, Value::UNDEFINED, true);
+                return Ok(None);
             };
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
@@ -437,7 +445,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                 vm.alloc_utf16(&[u0])
             }
             .map_err(|_| vm.make_range_error("Out of memory"))?;
-            make_iter_result_obj(vm, Value::from_string(ch_ptr), false)
+            Ok(Some(Value::from_string(ch_ptr)))
         }
         IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
             let col = target.as_ptr().unwrap();
@@ -479,7 +487,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             }
             let Some((k, v, ni)) = found else {
                 mark_exhausted(vm, iter_ptr, kind_raw);
-                return make_iter_result_obj(vm, Value::UNDEFINED, true);
+                return Ok(None);
             };
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
@@ -515,7 +523,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
                 }
                 _ => Value::UNDEFINED,
             };
-            make_iter_result_obj(vm, out_v, false)
+            Ok(Some(out_v))
         }
         IterKind::SetValues | IterKind::SetEntries => {
             let col = target.as_ptr().unwrap();
@@ -553,7 +561,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             }
             let Some((v, ni)) = found else {
                 mark_exhausted(vm, iter_ptr, kind_raw);
-                return make_iter_result_obj(vm, Value::UNDEFINED, true);
+                return Ok(None);
             };
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
@@ -581,7 +589,7 @@ pub fn step_iterator_obj(vm: &mut Vm, this: Value) -> Result<Value, Value> {
             } else {
                 v
             };
-            make_iter_result_obj(vm, out_v, false)
+            Ok(Some(out_v))
         }
     }
 }

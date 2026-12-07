@@ -19,7 +19,6 @@ pub(crate) const BUILTIN_OBJECT_FREEZE: u16 = 16;
 pub(crate) const BUILTIN_REFLECT_OWN_KEYS: u16 = 256;
 pub(crate) const BUILTIN_OBJECT_SET_PROTO: u16 = 261;
 pub(crate) const BUILTIN_REGEXP_CTOR: u16 = 170;
-pub(crate) const BUILTIN_OBJECT_DEFINE_PROP: u16 = 262;
 pub(crate) const BUILTIN_PRIVATE_BRAND_NEW: u16 = 400;
 pub(crate) const BUILTIN_PRIVATE_BRAND_INIT: u16 = 401;
 pub(crate) const BUILTIN_PRIVATE_BRAND_GET: u16 = 402;
@@ -36,6 +35,7 @@ pub(crate) const BUILTIN_CALL_SUPER_SPREAD: u16 = 413;
 pub(crate) const BUILTIN_CALL_ARGC: u16 = 414;
 pub(crate) const BUILTIN_HARDEN_EXPORT_GRAPH: u16 = 570;
 pub(crate) const BUILTIN_COPY_DATA_PROPERTIES: u16 = 574;
+pub(crate) const BUILTIN_ITER_REST: u16 = 575;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
@@ -61,14 +61,17 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Throw a genuine internal `TypeError` via `BuiltinId::InternalThrowTypeError` (`404`),
-    /// completely independent of `globalThis.TypeError`.
+    /// Throw a genuine internal `TypeError`, completely independent of `globalThis.TypeError`.
     pub(crate) fn throw_internal_type_error(&mut self, msg: &str) -> Result<()> {
+        if let Ok(sid) = u16::try_from(self.module.intern_string(msg)) {
+            let [a, b] = sid.to_le_bytes();
+            self.emit(Opcode::ThrowError, &[ibex_bc::spec::ERROR_KIND_TYPE, a, b]);
+            return Ok(());
+        }
         let mark = self.mark();
         let msg_reg = self.alloc()?;
         self.string(msg_reg, msg);
-        let ign = self.alloc()?;
-        self.call_builtin(ign, BUILTIN_INTERNAL_THROW_TYPE_ERROR, &[msg_reg])?;
+        self.call_builtin(msg_reg, BUILTIN_INTERNAL_THROW_TYPE_ERROR, &[msg_reg])?;
         self.release(mark);
         Ok(())
     }
@@ -78,19 +81,8 @@ impl<'a> Lower<'_, '_, 'a> {
         val: u8,
         is_obj: crate::ir::Label,
     ) -> Result<()> {
-        let mark = self.mark();
-        let not_obj = self.ir.label();
-        let tmp = self.alloc()?;
-        let tag = self.alloc()?;
-        self.emit(Opcode::LoadNull, &[tmp]);
-        self.ir.branch(Opcode::JStrictEq, &[val, tmp], not_obj);
-        self.emit(Opcode::TypeOf, &[tag, val]);
-        self.string(tmp, "object");
-        self.ir.branch(Opcode::JStrictEq, &[tag, tmp], is_obj);
-        self.string(tmp, "function");
-        self.ir.branch(Opcode::JStrictEq, &[tag, tmp], is_obj);
-        self.ir.bind(not_obj);
-        self.release(mark);
+        self.ir
+            .branch_typeof(val, ibex_bc::spec::TYPEOF_TAG_IS_OBJECT, is_obj);
         Ok(())
     }
 
@@ -123,8 +115,8 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Define a property descriptor via internal `ObjectDefineProp` (immune to `globalThis.Object` tampering).
-    fn define_class_prop(
+    /// Define a property descriptor via `DefineOwn` (immune to `globalThis.Object` tampering).
+    pub(crate) fn define_class_prop(
         &mut self,
         target: u8,
         key: u8,
@@ -147,49 +139,30 @@ impl<'a> Lower<'_, '_, 'a> {
         configurable: bool,
         writable: Option<bool>,
     ) -> Result<()> {
-        let mark = self.mark();
-        if enumerable && configurable && writable == Some(true) && field_name == "value" {
-            let ign = self.alloc()?;
-            self.call_builtin(ign, 571, &[target, key, value])?;
-            self.release(mark);
-            return Ok(());
+        use ibex_bc::spec::{
+            DEFINE_ENUMERABLE, DEFINE_HAS_WRITABLE, DEFINE_KIND_GET, DEFINE_KIND_SET,
+            DEFINE_KIND_VALUE, DEFINE_NON_CONFIGURABLE, DEFINE_WRITABLE,
+        };
+        let mut flags = match field_name {
+            "get" => DEFINE_KIND_GET,
+            "set" => DEFINE_KIND_SET,
+            "value" => DEFINE_KIND_VALUE,
+            _ => {
+                return Err(CompileError::new(
+                    "unsupported class property descriptor field",
+                ));
+            }
+        };
+        if enumerable {
+            flags |= DEFINE_ENUMERABLE;
         }
-        let desc = self.alloc()?;
-        self.emit(Opcode::NewObject, &[desc, 4]);
-        self.put_id(desc, field_name, value)?;
-        let flag = self.alloc()?;
-        self.emit(
-            if enumerable {
-                Opcode::LoadTrue
-            } else {
-                Opcode::LoadFalse
-            },
-            &[flag],
-        );
-        self.put_id(desc, "enumerable", flag)?;
-        self.emit(
-            if configurable {
-                Opcode::LoadTrue
-            } else {
-                Opcode::LoadFalse
-            },
-            &[flag],
-        );
-        self.put_id(desc, "configurable", flag)?;
+        if !configurable {
+            flags |= DEFINE_NON_CONFIGURABLE;
+        }
         if let Some(w) = writable {
-            self.emit(
-                if w {
-                    Opcode::LoadTrue
-                } else {
-                    Opcode::LoadFalse
-                },
-                &[flag],
-            );
-            self.put_id(desc, "writable", flag)?;
+            flags |= DEFINE_HAS_WRITABLE | if w { DEFINE_WRITABLE } else { 0 };
         }
-        let ign = self.alloc()?;
-        self.call_builtin(ign, BUILTIN_OBJECT_DEFINE_PROP, &[target, key, desc])?;
-        self.release(mark);
+        self.emit(Opcode::DefineOwn, &[target, key, value, flags]);
         Ok(())
     }
 

@@ -42,7 +42,7 @@ pub(super) fn opcodes(bytes: &[u8]) -> Vec<Opcode> {
 fn arithmetic_and_fused_loop() {
     let bytes = compile("function f(n) { let s=0; for(let i=0;i<n;i++) s+=i&1; return s; }");
     let ops = opcodes(&bytes);
-    assert!(ops.contains(&Opcode::IncAndJLessN));
+    assert!(ops.contains(&Opcode::IncAndJLessN) || ops.contains(&Opcode::IncAndJLessN8));
     assert!(ops.contains(&Opcode::AddN));
     assert!(ops.contains(&Opcode::BitAndI8N));
 }
@@ -285,8 +285,14 @@ fn generator_state_machines_resume_with_sent_values() {
 #[test]
 fn literal_templates_only_patch_dynamic_slots() {
     let constant = opcodes(&compile("const o={a:1,b:'x',c:true};const a=[1,2,3];"));
-    assert!(constant.contains(&Opcode::NewObjectWithBuffer));
-    assert!(constant.contains(&Opcode::NewArrayWithBuffer));
+    assert!(
+        constant.contains(&Opcode::NewObjectWithBuffer)
+            || constant.contains(&Opcode::NewObjectWithBuffer8)
+    );
+    assert!(
+        constant.contains(&Opcode::NewArrayWithBuffer)
+            || constant.contains(&Opcode::NewArrayWithBuffer8)
+    );
     assert!(!constant.contains(&Opcode::PutOwnBySlot));
     let dynamic = opcodes(&compile("function f(v){return {a:1,b:v,c:3};}"));
     assert_eq!(

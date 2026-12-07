@@ -493,6 +493,7 @@ fn compile_parsed_with_report<'a>(
         module.require_profile(opts.required_profiles);
     }
     module.set_entry(0);
+    module.optimize_layout();
     let bytes = module.finish();
     let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
     let mut verify_cache = VerifyCache::new(view.header.num_functions as usize);

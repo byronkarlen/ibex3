@@ -83,53 +83,59 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             saved_bindings.push((symbol, self.bindings.insert(symbol, value)));
         }
-        if let Some(ret_expr) = self.analysis.facts.returns[function as usize] {
-            self.expr_into(ret_expr, dst)?;
-        } else if let Some(stmts) = self.analysis.facts.inline_stmts[function as usize] {
-            let mut returned = false;
-            for stmt in stmts {
-                match stmt {
-                    Statement::VariableDeclaration(vd) => {
-                        for d in &vd.declarations {
-                            let BindingPattern::BindingIdentifier(id) = &d.id else {
-                                unreachable!()
-                            };
-                            let sym = id.symbol_id.get().unwrap();
-                            let reg = self.alloc()?;
-                            if let Some(init) = d.init.as_ref() {
-                                self.expr_into(init, reg)?;
-                                if self.analysis.writes[&sym].is_empty()
-                                    && opt::is_number(init, self.analysis, &self.numbers)
-                                {
-                                    self.numbers.insert(sym);
+        self.inlining_depth += 1;
+        let inline_res: Result<()> = (|| {
+            if let Some(ret_expr) = self.analysis.facts.returns[function as usize] {
+                self.expr_into(ret_expr, dst)?;
+            } else if let Some(stmts) = self.analysis.facts.inline_stmts[function as usize] {
+                let mut returned = false;
+                for stmt in stmts {
+                    match stmt {
+                        Statement::VariableDeclaration(vd) => {
+                            for d in &vd.declarations {
+                                let BindingPattern::BindingIdentifier(id) = &d.id else {
+                                    unreachable!()
+                                };
+                                let sym = id.symbol_id.get().unwrap();
+                                let reg = self.alloc()?;
+                                if let Some(init) = d.init.as_ref() {
+                                    self.expr_into(init, reg)?;
+                                    if self.analysis.writes[&sym].is_empty()
+                                        && opt::is_number(init, self.analysis, &self.numbers)
+                                    {
+                                        self.numbers.insert(sym);
+                                    } else {
+                                        self.numbers.remove(&sym);
+                                    }
                                 } else {
+                                    self.emit(Opcode::LoadUndef, &[reg]);
                                     self.numbers.remove(&sym);
                                 }
-                            } else {
-                                self.emit(Opcode::LoadUndef, &[reg]);
-                                self.numbers.remove(&sym);
+                                saved_bindings.push((sym, self.bindings.insert(sym, reg)));
                             }
-                            saved_bindings.push((sym, self.bindings.insert(sym, reg)));
                         }
-                    }
-                    Statement::ExpressionStatement(es) => {
-                        self.discard_expression(&es.expression)?;
-                    }
-                    Statement::ReturnStatement(r) => {
-                        if let Some(arg) = r.argument.as_ref() {
-                            self.expr_into(arg, dst)?;
-                        } else {
-                            self.emit(Opcode::LoadUndef, &[dst]);
+                        Statement::ExpressionStatement(es) => {
+                            self.discard_expression(&es.expression)?;
                         }
-                        returned = true;
+                        Statement::ReturnStatement(r) => {
+                            if let Some(arg) = r.argument.as_ref() {
+                                self.expr_into(arg, dst)?;
+                            } else {
+                                self.emit(Opcode::LoadUndef, &[dst]);
+                            }
+                            returned = true;
+                        }
+                        _ => unreachable!(),
                     }
-                    _ => unreachable!(),
+                }
+                if !returned {
+                    self.emit(Opcode::LoadUndef, &[dst]);
                 }
             }
-            if !returned {
-                self.emit(Opcode::LoadUndef, &[dst]);
-            }
-        }
+            Ok(())
+        })();
+        self.inlining_depth -= 1;
+        inline_res?;
         for (symbol, previous) in saved_plain.into_iter().rev() {
             if let Some(shape) = previous {
                 self.plain_object_bindings.insert(symbol, shape);
@@ -281,12 +287,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 match e.operator.as_str() {
                     "&&" => self.ir.branch(Opcode::JFalse, &[dst], end),
                     "||" => self.ir.branch(Opcode::JTrue, &[dst], end),
-                    "??" => {
-                        let rhs = self.ir.label();
-                        self.branch_nullish(dst, rhs)?;
-                        self.ir.jump(end);
-                        self.ir.bind(rhs);
-                    }
+                    "??" => self.branch_not_nullish(dst, end)?,
                     _ => unreachable!(),
                 }
                 self.expr_into(&e.right, dst)?;
@@ -675,13 +676,12 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn branch_nullish(&mut self, value: u8, target: crate::ir::Label) -> Result<()> {
-        let mark = self.mark();
-        let null = self.alloc()?;
-        self.emit(Opcode::LoadUndef, &[null]);
-        self.ir.branch(Opcode::JStrictEq, &[value, null], target);
-        self.emit(Opcode::LoadNull, &[null]);
-        self.ir.branch(Opcode::JStrictEq, &[value, null], target);
-        self.release(mark);
+        self.ir.branch(Opcode::JNullish, &[value], target);
+        Ok(())
+    }
+
+    pub fn branch_not_nullish(&mut self, value: u8, target: crate::ir::Label) -> Result<()> {
+        self.ir.branch(Opcode::JNotNullish, &[value], target);
         Ok(())
     }
 
@@ -855,21 +855,9 @@ impl<'a> Lower<'_, '_, 'a> {
         // Freeze `raw`, attach non-enumerable/non-writable/non-configurable `raw` onto `cooked`, freeze `cooked`.
         let ign = self.alloc()?;
         self.call_builtin(ign, 16, &[raw])?; // ObjectFreeze = 16
-        let desc = self.alloc()?;
-        self.emit(Opcode::NewObject, &[desc, 4]);
-        self.put_id(desc, "value", raw)?;
-        let f_false = self.alloc()?;
-        self.emit(Opcode::LoadFalse, &[f_false]);
-        self.put_id(desc, "writable", f_false)?;
-        self.put_id(desc, "enumerable", f_false)?;
-        self.put_id(desc, "configurable", f_false)?;
         let k_raw = self.alloc()?;
         self.string(k_raw, "raw");
-        self.call_builtin(
-            ign,
-            crate::class::BUILTIN_OBJECT_DEFINE_PROP,
-            &[cooked, k_raw, desc],
-        )?;
+        self.define_class_prop_cfg(cooked, k_raw, "value", raw, false, false, Some(false))?;
         self.call_builtin(ign, 16, &[cooked])?; // ObjectFreeze = 16
         self.call_builtin(cooked, 565, &[site_reg, cooked])?;
         self.ir.bind(cached);
@@ -998,23 +986,11 @@ impl<'a> Lower<'_, '_, 'a> {
             .is_some_and(|t| self.computed_key_is_primitive(t));
         match place {
             Place::Property(obj, Key::Register(key_reg)) if !prim_key => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(obj, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.emit(Opcode::RequireObject, &[obj]);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(target, _, Key::Register(key_reg)) if !prim_key => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(target, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.emit(Opcode::RequireObject, &[target]);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}
@@ -1030,12 +1006,7 @@ impl<'a> Lower<'_, '_, 'a> {
             match operator.as_str() {
                 "&&" => self.ir.branch(Opcode::JFalse, &[old], end),
                 "||" => self.ir.branch(Opcode::JTrue, &[old], end),
-                "??" => {
-                    let rhs = self.ir.label();
-                    self.branch_nullish(old, rhs)?;
-                    self.ir.jump(end);
-                    self.ir.bind(rhs);
-                }
+                "??" => self.branch_not_nullish(old, end)?,
                 _ => unreachable!(),
             }
             self.expr_into(&expression.right, dst)?;
@@ -1077,23 +1048,11 @@ impl<'a> Lower<'_, '_, 'a> {
         let prim_key = self.computed_key_is_primitive(&expression.argument);
         match place {
             Place::Property(obj, Key::Register(key_reg)) if !prim_key => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(obj, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.emit(Opcode::RequireObject, &[obj]);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(target, _, Key::Register(key_reg)) if !prim_key => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(target, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.emit(Opcode::RequireObject, &[target]);
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             _ => {}
@@ -1238,8 +1197,10 @@ impl<'a> Lower<'_, '_, 'a> {
                 {
                     let mark = self.mark();
                     let obj = self.expr(&e.object)?;
-                    if let Some(ic) = self.try_ic() {
-                        let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
+                    if let Some(ic) = self.try_ic()
+                        && let Ok(atom) = self.named_key(e.property.name.as_str())
+                    {
+                        let [a, b] = atom.to_le_bytes();
                         match arguments.len() {
                             0 => self.emit(Opcode::CallProp0, &[dst, obj, a, b, ic]),
                             1 => {
@@ -1267,6 +1228,58 @@ impl<'a> Lower<'_, '_, 'a> {
                             &arg_regs[..arguments.len()],
                         )?;
                     }
+                    self.release(mark);
+                    return Ok(());
+                }
+                Expression::StaticMemberExpression(e)
+                    if !callee_wrapped && !e.optional && arguments.len() <= 2 =>
+                {
+                    let mark = self.mark();
+                    let mut obj = self.expr(&e.object)?;
+                    if !self.is_temp(obj) && opt::args_write_local(arguments) {
+                        let tmp = self.alloc()?;
+                        self.mov(tmp, obj);
+                        obj = tmp;
+                    }
+                    let callee_reg = self.alloc()?;
+                    self.get_id(callee_reg, obj, e.property.name.as_str())?;
+                    self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
+                    self.release(mark);
+                    return Ok(());
+                }
+                Expression::ComputedMemberExpression(e)
+                    if !callee_wrapped && !e.optional && arguments.len() <= 2 =>
+                {
+                    let mark = self.mark();
+                    let mut obj = self.expr(&e.object)?;
+                    if !self.is_temp(obj)
+                        && (opt::expr_writes_local(&e.expression) || opt::args_write_local(arguments))
+                    {
+                        let tmp = self.alloc()?;
+                        self.mov(tmp, obj);
+                        obj = tmp;
+                    }
+                    let key = self.expr(&e.expression)?;
+                    let callee_reg = self.alloc()?;
+                    self.emit(Opcode::GetByVal, &[callee_reg, obj, key]);
+                    self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
+                    self.release(mark);
+                    return Ok(());
+                }
+                Expression::PrivateFieldExpression(e)
+                    if !callee_wrapped && arguments.len() <= 2 =>
+                {
+                    let mark = self.mark();
+                    let mut obj = self.expr(&e.object)?;
+                    if !self.is_temp(obj) && opt::args_write_local(arguments) {
+                        let tmp = self.alloc()?;
+                        self.mov(tmp, obj);
+                        obj = tmp;
+                    }
+                    let callee_reg = self.alloc()?;
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    self.emit_private_get(callee_reg, obj, class_id, priv_idx)?;
+                    self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
                     self.release(mark);
                     return Ok(());
                 }
@@ -1412,6 +1425,34 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             _ => false,
         }
+    }
+
+    fn emit_call_this_short(
+        &mut self,
+        dst: u8,
+        callee_reg: u8,
+        obj: u8,
+        arguments: &[Argument<'a>],
+    ) -> Result<()> {
+        match arguments.len() {
+            0 => self.emit(Opcode::CallThis0, &[dst, callee_reg, obj]),
+            1 => {
+                let a0 = self.expr(arguments[0].to_expression())?;
+                self.emit(Opcode::CallThis1, &[dst, callee_reg, obj, a0]);
+            }
+            2 => {
+                let mut a0 = self.expr(arguments[0].to_expression())?;
+                if !self.is_temp(a0) && opt::expr_writes_local(arguments[1].to_expression()) {
+                    let tmp = self.alloc()?;
+                    self.mov(tmp, a0);
+                    a0 = tmp;
+                }
+                let a1 = self.expr(arguments[1].to_expression())?;
+                self.emit(Opcode::CallThis2, &[dst, callee_reg, obj, a0, a1]);
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 }
 

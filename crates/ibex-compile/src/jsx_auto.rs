@@ -4,6 +4,8 @@
 //!
 //! @ref LLP 0006.003#3-automatic-jsx-runtime-jsx-automatic — automatic JSX AST lowering
 
+use std::collections::HashSet;
+
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
 
@@ -13,7 +15,7 @@ use crate::{
     lower::Lower,
     resumable::{jsx_children_suspend, jsx_element_suspends},
     scope::SynthId,
-    ts::clean_jsx_text_pub,
+    ts::{clean_jsx_text_pub, decode_html_entities},
 };
 
 impl<'a> Lower<'_, '_, 'a> {
@@ -337,6 +339,152 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             JSXChild::Spread(_) => Ok(None),
         }
+    }
+
+    /// Evaluate a classic-runtime JSX props object (or `null`) into `props`,
+    /// packing spread-free attributes via `NewObjectWithBuffer` + `PutOwnBySlot`.
+    pub(crate) fn jsx_props_into(
+        &mut self,
+        attributes: &[JSXAttributeItem<'a>],
+        props: u8,
+    ) -> Result<()> {
+        if attributes.is_empty() {
+            self.emit(Opcode::LoadNull, &[props]);
+            return Ok(());
+        }
+        let mut seen_keys = HashSet::new();
+        let can_pack = attributes.len() <= 64
+            && attributes.iter().all(|attr| {
+                let JSXAttributeItem::Attribute(a) = attr else {
+                    return false;
+                };
+                let name = jsx_attr_name(&a.name);
+                name != "__proto__" && seen_keys.insert(name)
+            });
+        if can_pack {
+            let mut entries = Vec::with_capacity(attributes.len());
+            let mut dynamic: Vec<(u8, &Option<JSXAttributeValue<'a>>)> = Vec::new();
+            for (slot, attr) in attributes.iter().enumerate() {
+                let JSXAttributeItem::Attribute(a) = attr else {
+                    unreachable!()
+                };
+                let name = jsx_attr_name(&a.name);
+                let key_id = self.module.intern_string(&name);
+                let lit = match &a.value {
+                    None => Some(ibex_bc::LiteralConst::Bool(true)),
+                    Some(JSXAttributeValue::StringLiteral(s)) => {
+                        let decoded = decode_html_entities(&s.value.display().to_string());
+                        Some(ibex_bc::LiteralConst::Str(
+                            self.module.intern_string(&decoded),
+                        ))
+                    }
+                    Some(JSXAttributeValue::ExpressionContainer(c)) => match &c.expression {
+                        JSXExpression::EmptyExpression(_) => {
+                            Some(ibex_bc::LiteralConst::Undefined)
+                        }
+                        other => self.literal(other.to_expression()),
+                    },
+                    _ => None,
+                };
+                let val = lit.unwrap_or_else(|| {
+                    dynamic.push((slot as u8, &a.value));
+                    ibex_bc::LiteralConst::Undefined
+                });
+                entries.push((key_id, val));
+            }
+            self.pools.object()?;
+            let tid = self.module.add_obj_template(entries);
+            self.emit_u16(Opcode::NewObjectWithBuffer, props, tid);
+            let am = self.mark();
+            for (slot, attr_val) in dynamic {
+                let val = self.alloc()?;
+                self.jsx_attr_value_pub(attr_val, val)?;
+                self.emit(Opcode::PutOwnBySlot, &[props, slot, val]);
+                self.release(am);
+            }
+            return Ok(());
+        }
+        self.emit(Opcode::NewObject, &[props, attributes.len().min(255) as u8]);
+        let am = self.mark();
+        for attr in attributes {
+            match attr {
+                JSXAttributeItem::Attribute(a) => {
+                    let name = jsx_attr_name(&a.name);
+                    let val = self.alloc()?;
+                    self.jsx_attr_value_pub(&a.value, val)?;
+                    self.put_id(props, &name, val)?;
+                }
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    let val = self.expr(&s.argument)?;
+                    let ign = self.alloc()?;
+                    self.call_builtin(ign, BUILTIN_OBJECT_ASSIGN, &[props, val])?;
+                }
+            }
+            self.release(am);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn jsx_call_window(
+        &mut self,
+        span_start: u32,
+        children: &[JSXChild<'a>],
+        dst: u8,
+        tag_into: &mut dyn FnMut(&mut Self, u8, u8) -> Result<()>,
+        attributes: &[JSXAttributeItem<'a>],
+    ) -> Result<bool> {
+        if children.iter().any(|c| matches!(c, JSXChild::Spread(_))) {
+            return Ok(false);
+        }
+        let child_count = children
+            .iter()
+            .filter(|c| match c {
+                JSXChild::Text(t) => clean_jsx_text_pub(t.value.as_str()).is_some(),
+                JSXChild::ExpressionContainer(c) => {
+                    !matches!(c.expression, JSXExpression::EmptyExpression(_))
+                }
+                _ => true,
+            })
+            .count();
+        let argc = 2 + child_count;
+        if argc > 200 || self.next_reg as usize + argc + 2 > 240 {
+            return Ok(false);
+        }
+        let mark = self.mark();
+        let base = self.alloc_n(argc + 2)?;
+        self.load_jsx_react(base + 1, span_start)?;
+        self.get_id(base, base + 1, "createElement")?;
+        tag_into(self, base + 2, base + 1)?;
+        self.jsx_props_into(attributes, base + 3)?;
+        let mut slot = base + 4;
+        for child in children {
+            match child {
+                JSXChild::Text(t) => {
+                    if let Some(cleaned) = clean_jsx_text_pub(t.value.as_str()) {
+                        self.string(slot, &cleaned);
+                        slot += 1;
+                    }
+                }
+                JSXChild::ExpressionContainer(c) => {
+                    if !matches!(c.expression, JSXExpression::EmptyExpression(_)) {
+                        self.expr_into(c.expression.to_expression(), slot)?;
+                        slot += 1;
+                    }
+                }
+                JSXChild::Element(e) => {
+                    self.jsx_element(e, slot)?;
+                    slot += 1;
+                }
+                JSXChild::Fragment(f) => {
+                    self.jsx_fragment(f, slot)?;
+                    slot += 1;
+                }
+                JSXChild::Spread(_) => unreachable!(),
+            }
+        }
+        self.emit(Opcode::Call, &[dst, base, argc as u8]);
+        self.release(mark);
+        Ok(true)
     }
 }
 

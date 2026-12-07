@@ -11,11 +11,18 @@
     OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
+    OP_LABEL(OP_LOAD_ONE, load_one) { regs[ip[1]] = UINT64_C(0x3ff0000000000000); NEXT_AT(ip + OP_LEN_LOAD_ONE); }
     OP_LABEL(OP_LOAD_I8, load_i8) {
         double d = (double)(int8_t)ip[2];
         uint64_t u; memcpy(&u, &d, 8);
         regs[ip[1]] = u;
         NEXT_AT(ip + OP_LEN_LOAD_I8);
+    }
+    OP_LABEL(OP_LOAD_I16, load_i16) {
+        double d = (double)rd_i16(ip + 2);
+        uint64_t u; memcpy(&u, &d, 8);
+        regs[ip[1]] = u;
+        NEXT_AT(ip + OP_LEN_LOAD_I16);
     }
     OP_LABEL(OP_LOAD_I32, load_i32) {
         double d = (double)rd_i32(ip + 2);
@@ -27,19 +34,9 @@
         regs[ip[1]] = f64_to_u64(vm->consts[rd_u16(ip + 2)]);
         NEXT_AT(ip + OP_LEN_LOAD_CONST_F64);
     }
-    OP_LABEL(OP_LOAD_STR, load_str) {
-        uint32_t sid = rd_u32(ip + 2);
-        uint32_t sp = vm->mod_strings[sid];
-        if (__builtin_expect(sp != 0u, 1)) {
-            regs[ip[1]] = PTAG_STRING | (uint64_t)sp;
-            NEXT_AT(ip + OP_LEN_LOAD_STR);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_load_str(vm, sid);
-        CHECK_SLOW_STATUS();
-        regs[ip[1]] = r;
-        NEXT_AT(ip + OP_LEN_LOAD_STR);
-    }
+    OP_LABEL(OP_LOAD_STR, load_str) { sh_u32 = rd_u32(ip + 2); sh_next = ip + OP_LEN_LOAD_STR; goto L_load_str_body; }
+    OP_LABEL(OP_LOAD_STR8, load_str8) { sh_u32 = (uint32_t)ip[2]; sh_next = ip + OP_LEN_LOAD_STR8; goto L_load_str_body; }
+    OP_LABEL(OP_LOAD_STR16, load_str16) { sh_u32 = (uint32_t)rd_u16(ip + 2); sh_next = ip + OP_LEN_LOAD_STR16; goto L_load_str_body; }
     OP_LABEL(OP_LOAD_GLOBAL, load_global) {
         regs[ip[1]] = PTAG_OBJECT | (uint64_t)vm->global_obj;
         NEXT_AT(ip + OP_LEN_LOAD_GLOBAL);
@@ -49,77 +46,10 @@
         NEXT_AT(ip + OP_LEN_LOAD_THIS);
     }
 
-    OP_LABEL(OP_GET_GLOBAL_BY_ID, get_global_by_id) {
-        uint8_t dst = ip[1];
-        uint32_t g_off = vm->global_obj;
-        uint8_t *gobj = cage + g_off;
-        uint32_t sh; memcpy(&sh, gobj + 4, 4);
-        Pic4 *pic = &ics[ip[4]];
-        if (__builtin_expect(pic->entries[0].shape_id == sh, 1)) {
-            uint32_t kind = pic->entries[0].kind_epoch & 0xffu;
-            if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-                uint32_t sv; memcpy(&sv, gobj + 16 + pic->entries[0].slot * 4u, 4);
-                regs[dst] = unpack_sv(cage, sv);
-                NEXT_AT(ip + OP_LEN_GET_GLOBAL_BY_ID);
-            } else if (kind == PIC_OWN_OVERFLOW) {
-                uint32_t ov_off; memcpy(&ov_off, gobj + 8, 4);
-                uint32_t sv; memcpy(&sv, cage + ov_off + 16 + pic->entries[0].slot * 4u, 4);
-                regs[dst] = unpack_sv(cage, sv);
-                NEXT_AT(ip + OP_LEN_GET_GLOBAL_BY_ID);
-            }
-        }
-        PREP_SLOW();
-        pic->entries[0].shape_id = 0;
-        uint64_t r = ibex_slow_get_global_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, rd_u16(ip + 2), pic);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_GET_GLOBAL_BY_ID);
-    }
-
-    OP_LABEL(OP_PUT_GLOBAL_BY_ID, put_global_by_id) {
-        uint8_t val_r = ip[1];
-        uint64_t vv = regs[val_r];
-        uint32_t g_off = vm->global_obj;
-        uint8_t *gobj = cage + g_off;
-        uint32_t sh; memcpy(&sh, gobj + 4, 4);
-        Pic4 *pic = &ics[ip[4]];
-        if (__builtin_expect(pic->entries[0].shape_id == sh, 1)) {
-            uint32_t kind = pic->entries[0].kind_epoch & 0xffu;
-            if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-                uint32_t sv;
-                if (__builtin_expect((vv & PTAG_MASK) == PTAG_OBJECT, 1)) {
-                    sv = (uint32_t)vv;
-                    memcpy(gobj + 16 + pic->entries[0].slot * 4u, &sv, 4);
-                    check_write_barrier(vm, cage, g_off, sv);
-                    NEXT_AT(ip + OP_LEN_PUT_GLOBAL_BY_ID);
-                }
-                sv = pack_sv(vm, fp, &cage, vv);
-                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
-                g_off = vm->global_obj;
-                memcpy(cage + g_off + 16 + pic->entries[0].slot * 4u, &sv, 4);
-                check_write_barrier(vm, cage, g_off, sv);
-                NEXT_AT(ip + OP_LEN_PUT_GLOBAL_BY_ID);
-            } else if (kind == PIC_OWN_OVERFLOW) {
-                uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
-                g_off = vm->global_obj;
-                uint32_t ov_off; memcpy(&ov_off, cage + g_off + 8, 4);
-                memcpy(cage + ov_off + 16 + pic->entries[0].slot * 4u, &sv, 4);
-                check_write_barrier(vm, cage, ov_off, sv);
-                NEXT_AT(ip + OP_LEN_PUT_GLOBAL_BY_ID);
-            }
-        }
-        PREP_SLOW();
-        pic->entries[0].shape_id = 0;
-        int32_t err = ibex_slow_put_by_id(vm, PTAG_OBJECT | (uint64_t)g_off, vv, rd_u16(ip + 2), pic);
-        cage = vm->cage_base;
-        budget = vm->fuel_budget_left;
-        if (__builtin_expect(err != 0, 0)) {
-            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
-            return vm->status;
-        }
-        NEXT_AT(ip + OP_LEN_PUT_GLOBAL_BY_ID);
-    }
+    OP_LABEL(OP_GET_GLOBAL_BY_ID, get_global_by_id) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_GLOBAL_BY_ID; goto L_get_global_by_id_body; }
+    OP_LABEL(OP_GET_GLOBAL_BY_ID8, get_global_by_id8) { sh_u8 = ip[3]; sh_next = ip + OP_LEN_GET_GLOBAL_BY_ID8; goto L_get_global_by_id_body; }
+    OP_LABEL(OP_PUT_GLOBAL_BY_ID, put_global_by_id) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_GLOBAL_BY_ID; goto L_put_global_by_id_body; }
+    OP_LABEL(OP_PUT_GLOBAL_BY_ID8, put_global_by_id8) { sh_u8 = ip[3]; sh_next = ip + OP_LEN_PUT_GLOBAL_BY_ID8; goto L_put_global_by_id_body; }
 
     OP_LABEL(OP_ADD, add) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
@@ -304,153 +234,36 @@
         NEXT_AT(ip + OP_LEN_GE);
     }
 
-    OP_LABEL(OP_JMP, jmp) {
-        int16_t rel = rd_i16(ip + 1);
-        if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-            REFILL_BUDGET_AT(ip + rel);
-        }
-        NEXT_AT(ip + rel);
-    }
-    OP_LABEL(OP_JMP32, jmp32) {
-        int32_t rel = rd_i32(ip + 1);
-        if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-            REFILL_BUDGET_AT(ip + rel);
-        }
-        NEXT_AT(ip + rel);
-    }
-    OP_LABEL(OP_JTRUE, jtrue) {
-        if (inline_truthy(vm, cage, regs[ip[1]])) {
-            int16_t rel = rd_i16(ip + 2);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JTRUE);
-    }
-    OP_LABEL(OP_JFALSE, jfalse) {
-        if (!inline_truthy(vm, cage, regs[ip[1]])) {
-            int16_t rel = rd_i16(ip + 2);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JFALSE);
-    }
+    OP_LABEL(OP_JMP, jmp) { sh_rel = rd_i16(ip + 1); goto L_jmp_body; }
+    OP_LABEL(OP_JMP8, jmp8) { sh_rel = (int8_t)ip[1]; goto L_jmp_body; }
+    OP_LABEL(OP_JMP32, jmp32) { sh_rel = rd_i32(ip + 1); goto L_jmp_body; }
+    OP_LABEL(OP_JTRUE, jtrue) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JTRUE; goto L_jtrue_body; }
+    OP_LABEL(OP_JTRUE8, jtrue8) { sh_rel = (int8_t)ip[2]; sh_next = ip + OP_LEN_JTRUE8; goto L_jtrue_body; }
+    OP_LABEL(OP_JFALSE, jfalse) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JFALSE; goto L_jfalse_body; }
+    OP_LABEL(OP_JFALSE8, jfalse8) { sh_rel = (int8_t)ip[2]; sh_next = ip + OP_LEN_JFALSE8; goto L_jfalse_body; }
+    OP_LABEL(OP_JNULLISH, jnullish) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JNULLISH; goto L_jnullish_body; }
+    OP_LABEL(OP_JNULLISH8, jnullish8) { sh_rel = (int8_t)ip[2]; sh_next = ip + OP_LEN_JNULLISH8; goto L_jnullish_body; }
+    OP_LABEL(OP_JNOT_NULLISH, jnot_nullish) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JNOT_NULLISH; goto L_jnot_nullish_body; }
+    OP_LABEL(OP_JNOT_NULLISH8, jnot_nullish8) { sh_rel = (int8_t)ip[2]; sh_next = ip + OP_LEN_JNOT_NULLISH8; goto L_jnot_nullish_body; }
+    OP_LABEL(OP_JTYPEOF, jtypeof) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JTYPEOF; goto L_jtypeof_body; }
+    OP_LABEL(OP_JTYPEOF8, jtypeof8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JTYPEOF8; goto L_jtypeof_body; }
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_JLESS_N:
 #endif
-    OP_LABEL(OP_JLESS, jless) {
-        uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t cond;
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) cond = (uint32_t)(u64_to_f64(a) < u64_to_f64(b));
-        else { PREP_SLOW(); cond = ibex_slow_lt(vm, a, b); CHECK_SLOW_STATUS(); }
-        if (cond) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JLESS);
-    }
-    OP_LABEL(OP_JLE_N, jle_n) {
-        uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t cond;
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) cond = (uint32_t)(u64_to_f64(a) <= u64_to_f64(b));
-        else { PREP_SLOW(); cond = ibex_slow_le(vm, a, b); CHECK_SLOW_STATUS(); }
-        if (cond) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JLE_N);
-    }
-    OP_LABEL(OP_JSTRICT_EQ, jstrict_eq) {
-        uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t eq;
-        if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
-        else if (a == b) eq = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
-        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) eq = ibex_slow_strict_eq(vm, a, b);
-        else eq = 0u;
-        if (eq) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JSTRICT_EQ);
-    }
-    OP_LABEL(OP_JSTRICT_NEQ, jstrict_neq) {
-        uint64_t a = regs[ip[1]], b = regs[ip[2]];
-        uint32_t eq;
-        if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) eq = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
-        else if (a == b) eq = 1u;
-        else if (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING)) eq = inline_str_strict_eq(vm, cage, a, b);
-        else if (((a & PTAG_MASK) == PTAG_BIGINT) & ((b & PTAG_MASK) == PTAG_BIGINT)) eq = ibex_slow_strict_eq(vm, a, b);
-        else eq = 0u;
-        if (!eq) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JSTRICT_NEQ);
-    }
-    OP_LABEL(OP_JSTRICT_EQ_I8, jstrict_eq_i8) {
-        uint64_t a = regs[ip[1]];
-        if (a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2]) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JSTRICT_EQ_I8);
-    }
-    OP_LABEL(OP_JSTRICT_NEQ_I8, jstrict_neq_i8) {
-        uint64_t a = regs[ip[1]];
-        if (!(a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2])) {
-            int16_t rel = rd_i16(ip + 3);
-            if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_JSTRICT_NEQ_I8);
-    }
-    OP_LABEL(OP_INC_AND_JLESS_N, inc_and_jless_n) {
-        uint8_t ra = ip[1], rb = ip[2];
-        uint64_t a = regs[ra], b = regs[rb];
-        if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
-            double da = u64_to_f64(a) + 1.0;
-            regs[ra] = f64_to_u64(da);
-            if (__builtin_expect(da < u64_to_f64(b), 1)) {
-                int16_t rel = rd_i16(ip + 3);
-                if (__builtin_expect(--budget == 0u, 0)) {
-                    REFILL_BUDGET_AT(ip + rel);
-                }
-                NEXT_AT(ip + rel);
-            }
-            NEXT_AT(ip + OP_LEN_INC_AND_JLESS_N);
-        }
-        double da, db;
-        TO_NUM(da, regs[ra]);
-        TO_NUM(db, regs[rb]);
-        da += 1.0;
-        regs[ra] = f64_to_u64(da);
-        if (da < db) {
-            int16_t rel = rd_i16(ip + 3);
-            if (__builtin_expect(--budget == 0u, 0)) {
-                REFILL_BUDGET_AT(ip + rel);
-            }
-            NEXT_AT(ip + rel);
-        }
-        NEXT_AT(ip + OP_LEN_INC_AND_JLESS_N);
-    }
+    OP_LABEL(OP_JLESS, jless) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLESS; goto L_jless_body; }
+#ifdef IBEX_PORTABLE_SWITCH
+    case OP_JLESS_N8:
+#endif
+    OP_LABEL(OP_JLESS8, jless8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLESS8; goto L_jless_body; }
+    OP_LABEL(OP_JLE_N, jle_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLE_N; goto L_jle_n_body; }
+    OP_LABEL(OP_JLE_N8, jle_n8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLE_N8; goto L_jle_n_body; }
+    OP_LABEL(OP_JSTRICT_EQ, jstrict_eq) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ; goto L_jstrict_eq_body; }
+    OP_LABEL(OP_JSTRICT_EQ8, jstrict_eq8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ8; goto L_jstrict_eq_body; }
+    OP_LABEL(OP_JSTRICT_NEQ, jstrict_neq) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ; goto L_jstrict_neq_body; }
+    OP_LABEL(OP_JSTRICT_NEQ8, jstrict_neq8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ8; goto L_jstrict_neq_body; }
+    OP_LABEL(OP_JSTRICT_EQ_I8, jstrict_eq_i8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ_I8; goto L_jstrict_eq_i8_body; }
+    OP_LABEL(OP_JSTRICT_EQ_I8_8, jstrict_eq_i8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ_I8_8; goto L_jstrict_eq_i8_body; }
+    OP_LABEL(OP_JSTRICT_NEQ_I8, jstrict_neq_i8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ_I8; goto L_jstrict_neq_i8_body; }
+    OP_LABEL(OP_JSTRICT_NEQ_I8_8, jstrict_neq_i8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ_I8_8; goto L_jstrict_neq_i8_body; }
+    OP_LABEL(OP_INC_AND_JLESS_N, inc_and_jless_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_INC_AND_JLESS_N; goto L_inc_and_jless_n_body; }
+    OP_LABEL(OP_INC_AND_JLESS_N8, inc_and_jless_n8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_INC_AND_JLESS_N8; goto L_inc_and_jless_n_body; }

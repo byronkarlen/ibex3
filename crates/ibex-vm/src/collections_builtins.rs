@@ -3,7 +3,7 @@
 use super::*;
 
 #[inline]
-fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
+pub(crate) fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
     if let Some(p) = val.as_ptr()
         && val.is_object()
     {

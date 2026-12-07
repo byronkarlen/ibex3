@@ -14,7 +14,7 @@ use ibex_vm::subsystems_init::{
     COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
     URI_CLONE_HOOKS,
 };
-use ibex_vm::{aot_rt, slow};
+use ibex_vm::{aot_rt, compact_slow, slow};
 
 /// Full-ES2024 entry point (exported without `#[used]` so `ld -dead_strip` drops it when a
 /// `--aot-size` binary links `ibex_aot_main_trimmed` instead).
@@ -140,6 +140,12 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_construct as *const ()),
     Anchor(slow::ibex_slow_call_builtin as *const ()),
     Anchor(slow::ibex_slow_throw as *const ()),
+    Anchor(compact_slow::ibex_slow_throw_error as *const ()),
+    Anchor(compact_slow::ibex_slow_require_object as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_open as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_next as *const ()),
+    Anchor(compact_slow::ibex_slow_iter_close as *const ()),
+    Anchor(compact_slow::ibex_slow_define_own as *const ()),
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),

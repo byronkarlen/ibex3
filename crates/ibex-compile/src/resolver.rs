@@ -1086,6 +1086,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         module.set_entry(0);
+        module.optimize_layout();
         let bytes = module.finish();
         let view = verify_module_header(&bytes).map_err(|e| CompileError::new(e.to_string()))?;
         for id in 0..view.header.num_functions {

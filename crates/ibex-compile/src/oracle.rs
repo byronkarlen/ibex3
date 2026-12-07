@@ -769,6 +769,144 @@ impl<'a> Oracle<'a> {
                         None
                     }
                     GetUpval { dst, idx } => Some((dst, upvalues[idx as usize].clone())),
+                    GetUpvals { dst, start, count } => {
+                        for i in 0..count as usize {
+                            regs[dst as usize + i] = upvalues[start as usize + i].clone();
+                        }
+                        None
+                    }
+                    JTypeOf { src, tag, target } => {
+                        let v = r(src);
+                        let idx: u8 = match &v {
+                            Value::Undefined => 0,
+                            Value::Null => 9,
+                            Value::Bool(_) => 2,
+                            Value::Number(_) => 3,
+                            Value::String(_) => 4,
+                            Value::Closure(_) | Value::Native(_) => 7,
+                            Value::Object(_) | Value::Array(_) | Value::Cell(_) => 1,
+                        };
+                        let t = tag & 0x7f;
+                        let hit = match t {
+                            8 => idx == 1 || idx == 7,
+                            1 => idx == 1 || idx == 9,
+                            _ => idx == t,
+                        };
+                        if hit ^ ((tag & 0x80) != 0) {
+                            next = target;
+                        }
+                        None
+                    }
+                    ThrowError { msg, .. } => {
+                        return Err(Value::String(self.string(u32::from(msg))));
+                    }
+                    RequireObject { src } => {
+                        if matches!(r(src), Value::Undefined | Value::Null) {
+                            return Err(Value::String(
+                                "Cannot convert undefined or null to object".into(),
+                            ));
+                        }
+                        None
+                    }
+                    JNullish { cond, target } => {
+                        if matches!(r(cond), Value::Undefined | Value::Null) {
+                            next = target;
+                        }
+                        None
+                    }
+                    JNotNullish { cond, target } => {
+                        if !matches!(r(cond), Value::Undefined | Value::Null) {
+                            next = target;
+                        }
+                        None
+                    }
+                    GetByIdx { dst, obj, idx } => {
+                        let v = match r(obj) {
+                            Value::Array(arr) => arr
+                                .borrow()
+                                .get(idx as usize)
+                                .cloned()
+                                .unwrap_or(Value::Undefined),
+                            other => Self::get(&other, &idx.to_string()),
+                        };
+                        Some((dst, v))
+                    }
+                    PutByIdx { obj, val, idx } => {
+                        let v = r(val);
+                        match r(obj) {
+                            Value::Array(arr) => {
+                                let mut arr = arr.borrow_mut();
+                                let i = idx as usize;
+                                if i >= arr.len() {
+                                    arr.resize(i + 1, Value::Undefined);
+                                }
+                                arr[i] = v;
+                            }
+                            other => Self::put(&other, &idx.to_string(), v),
+                        }
+                        None
+                    }
+                    IterOpen { dst, src } => {
+                        let target = r(src);
+                        let sym = Self::get(&self.globals, "Symbol");
+                        let key = Self::get(&sym, "iterator").text();
+                        let method = Self::get(&target, &key);
+                        let iter = self.call(method, target, &[])?;
+                        Some((dst, iter))
+                    }
+                    IterNext {
+                        dst,
+                        iter,
+                        next: next_fn,
+                        target,
+                    } => {
+                        let res = self.call(r(next_fn), r(iter), &[])?;
+                        if Self::get(&res, "done").truthy() {
+                            next = target;
+                            None
+                        } else {
+                            Some((dst, Self::get(&res, "value")))
+                        }
+                    }
+                    IterClose { iter, flags } => {
+                        let it = r(iter);
+                        let ret_fn = Self::get(&it, "return");
+                        if !matches!(ret_fn, Value::Undefined | Value::Null) {
+                            let res = self.call(ret_fn, it, &[]);
+                            if flags == 0 {
+                                res?;
+                            }
+                        }
+                        None
+                    }
+                    CallThis0 {
+                        dst,
+                        callee,
+                        this_r,
+                    } => Some((dst, self.call(r(callee), r(this_r), &[])?)),
+                    CallThis1 {
+                        dst,
+                        callee,
+                        this_r,
+                        a0,
+                    } => Some((dst, self.call(r(callee), r(this_r), &[r(a0)])?)),
+                    CallThis2 {
+                        dst,
+                        callee,
+                        this_r,
+                        a0,
+                        a1,
+                    } => Some((dst, self.call(r(callee), r(this_r), &[r(a0), r(a1)])?)),
+                    DefineOwn {
+                        obj,
+                        key,
+                        val,
+                        ..
+                    } => {
+                        let k = r(key).text();
+                        Self::put(&r(obj), &k, r(val));
+                        None
+                    }
                     NewCell { dst, src } => Some((dst, Value::Cell(Rc::new(RefCell::new(r(src)))))),
                     LoadCell { dst, cell } => {
                         let Value::Cell(cell) = r(cell) else {
@@ -1044,6 +1182,24 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, target))
                     }
+                    CallBuiltin {
+                        dst,
+                        bid: 575,
+                        base,
+                        ..
+                    } => {
+                        let iter = regs[base as usize].clone();
+                        let next_fn = regs[base as usize + 1].clone();
+                        let mut out = Vec::new();
+                        loop {
+                            let res = self.call(next_fn.clone(), iter.clone(), &[])?;
+                            if Self::get(&res, "done").truthy() {
+                                break;
+                            }
+                            out.push(Self::get(&res, "value"));
+                        }
+                        Some((dst, Value::Array(Rc::new(RefCell::new(out)))))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {
@@ -1055,8 +1211,11 @@ impl<'a> Oracle<'a> {
                 Ok(Some(returned)) => return Ok(returned),
                 Ok(None) => pc = next,
                 Err(exception) => {
-                    let handler = (0..meta.exc_count)
-                        .filter_map(|i| self.module.exception_handler(meta.exc_start + i as u32))
+                    let handler = self
+                        .module
+                        .function_handlers(function)
+                        .unwrap_or_default()
+                        .into_iter()
                         .find(|h| (h.try_start as usize..h.try_end as usize).contains(&pc));
                     if let Some(handler) = handler {
                         regs[handler.exc_reg as usize] = exception;

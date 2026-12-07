@@ -350,6 +350,7 @@ pub(crate) struct Analysis<'a> {
     pub writes: FxHashMap<SymbolId, Vec<Span>>,
     pub all_refs: FxHashMap<SymbolId, Vec<Span>>,
     pub tdz: FxHashSet<SymbolId>,
+    pub tdz_init_done: FxHashMap<SymbolId, u32>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
     pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
@@ -576,6 +577,7 @@ impl<'a> Analysis<'a> {
             writes: FxHashMap::default(),
             all_refs: FxHashMap::default(),
             tdz: FxHashSet::default(),
+            tdz_init_done: FxHashMap::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
             immutable_upvalues: FxHashSet::default(),
@@ -653,19 +655,6 @@ impl<'a> Analysis<'a> {
                     result.atoms.push(id.name.to_string())
                 }
                 AstKind::ObjectProperty(p) => {
-                    if p.kind != PropertyKind::Init {
-                        result.atoms.extend(
-                            [
-                                "Object",
-                                "defineProperty",
-                                "get",
-                                "set",
-                                "enumerable",
-                                "configurable",
-                            ]
-                            .map(str::to_string),
-                        );
-                    }
                     if let Some(key) = crate::aggregate::static_key(&p.key) {
                         if !p.computed
                             && p.kind == PropertyKind::Init
@@ -710,60 +699,38 @@ impl<'a> Analysis<'a> {
                     ]
                     .map(str::to_string),
                 ),
+                // Sync iteration uses IterOpen/IterNext/IterClose; only cached `next` is read by id.
                 AstKind::ArrayPattern(_)
                 | AstKind::ArrayAssignmentTarget(_)
-                | AstKind::ForOfStatement(_) => result.atoms.extend(
-                    [
-                        "Symbol",
-                        "iterator",
-                        "next",
-                        "done",
-                        "value",
-                        "return",
-                        "TypeError",
-                    ]
-                    .map(str::to_string),
-                ),
-                AstKind::BindingRestElement(_) | AstKind::AssignmentTargetRest(_) => {
-                    result.atoms.extend(
-                        [
-                            "slice",
-                            "Reflect",
-                            "ownKeys",
-                            "Object",
-                            "getOwnPropertyDescriptor",
-                            "defineProperty",
-                            "value",
-                            "enumerable",
-                            "configurable",
-                            "writable",
-                        ]
-                        .map(str::to_string),
-                    )
-                }
+                | AstKind::ForOfStatement(_)
+                | AstKind::SpreadElement(_) => result.atoms.push("next".into()),
                 AstKind::BigIntLiteral(_) => result.atoms.push("BigInt".into()),
                 AstKind::RegExpLiteral(_) => result.atoms.push("RegExp".into()),
-                AstKind::SpreadElement(_) => result.atoms.extend(
-                    [
-                        "Symbol",
-                        "iterator",
-                        "next",
-                        "done",
-                        "value",
-                        "TypeError",
-                        "apply",
-                        "Reflect",
-                        "construct",
-                    ]
-                    .map(str::to_string),
-                ),
-                AstKind::BinaryExpression(e) if e.operator.as_str() == "**" => result.atoms.extend(
-                    ["Math", "pow", "BigInt", "TypeError", "RangeError"].map(str::to_string),
-                ),
+                AstKind::CallExpression(c)
+                    if c.arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_))) =>
+                {
+                    result.atoms.push("apply".into());
+                }
+                AstKind::NewExpression(c)
+                    if c.arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_))) =>
+                {
+                    result
+                        .atoms
+                        .extend(["Reflect", "construct"].map(str::to_string));
+                }
+                AstKind::BinaryExpression(e) if e.operator.as_str() == "**" => {
+                    result
+                        .atoms
+                        .extend(["Math", "pow", "BigInt"].map(str::to_string));
+                }
                 AstKind::AssignmentExpression(e) if e.operator.as_str() == "**=" => {
-                    result.atoms.extend(
-                        ["Math", "pow", "BigInt", "TypeError", "RangeError"].map(str::to_string),
-                    )
+                    result
+                        .atoms
+                        .extend(["Math", "pow", "BigInt"].map(str::to_string));
                 }
                 AstKind::TSEnumDeclaration(e) if !e.declare => {
                     result.atoms.push(e.id.name.to_string());
@@ -783,9 +750,9 @@ impl<'a> Analysis<'a> {
                     result.atoms.push(m.id.name.to_string());
                 }
                 AstKind::JSXElement(el) => {
-                    result.atoms.extend(
-                        ["React", "createElement", "Object", "assign", "apply"].map(str::to_string),
-                    );
+                    result
+                        .atoms
+                        .extend(["React", "createElement"].map(str::to_string));
                     if let Some(sym) = result.scoping.find_binding(node.scope_id(), "React".into())
                     {
                         result.jsx_react_symbols.insert(el.span.start, sym);
@@ -1386,6 +1353,9 @@ impl<'a> Analysis<'a> {
                 if needs {
                     root_promotions.push(symbol);
                     self.tdz.insert(symbol);
+                    if !in_switch {
+                        self.tdz_init_done.insert(symbol, init_done_pos);
+                    }
                 }
                 continue;
             }
@@ -1434,6 +1404,9 @@ impl<'a> Analysis<'a> {
             }
             if needs {
                 self.tdz.insert(symbol);
+                if !in_switch {
+                    self.tdz_init_done.insert(symbol, init_done_pos);
+                }
             }
         }
         for symbol in root_promotions {

@@ -69,6 +69,13 @@ impl Lower<'_, '_, '_> {
     }
 
     pub(super) fn throw_error(&mut self, name: &str, message: &str) -> Result<()> {
+        if let Some(kind) = ibex_bc::spec::error_kind(name)
+            && let Ok(sid) = u16::try_from(self.module.intern_string(message))
+        {
+            let [a, b] = sid.to_le_bytes();
+            self.emit(Opcode::ThrowError, &[kind, a, b]);
+            return Ok(());
+        }
         let mark = self.mark();
         let base = self.alloc_n(3)?;
         let error = self.alloc()?;

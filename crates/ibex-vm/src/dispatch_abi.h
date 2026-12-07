@@ -403,6 +403,13 @@ _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id o
 extern void ibex_slow_write_barrier(VmState *vm, uint32_t container_off) IBEX_COLD;
 extern uint32_t ibex_slow_budget(VmState *vm) IBEX_COLD;
 extern uint64_t ibex_slow_load_str(VmState *vm, uint32_t str_id) IBEX_COLD;
+extern void ibex_slow_throw_error(VmState *vm, uint32_t kind, uint32_t str_id) IBEX_COLD;
+extern void ibex_slow_require_object(VmState *vm) IBEX_COLD;
+extern uint64_t ibex_slow_iter_open(VmState *vm, uint64_t src);
+extern uint32_t ibex_slow_iter_next(VmState *vm, uint64_t iter, uint64_t next, uint64_t *out);
+extern void ibex_slow_iter_close(VmState *vm, uint64_t iter, uint32_t flags);
+extern void ibex_slow_define_own(VmState *vm, uint64_t obj, uint64_t key, uint64_t val, uint32_t flags);
+extern int ibex_try_iter_next_raw(VmState *vm, uint8_t *cage, uint64_t iter_v, uint64_t next_v, uint64_t *out_val);
 extern uint64_t ibex_slow_add(VmState *vm, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_binop(VmState *vm, uint32_t op, uint64_t a, uint64_t b) IBEX_COLD;
 extern uint64_t ibex_slow_num_unop(VmState *vm, uint32_t op, uint64_t a) IBEX_COLD;

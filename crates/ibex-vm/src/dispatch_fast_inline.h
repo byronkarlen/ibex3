@@ -1232,4 +1232,27 @@ static inline int inline_in_dense_array(
     return 0;
 }
 
+/* `JTypeOf` test: does `typeof v` match tag `t` (`ibex_bc::spec::TYPEOF_TAG_*`, bit 7 negates)? */
+IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const uint8_t *cage, uint64_t v, uint32_t t) {
+    uint32_t idx;
+    if (v < FIRST_TAG_BITS) idx = 3u;
+    else if ((v & PTAG_MASK) == PTAG_STRING) idx = 4u;
+    else if ((v & ETAG_MASK) == ETAG_BOOL) idx = 2u;
+    else if (v == ETAG_UNDEFINED || v == ETAG_EMPTY) idx = 0u;
+    else if (v == ETAG_NULL) idx = 9u; /* typeof "object", but not an Object */
+    else if ((v & PTAG_MASK) == PTAG_OBJECT) {
+        uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
+        uint32_t k = meta & 0xffu;
+        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN) || (k == CELL_PROXY && (meta >> 16) != 0u);
+        idx = is_fn ? 7u : 1u;
+    } else if ((v & ETAG_MASK) == ETAG_SYMBOL) idx = 5u;
+    else if ((v & PTAG_MASK) == PTAG_BIGINT) idx = 6u;
+    else idx = 1u;
+    uint32_t tag = t & 0x7fu;
+    uint32_t hit = tag == 8u ? (idx == 1u || idx == 7u)
+                 : tag == 1u ? (idx == 1u || idx == 9u)
+                 : (idx == tag);
+    return hit ^ (t >> 7);
+}
+
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

@@ -140,6 +140,23 @@ pub enum DecodedOp {
     Throw(u8),
     InstanceOf { dst: u8, lhs: u8, rhs: u8 },
     In { dst: u8, key: u8, obj: u8 },
+
+    // Fused density opcodes (IBC v2; narrow wire variants decode to canonical variants above)
+    GetUpvals { dst: u8, start: u8, count: u8 },
+    JTypeOf { src: u8, tag: u8, target: usize },
+    ThrowError { kind: u8, msg: u16 },
+    IterOpen { dst: u8, src: u8 },
+    IterNext { dst: u8, iter: u8, next: u8, target: usize },
+    IterClose { iter: u8, flags: u8 },
+    RequireObject { src: u8 },
+    GetByIdx { dst: u8, obj: u8, idx: u16 },
+    PutByIdx { obj: u8, val: u8, idx: u16 },
+    JNullish { cond: u8, target: usize },
+    JNotNullish { cond: u8, target: usize },
+    CallThis0 { dst: u8, callee: u8, this_r: u8 },
+    CallThis1 { dst: u8, callee: u8, this_r: u8, a0: u8 },
+    CallThis2 { dst: u8, callee: u8, this_r: u8, a0: u8, a1: u8 },
+    DefineOwn { obj: u8, key: u8, val: u8, flags: u8 },
 }
 
 impl DecodedOp {
@@ -158,7 +175,11 @@ impl DecodedOp {
             | Self::JStrictNeq { target, .. }
             | Self::IncAndJLessN { target, .. }
             | Self::JStrictEqI8 { target, .. }
-            | Self::JStrictNeqI8 { target, .. } => Some(target),
+            | Self::JStrictNeqI8 { target, .. }
+            | Self::JTypeOf { target, .. }
+            | Self::IterNext { target, .. }
+            | Self::JNullish { target, .. }
+            | Self::JNotNullish { target, .. } => Some(target),
             Self::Ret(_)
             | Self::RetUndef
             | Self::Mov { .. }
@@ -242,7 +263,18 @@ impl DecodedOp {
             | Self::NewRestArray { .. }
             | Self::Throw(_)
             | Self::InstanceOf { .. }
-            | Self::In { .. } => None,
+            | Self::In { .. }
+            | Self::GetUpvals { .. }
+            | Self::ThrowError { .. }
+            | Self::IterOpen { .. }
+            | Self::IterClose { .. }
+            | Self::RequireObject { .. }
+            | Self::GetByIdx { .. }
+            | Self::PutByIdx { .. }
+            | Self::CallThis0 { .. }
+            | Self::CallThis1 { .. }
+            | Self::CallThis2 { .. }
+            | Self::DefineOwn { .. } => None,
         }
     }
 }
@@ -267,6 +299,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
     let Some(ins) = code.get(pc..pc + len) else {
         return Err(DecodeError::Truncated { pc, op: opcode });
     };
+    let tgt8 = |off: usize| -> usize { ((pc as isize).wrapping_add((ins[off] as i8) as isize)) as usize };
     let tgt16 = |off: usize| -> usize { ((pc as isize).wrapping_add(rd_i16(ins, off) as isize)) as usize };
     let tgt32 = |off: usize| -> usize { ((pc as isize).wrapping_add(rd_i32(ins, off) as isize)) as usize };
 
@@ -373,6 +406,60 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::Throw => DecodedOp::Throw(ins[1]),
         Opcode::InstanceOf => DecodedOp::InstanceOf { dst: ins[1], lhs: ins[2], rhs: ins[3] },
         Opcode::In => DecodedOp::In { dst: ins[1], key: ins[2], obj: ins[3] },
+
+        // Compact narrow wire variants -> canonical DecodedOp
+        Opcode::LoadOne => DecodedOp::LoadI8 { dst: ins[1], imm: 1 },
+        Opcode::LoadI16 => DecodedOp::LoadI32 { dst: ins[1], imm: rd_i16(ins, 2) as i32 },
+        Opcode::LoadStr8 => DecodedOp::LoadStr { dst: ins[1], sid: ins[2] as u32 },
+        Opcode::LoadStr16 => DecodedOp::LoadStr { dst: ins[1], sid: rd_u16(ins, 2) as u32 },
+        Opcode::Jmp8 => DecodedOp::Jmp { target: tgt8(1) },
+        Opcode::JTrue8 => DecodedOp::JTrue { cond: ins[1], target: tgt8(2) },
+        Opcode::JFalse8 => DecodedOp::JFalse { cond: ins[1], target: tgt8(2) },
+        Opcode::JLess8 => DecodedOp::JLess { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JLessN8 => DecodedOp::JLessN { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JLeN8 => DecodedOp::JLeN { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JStrictEq8 => DecodedOp::JStrictEq { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JStrictNeq8 => DecodedOp::JStrictNeq { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::IncAndJLessN8 => DecodedOp::IncAndJLessN { ra: ins[1], rb: ins[2], target: tgt8(3) },
+        Opcode::JStrictEqI8_8 => DecodedOp::JStrictEqI8 { a: ins[1], imm: ins[2] as i8, target: tgt8(3) },
+        Opcode::JStrictNeqI8_8 => DecodedOp::JStrictNeqI8 { a: ins[1], imm: ins[2] as i8, target: tgt8(3) },
+        Opcode::GetById8 => DecodedOp::GetById { dst: ins[1], obj: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::PutById8 => DecodedOp::PutById { obj: ins[1], val: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::GetGlobalById8 => DecodedOp::GetGlobalById { dst: ins[1], atom: ins[2] as u16, ic: ins[3] },
+        Opcode::PutGlobalById8 => DecodedOp::PutGlobalById { val: ins[1], atom: ins[2] as u16, ic: ins[3] },
+        Opcode::CallProp0_8 => DecodedOp::CallProp0 { dst: ins[1], obj: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::CallProp1_8 => DecodedOp::CallProp1 { dst: ins[1], obj: ins[2], a0: ins[3], atom: ins[4] as u16, ic: ins[5] },
+        Opcode::CallProp2_8 => DecodedOp::CallProp2 { dst: ins[1], obj: ins[2], a0: ins[3], a1: ins[4], atom: ins[5] as u16, ic: ins[6] },
+        Opcode::NewObjectWithBuffer8 => DecodedOp::NewObjectWithBuffer { dst: ins[1], tid: ins[2] as u16 },
+        Opcode::NewArrayWithBuffer8 => DecodedOp::NewArrayWithBuffer { dst: ins[1], tid: ins[2] as u16 },
+        Opcode::NewArray8 => DecodedOp::NewArray { dst: ins[1], cap: ins[2] as u16 },
+        Opcode::NewClosure0 => DecodedOp::NewClosure { dst: ins[1], fn_id: rd_u16(ins, 2), nuv: 0 },
+        Opcode::NewClosure0_8 => DecodedOp::NewClosure { dst: ins[1], fn_id: ins[2] as u16, nuv: 0 },
+        Opcode::NewClosure8 => DecodedOp::NewClosure { dst: ins[1], fn_id: ins[2] as u16, nuv: ins[3] },
+        Opcode::NewClosure1_8 => DecodedOp::NewClosure1 { dst: ins[1], fn_id: ins[2] as u16, uv: ins[3] },
+        // Fused density opcodes
+        Opcode::GetUpvals => DecodedOp::GetUpvals { dst: ins[1], start: ins[2], count: ins[3] },
+        Opcode::JTypeOf => DecodedOp::JTypeOf { src: ins[1], tag: ins[2], target: tgt16(3) },
+        Opcode::JTypeOf8 => DecodedOp::JTypeOf { src: ins[1], tag: ins[2], target: tgt8(3) },
+        Opcode::ThrowError => DecodedOp::ThrowError { kind: ins[1], msg: rd_u16(ins, 2) },
+        Opcode::ThrowError8 => DecodedOp::ThrowError { kind: ins[1], msg: ins[2] as u16 },
+        Opcode::IterOpen => DecodedOp::IterOpen { dst: ins[1], src: ins[2] },
+        Opcode::IterNext => DecodedOp::IterNext { dst: ins[1], iter: ins[2], next: ins[3], target: tgt16(4) },
+        Opcode::IterNext8 => DecodedOp::IterNext { dst: ins[1], iter: ins[2], next: ins[3], target: tgt8(4) },
+        Opcode::IterClose => DecodedOp::IterClose { iter: ins[1], flags: ins[2] },
+        Opcode::RequireObject => DecodedOp::RequireObject { src: ins[1] },
+        Opcode::GetByIdx => DecodedOp::GetByIdx { dst: ins[1], obj: ins[2], idx: ins[3] as u16 },
+        Opcode::GetByIdx16 => DecodedOp::GetByIdx { dst: ins[1], obj: ins[2], idx: rd_u16(ins, 3) },
+        Opcode::PutByIdx => DecodedOp::PutByIdx { obj: ins[1], val: ins[2], idx: ins[3] as u16 },
+        Opcode::PutByIdx16 => DecodedOp::PutByIdx { obj: ins[1], val: ins[2], idx: rd_u16(ins, 3) },
+        Opcode::JNullish => DecodedOp::JNullish { cond: ins[1], target: tgt16(2) },
+        Opcode::JNullish8 => DecodedOp::JNullish { cond: ins[1], target: tgt8(2) },
+        Opcode::JNotNullish => DecodedOp::JNotNullish { cond: ins[1], target: tgt16(2) },
+        Opcode::JNotNullish8 => DecodedOp::JNotNullish { cond: ins[1], target: tgt8(2) },
+        Opcode::CallThis0 => DecodedOp::CallThis0 { dst: ins[1], callee: ins[2], this_r: ins[3] },
+        Opcode::CallThis1 => DecodedOp::CallThis1 { dst: ins[1], callee: ins[2], this_r: ins[3], a0: ins[4] },
+        Opcode::CallThis2 => DecodedOp::CallThis2 { dst: ins[1], callee: ins[2], this_r: ins[3], a0: ins[4], a1: ins[5] },
+        Opcode::DefineOwn => DecodedOp::DefineOwn { obj: ins[1], key: ins[2], val: ins[3], flags: ins[4] },
     };
 
     Ok(DecodedInst {

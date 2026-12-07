@@ -270,6 +270,9 @@ pub fn emit_function(
                     | DecodedOp::Call1 { .. }
                     | DecodedOp::Call2 { .. }
                     | DecodedOp::Call3 { .. }
+                    | DecodedOp::CallThis0 { .. }
+                    | DecodedOp::CallThis1 { .. }
+                    | DecodedOp::CallThis2 { .. }
                     | DecodedOp::CallProp0 { .. }
                     | DecodedOp::CallProp1 { .. }
                     | DecodedOp::CallProp2 { .. }
@@ -571,6 +574,36 @@ fn emit_inst(
             let _ = writeln!(out, "        goto L_pc_{target};");
             let _ = writeln!(out, "    }}");
         }
+        DecodedOp::JNullish { cond, target } => {
+            let _ = writeln!(out, "    if (r{cond} == ETAG_UNDEFINED || r{cond} == ETAG_NULL) {{");
+            if target <= pc {
+                out.push_str("        ");
+                ctx.backedge(out, target);
+                out.push('\n');
+            }
+            let _ = writeln!(out, "        goto L_pc_{target};");
+            let _ = writeln!(out, "    }}");
+        }
+        DecodedOp::JNotNullish { cond, target } => {
+            let _ = writeln!(out, "    if (r{cond} != ETAG_UNDEFINED && r{cond} != ETAG_NULL) {{");
+            if target <= pc {
+                out.push_str("        ");
+                ctx.backedge(out, target);
+                out.push('\n');
+            }
+            let _ = writeln!(out, "        goto L_pc_{target};");
+            let _ = writeln!(out, "    }}");
+        }
+        DecodedOp::JTypeOf { src, tag, target } => {
+            let _ = writeln!(out, "    if (inline_typeof_matches(cage, r{src}, {tag}u)) {{");
+            if target <= pc {
+                out.push_str("        ");
+                ctx.backedge(out, target);
+                out.push('\n');
+            }
+            let _ = writeln!(out, "        goto L_pc_{target};");
+            let _ = writeln!(out, "    }}");
+        }
         DecodedOp::JLess { a, b, target } | DecodedOp::JLessN { a, b, target } => {
             emit_jcmp(out, ctx, inst_idx, pc, a, b, target, "<", "ibex_slow_lt", live_after);
         }
@@ -661,6 +694,32 @@ fn emit_inst(
         DecodedOp::GetByVal { dst, obj, key } => emit_get_by_val(out, ctx, inst_idx, pc, dst, obj, key, live_after),
         DecodedOp::PutByVal { obj, key, val } => {
             emit_put_by_val(out, ctx, inst_idx, pc, obj, key, val, live_after);
+            emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
+        }
+        DecodedOp::GetByIdx { dst, obj, idx } => {
+            let _ = writeln!(out, "    {{ uint64_t _ov = r{obj}; uint32_t _idx = {idx}u; int _done = 0;");
+            let _ = writeln!(out, "      if (__builtin_expect((_ov & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+            let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)_ov; uint64_t _h; memcpy(&_h, _o, 8); uint32_t _m = (uint32_t)_h, _l = (uint32_t)(_h >> 32);");
+            let _ = writeln!(out, "          if (__builtin_expect(_idx < _l && (_m & 0xffu) == CELL_ARRAY, 1)) {{");
+            let _ = writeln!(out, "              uint32_t _so; memcpy(&_so, _o + 12, 4);");
+            let _ = writeln!(out, "              if (__builtin_expect(_so != 0u, 1)) {{ uint8_t *_st = cage + _so; uint32_t _sl; memcpy(&_sl, _st + 8, 4);");
+            let _ = writeln!(out, "                  if (__builtin_expect(_idx < _sl, 1)) {{ if ((_m >> 16) == 0u) {{ double _dv; memcpy(&_dv, _st + 16 + (size_t)_idx * 8u, 8); r{dst} = f64_to_u64(_dv); _done = 1; }} else {{ uint32_t _sv; memcpy(&_sv, _st + 16 + (size_t)_idx * 4u, 4); if (_sv != SV_EMPTY) {{ r{dst} = unpack_sv(cage, _sv); _done = 1; }} }} }} }} }} }}");
+            let _ = write!(out, "      if (__builtin_expect(!_done, 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_get_by_val(vm, _ov, f64_to_u64((double){idx}u));"), &format!("r{dst} = _r;"));
+            let _ = writeln!(out, " }} }}");
+        }
+        DecodedOp::PutByIdx { obj, val, idx } => {
+            let _ = writeln!(out, "    {{ uint64_t _ov = r{obj}, _vv = r{val}; uint32_t _idx = {idx}u; int _done = 0;");
+            let _ = writeln!(out, "      if (__builtin_expect((_ov & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
+            let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)_ov; uint64_t _h; memcpy(&_h, _o, 8); uint32_t _m = (uint32_t)_h, _l = (uint32_t)(_h >> 32);");
+            let _ = writeln!(out, "          if (__builtin_expect(_idx < _l && (_m & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY, 1)) {{");
+            let _ = writeln!(out, "              uint32_t _so; memcpy(&_so, _o + 12, 4);");
+            let _ = writeln!(out, "              if (__builtin_expect(_so != 0u, 1)) {{ uint16_t _ek = (uint16_t)(_m >> 16);");
+            let _ = writeln!(out, "                  if (_ek == 0u && _vv < FIRST_TAG_BITS) {{ uint32_t _dl; memcpy(&_dl, cage + _so + 8, 4); if (_idx < _dl) {{ double _dv = u64_to_f64(_vv); memcpy(cage + _so + 16 + (size_t)_idx * 8u, &_dv, 8); _done = 1; }} }}");
+            let _ = writeln!(out, "                  else if (_ek == 1u || _ek == 2u) {{ if (inline_arr_sv_put_fast(vm, cage, _o, _ek, _so, _idx, _vv)) _done = 1; }} }} }} }}");
+            let _ = write!(out, "      if (__builtin_expect(!_done, 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_put_by_val(vm, _ov, f64_to_u64((double){idx}u), _vv);"), "");
+            let _ = writeln!(out, " }} }}");
             emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         }
         DecodedOp::NewArray { dst, cap } => {
@@ -777,6 +836,16 @@ fn emit_inst(
                 let _ = writeln!(out, "    r{dst} = {}_ool_get_upval(cage, fp, {idx}u);", ctx.prefix);
             } else {
                 let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
+            }
+        }
+        DecodedOp::GetUpvals { dst, start, count } => {
+            for i in 0..count {
+                let (d, idx) = (dst + i, start + i);
+                if ctx.use_ool_helpers {
+                    let _ = writeln!(out, "    r{d} = {}_ool_get_upval(cage, fp, {idx}u);", ctx.prefix);
+                } else {
+                    let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{d} = unpack_sv(cage, _sv); }}");
+                }
             }
         }
         DecodedOp::NewCell { dst, src } => {
@@ -960,6 +1029,18 @@ fn emit_inst(
             let hint = resolve_call_hint(ctx, inst_idx, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after, hint);
         }
+        DecodedOp::CallThis0 { dst, callee, this_r } => {
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[], live_in, live_after, hint);
+        }
+        DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[a0], live_in, live_after, hint);
+        }
+        DecodedOp::CallThis2 { dst, callee, this_r, a0, a1 } => {
+            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[a0, a1], live_in, live_after, hint);
+        }
         DecodedOp::CallProp0 { dst, obj, atom, ic }
         | DecodedOp::CallProp1 { dst, obj, atom, ic, .. }
         | DecodedOp::CallProp2 { dst, obj, atom, ic, .. } => {
@@ -1017,6 +1098,43 @@ fn emit_inst(
         DecodedOp::In { dst, key, obj } => {
             let _ = write!(out, "    if (__builtin_expect(inline_in_dense_array(vm, cage, r{key}, r{obj}), 1)) {{ r{dst} = ETAG_TRUE; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_in(vm, r{key}, r{obj});"), &format!("r{dst} = ETAG_BOOL | _r;"));
+            let _ = writeln!(out, " }}");
+        }
+        DecodedOp::ThrowError { kind, msg } => {
+            let _ = write!(out, "    {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_throw_error(vm, {kind}u, {msg}u);"), "");
+            let _ = writeln!(out, " vm->status = DISPATCH_THROW; AOT_THROW_AT({pc}u); }}");
+        }
+        DecodedOp::RequireObject { src } => {
+            let _ = write!(out, "    if (__builtin_expect(r{src} == ETAG_UNDEFINED || r{src} == ETAG_NULL, 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, "ibex_slow_require_object(vm);", "");
+            let _ = writeln!(out, " }}");
+        }
+        DecodedOp::IterOpen { dst, src } => {
+            let _ = write!(out, "    {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _it = ibex_slow_iter_open(vm, r{src});"), &format!("r{dst} = _it;"));
+            let _ = writeln!(out, " }}");
+        }
+        DecodedOp::IterNext { dst, iter, next, target } => {
+            let _ = writeln!(out, "    {{ uint64_t _iv = ETAG_UNDEFINED; uint32_t _id;");
+            let _ = writeln!(out, "      int _fr = ibex_try_iter_next_raw(vm, cage, r{iter}, r{next}, &_iv);");
+            let _ = writeln!(out, "      if (__builtin_expect(_fr != 0, 1)) {{ _id = (_fr == 2) ? 1u : 0u; r{dst} = _iv; }}");
+            let _ = write!(out, "      else {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_id = ibex_slow_iter_next(vm, r{iter}, r{next}, &_iv);"), &format!("r{dst} = _iv;"));
+            let _ = write!(out, " }} if (_id) {{ ");
+            if target <= pc {
+                ctx.backedge(out, target);
+            }
+            let _ = writeln!(out, " goto L_pc_{target}; }} }}");
+        }
+        DecodedOp::IterClose { iter, flags } => {
+            let _ = write!(out, "    {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_iter_close(vm, r{iter}, {flags}u);"), "");
+            let _ = writeln!(out, " }}");
+        }
+        DecodedOp::DefineOwn { obj, key, val, flags } => {
+            let _ = write!(out, "    {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_define_own(vm, r{obj}, r{key}, r{val}, {flags}u);"), "");
             let _ = writeln!(out, " }}");
         }
     }

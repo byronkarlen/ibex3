@@ -805,7 +805,7 @@ pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
 
 
 #[path = "collections_builtins.rs"]
-mod collections_builtins;
+pub(crate) mod collections_builtins;
 pub use collections_builtins::{
     builtin_map_ctor, builtin_map_method, builtin_set_ctor, builtin_set_method,
     builtin_weakmap_ctor, builtin_weakmap_method, builtin_weakset_ctor, builtin_weakset_method,

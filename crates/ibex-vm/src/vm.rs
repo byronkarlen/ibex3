@@ -56,6 +56,9 @@ pub struct WellKnownAtoms {
     pub get: u32,
     pub set: u32,
     pub then: u32,
+    pub next: u32,
+    pub done: u32,
+    pub return_: u32,
 }
 
 impl WellKnownAtoms {
@@ -80,6 +83,9 @@ impl WellKnownAtoms {
             get: atoms.intern("get"),
             set: atoms.intern("set"),
             then: atoms.intern("then"),
+            next: atoms.intern("next"),
+            done: atoms.intern("done"),
+            return_: atoms.intern("return"),
         }
     }
 }

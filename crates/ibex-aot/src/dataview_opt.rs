@@ -173,10 +173,17 @@ fn match_dv_calls(view: &ModuleView<'_>, fa: &FuncAnalysis) -> Vec<MatchedDvCall
                 | DecodedOp::Call1 { .. }
                 | DecodedOp::Call2 { .. }
                 | DecodedOp::Call3 { .. }
+                | DecodedOp::CallThis0 { .. }
+                | DecodedOp::CallThis1 { .. }
+                | DecodedOp::CallThis2 { .. }
                 | DecodedOp::CallProp0 { .. }
                 | DecodedOp::CallProp1 { .. }
                 | DecodedOp::CallProp2 { .. }
                 | DecodedOp::CallBuiltin { .. }
+                | DecodedOp::IterOpen { .. }
+                | DecodedOp::IterNext { .. }
+                | DecodedOp::IterClose { .. }
+                | DecodedOp::DefineOwn { .. }
                 | DecodedOp::Construct { .. } => break,
                 _ => {
                     let (uses, defs) = op_use_def(op, nregs);
@@ -297,17 +304,22 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::LoadGlobal(_)
             | DecodedOp::LoadThis(_)
             | DecodedOp::GetUpval { .. }
+            | DecodedOp::GetUpvals { .. }
             | DecodedOp::LoadCell { .. }
             | DecodedOp::TypeOf { .. }
             | DecodedOp::GetById { .. }
             | DecodedOp::GetGlobalById { .. }
             | DecodedOp::GetByVal { .. }
+            | DecodedOp::GetByIdx { .. }
             | DecodedOp::GetLength { .. }
             | DecodedOp::Call { .. }
             | DecodedOp::Call0 { .. }
             | DecodedOp::Call1 { .. }
             | DecodedOp::Call2 { .. }
             | DecodedOp::Call3 { .. }
+            | DecodedOp::CallThis0 { .. }
+            | DecodedOp::CallThis1 { .. }
+            | DecodedOp::CallThis2 { .. }
             | DecodedOp::CallProp0 { .. }
             | DecodedOp::CallProp1 { .. }
             | DecodedOp::CallProp2 { .. }
@@ -347,6 +359,9 @@ fn is_dv_loop_safe_op(op: DecodedOp) -> bool {
             | DecodedOp::Jmp32 { .. }
             | DecodedOp::JTrue { .. }
             | DecodedOp::JFalse { .. }
+            | DecodedOp::JNullish { .. }
+            | DecodedOp::JNotNullish { .. }
+            | DecodedOp::JTypeOf { .. }
             | DecodedOp::JLess { .. }
             | DecodedOp::JLessN { .. }
             | DecodedOp::JLeN { .. }

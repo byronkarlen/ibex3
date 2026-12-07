@@ -53,11 +53,23 @@ pub(crate) fn optimize_cells(ir: &mut Ir, private_cells: Registers, max_regs: &m
                     | Opcode::CallProp0
                     | Opcode::CallProp1
                     | Opcode::CallProp2
+                    | Opcode::CallProp0_8
+                    | Opcode::CallProp1_8
+                    | Opcode::CallProp2_8
+                    | Opcode::CallThis0
+                    | Opcode::CallThis1
+                    | Opcode::CallThis2
+                    | Opcode::RequireObject
+                    | Opcode::IterOpen
+                    | Opcode::IterClose
+                    | Opcode::DefineOwn
                     | Opcode::Construct
                     | Opcode::CallBuiltin
                     | Opcode::Ret
                     | Opcode::RetUndef
                     | Opcode::Throw
+                    | Opcode::ThrowError
+                    | Opcode::ThrowError8
             ),
             Instruction::Bytes(_) => false,
             Instruction::Branch { .. } | Instruction::Label(_) => true,
@@ -85,13 +97,18 @@ fn is_cell_transparent(op: Opcode) -> bool {
             | LoadTrue
             | LoadFalse
             | LoadZero
+            | LoadOne
             | LoadI8
+            | LoadI16
             | LoadI32
             | LoadConstF64
             | LoadStr
+            | LoadStr8
+            | LoadStr16
             | LoadGlobal
             | LoadThis
             | GetUpval
+            | GetUpvals
             | Not
             | TypeOf
             | StrictEq
@@ -102,11 +119,18 @@ fn is_cell_transparent(op: Opcode) -> bool {
             | DivN
             | NewObject
             | NewObjectWithBuffer
+            | NewObjectWithBuffer8
             | NewArray
+            | NewArray8
             | NewArrayWithBuffer
+            | NewArrayWithBuffer8
             | PutOwnBySlot
             | NewClosure
+            | NewClosure0
+            | NewClosure0_8
+            | NewClosure8
             | NewClosure1
+            | NewClosure1_8
             | SetClosureUpval
             | LoadCell
     )

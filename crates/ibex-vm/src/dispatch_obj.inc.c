@@ -33,255 +33,19 @@
         NEXT_AT(ip + OP_LEN_NEW_OBJECT);
     }
 
-    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) {
-        uint8_t dst = ip[1];
-        uint16_t tid = rd_u16(ip + 2);
-        uint64_t obj_v;
-        if (__builtin_expect(inline_new_object_buf_fast(vm, cage, tid, &obj_v), 1)) {
-            regs[dst] = obj_v;
-            NEXT_AT(ip + OP_LEN_NEW_OBJECT_WITH_BUFFER);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_new_object_buf(vm, tid);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_OBJECT_WITH_BUFFER);
-    }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_object_buf_body; }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
 
-    OP_LABEL(OP_GET_BY_ID, get_by_id) {
-        uint8_t dst = ip[1], obj_r = ip[2];
-        uint64_t ov = regs[obj_r];
-        if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-            uint8_t *obj = cage + (uint32_t)ov;
-            uint64_t ohdr; memcpy(&ohdr, obj, 8);
-            uint32_t meta = (uint32_t)ohdr;
-            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
-                uint32_t sh = (uint32_t)(ohdr >> 32);
-                const PicEntry *e = ics[ip[5]].entries;
-                if (__builtin_expect(e->shape_id != sh, 0)) {
-                    if (e[1].shape_id == sh) e += 1;
-                    else if (e[2].shape_id == sh) e += 2;
-                    else if (e[3].shape_id == sh) e += 3;
-                    else {
-                        if (e[3].shape_id != 0u) {
-                            uint64_t mv;
-                            int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, rd_u16(ip + 3), &mv);
-                            if (mr == 1) {
-                                regs[dst] = mv;
-                                NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                            } else if (mr == 2) {
-                                slow_callee = mv; slow_this = ov; slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID;
-                                goto L_call_getter_slow;
-                            }
-                        }
-                        goto L_get_by_id_slow;
-                    }
-                }
-                uint32_t ke = e->kind_epoch;
-                uint32_t kind = ke & 0xffu;
-                if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-                    uint64_t val;
-                    if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->slot, &val), 1)) {
-                        regs[dst] = val;
-                        NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                    }
-                } else if (kind == PIC_OWN_OVERFLOW) {
-                    uint64_t val;
-                    if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->aux_u32 + e->slot, &val), 1)) {
-                        regs[dst] = val;
-                        NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                    }
-                } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                    uint8_t *holder = cage + e->aux_u32;
-                    uint32_t sv; memcpy(&sv, holder + 16 + e->slot * 4u, 4);
-                    regs[dst] = unpack_sv(cage, sv);
-                    NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                    uint32_t ov_off, ov_len, sv;
-                    memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
-                    if (__builtin_expect(ov_off != 0u, 1)) {
-                        memcpy(&ov_len, cage + ov_off + 8, 4);
-                        if (__builtin_expect(e->slot < ov_len, 1)) {
-                            memcpy(&sv, cage + ov_off + 16 + (size_t)e->slot * 4u, 4);
-                            regs[dst] = unpack_sv(cage, sv);
-                            NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                        }
-                    }
-                } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                    regs[dst] = ETAG_UNDEFINED;
-                    NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                } else {
-                    uint64_t gv;
-                    int gr = ibex_try_getter_entry(vm, cage, obj, e, &gv);
-                    if (gr == 1) {
-                        regs[dst] = gv;
-                        NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                    } else if (gr == 2) {
-                        slow_callee = gv; slow_this = ov; slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID;
-                        goto L_call_getter_slow;
-                    }
-                }
-            } else if ((meta & 0xffu) == CELL_PROXY) {
-                uint16_t kid = rd_u16(ip + 3);
-                if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
-                    slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
-                    slow_dst = dst; slow_ret_ip = ip + OP_LEN_GET_BY_ID; slow_argc = OP_LEN_GET_BY_ID;
-                    goto L_call_proxy_get_slow;
-                }
-            } else {
-                uint64_t sv_val;
-                if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, rd_u16(ip + 3), &ics[ip[5]], &sv_val)) {
-                    regs[dst] = sv_val;
-                    NEXT_AT(ip + OP_LEN_GET_BY_ID);
-                }
-            }
-        } else if ((ov & PTAG_MASK) == PTAG_STRING) {
-            uint64_t sv_val;
-            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, &ics[ip[5]], &sv_val)
-                || (ics[ip[5]].entries[3].shape_id != 0u
-                    && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_STRING, rd_u16(ip + 3), &sv_val))) {
-                regs[dst] = sv_val;
-                NEXT_AT(ip + OP_LEN_GET_BY_ID);
-            }
-        } else if (ov < FIRST_TAG_BITS) {
-            uint64_t sv_val;
-            if (inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_NUMBER, &ics[ip[5]], &sv_val)
-                || (ics[ip[5]].entries[3].shape_id != 0u
-                    && ibex_try_mega_get(vm, cage, NULL, 0u, SYNTH_SHAPE_NUMBER, rd_u16(ip + 3), &sv_val) == 1)) {
-                regs[dst] = sv_val;
-                NEXT_AT(ip + OP_LEN_GET_BY_ID);
-            }
-        } else if (ov == ETAG_TRUE || ov == ETAG_FALSE || (ov & ETAG_MASK) == ETAG_SYMBOL) {
-            uint32_t synth = ((ov & ETAG_MASK) == ETAG_SYMBOL) ? SYNTH_SHAPE_SYMBOL : SYNTH_SHAPE_BOOLEAN;
-            uint64_t sv_val;
-            if (inline_pic_get_proto_synth(vm, cage, synth, &ics[ip[5]], &sv_val)
-                || (ics[ip[5]].entries[3].shape_id != 0u
-                    && ibex_try_mega_get(vm, cage, NULL, 0u, synth, rd_u16(ip + 3), &sv_val) == 1)) {
-                regs[dst] = sv_val;
-                NEXT_AT(ip + OP_LEN_GET_BY_ID);
-            }
-        }
-    L_get_by_id_slow:
-        PREP_SLOW();
-        uint64_t r = ibex_slow_get_by_id(vm, ov, rd_u16(ip + 3), &ics[ip[5]]);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_GET_BY_ID);
-    }
+    OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
+    OP_LABEL(OP_GET_BY_ID8, get_by_id8) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
 
-    OP_LABEL(OP_PUT_BY_ID, put_by_id) {
-        uint8_t obj_r = ip[1], val_r = ip[2];
-        uint64_t ov = regs[obj_r];
-        uint64_t vv = regs[val_r];
-        if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-            uint32_t obj_off = (uint32_t)ov;
-            uint8_t *obj = cage + obj_off;
-            uint64_t ohdr; memcpy(&ohdr, obj, 8);
-            uint32_t meta = (uint32_t)ohdr;
-            if (__builtin_expect((meta & 0xffu) == CELL_OBJECT, 1)) {
-                uint32_t sh = (uint32_t)(ohdr >> 32);
-                const PicEntry *e = ics[ip[5]].entries;
-                if (__builtin_expect(e->shape_id != sh, 0)) {
-                    if (e[1].shape_id == sh) e += 1;
-                    else if (e[2].shape_id == sh) e += 2;
-                    else if (e[3].shape_id == sh) e += 3;
-                    else {
-                        if (e[3].shape_id != 0u
-                            && ibex_try_mega_put(vm, cage, obj_off, obj, meta, sh, rd_u16(ip + 3), vv)) {
-                            NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                        }
-                        goto L_put_by_id_slow;
-                    }
-                }
-                uint32_t ke = e->kind_epoch;
-                uint32_t kind = ke & 0xffu;
-                uint32_t sl = e->slot;
-                uint32_t aux_u32 = e->aux_u32;
-                uint32_t icap = meta >> 16;
-                if (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW) {
-                    uint32_t rsl = (kind == PIC_OWN_INLINE) ? sl : (aux_u32 + sl);
-                    if (__builtin_expect(rsl < icap, 1)) {
-                        uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
-                        obj_off = (uint32_t)regs[obj_r];
-                        memcpy(cage + obj_off + 16 + (size_t)rsl * 4u, &sv, 4);
-                        check_write_barrier(vm, cage, obj_off, sv);
-                        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                    } else {
-                        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
-                        uint32_t ov_idx = rsl - icap;
-                        if (__builtin_expect(ov_off != 0u, 1)) {
-                            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-                            if (__builtin_expect(ov_idx < ov_len, 1)) {
-                                uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                                if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
-                                obj_off = (uint32_t)regs[obj_r];
-                                memcpy(&ov_off, cage + obj_off + 8, 4);
-                                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
-                                check_write_barrier(vm, cage, ov_off, sv);
-                                NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                            }
-                        }
-                    }
-                } else if (kind == PIC_ADD_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu) && __builtin_expect(sl < icap, 1)) {
-                    uint32_t new_sh = aux_u32;
-                    uint32_t sv = pack_sv(vm, fp, &cage, vv);
-                    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; }
-                    obj_off = (uint32_t)regs[obj_r];
-                    uint8_t *obj2 = cage + obj_off;
-                    memcpy(obj2 + 16 + sl * 4u, &sv, 4);
-                    memcpy(obj2 + 4, &new_sh, 4);
-                    check_write_barrier(vm, cage, obj_off, sv);
-                    NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                } else if (kind == PIC_ADD_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-                    if (ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, sl, aux_u32, vv)) {
-                        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                    }
-                } else if (kind == PIC_OWN_SETTER || kind == PIC_PROTO_SETTER) {
-                    /* @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — setter PIC dispatch */
-                    uint64_t sv_fn = ETAG_UNDEFINED;
-                    if (__builtin_expect(ibex_try_setter_entry(vm, cage, obj, e, &sv_fn), 1)) {
-                        slow_callee = sv_fn; slow_this = ov; slow_abuf[0] = vv;
-                        slow_ret_ip = ip + OP_LEN_PUT_BY_ID;
-                        goto L_call_setter_slow;
-                    }
-                }
-            } else if ((meta & 0xffu) == CELL_ARRAY) {
-                if (ibex_try_put_arr_len(cage, obj, ohdr, ics[ip[5]].entries, vv)) {
-                    NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                }
-            } else if ((meta & 0xffu) == CELL_REGEXP && (meta & FLAG_FROZEN) == 0u) {
-                uint32_t rprops; memcpy(&rprops, obj + 24, 4);
-                const PicEntry *e = ics[ip[5]].entries;
-                if (rprops == 0u && e->shape_id == SYNTH_SHAPE_REGEXP
-                    && (e->kind_epoch & 0xffu) == PIC_REGEXP_LAST_INDEX) {
-                    uint32_t sv;
-                    if (pack_sv_noalloc(vv, &sv)) {
-                        memcpy(obj + 20, &sv, 4);
-                        check_write_barrier(vm, cage, obj_off, sv);
-                        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-                    }
-                }
-            } else if ((meta & 0xffu) == CELL_PROXY) {
-                uint16_t kid = rd_u16(ip + 3);
-                if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
-                    slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
-                    slow_abuf[0] = vv; slow_ret_ip = ip + OP_LEN_PUT_BY_ID; slow_argc = OP_LEN_PUT_BY_ID;
-                    goto L_call_proxy_set_slow;
-                }
-            }
-        }
-    L_put_by_id_slow:
-        PREP_SLOW();
-        int32_t err = ibex_slow_put_by_id(vm, ov, vv, rd_u16(ip + 3), &ics[ip[5]]);
-        cage = vm->cage_base;
-        budget = vm->fuel_budget_left;
-        if (__builtin_expect(err != 0, 0)) {
-            if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
-            return vm->status;
-        }
-        NEXT_AT(ip + OP_LEN_PUT_BY_ID);
-    }
+    OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
+    OP_LABEL(OP_PUT_BY_ID8, put_by_id8) { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
+
+    OP_LABEL(OP_GET_BY_IDX, get_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_GET_BY_IDX; goto L_get_by_idx_body; }
+    OP_LABEL(OP_GET_BY_IDX16, get_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_GET_BY_IDX16; goto L_get_by_idx_body; }
+    OP_LABEL(OP_PUT_BY_IDX, put_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_PUT_BY_IDX; goto L_put_by_idx_body; }
+    OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
     OP_LABEL(OP_GET_BY_VAL, get_by_val) {
         uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
@@ -535,57 +299,10 @@
         NEXT_AT(ip + OP_LEN_PUT_BY_VAL);
     }
 
-    OP_LABEL(OP_NEW_ARRAY, new_array) {
-        uint8_t dst = ip[1];
-        uint32_t cap = rd_u16(ip + 2);
-        if (cap < 4u) cap = 4u;
-        uint32_t da_sz = (16u + cap * 8u + 7u) & ~7u;
-        uint32_t total_sz = da_sz + 24u;
-        if (__builtin_expect(!vm->gc_stress && cap <= 64u && vm->nursery_ptr + total_sz <= vm->nursery_end, 1)) {
-            uint32_t da_off = vm->nursery_ptr;
-            uint32_t arr_off = da_off + da_sz;
-            vm->nursery_ptr = arr_off + 24u;
-            uint8_t *da = cage + da_off;
-            uint32_t da_meta = CELL_DOUBLE_ARRAY;
-            uint32_t zero = 0u;
-            memcpy(da, &da_meta, 4);
-            memcpy(da + 4, &cap, 4);
-            memcpy(da + 8, &zero, 4);
-            memcpy(da + 12, &zero, 4);
-            uint8_t *ar = cage + arr_off;
-            uint32_t ar_meta = CELL_ARRAY;
-            uint32_t aproto = vm->array_proto;
-            uint32_t esh = vm->empty_shape_id;
-            memcpy(ar, &ar_meta, 4);
-            memcpy(ar + 4, &zero, 4);
-            memcpy(ar + 8, &aproto, 4);
-            memcpy(ar + 12, &da_off, 4);
-            memcpy(ar + 16, &zero, 4);
-            memcpy(ar + 20, &esh, 4);
-            regs[dst] = PTAG_OBJECT | (uint64_t)arr_off;
-            NEXT_AT(ip + OP_LEN_NEW_ARRAY);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_new_array(vm, cap);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_ARRAY);
-    }
-
-    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER, new_array_buf) {
-        uint8_t dst = ip[1];
-        uint16_t tid = rd_u16(ip + 2);
-        uint64_t arr_v;
-        if (__builtin_expect(inline_new_array_buf_fast(vm, cage, tid, &arr_v), 1)) {
-            regs[dst] = arr_v;
-            NEXT_AT(ip + OP_LEN_NEW_ARRAY_WITH_BUFFER);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_new_array_buf(vm, tid);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_ARRAY_WITH_BUFFER);
-    }
+    OP_LABEL(OP_NEW_ARRAY, new_array) { sh_u32 = rd_u16(ip + 2); sh_next = ip + OP_LEN_NEW_ARRAY; goto L_new_array_body; }
+    OP_LABEL(OP_NEW_ARRAY8, new_array8) { sh_u32 = ip[2]; sh_next = ip + OP_LEN_NEW_ARRAY8; goto L_new_array_body; }
+    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER, new_array_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_array_buf_body; }
+    OP_LABEL(OP_NEW_ARRAY_WITH_BUFFER8, new_array_buf8) { sh_u32 = ip[2]; goto L_new_array_buf_body; }
 
     OP_LABEL(OP_ARRAY_PUSH, array_push) {
         uint64_t av = regs[ip[1]], vv = regs[ip[2]];
@@ -738,4 +455,21 @@
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_DELETE_BY_VAL);
+    }
+    OP_LABEL(OP_REQUIRE_OBJECT, require_object) {
+        uint64_t v = regs[ip[1]];
+        if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
+            NEXT_AT(ip + OP_LEN_REQUIRE_OBJECT);
+        }
+        PREP_SLOW();
+        ibex_slow_require_object(vm);
+        cage = vm->cage_base; budget = vm->fuel_budget_left;
+        if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
+        return vm->status;
+    }
+    OP_LABEL(OP_DEFINE_OWN, define_own) {
+        PREP_SLOW(); vm->fuel_budget_left = budget;
+        ibex_slow_define_own(vm, regs[ip[1]], regs[ip[2]], regs[ip[3]], ip[4]);
+        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        NEXT_AT(ip + OP_LEN_DEFINE_OWN);
     }

@@ -9,7 +9,7 @@
 //! @ref LLP 0006.004#6-ota-safe-only-pay-for-what-you-use-versioned-native-profiles--ibc-requires — static .ibc requires & capability manifest
 //! @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — load-time capability verification
 
-use crate::format::{FUNC_META_SIZE, IBC_FLAG_HAS_DEBUG, LINE_ENTRY_SIZE, ModuleView, rd_u32};
+use crate::format::{ModuleView, rd_u32};
 use crate::verify::VerifyError;
 
 /// Header flag indicating an optional trailing `requires` & capability manifest section.
@@ -112,20 +112,7 @@ pub(crate) fn cap_manifest_offset(view: &ModuleView<'_>) -> Option<usize> {
     if (view.header.flags & IBC_FLAG_CAP_MANIFEST) == 0 {
         return None;
     }
-    let funcs_bytes = (view.header.num_functions as usize).checked_mul(FUNC_META_SIZE)?;
-    let funcs_end = (view.header.funcs_off as usize).checked_add(funcs_bytes)?;
-    if (view.header.flags & IBC_FLAG_HAS_DEBUG) == 0 {
-        return Some(funcs_end);
-    }
-    let hdr = view.bytes.get(funcs_end..funcs_end.checked_add(8)?)?;
-    let num_entries = rd_u32(hdr, 4) as usize;
-    let stride = view.func_debug_entry_size();
-    let idx_len = (view.header.num_functions as usize).checked_mul(stride)?;
-    let entries_len = num_entries.checked_mul(LINE_ENTRY_SIZE)?;
-    funcs_end
-        .checked_add(8)?
-        .checked_add(idx_len)?
-        .checked_add(entries_len)
+    crate::pack_meta::debug_section_end(view)
 }
 
 /// Decode a previously verified capability manifest section.

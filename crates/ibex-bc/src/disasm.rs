@@ -78,6 +78,10 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
                             OperandKind::U16 => {
                                 let _ = write!(out, "{}={}", operand.name, rd_u16(ins, off));
                             }
+                            OperandKind::I16 => {
+                                let v = i16::from_le_bytes([ins[off], ins[off + 1]]);
+                                let _ = write!(out, "{v}");
+                            }
                             OperandKind::I32 => {
                                 let v = i32::from_le_bytes([
                                     ins[off],
@@ -92,21 +96,39 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
                                 let v = module.const_f64(cidx).unwrap_or(f64::NAN);
                                 let _ = write!(out, "c#{cidx} ({v})");
                             }
+                            OperandKind::StrU8 => {
+                                let _ = write!(out, "s#{}", ins[off]);
+                            }
+                            OperandKind::StrU16 => {
+                                let _ = write!(out, "s#{}", rd_u16(ins, off));
+                            }
                             OperandKind::StrU32 => {
                                 let sid = rd_u32(ins, off);
                                 let _ = write!(out, "s#{sid}");
+                            }
+                            OperandKind::AtomU8 => {
+                                let _ = write!(out, "a#{}", ins[off]);
                             }
                             OperandKind::AtomU16 => {
                                 let atom = rd_u16(ins, off);
                                 let _ = write!(out, "a#{atom}");
                             }
+                            OperandKind::ObjTmplU8 => {
+                                let _ = write!(out, "obj#{}", ins[off]);
+                            }
                             OperandKind::ObjTmplU16 => {
                                 let tid = rd_u16(ins, off);
                                 let _ = write!(out, "obj#{tid}");
                             }
+                            OperandKind::ArrTmplU8 => {
+                                let _ = write!(out, "arr#{}", ins[off]);
+                            }
                             OperandKind::ArrTmplU16 => {
                                 let tid = rd_u16(ins, off);
                                 let _ = write!(out, "arr#{tid}");
+                            }
+                            OperandKind::FuncU8 => {
+                                let _ = write!(out, "fn#{}", ins[off]);
                             }
                             OperandKind::FuncU16 => {
                                 let fid = rd_u16(ins, off);
@@ -117,6 +139,10 @@ pub fn disassemble_module(module: &ModuleView<'_>) -> String {
                             }
                             OperandKind::UpvalU8 => {
                                 let _ = write!(out, "uv#{}", ins[off]);
+                            }
+                            OperandKind::Rel8 => {
+                                let rel = (ins[off] as i8) as isize;
+                                let _ = write!(out, "-> {}", (pc as isize) + rel);
                             }
                             OperandKind::Rel16 => {
                                 let rel = i16::from_le_bytes([ins[off], ins[off + 1]]) as isize;

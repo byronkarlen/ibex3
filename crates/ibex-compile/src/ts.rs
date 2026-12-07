@@ -152,7 +152,7 @@ fn clean_jsx_text(raw: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn decode_html_entities(s: &str) -> String {
+pub(crate) fn decode_html_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -991,7 +991,7 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    fn load_jsx_react(&mut self, dst: u8, span_start: u32) -> Result<()> {
+    pub(crate) fn load_jsx_react(&mut self, dst: u8, span_start: u32) -> Result<()> {
         if let Some(&sym) = self.analysis.jsx_react_symbols.get(&span_start) {
             self.load_binding(dst, Some(sym), "React")
         } else {
@@ -1005,6 +1005,17 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.jsx_element_automatic(el, rt_mod, dst);
         }
         let suspends = self.is_resumable() && jsx_element_suspends(el);
+        if !suspends
+            && self.jsx_call_window(
+                el.span.start,
+                &el.children,
+                dst,
+                &mut |this, slot, _react| this.jsx_element_name(&el.opening_element.name, slot),
+                &el.opening_element.attributes,
+            )?
+        {
+            return Ok(());
+        }
         let sm = self.spill_mark();
         let mark = self.mark();
         let react = self.alloc()?;
@@ -1049,12 +1060,12 @@ impl<'a> Lower<'_, '_, 'a> {
                             let val = self.expr(&s.argument)?;
                             let p_reg = self.alloc()?;
                             self.load_spill(p_reg, ps)?;
-                            let obj = self.alloc()?;
-                            self.get_global(obj, "Object")?;
-                            let assign = self.alloc()?;
-                            self.get_id(assign, obj, "assign")?;
                             let ign = self.alloc()?;
-                            self.call_registers(ign, assign, Some(obj), &[p_reg, val])?;
+                            self.call_builtin(
+                                ign,
+                                crate::class::BUILTIN_OBJECT_ASSIGN,
+                                &[p_reg, val],
+                            )?;
                         }
                     }
                     self.release(mark);
@@ -1068,40 +1079,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         let props = self.alloc()?;
-        if el.opening_element.attributes.is_empty() {
-            self.emit(Opcode::LoadNull, &[props]);
-        } else {
-            self.emit(
-                Opcode::NewObject,
-                &[props, el.opening_element.attributes.len().min(255) as u8],
-            );
-            let am = self.mark();
-            for attr in &el.opening_element.attributes {
-                match attr {
-                    JSXAttributeItem::Attribute(a) => {
-                        let name = match &a.name {
-                            JSXAttributeName::Identifier(id) => id.name.to_string(),
-                            JSXAttributeName::NamespacedName(n) => {
-                                format!("{}:{}", n.namespace.name, n.name.name)
-                            }
-                        };
-                        let val = self.alloc()?;
-                        self.jsx_attr_value(&a.value, val)?;
-                        self.put_id(props, &name, val)?;
-                    }
-                    JSXAttributeItem::SpreadAttribute(s) => {
-                        let val = self.expr(&s.argument)?;
-                        let obj = self.alloc()?;
-                        self.get_global(obj, "Object")?;
-                        let assign = self.alloc()?;
-                        self.get_id(assign, obj, "assign")?;
-                        let ign = self.alloc()?;
-                        self.call_registers(ign, assign, Some(obj), &[props, val])?;
-                    }
-                }
-                self.release(am);
-            }
-        }
+        self.jsx_props_into(&el.opening_element.attributes, props)?;
         self.jsx_finish_sync(react, create, tag, props, &el.children, dst)?;
         self.release(mark);
         Ok(())
@@ -1113,6 +1091,17 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.jsx_fragment_automatic(frag, rt_mod, dst);
         }
         let suspends = self.is_resumable() && jsx_children_suspend(&frag.children);
+        if !suspends
+            && self.jsx_call_window(
+                frag.span.start,
+                &frag.children,
+                dst,
+                &mut |this, slot, react| this.get_id(slot, react, "Fragment"),
+                &[],
+            )?
+        {
+            return Ok(());
+        }
         let sm = self.spill_mark();
         let mark = self.mark();
         let react = self.alloc()?;

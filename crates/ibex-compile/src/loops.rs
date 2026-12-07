@@ -190,7 +190,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.clone_loop_cells(statement)?;
         let labels = std::mem::take(&mut self.pending_labels);
         let end = self.ir.label();
-        if let Some((counter, limit, known_number, inclusive_limit)) = self.fusion(statement) {
+        if let Some((counter, limit, known_number, inclusive_limit)) = self.fusion(statement)
+            && (known_number || Self::is_small_loop_body(&statement.body))
+        {
             let mut hoisted = None;
             if let Expression::StaticMemberExpression(length) = limit
                 && let Expression::Identifier(array) = &length.object
@@ -212,13 +214,11 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             let slow = self.ir.label();
             if !known_number {
-                let temp_mark = self.mark();
-                let ty = self.alloc()?;
-                let number = self.alloc()?;
-                self.emit(Opcode::TypeOf, &[ty, limit_reg]);
-                self.string(number, "number");
-                self.ir.branch(Opcode::JStrictNeq, &[ty, number], slow);
-                self.release(temp_mark);
+                self.ir.branch_typeof(
+                    limit_reg,
+                    ibex_bc::spec::TYPEOF_TAG_NUMBER | ibex_bc::spec::TYPEOF_TAG_NEGATE,
+                    slow,
+                );
             }
             self.fused_loop(statement, counter, limit_reg, limit, end, labels.clone())?;
             if !known_number {
@@ -238,6 +238,40 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.bind(end);
         self.release(mark);
         Ok(())
+    }
+
+    /// Only duplicate a `!known_number` `for`-loop body (`fused_loop` + `generic_for` fallback)
+    /// when the body is compact enough that bytecode bloat stays negligible.
+    fn is_small_loop_body(body: &Statement<'_>) -> bool {
+        fn count_stmts(s: &Statement<'_>, budget: &mut usize) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            match s {
+                Statement::EmptyStatement(_) => true,
+                Statement::BlockStatement(b) => b.body.iter().all(|st| count_stmts(st, budget)),
+                Statement::IfStatement(i) => {
+                    *budget -= 1;
+                    count_stmts(&i.consequent, budget)
+                        && i.alternate.as_ref().is_none_or(|a| count_stmts(a, budget))
+                }
+                Statement::ForStatement(_)
+                | Statement::ForInStatement(_)
+                | Statement::ForOfStatement(_)
+                | Statement::WhileStatement(_)
+                | Statement::DoWhileStatement(_)
+                | Statement::SwitchStatement(_)
+                | Statement::TryStatement(_)
+                | Statement::ClassDeclaration(_)
+                | Statement::FunctionDeclaration(_) => false,
+                _ => {
+                    *budget -= 1;
+                    true
+                }
+            }
+        }
+        let mut budget = 10;
+        count_stmts(body, &mut budget)
     }
 
     fn collect_const_globals(&self, statement: &Statement<'a>) -> Vec<(SymbolId, String)> {
@@ -508,7 +542,42 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         if let Expression::BinaryExpression(test) = condition {
-            if matches!(test.operator.as_str(), "===" | "!==") {
+            let op_str = test.operator.as_str();
+            if matches!(op_str, "==" | "!=") {
+                let is_null_or_undef = |e: &Expression<'a>| -> bool {
+                    match e.without_parentheses() {
+                        Expression::NullLiteral(_) => true,
+                        Expression::Identifier(id)
+                            if id.name == "undefined" && self.analysis.symbol(id).is_none() =>
+                        {
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                let other = if is_null_or_undef(&test.right) {
+                    Some(&test.left)
+                } else if is_null_or_undef(&test.left) {
+                    Some(&test.right)
+                } else {
+                    None
+                };
+                if let Some(expr) = other {
+                    let v = self.expr(expr)?;
+                    let want_nullish = (op_str == "==") == when_true;
+                    self.ir.branch(
+                        if want_nullish {
+                            Opcode::JNullish
+                        } else {
+                            Opcode::JNotNullish
+                        },
+                        &[v],
+                        target,
+                    );
+                    return Ok(());
+                }
+            }
+            if matches!(op_str, "===" | "!==") {
                 let eq_branch = (test.operator.as_str() == "===") == when_true;
                 let op_i8 = if eq_branch {
                     Opcode::JStrictEqI8

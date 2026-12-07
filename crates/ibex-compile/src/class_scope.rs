@@ -612,19 +612,7 @@ impl<'a> Analysis<'a> {
         if has_any_class {
             self.add_atoms(["prototype", "constructor"]);
         }
-        if !self.class_inner_refs.is_empty() {
-            self.add_atoms(["ReferenceError", "TypeError"]);
-        }
-        if has_non_simple {
-            self.add_atoms([
-                "value",
-                "get",
-                "set",
-                "enumerable",
-                "configurable",
-                "writable",
-            ]);
-        }
+        let _ = has_non_simple;
         if has_any_heritage
             || !self.fn_home_obj.is_empty()
             || nodes.iter().any(|n| matches!(n.kind(), AstKind::Super(_)))
@@ -638,7 +626,6 @@ impl<'a> Analysis<'a> {
                 "get",
                 "set",
                 "apply",
-                "ReferenceError",
             ]);
         }
         Ok(())
@@ -948,6 +935,7 @@ pub(crate) fn compute_fn_flags(
     is_derived_ctor: bool,
     is_non_ctor: bool,
     needs_argc: bool,
+    num_params: u16,
 ) -> u16 {
     let mut fn_flags: u16 = 0;
     if is_ctor
@@ -994,8 +982,10 @@ pub(crate) fn compute_fn_flags(
                 })
                 .count()
                 .min(255) as u16;
-            fn_flags |=
-                ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+            if spec_len != num_params {
+                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
+                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+            }
         }
         Unit::Arrow(f) => {
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
@@ -1012,8 +1002,10 @@ pub(crate) fn compute_fn_flags(
                 })
                 .count()
                 .min(255) as u16;
-            fn_flags |=
-                ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+            if spec_len != num_params {
+                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
+                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
+            }
         }
         Unit::ResumableDriver(_)
         | Unit::IterSelf

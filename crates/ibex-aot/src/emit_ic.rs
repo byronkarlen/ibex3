@@ -578,6 +578,9 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
             | DecodedOp::Call1 { .. }
             | DecodedOp::Call2 { .. }
             | DecodedOp::Call3 { .. }
+            | DecodedOp::CallThis0 { .. }
+            | DecodedOp::CallThis1 { .. }
+            | DecodedOp::CallThis2 { .. }
             | DecodedOp::CallProp0 { .. }
             | DecodedOp::CallProp1 { .. }
             | DecodedOp::CallProp2 { .. }
@@ -586,6 +589,7 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
             | DecodedOp::PutById { .. }
             | DecodedOp::PutGlobalById { .. }
             | DecodedOp::PutByVal { .. }
+            | DecodedOp::PutByIdx { .. }
             | DecodedOp::PutOwnBySlot { .. }
             | DecodedOp::DeleteById { .. }
             | DecodedOp::DeleteByVal { .. }
@@ -597,6 +601,11 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
             | DecodedOp::Ret(_)
             | DecodedOp::RetUndef
             | DecodedOp::Throw(_)
+            | DecodedOp::ThrowError { .. }
+            | DecodedOp::IterOpen { .. }
+            | DecodedOp::IterNext { .. }
+            | DecodedOp::IterClose { .. }
+            | DecodedOp::DefineOwn { .. }
             | DecodedOp::IncAndJLessN { .. } => {
                 active.clear();
             }
