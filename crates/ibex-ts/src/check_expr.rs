@@ -1281,20 +1281,14 @@ impl Checker {
                 );
                 return err_expr(span);
             }
-            // Bitwise result domain:
+            // JS-faithful bitwise result domain (universal erased-TS correspondence):
             // - `>>>` is always unsigned `u32` (JS logical right shift)
-            // - `>>` is always signed `i32` (JS arithmetic right shift — prevents u32 C/JS divergence!)
-            // - `& | ^ <<` follow the LHS domain so shift-count signedness never flips the result type.
+            // - `& | ^ << >>` ALWAYS produce signed `i32` (matching JS ToInt32 semantics identically;
+            //   wrap with `>>> 0` to obtain `u32`). Constant-masked `x & 1023` yields `i32` directly
+            //   with zero cast ceremony and Tnum proves `[0, 1023]` for downstream casts/bounds!
             let out_ty = match op {
                 BinOp::UShr => Ty::U32,
-                BinOp::Shr => Ty::I32,
-                _ => {
-                    if left.ty == Ty::U32 {
-                        Ty::U32
-                    } else {
-                        Ty::I32
-                    }
-                }
+                _ => Ty::I32,
             };
             return Expr {
                 ty: out_ty,

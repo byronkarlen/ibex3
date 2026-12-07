@@ -168,6 +168,63 @@ export function bytes(s) {
   return _wrapBytes(_enc.encode(s));
 }
 
+export function asBytes(u8) {
+  return _wrapBytes(u8 instanceof Uint8Array ? u8 : new Uint8Array(u8));
+}
+
+/**
+ * Open a zero-copy IBSL v1 TypedSlab buffer for direct execution under stock Node/JS.
+ * `fields` is an array of `[name, kind]` pairs where `kind` is `"f64" | "i32" | "u32" | "bool" | "bytes"`.
+ */
+export function openSlab(buf, fields = []) {
+  if (!(buf instanceof Uint8Array) || buf.length < 32) _trap("slab too short");
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (dv.getUint32(0, true) !== 0x4c534249 || dv.getUint16(4, true) !== 1) _trap("bad slab magic");
+  const flags = dv.getUint16(6, true);
+  if ((flags & 2) !== 0) _trap("slab UTF-16 strings unsupported");
+  const rowCount = dv.getUint32(8, true);
+  const stride = dv.getUint32(12, true);
+  const rowsOff = dv.getUint32(16, true);
+  const rowsLen = dv.getUint32(20, true);
+  const poolOff = dv.getUint32(24, true);
+  const poolLen = dv.getUint32(28, true);
+  if (rowsOff + rowsLen > buf.length || poolOff + poolLen > buf.length) _trap("slab out of bounds");
+  const pool = buf.subarray(poolOff, poolOff + poolLen);
+  const layout = [];
+  let off = 0;
+  for (const [name, kind] of fields) {
+    const [sz, al] = kind === "f64" ? [8, 8] : kind === "bytes" ? [8, 4] : [4, 4];
+    off = (off + al - 1) & ~(al - 1);
+    layout.push({ name, kind, off });
+    off += sz;
+  }
+  const readRow = (i) => {
+    if (i < 0 || i >= rowCount) _trap("slab row out of bounds");
+    const base = rowsOff + i * stride;
+    const obj = {};
+    for (const f of layout) {
+      const p = base + f.off;
+      if (f.kind === "f64") obj[f.name] = dv.getFloat64(p, true);
+      else if (f.kind === "i32") obj[f.name] = dv.getInt32(p, true);
+      else if (f.kind === "u32") obj[f.name] = dv.getUint32(p, true);
+      else if (f.kind === "bool") obj[f.name] = dv.getUint32(p, true) !== 0;
+      else {
+        const so = dv.getUint32(p, true), sl = dv.getUint32(p + 4, true);
+        if (so + sl > pool.length) _trap("slab string out of bounds");
+        obj[f.name] = _wrapBytes(pool.subarray(so, so + sl));
+      }
+    }
+    return obj;
+  };
+  const view = { length: rowCount, at: readRow };
+  return new Proxy(view, {
+    get(target, prop, recv) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) return readRow(Number(prop));
+      return Reflect.get(target, prop, recv);
+    },
+  });
+}
+
 export function subview(buf, start, end) {
   const e = end === undefined ? buf.length : end;
   if (start < 0 || e < start || e > buf.length) _trap("subarray out of bounds");

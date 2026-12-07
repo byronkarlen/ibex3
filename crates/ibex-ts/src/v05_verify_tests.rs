@@ -570,8 +570,8 @@ function searchCatalogSlab(
 
   for (let i = 0; i < slab.length; i++) {
     if (!slab.at(i).inStock) continue;
-    const catBit: u32 = u32(1) << (slab.at(i).category & u32(31));
-    if ((catBit & categoryMask) === u32(0)) continue;
+    const catBit: i32 = 1 << (slab.at(i).category & 31);
+    if ((catBit & categoryMask) === 0) continue;
     const price: u32 = slab.at(i).priceCents;
     if (maxPriceCents !== u32(0) && price > maxPriceCents) continue;
 

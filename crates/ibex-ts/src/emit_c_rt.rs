@@ -266,25 +266,41 @@ IBX_INLINE uint32_t ibx_checked_f64_to_u32(double x, uint32_t *out, const char *
     *out = (uint32_t)t;
     return IBX_OK;
 }
-IBX_INLINE int64_t ibx_spec_add(int64_t a, int64_t b) {
-    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
-    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
-    return a + b;
+/* Portable strict ISO C11 exact signed 128-bit integers for mathematical contract arithmetic. */
+typedef struct { int64_t hi; uint64_t lo; } IbxI128;
+IBX_INLINE IbxI128 ibx_i128_i64(int64_t x) { return (IbxI128){ x < 0 ? -1 : 0, (uint64_t)x }; }
+IBX_INLINE IbxI128 ibx_i128_u64(uint64_t x) { return (IbxI128){ 0, x }; }
+IBX_INLINE IbxI128 ibx_i128_add(IbxI128 a, IbxI128 b) {
+    uint64_t lo = a.lo + b.lo;
+    int64_t hi = (int64_t)((uint64_t)a.hi + (uint64_t)b.hi + (lo < a.lo ? 1u : 0u));
+    return (IbxI128){ hi, lo };
 }
-IBX_INLINE int64_t ibx_spec_sub(int64_t a, int64_t b) {
-    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
-    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
-    return a - b;
+IBX_INLINE IbxI128 ibx_i128_sub(IbxI128 a, IbxI128 b) {
+    uint64_t lo = a.lo - b.lo;
+    int64_t hi = (int64_t)((uint64_t)a.hi - (uint64_t)b.hi - (a.lo < b.lo ? 1u : 0u));
+    return (IbxI128){ hi, lo };
 }
-IBX_INLINE int64_t ibx_spec_mul(int64_t a, int64_t b) {
-    if (a == 0 || b == 0) return 0;
-    int neg = (a < 0) != (b < 0);
-    uint64_t ua = a < 0 ? (0u - (uint64_t)a) : (uint64_t)a;
-    uint64_t ub = b < 0 ? (0u - (uint64_t)b) : (uint64_t)b;
-    if (ua > (uint64_t)INT64_MAX / ub) return neg ? INT64_MIN : INT64_MAX;
-    int64_t p = (int64_t)(ua * ub);
-    return neg ? -p : p;
+IBX_INLINE IbxI128 ibx_i128_neg(IbxI128 a) { return ibx_i128_sub((IbxI128){ 0, 0u }, a); }
+IBX_INLINE IbxI128 ibx_i128_mul(IbxI128 a, IbxI128 b) {
+    int neg = (a.hi < 0) != (b.hi < 0);
+    IbxI128 ua = a.hi < 0 ? ibx_i128_neg(a) : a;
+    IbxI128 ub = b.hi < 0 ? ibx_i128_neg(b) : b;
+    uint64_t a0 = ua.lo & 0xffffffffu, a1 = ua.lo >> 32;
+    uint64_t b0 = ub.lo & 0xffffffffu, b1 = ub.lo >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+    uint64_t lo = (p00 & 0xffffffffu) | (mid << 32);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+                + (uint64_t)ua.hi * ub.lo + (uint64_t)ub.hi * ua.lo;
+    IbxI128 r = { (int64_t)hi, lo };
+    return neg ? ibx_i128_neg(r) : r;
 }
+IBX_INLINE int ibx_i128_cmp(IbxI128 a, IbxI128 b) {
+    if (a.hi != b.hi) return a.hi < b.hi ? -1 : 1;
+    if (a.lo != b.lo) return a.lo < b.lo ? -1 : 1;
+    return 0;
+}
+IBX_INLINE int64_t ibx_i128_to_i64(IbxI128 a) { return (int64_t)a.lo; }
 IBX_INLINE int32_t ibx_i32_min(int32_t a, int32_t b) { return a < b ? a : b; }
 IBX_INLINE int32_t ibx_i32_max(int32_t a, int32_t b) { return a > b ? a : b; }
 IBX_INLINE uint32_t ibx_u32_min(uint32_t a, uint32_t b) { return a < b ? a : b; }

@@ -128,8 +128,8 @@ impl<'a> FnCEmitter<'a> {
             && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_))
         {
             let tmp = self.fresh("lhs");
-            let ty = if matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. }) {
-                "int64_t".to_owned()
+            let ty = if is_spec_i128(e) {
+                "IbxI128".to_owned()
             } else {
                 c_type(&self.module.types, e.ty)
             };
@@ -206,14 +206,14 @@ impl<'a> FnCEmitter<'a> {
                 let r = self.eval_expr(right);
                 if *spec_exact {
                     let helper = match op {
-                        BinOp::Add => "ibx_spec_add",
-                        BinOp::Sub => "ibx_spec_sub",
-                        BinOp::Mul => "ibx_spec_mul",
-                        _ => "ibx_spec_add",
+                        BinOp::Add => "ibx_i128_add",
+                        BinOp::Sub => "ibx_i128_sub",
+                        BinOp::Mul => "ibx_i128_mul",
+                        _ => "ibx_i128_add",
                     };
-                    let l64 = i64_spec_str(left, &l);
-                    let r64 = i64_spec_str(right, &r);
-                    format!("{helper}({l64}, {r64})")
+                    let l128 = i128_spec_str(left, &l);
+                    let r128 = i128_spec_str(right, &r);
+                    format!("{helper}({l128}, {r128})")
                 } else if *unchecked && self.allow_unchecked() {
                     let sym = match op {
                         BinOp::Add => "+",
@@ -288,7 +288,12 @@ impl<'a> FnCEmitter<'a> {
                 }
             }
             ExprKind::Cast { to, arg, mode } => {
-                let a = self.eval_expr(arg);
+                let a_raw = self.eval_expr(arg);
+                let a = if is_spec_i128(arg) {
+                    format!("ibx_i128_to_i64({a_raw})")
+                } else {
+                    a_raw
+                };
                 if let CastMode::Checked { unchecked } = mode {
                     if *to == arg.ty {
                         return a;
@@ -511,9 +516,9 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let idx_tmp = self.fresh("i");
                 let res_tmp = self.fresh("el");
-                let is_spec_i64 = matches!(index.kind, ExprKind::I53Bin { spec_exact: true, .. });
-                let ity = if is_spec_i64 {
-                    "int64_t".to_owned()
+                let is_spec_idx = is_spec_i128(index);
+                let ity = if is_spec_idx {
+                    "IbxI128".to_owned()
                 } else {
                     c_type(&self.module.types, index.ty)
                 };
@@ -521,10 +526,10 @@ impl<'a> FnCEmitter<'a> {
                 self.write_indent();
                 let _ = writeln!(self.out, "{ity} {idx_tmp} = {iv};");
                 self.write_indent();
-                if is_spec_i64 {
+                if is_spec_idx {
                     let _ = writeln!(
                         self.out,
-                        "if ({idx_tmp} < 0 || (uint64_t){idx_tmp} >= (uint64_t)({bv}).len) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
+                        "if (ibx_i128_cmp({idx_tmp}, ibx_i128_i64(0)) < 0 || ibx_i128_cmp({idx_tmp}, ibx_i128_u64((uint64_t)({bv}).len)) >= 0) IBX_RET_TRAP(IBX_TRAP_BOUNDS, \"index out of bounds\");"
                     );
                 } else if index.ty == Ty::I32 {
                     let _ = writeln!(
@@ -538,9 +543,14 @@ impl<'a> FnCEmitter<'a> {
                     );
                 }
                 self.write_indent();
+                let u32_idx = if is_spec_idx {
+                    format!("(uint32_t)ibx_i128_to_i64({idx_tmp})")
+                } else {
+                    format!("(uint32_t){idx_tmp}")
+                };
                 let _ = writeln!(
                     self.out,
-                    "{rty} {res_tmp} = {cast_prefix}({bv}).ptr[(uint32_t){idx_tmp}];"
+                    "{rty} {res_tmp} = {cast_prefix}({bv}).ptr[{u32_idx}];"
                 );
                 res_tmp
             }
@@ -994,8 +1004,18 @@ impl<'a> FnCEmitter<'a> {
                 hi,
                 body,
             } => {
-                let lo_v = self.eval_expr_for_lhs(lo, &[hi]);
-                let hi_v = self.eval_expr(hi);
+                let lo_raw = self.eval_expr_for_lhs(lo, &[hi]);
+                let hi_raw = self.eval_expr(hi);
+                let lo_v = if is_spec_i128(lo) {
+                    format!("ibx_i128_to_i64({lo_raw})")
+                } else {
+                    lo_raw
+                };
+                let hi_v = if is_spec_i128(hi) {
+                    format!("ibx_i128_to_i64({hi_raw})")
+                } else {
+                    hi_raw
+                };
                 let res = self.fresh("q");
                 let qi = self.fresh("qi");
                 let init_b = if *is_forall { "1u" } else { "0u" };
@@ -1050,13 +1070,36 @@ impl<'a> FnCEmitter<'a> {
 
         let l = self.eval_expr_for_lhs(left, &[right]);
         let r = self.eval_expr(right);
-        if left.ty == Ty::I32 {
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) && (is_spec_i128(left) || is_spec_i128(right))
+        {
+            let cmp_op = match op {
+                BinOp::Eq => "==",
+                BinOp::Neq => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                _ => "==",
+            };
+            let l128 = i128_spec_str(left, &l);
+            let r128 = i128_spec_str(right, &r);
+            return format!("(ibx_i128_cmp({l128}, {r128}) {cmp_op} 0)");
+        }
+        if matches!(left.ty, Ty::I32 | Ty::U32) {
             match op {
-                BinOp::Add => return format!("ibx_i32_add({l}, {r})"),
-                BinOp::Sub => return format!("ibx_i32_sub({l}, {r})"),
-                BinOp::Mul => return format!("ibx_i32_mul({l}, {r})"),
-                BinOp::Shl => return format!("ibx_i32_shl({l}, {r})"),
-                BinOp::Shr => return format!("ibx_i32_shr({l}, {r})"),
+                BinOp::Shl => {
+                    return format!(
+                        "ibx_i32_shl(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
+                    );
+                }
+                BinOp::Shr => {
+                    return format!(
+                        "ibx_i32_shr(ibx_u32_to_i32((uint32_t)({l})), ibx_u32_to_i32((uint32_t)({r})))"
+                    );
+                }
                 BinOp::UShr => return format!("ibx_u32_shr((uint32_t)({l}), (uint32_t)({r}))"),
                 BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                     let sym = match op {
@@ -1069,11 +1112,11 @@ impl<'a> FnCEmitter<'a> {
                 _ => {}
             }
         }
-        if left.ty == Ty::U32 {
+        if left.ty == Ty::I32 {
             match op {
-                BinOp::Shl => return format!("(({l}) << (({r}) & 31u))"),
-                BinOp::Shr => return format!("ibx_i32_shr(ibx_u32_to_i32({l}), ibx_u32_to_i32((uint32_t)({r})))"),
-                BinOp::UShr => return format!("ibx_u32_shr({l}, (uint32_t)({r}))"),
+                BinOp::Add => return format!("ibx_i32_add({l}, {r})"),
+                BinOp::Sub => return format!("ibx_i32_sub({l}, {r})"),
+                BinOp::Mul => return format!("ibx_i32_mul({l}, {r})"),
                 _ => {}
             }
         }
@@ -1184,13 +1227,17 @@ pub(crate) fn module_uses_alloc(module: &Module) -> bool {
     false
 }
 
-fn i64_spec_str(e: &Expr, val: &str) -> String {
-    if matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. }) {
+pub(crate) fn is_spec_i128(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. })
+}
+
+pub(crate) fn i128_spec_str(e: &Expr, val: &str) -> String {
+    if is_spec_i128(e) {
         val.to_owned()
     } else if e.ty == Ty::U32 {
-        format!("(int64_t)(uint32_t)({val})")
+        format!("ibx_i128_u64((uint64_t)(uint32_t)({val}))")
     } else {
-        format!("(int64_t)({val})")
+        format!("ibx_i128_i64((int64_t)({val}))")
     }
 }
 

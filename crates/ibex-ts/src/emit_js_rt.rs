@@ -824,7 +824,31 @@ pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
     out.push_str("])");
 }
 
+pub(crate) fn is_spec_bigint(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::I53Bin { spec_exact: true, .. })
+}
+
 impl<'a> JsEmitter<'a> {
+    pub(crate) fn emit_expr_bigint(&mut self, e: &Expr) {
+        if is_spec_bigint(e) {
+            self.emit_expr(e);
+        } else {
+            self.out.push_str("BigInt(");
+            self.emit_expr(e);
+            self.out.push(')');
+        }
+    }
+
+    pub(crate) fn emit_expr_num(&mut self, e: &Expr) {
+        if is_spec_bigint(e) {
+            self.out.push_str("Number(");
+            self.emit_expr(e);
+            self.out.push(')');
+        } else {
+            self.emit_expr(e);
+        }
+    }
+
     pub(crate) fn emit_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) {
         // String-tagged discriminated union `u.kind === "credit"` / `"credit" !== u.kind`:
         if matches!(op, BinOp::Eq | BinOp::Neq) {
@@ -847,6 +871,27 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
                 return;
             }
+        }
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) && (is_spec_bigint(left) || is_spec_bigint(right))
+        {
+            let cmp = match op {
+                BinOp::Eq => "===",
+                BinOp::Neq => "!==",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                _ => "===",
+            };
+            self.out.push('(');
+            self.emit_expr_bigint(left);
+            let _ = write!(self.out, " {cmp} ");
+            self.emit_expr_bigint(right);
+            self.out.push(')');
+            return;
         }
         if left.ty == Ty::I32 {
             match op {
@@ -899,20 +944,6 @@ impl<'a> JsEmitter<'a> {
                     self.out.push_str("(Math.imul(");
                     self.emit_expr(left);
                     self.out.push_str(", ");
-                    self.emit_expr(right);
-                    self.out.push_str(") >>> 0)");
-                    return;
-                }
-                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl => {
-                    let sym = match op {
-                        BinOp::BitAnd => "&",
-                        BinOp::BitOr => "|",
-                        BinOp::BitXor => "^",
-                        _ => "<<",
-                    };
-                    self.out.push_str("((");
-                    self.emit_expr(left);
-                    let _ = write!(self.out, " {sym} ");
                     self.emit_expr(right);
                     self.out.push_str(") >>> 0)");
                     return;
@@ -1022,12 +1053,12 @@ impl<'a> JsEmitter<'a> {
             let mv = format!("__dec_{}", self.tmp_id);
             self.write_indent();
             let _ = write!(self.out, "const {mv} = ");
-            self.emit_expr(cond);
+            self.emit_expr_bigint(cond);
             self.out.push_str(";\n");
             self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if ({mv} < 0) __ibxTrap(\"[contract:{}:decreases] decreases measure negative\");",
+                "if ({mv} < 0n) __ibxTrap(\"[contract:{}:decreases] decreases measure negative\");",
                 self.func.name
             );
             if let Some((has, prev)) = self.while_measures.last().cloned() {

@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 
 use crate::emit_js_rt::{
     UsedHelpers, emit_js_const_table, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn,
-    js_bin_read_helper, js_str_op_helper,
+    is_spec_bigint, js_bin_read_helper, js_str_op_helper,
 };
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns};
@@ -382,7 +382,7 @@ impl<'a> JsEmitter<'a> {
                     let has = format!("__dhas_{}", self.tmp_id);
                     let prev = format!("__dprev_{}", self.tmp_id);
                     self.write_indent();
-                    let _ = writeln!(self.out, "let {has} = false, {prev} = 0;");
+                    let _ = writeln!(self.out, "let {has} = false, {prev} = 0n;");
                     self.while_measures.push((has, prev));
                 }
                 self.write_indent();
@@ -731,9 +731,9 @@ impl<'a> JsEmitter<'a> {
                 };
                 if *spec_exact {
                     self.out.push('(');
-                    self.emit_expr(left);
+                    self.emit_expr_bigint(left);
                     let _ = write!(self.out, " {sym} ");
-                    self.emit_expr(right);
+                    self.emit_expr_bigint(right);
                     self.out.push(')');
                 } else if *unchecked && self.allow_unchecked() {
                     if *op == BinOp::Mul && e.ty == Ty::I32 {
@@ -1063,8 +1063,15 @@ impl<'a> JsEmitter<'a> {
                 if *unchecked && self.allow_unchecked() {
                     self.emit_expr(buf);
                     self.out.push('[');
-                    self.emit_expr(index);
+                    self.emit_expr_num(index);
                     self.out.push(']');
+                } else if is_spec_bigint(index) {
+                    self.used.trap = true;
+                    self.out.push_str("((__ib, __ii) => (__ii < 0n || __ii >= BigInt(__ib.length)) ? __ibxTrap(\"index out of bounds\") : __ib[Number(__ii)])(");
+                    self.emit_expr(buf);
+                    self.out.push_str(", ");
+                    self.emit_expr(index);
+                    self.out.push(')');
                 } else {
                     // Zero-call inline bounds check: TypedArray/BytesView/ValueArray elements are never null/undefined,
                     // while OOB reads evaluate to `undefined` and trigger `?? __ibxTrap(...)`.
@@ -1316,9 +1323,9 @@ impl<'a> JsEmitter<'a> {
                     self.emit_expr(body);
                     self.out.push_str(") return true; } return false; })(");
                 }
-                self.emit_expr(lo);
+                self.emit_expr_num(lo);
                 self.out.push_str(", ");
-                self.emit_expr(hi);
+                self.emit_expr_num(hi);
                 self.out.push(')');
             }
             ExprKind::FnRef(_) | ExprKind::CallParam { .. } => {

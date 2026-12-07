@@ -98,18 +98,19 @@ impl<'a> FnCEmitter<'a> {
         if kind == ContractKind::Decreases {
             let mv = self.eval_expr(cond);
             let mtmp = self.fresh("dec");
+            let m128 = crate::emit_c_expr::i128_spec_str(cond, &mv);
             self.write_indent();
-            let _ = writeln!(self.out, "int64_t {mtmp} = (int64_t)({mv});");
+            let _ = writeln!(self.out, "IbxI128 {mtmp} = {m128};");
             self.write_indent();
             let _ = writeln!(
                 self.out,
-                "if (IBX_UNLIKELY({mtmp} < 0)) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure negative\");"
+                "if (IBX_UNLIKELY(ibx_i128_cmp({mtmp}, ibx_i128_i64(0)) < 0)) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure negative\");"
             );
             if let Some((has, prev)) = self.while_measures.last().cloned() {
                 self.write_indent();
                 let _ = writeln!(
                     self.out,
-                    "if (IBX_UNLIKELY({has} && {mtmp} >= {prev})) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure did not decrease\");"
+                    "if (IBX_UNLIKELY({has} && ibx_i128_cmp({mtmp}, {prev}) >= 0)) IBX_RET_TRAP(IBX_TRAP_CONTRACT, \"decreases measure did not decrease\");"
                 );
                 self.write_indent();
                 let _ = writeln!(self.out, "{prev} = {mtmp}; {has} = 1u;");

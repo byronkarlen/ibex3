@@ -88,7 +88,7 @@ export function recurse(n: i32): i32 {
 "#;
     let src_beta = r#"
 export function hashPair(a: StrSlice, b: StrSlice): u32 {
-    return strHash32(a) ^ strHash32(b);
+    return (strHash32(a) ^ strHash32(b)) >>> 0;
 }
 "#;
 

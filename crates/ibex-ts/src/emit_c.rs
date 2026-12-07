@@ -733,7 +733,7 @@ impl<'a> FnCEmitter<'a> {
                     let has = self.fresh("dhas");
                     let prev = self.fresh("dprev");
                     self.write_indent();
-                    let _ = writeln!(self.out, "uint8_t {has} = 0u; int64_t {prev} = 0;");
+                    let _ = writeln!(self.out, "uint8_t {has} = 0u; IbxI128 {prev} = {{ 0, 0u }};");
                     self.while_measures.push((has, prev));
                 }
                 if crate::emit_c_expr::expr_may_trap_or_call(cond) {
