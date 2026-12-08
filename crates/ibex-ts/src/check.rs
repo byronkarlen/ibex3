@@ -293,6 +293,8 @@ pub(crate) struct Checker {
     pub in_skolem_check: bool,
     /// On-demand builtin `ParseF64Result` struct ID (`LLP 0020.011`).
     pub parse_f64_result_struct: Option<StructId>,
+    /// True only when `src` was emitted by `module_link` (`LLP 0020.010 §4.1`).
+    pub allow_mangled_imports: bool,
 }
 
 impl Checker {
@@ -348,6 +350,7 @@ impl Checker {
             generic_template_specs: Vec::new(),
             in_skolem_check: false,
             parse_f64_result_struct: None,
+            allow_mangled_imports: src.ends_with("/*ibx-linked*/\n"),
         }
     }
 
@@ -426,6 +429,23 @@ impl Checker {
     }
 
     fn check_program<'a>(&mut self, program: &'a Program<'a>) -> Module {
+        if !self.allow_mangled_imports {
+            let empty_s = HashSet::default();
+            let empty_m = HashMap::default();
+            let mut no_edits = Vec::new();
+            crate::module_scope::rewrite_module_scope(
+                program,
+                "",
+                &empty_s,
+                &empty_s,
+                &empty_m,
+                &empty_m,
+                &empty_s,
+                &empty_s,
+                &mut no_edits,
+                &mut self.diags,
+            );
+        }
         // Pass 0: Pre-declare struct & union names so forward references resolve cleanly.
         let mut pending_structs: Vec<(StructId, &'a [TSSignature<'a>])> = Vec::new();
         let mut pending_unions: Vec<(UnionId, &'a [TSType<'a>])> = Vec::new();
@@ -532,6 +552,7 @@ impl Checker {
             template_specs: std::mem::take(&mut self.generic_template_specs),
         };
         crate::monomorph::monomorphize_module(&mut module, &self.diags);
+        self.canonicalize_exported_boundary_types(&mut module);
         self.validate_cross_target_names(&module);
         module
     }

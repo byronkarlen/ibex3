@@ -30,6 +30,7 @@ mod check_v010;
 mod check_v011;
 mod check_v011_gen;
 mod check_v02;
+pub mod dead_prune;
 pub mod diag;
 pub mod emit_bundle;
 pub mod emit_c;
@@ -57,6 +58,7 @@ pub mod emit_swift;
 pub mod falsify;
 pub mod ir;
 pub mod module_link;
+mod module_scope;
 mod monomorph;
 pub mod prelude_js;
 mod repair_cti;
@@ -159,6 +161,7 @@ pub fn check_and_certify_path_with_entry_src(
     let linked = link_module_path_with_entry_src(entry_path, entry_override).map_err(|d| (d, None))?;
     match check_and_certify_with_report(&linked.entry_name, &linked.combined, strict_certify) {
         Ok(mut cm) => {
+            linked.remap_module(&mut cm.module);
             linked.remap_report(&mut cm.report);
             Ok(cm)
         }
@@ -196,6 +199,9 @@ pub fn check_and_certify_with_report(
     let Some(mut module) = maybe_module else {
         return Err((type_diags, None));
     };
+    if type_diags.is_empty() {
+        dead_prune::prune_dead_items(&mut module, dead_prune::PruneRoots::EntryAll);
+    }
     let mut report = certify_module(&mut module, src, strict_certify);
     if !type_diags.is_empty() {
         type_diags.extend(report.diagnostics.clone());
@@ -280,3 +286,5 @@ mod v012_forall_tests;
 mod v012_parse_f64_tests;
 #[cfg(test)]
 mod v012_simd_tests;
+#[cfg(test)]
+mod v012_link_tests;

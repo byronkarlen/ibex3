@@ -165,6 +165,7 @@ pub struct TemplateSpecSurface {
     pub requires: Vec<String>,
     pub ensures: Vec<String>,
     pub hints: Vec<String>,
+    pub file: String,
     pub line: u32,
     pub col: u32,
 }

@@ -724,6 +724,129 @@ impl Checker {
         );
     }
 
+    /// Normalize exported-boundary imported POD struct/union names to one canonical public FFI name
+    /// shared across `.c`, `.h`, Rust, Swift, Kotlin, and `.wasm`, rejecting any public-name
+    /// collision across the module's FFI namespace with `IBX1026` (`LLP 0020.010 §4.1`).
+    pub(crate) fn canonicalize_exported_boundary_types(&mut self, module: &mut Module) {
+        fn collect_ty(
+            ty: Ty,
+            types: &TypeArena,
+            sids: &mut Vec<StructId>,
+            uids: &mut Vec<UnionId>,
+        ) {
+            match ty {
+                Ty::Struct(sid) | Ty::SlabView(sid) => {
+                    if !sids.contains(&sid) {
+                        sids.push(sid);
+                        let fields: Vec<Ty> =
+                            types.struct_def(sid).fields.iter().map(|f| f.ty).collect();
+                        for ft in fields {
+                            collect_ty(ft, types, sids, uids);
+                        }
+                    }
+                }
+                Ty::ValueArray(ve) => collect_ty(ve.ty(), types, sids, uids),
+                Ty::Union(uid) => {
+                    if !uids.contains(&uid) {
+                        uids.push(uid);
+                        let arms: Vec<StructId> =
+                            types.union_def(uid).arms.iter().map(|a| a.struct_id).collect();
+                        for asid in arms {
+                            collect_ty(Ty::Struct(asid), types, sids, uids);
+                        }
+                    }
+                }
+                Ty::FixedArray(fid, _) => {
+                    collect_ty(types.fixed_array_def(fid).elem, types, sids, uids)
+                }
+                _ => {}
+            }
+        }
+
+        let mut boundary_sids = Vec::new();
+        let mut boundary_uids = Vec::new();
+        for f in &module.functions {
+            if !f.exported {
+                continue;
+            }
+            for &pid in &f.params {
+                collect_ty(
+                    f.locals[pid.0 as usize].ty,
+                    &module.types,
+                    &mut boundary_sids,
+                    &mut boundary_uids,
+                );
+            }
+            collect_ty(f.ret_ty, &module.types, &mut boundary_sids, &mut boundary_uids);
+        }
+
+        // Pre-populate with all entry-defined structs so an imported exported-boundary POD
+        // cannot silently collide with an entry-module struct name.
+        let mut struct_pub_owners: HashMap<String, StructId> = HashMap::default();
+        for s in &module.types.structs {
+            if !s.is_internal_only && !s.is_skolem && !s.name.starts_with("ibxm_") {
+                struct_pub_owners.insert(s.name.clone(), s.id);
+            }
+        }
+        for sid in boundary_sids {
+            let cur_name = module.types.struct_def(sid).name.clone();
+            let span = module.types.struct_def(sid).span_start;
+            let pub_name = crate::module_scope::strip_ibxm_prefix(&cur_name).to_owned();
+            if pub_name == cur_name {
+                continue;
+            }
+            if let Some(&other) = struct_pub_owners.get(&pub_name)
+                && other != sid
+            {
+                self.diags.error(
+                    "IBX1026",
+                    span,
+                    format!("Exported FFI struct name `{pub_name}` collides across modules"),
+                    "All imported POD types crossing an exported kernel boundary share one public FFI namespace (`LLP 0020.010 §4.1`).",
+                    format!("Rename one of the `{pub_name}` declarations or wrap it in a distinct entry-module type."),
+                );
+                continue;
+            }
+            struct_pub_owners.insert(pub_name.clone(), sid);
+            let new_sym = module.interner.intern(&pub_name);
+            let s = module.types.struct_def_mut(sid);
+            s.name = pub_name;
+            s.sym = new_sym;
+        }
+
+        let mut union_pub_owners: HashMap<String, UnionId> = HashMap::default();
+        for u in &module.types.unions {
+            if !u.is_internal_only && !u.name.starts_with("ibxm_") {
+                union_pub_owners.insert(u.name.clone(), u.id);
+            }
+        }
+        for uid in boundary_uids {
+            let cur_name = module.types.union_def(uid).name.clone();
+            let span = module.types.union_def(uid).span_start;
+            let pub_name = crate::module_scope::strip_ibxm_prefix(&cur_name).to_owned();
+            if pub_name == cur_name {
+                continue;
+            }
+            if let Some(&other) = union_pub_owners.get(&pub_name)
+                && other != uid
+            {
+                self.diags.error(
+                    "IBX1026",
+                    span,
+                    format!("Exported FFI union name `{pub_name}` collides across modules"),
+                    "All imported POD types crossing an exported kernel boundary share one public FFI namespace (`LLP 0020.010 §4.1`).",
+                    format!("Rename one of the `{pub_name}` declarations or wrap it in a distinct entry-module type."),
+                );
+                continue;
+            }
+            union_pub_owners.insert(pub_name.clone(), uid);
+            let new_sym = module.interner.intern(&pub_name);
+            let u = &mut module.types.unions[uid.0 as usize];
+            u.name = pub_name;
+            u.sym = new_sym;
+        }
+    }
+
     /// Enforce cross-target identifier hygiene, reserved names, `to_snake_case`/`to_pascal_case`
     /// collisions, and JVM 255-slot JNI limits (LLP 0020.006 §2.3.2 & §3.3.2).
     pub(crate) fn validate_cross_target_names(&mut self, module: &Module) {

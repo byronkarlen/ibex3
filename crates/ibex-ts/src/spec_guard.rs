@@ -128,6 +128,7 @@ pub(crate) fn snapshot_template_spec(
         requires,
         ensures,
         hints,
+        file: module.filename.clone(),
         line,
         col,
     }
@@ -136,6 +137,15 @@ pub(crate) fn snapshot_template_spec(
 impl ModuleTheoremLock {
     /// Extract the span-free theorem lock directly from a certified module.
     pub fn from_checked(checked: &CheckedModule) -> Self {
+        let mut unmangled_counts: rustc_hash::FxHashMap<&str, usize> = Default::default();
+        for f in &checked.module.functions {
+            if !f.is_monomorph_clone && !f.is_synthetic_cb {
+                *unmangled_counts.entry(crate::module_scope::strip_ibxm_prefix(&f.name)).or_insert(0) += 1;
+            }
+        }
+        for tmpl in &checked.module.template_specs {
+            *unmangled_counts.entry(crate::module_scope::strip_ibxm_prefix(&tmpl.name)).or_insert(0) += 1;
+        }
         let mut functions = Vec::with_capacity(
             checked.module.functions.len() + checked.module.template_specs.len(),
         );
@@ -196,9 +206,10 @@ impl ModuleTheoremLock {
             let mut hints = Vec::new();
             collect_proof_hints(&f.body, f, &checked.module, &mut hints);
 
+            let lock_name = crate::module_scope::lock_fn_name(&f.name, &unmangled_counts);
             let th_raw = format!(
                 "{}|{}|{}|{}|{}|{}|{}",
-                f.name,
+                lock_name,
                 f.exported,
                 sig,
                 tier,
@@ -208,7 +219,7 @@ impl ModuleTheoremLock {
             );
             let hint_raw = hints.join(";");
             functions.push(FnTheoremSurface {
-                fn_name: f.name.clone(),
+                fn_name: lock_name,
                 file: fn_file,
                 line,
                 col,
@@ -245,9 +256,10 @@ impl ModuleTheoremLock {
                 }
             }
             let tier = worst_tier.unwrap_or("UNINSTANTIATED").to_owned();
+            let lock_name = crate::module_scope::lock_fn_name(&tmpl.name, &unmangled_counts);
             let th_raw = format!(
                 "{}|{}|{}|{}|{}|{}|{}",
-                tmpl.name,
+                lock_name,
                 tmpl.exported,
                 tmpl.signature,
                 tier,
@@ -257,8 +269,8 @@ impl ModuleTheoremLock {
             );
             let hint_raw = tmpl.hints.join(";");
             functions.push(FnTheoremSurface {
-                fn_name: tmpl.name.clone(),
-                file: checked.module.filename.clone(),
+                fn_name: lock_name,
+                file: tmpl.file.clone(),
                 line: tmpl.line,
                 col: tmpl.col,
                 exported: tmpl.exported,
@@ -1334,7 +1346,7 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
                 );
                 let vname = format!("__mut_{}", mut_specs.len());
                 let _ = writeln!(script, "const {vname} = (() => {{\n{js_m}\nreturn {};\n}})();", f.name);
-                let fn_entry = checked.report.functions.iter().find(|e| e.name == f.name);
+                let fn_entry = checked.report.functions.get(fi);
                 let raw_line = span_to_line(&checked.source, span);
                 let fn_raw_line = span_to_line(&checked.source, f.span);
                 let line = fn_entry
@@ -1408,52 +1420,42 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
     let mut perturbations_killed = 0usize;
     let mut mutants_killed = 0usize;
 
+    let file_for = |raw: &str| -> String {
+        module
+            .functions
+            .iter()
+            .position(|f| f.name == raw)
+            .and_then(|fi| checked.report.functions.get(fi))
+            .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone())
+    };
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("PERT_KILLED ") {
             perturbations_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("PERT_SURV ") {
             let mut p = rest.splitn(2, '\t');
-            let fn_name = p.next().unwrap_or("").to_owned();
-            let file = checked
-                .report
-                .functions
-                .iter()
-                .find(|e| e.name == fn_name)
-                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
+            let raw = p.next().unwrap_or("");
             perturbation_survivors.push(PerturbationSurvivor {
-                file,
-                fn_name,
+                file: file_for(raw),
+                fn_name: crate::module_scope::strip_ibxm_prefix(raw).to_owned(),
                 perturbation: p.next().unwrap_or("").to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("MUT_KILLED ") {
             mutants_killed = rest.trim().parse().unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("MUT_SURV ") {
             let mut p = rest.splitn(3, '\t');
-            let fn_name = p.next().unwrap_or("").to_owned();
-            let file = checked
-                .report
-                .functions
-                .iter()
-                .find(|e| e.name == fn_name)
-                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
+            let raw = p.next().unwrap_or("");
             mutant_survivors.push(MutantSurvivor {
-                file,
-                fn_name,
+                file: file_for(raw),
+                fn_name: crate::module_scope::strip_ibxm_prefix(raw).to_owned(),
                 line: p.next().unwrap_or("1").parse().unwrap_or(1),
                 description: p.next().unwrap_or("").to_owned(),
             });
         } else if let Some(rest) = line.strip_prefix("DEGEN ") {
             let mut p = rest.splitn(3, '\t');
-            let fn_name = p.next().unwrap_or("").to_owned();
-            let file = checked
-                .report
-                .functions
-                .iter()
-                .find(|e| e.name == fn_name)
-                .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone());
+            let raw = p.next().unwrap_or("");
             degenerate_warnings.push(DegenerateWarning {
-                file,
-                fn_name,
+                file: file_for(raw),
+                fn_name: crate::module_scope::strip_ibxm_prefix(raw).to_owned(),
                 fraction_pct: p.next().unwrap_or("0").parse().unwrap_or(0),
                 dominant_return: p.next().unwrap_or("").to_owned(),
             });

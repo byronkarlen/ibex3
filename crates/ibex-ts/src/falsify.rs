@@ -292,8 +292,14 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     let mut diagnostics = Vec::new();
     let mut any_bug = false;
 
-    for res in parsed {
-        let fn_entry = checked.report.functions.iter().find(|f| f.name == res.name);
+    for mut res in parsed {
+        let fn_entry = module
+            .functions
+            .iter()
+            .position(|f| f.name == res.name)
+            .and_then(|fi| checked.report.functions.get(fi))
+            .or_else(|| checked.report.functions.iter().find(|f| f.name == res.name));
+        res.name = crate::module_scope::strip_ibxm_prefix(&res.name).to_owned();
         let fn_file = fn_entry
             .map_or(module.filename.as_str(), |f| f.file.as_str())
             .to_owned();
