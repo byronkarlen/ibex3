@@ -12,7 +12,7 @@ use ibex_ts::{
     SelfAuditOptions, Severity, WasmEmitOptions, analyze_spec_strength, apply_diagnostic_fixes,
     bundle_output_paths, check_and_certify_path, check_and_certify_path_with_entry_src,
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
-    check_theorem_lock, compile_c_to_binary, compile_to_ibc, compile_wasm_module,
+    check_theorem_lock, compile_c_module_to_binary, compile_to_ibc, compile_wasm_module,
     emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
     emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, emit_audio_worklet_js,
     falsify_module,
@@ -1086,7 +1086,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     match eff_target {
         Target::Native => {
             let c_src = emit_c(&checked.module, &c_opts);
-            if let Err(e) = compile_c_to_binary(&c_src, &out_path, &c_opts) {
+            if let Err(e) = compile_c_module_to_binary(&checked.module, &c_src, &out_path, &c_opts) {
                 if json_stdout_active {
                     emit_cli_json_error(&mut json_parts, &top_diags, &e);
                 } else {
