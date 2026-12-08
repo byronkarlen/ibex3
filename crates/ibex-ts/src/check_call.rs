@@ -93,12 +93,12 @@ impl Checker {
                         return err_expr(span);
                     }
                     let start = self.check_arg(&c.arguments[0], Some(Ty::I32), ctx);
-                    if !start.ty.is_int() && start.ty != Ty::Error {
+                    if !start.ty.is_index_int() && start.ty != Ty::Error {
                         self.expect_type(Ty::I32, start.ty, start.span, "`.subarray` start");
                     }
                     let end = if let Some(arg1) = c.arguments.get(1) {
                         let e = self.check_arg(arg1, Some(Ty::I32), ctx);
-                        if !e.ty.is_int() && e.ty != Ty::Error {
+                        if !e.ty.is_index_int() && e.ty != Ty::Error {
                             self.expect_type(Ty::I32, e.ty, e.span, "`.subarray` end");
                         }
                         e
@@ -890,7 +890,7 @@ impl Checker {
                 }
             } else {
                 let e = self.check_arg(&n.arguments[0], Some(Ty::I32), ctx);
-                if !e.ty.is_int() && e.ty != Ty::Error {
+                if !e.ty.is_index_int() && e.ty != Ty::Error {
                     self.expect_type(Ty::I32, e.ty, e.span, "`new ValueArray(cap)`");
                 }
                 e

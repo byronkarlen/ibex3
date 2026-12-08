@@ -238,6 +238,10 @@ fn emit_js_fn_wrapper(
                     out,
                     "    const b{idx} = new Uint8Array(a{idx}.buffer, a{idx}.byteOffset, a{idx}.byteLength);"
                 );
+                let _ = writeln!(
+                    out,
+                    "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength; const len{idx} = a{idx}.length >>> 0;"
+                );
                 buf_entries.push((idx, is_written));
             }
             Ty::BytesView | Ty::StrSlice => {
@@ -246,6 +250,10 @@ fn emit_js_fn_wrapper(
                     "    if (!(a{idx} instanceof Uint8Array)) throw new TypeError(\"expected Uint8Array for argument {idx}\");"
                 );
                 let _ = writeln!(out, "    const b{idx} = a{idx};");
+                let _ = writeln!(
+                    out,
+                    "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength;"
+                );
                 buf_entries.push((idx, false));
             }
             Ty::SlabView(_) => {
@@ -256,6 +264,10 @@ fn emit_js_fn_wrapper(
                 let _ = writeln!(
                     out,
                     "    if (!(b{idx} instanceof Uint8Array)) throw new TypeError(\"expected SlabView or Uint8Array for argument {idx}\");"
+                );
+                let _ = writeln!(
+                    out,
+                    "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength;"
                 );
                 buf_entries.push((idx, false));
             }
@@ -295,16 +307,22 @@ fn emit_js_fn_wrapper(
         let p = &f.locals[pid.0 as usize];
         match p.ty {
             Ty::TypedArray(_) => {
-                let _ = writeln!(out, "      const ptr{idx} = scratchAlloc(b{idx}.byteLength, 16);");
-                let _ = writeln!(out, "      if (b{idx}.byteLength > 0) u8Mem().set(b{idx}, ptr{idx});");
+                let _ = writeln!(out, "      const ptr{idx} = scratchAlloc(blen{idx}, 16);");
+                let _ = writeln!(
+                    out,
+                    "      if (blen{idx} > 0) u8Mem().set(inMem{idx} ? new Uint8Array(memory.buffer, off{idx}, blen{idx}) : b{idx}, ptr{idx});"
+                );
                 wasm_args.push(format!("ptr{idx}"));
-                wasm_args.push(format!("a{idx}.length >>> 0"));
+                wasm_args.push(format!("len{idx}"));
             }
             Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
-                let _ = writeln!(out, "      const ptr{idx} = scratchAlloc(b{idx}.byteLength, 16);");
-                let _ = writeln!(out, "      if (b{idx}.byteLength > 0) u8Mem().set(b{idx}, ptr{idx});");
+                let _ = writeln!(out, "      const ptr{idx} = scratchAlloc(blen{idx}, 16);");
+                let _ = writeln!(
+                    out,
+                    "      if (blen{idx} > 0) u8Mem().set(inMem{idx} ? new Uint8Array(memory.buffer, off{idx}, blen{idx}) : b{idx}, ptr{idx});"
+                );
                 wasm_args.push(format!("ptr{idx}"));
-                wasm_args.push(format!("b{idx}.byteLength >>> 0"));
+                wasm_args.push(format!("blen{idx} >>> 0"));
             }
             Ty::Struct(sid) => {
                 let s = types.struct_def(sid);
@@ -356,7 +374,7 @@ fn emit_js_fn_wrapper(
         if is_written {
             let _ = writeln!(
                 out,
-                "      if (b{idx}.byteLength > 0) b{idx}.set(new Uint8Array(memory.buffer, ptr{idx}, b{idx}.byteLength));"
+                "      if (blen{idx} > 0) (inMem{idx} ? new Uint8Array(memory.buffer, off{idx}, blen{idx}) : b{idx}).set(new Uint8Array(memory.buffer, ptr{idx}, blen{idx}));"
             );
         }
     }

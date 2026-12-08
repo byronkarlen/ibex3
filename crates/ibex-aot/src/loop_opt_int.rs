@@ -482,9 +482,9 @@ pub fn emit_int_pure_fast_path(
             continue;
         }
         if live_in.contains(&r) {
-            let _ = writeln!(out, "                    int64_t _i{r} = (int64_t)_d{r};");
+            let _ = writeln!(out, "                    int64_t _i{r} = (int64_t)_d{r}; (void)_i{r};");
         } else {
-            let _ = writeln!(out, "                    int64_t _i{r} = 0;");
+            let _ = writeln!(out, "                    int64_t _i{r} = 0; (void)_i{r};");
         }
     }
     let _ = writeln!(out, "                    while (_rem_be > 0u) {{");

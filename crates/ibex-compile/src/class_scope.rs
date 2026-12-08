@@ -766,11 +766,11 @@ impl<'a> Analysis<'a> {
                     if let Some(sym) = self.symbol(id) {
                         if self.module_imports.contains_key(&sym) {
                             modules_arr_fns.insert(field_fn);
-                        } else if let Some(&sym_owner) = self.owners.get(&sym) {
-                            let ref_owner = self.owner(node.scope_id());
-                            if ref_owner == class_owner || sym_owner == class_owner {
-                                sym_captures.push((field_fn, class_owner, sym));
-                            }
+                        } else if let Some(&sym_owner) = self.owners.get(&sym)
+                            && self.effective_owner_for_span(node.scope_id(), span) == field_fn
+                            && sym_owner != field_fn
+                        {
+                            sym_captures.push((field_fn, class_owner, sym));
                         }
                     } else if self.injected_globals.contains_key(id.name.as_str()) {
                         modules_arr_fns.insert(field_fn);

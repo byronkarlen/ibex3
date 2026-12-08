@@ -385,12 +385,12 @@ pub fn emit_fast_leaf_helper(
                 );
             }
             DecodedOp::GetUpvals { dst, start, count } => {
-                for i in 0..count {
+                for i in 0..(count as usize) {
                     let _ = writeln!(
                         out,
                         "    {{ uint32_t _sv; memcpy(&_sv, cage + cl_off + 24u + (size_t){}u * 4u, 4); r{} = unpack_sv(cage, _sv); }}",
-                        start + i,
-                        dst + i
+                        start as usize + i,
+                        dst as usize + i
                     );
                 }
             }
@@ -557,7 +557,7 @@ pub fn emit_fast_leaf_helper(
             DecodedOp::JTypeOf { src, tag, target } => {
                 let _ = writeln!(
                     out,
-                    "    if (inline_typeof_matches(cage, r{src}, {tag}u)) goto L_fl_pc_{target};"
+                    "    if (inline_typeof_matches(vm, cage, r{src}, {tag}u)) goto L_fl_pc_{target};"
                 );
             }
             DecodedOp::JLess { a, b, target } | DecodedOp::JLessN { a, b, target } => {

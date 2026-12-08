@@ -552,6 +552,7 @@ const WASM_ARENA_RT_C: &str = r#"
 #ifdef __wasm32__
 #define IBX_WASM_EXPORT __attribute__((visibility("default")))
 extern unsigned char __heap_base;
+static uint32_t ibx_wasm_inited = 0u;
 static uint32_t ibx_wasm_max_pages = 4096u;
 static uint32_t ibx_wasm_persist_cursor = 0u;
 static uint32_t ibx_wasm_scratch_cursor = 0u;
@@ -563,14 +564,15 @@ static inline uint32_t ibx_wasm_heap_start(void) {
     return (hb + 15u) & ~15u;
 }
 static inline void ibx_wasm_ensure_init(void) {
-    if (ibx_wasm_persist_cursor == 0u) {
+    if (!ibx_wasm_inited) {
+        ibx_wasm_inited = 1u;
         ibx_wasm_init_pages = (uint32_t)__builtin_wasm_memory_size(0);
         ibx_wasm_persist_cursor = ibx_wasm_heap_start();
         ibx_wasm_scratch_cursor = ibx_wasm_persist_cursor;
     }
 }
 static inline uint32_t ibx_wasm_ensure_end(uint64_t end_off) {
-    if (end_off > UINT64_C(0x100000000)) return 0u;
+    if (end_off >= UINT64_C(0x100000000)) return 0u;
     uint32_t cur_pages = (uint32_t)__builtin_wasm_memory_size(0);
     uint64_t cur_bytes = (uint64_t)cur_pages << 16u;
     if (end_off <= cur_bytes) return 1u;
@@ -592,7 +594,7 @@ IBX_WASM_EXPORT uint32_t ibx_wasm_initial_pages(void) {
 IBX_WASM_EXPORT uint32_t ibx_wasm_set_max_pages(uint32_t pages) {
     ibx_wasm_ensure_init();
     uint32_t cur = (uint32_t)__builtin_wasm_memory_size(0);
-    if (pages < cur) return 0u;
+    if (pages < cur || pages > 65535u) return 0u;
     ibx_wasm_max_pages = pages;
     return 1u;
 }

@@ -24,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
         embed_abi_header: false,
         symbol_prefix: "ibex_fuzz_aot".to_owned(),
         compile_mask: None,
+        ..Default::default()
     };
     let _ = emit_c_module_with_options(data, &opts);
 });

@@ -392,6 +392,8 @@ impl Checker {
             Ty::I32 => ExprKind::LitI32(1),
             Ty::U32 => ExprKind::LitU32(1),
             Ty::I53 => ExprKind::LitI53(1),
+            Ty::I64 => ExprKind::LitI64(1),
+            Ty::U64 => ExprKind::LitU64(1),
             _ => ExprKind::LitF64(1.0),
         };
         let lhs = Box::new(Expr {

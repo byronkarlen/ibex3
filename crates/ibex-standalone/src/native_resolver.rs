@@ -348,6 +348,7 @@ impl ModuleResolver for StandaloneResolver {
         let importer_dir = req
             .importer_id
             .and_then(|imp| Path::new(imp).parent())
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| self.entry_canon.parent().unwrap_or_else(|| Path::new(".")));
 
         let resolver = if req.import_kind == ImportKind::CjsRequire {

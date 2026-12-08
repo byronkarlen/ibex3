@@ -1,1 +1,0 @@
-../0021-surpassing-scriptc.research.md

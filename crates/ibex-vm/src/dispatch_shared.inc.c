@@ -148,7 +148,7 @@ L_jnot_nullish_body: {
 }
 
 L_jtypeof_body:
-    if (inline_typeof_matches(cage, regs[ip[1]], ip[2])) {
+    if (inline_typeof_matches(vm, cage, regs[ip[1]], ip[2])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }

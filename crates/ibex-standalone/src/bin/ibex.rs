@@ -25,7 +25,7 @@ use ibex_standalone::trailer::{
     append_payload_with_vfs,
 };
 use ibex_standalone::vfs::EmbeddedVfs;
-use ibex_vm::object::{get_prop_by_atom, put_own_prop_unchecked};
+use ibex_vm::object::{get_prop_by_atom, get_prop_result, put_own_prop_unchecked};
 use ibex_vm::{InspectFormatOptions, Vm, VmConfig, VmError, format_inspect, save_snapshot};
 use std::env;
 use std::fmt::Write as _;
@@ -179,6 +179,12 @@ fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
         return Err(format!(
             "refusing to overwrite input file {}; specify -o <out-bin>",
             entry.display()
+        ));
+    }
+    if derived.is_dir() {
+        return Err(format!(
+            "default output path {} is an existing directory; specify -o <out-bin>",
+            derived.display()
         ));
     }
     Ok(derived)
@@ -551,21 +557,68 @@ fn execute_run(opts: RunOpts) -> i32 {
     let mut print_result = false;
     let (ibc_bytes, required_profile, script_label) = match opts.source {
         RunSource::File(ref path) => {
-            // Direct `.ibc` execution if the file begins with `IBX3` magic bytes.
-            if let Ok(raw) = fs::read(path)
-                && raw.starts_with(&ibex_bc::format::IBC_MAGIC)
-            {
-                (raw, StubProfile::Cli, path.to_string_lossy().into_owned())
+            let meta = match fs::metadata(path) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("ibex: {}: {e}", path.display());
+                    return EXIT_USAGE_OR_IO;
+                }
+            };
+            if meta.is_dir() {
+                eprintln!("ibex: {}: is a directory", path.display());
+                return EXIT_USAGE_OR_IO;
+            }
+            let label = path.to_string_lossy().into_owned();
+            if !meta.is_file() {
+                // Non-regular input (FIFO / process substitution): read once bounded.
+                let mut raw = Vec::new();
+                if let Err(e) = fs::File::open(path)
+                    .and_then(|f| f.take(MAX_STDIN_SOURCE_BYTES + 1).read_to_end(&mut raw))
+                {
+                    eprintln!("ibex: {}: {e}", path.display());
+                    return EXIT_USAGE_OR_IO;
+                }
+                if raw.len() as u64 > MAX_STDIN_SOURCE_BYTES {
+                    eprintln!("ibex: {}: exceeds max source size", path.display());
+                    return EXIT_USAGE_OR_IO;
+                }
+                if raw.starts_with(&ibex_bc::format::IBC_MAGIC) {
+                    (raw, StubProfile::Cli, label)
+                } else {
+                    let Ok(src) = String::from_utf8(raw) else {
+                        eprintln!("ibex: {}: source is not valid UTF-8", path.display());
+                        return EXIT_USAGE_OR_IO;
+                    };
+                    match compile_inline_source(&src, &label, false) {
+                        Ok(out) => (out.ibc_bytes, out.required_profile, label),
+                        Err(e) => {
+                            eprintln!("{}", e.message);
+                            return EXIT_COMPILE_ERROR;
+                        }
+                    }
+                }
             } else {
-                match compile_entry_detailed(path, false, opts.bundler, false) {
-                    Ok(c) => (
-                        c.ibc_bytes,
-                        c.required_profile,
-                        path.to_string_lossy().into_owned(),
-                    ),
-                    Err(e) => {
-                        eprintln!("{}", e.message);
-                        return EXIT_COMPILE_ERROR;
+                // Sniff only the first 4 bytes to detect `.ibc` without double-reading large sources.
+                let mut magic = [0u8; 4];
+                let is_ibc = fs::File::open(path)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_ok()
+                    && magic == ibex_bc::format::IBC_MAGIC;
+                if is_ibc {
+                    match fs::read(path) {
+                        Ok(raw) => (raw, StubProfile::Cli, label),
+                        Err(e) => {
+                            eprintln!("ibex: {}: {e}", path.display());
+                            return EXIT_USAGE_OR_IO;
+                        }
+                    }
+                } else {
+                    match compile_entry_detailed(path, false, opts.bundler, false) {
+                        Ok(c) => (c.ibc_bytes, c.required_profile, label),
+                        Err(e) => {
+                            eprintln!("{}", e.message);
+                            return EXIT_COMPILE_ERROR;
+                        }
                     }
                 }
             }
@@ -574,10 +627,14 @@ fn execute_run(opts: RunOpts) -> i32 {
             let mut src = String::new();
             if let Err(e) = std::io::stdin()
                 .lock()
-                .take(MAX_STDIN_SOURCE_BYTES)
+                .take(MAX_STDIN_SOURCE_BYTES + 1)
                 .read_to_string(&mut src)
             {
                 eprintln!("ibex: failed to read stdin: {e}");
+                return EXIT_USAGE_OR_IO;
+            }
+            if src.len() as u64 > MAX_STDIN_SOURCE_BYTES {
+                eprintln!("ibex: stdin exceeds max source size");
                 return EXIT_USAGE_OR_IO;
             }
             match compile_inline_source(&src, "<stdin>.ts", false) {
@@ -679,11 +736,14 @@ fn execute_run(opts: RunOpts) -> i32 {
                 return EXIT_RUNTIME_ERROR;
             }
             if print_result {
+                let r_v = vm.push_root(v);
                 let a_pr = vm.roots.atoms.intern("__ibex_print_result");
                 let g = vm.roots.intrinsics.global_obj;
-                let pv = get_prop_by_atom(&mut vm, ibex_value::Value::from_object(g), a_pr);
-                let out_v = if pv.is_undefined() && !v.is_undefined() {
-                    v
+                let pv = get_prop_result(&mut vm, ibex_value::Value::from_object(g), a_pr, None)
+                    .unwrap_or(ibex_value::Value::UNDEFINED);
+                let v_live = vm.root_at(r_v);
+                let out_v = if pv.is_undefined() && !v_live.is_undefined() {
+                    v_live
                 } else {
                     pv
                 };
@@ -691,6 +751,7 @@ fn execute_run(opts: RunOpts) -> i32 {
                     "{}",
                     format_inspect(&vm, out_v, &InspectFormatOptions::console())
                 );
+                vm.pop_roots(r_v);
             }
         }
         Err(e) => {
@@ -698,9 +759,14 @@ fn execute_run(opts: RunOpts) -> i32 {
                 restore_tty_on_exit();
                 return code;
             }
+            let exit_code = if matches!(e, VmError::Verify(_)) {
+                EXIT_USAGE_OR_IO
+            } else {
+                EXIT_RUNTIME_ERROR
+            };
             report_vm_error(&vm, &e);
             restore_tty_on_exit();
-            return EXIT_RUNTIME_ERROR;
+            return exit_code;
         }
     }
 
@@ -727,269 +793,6 @@ fn execute_run(opts: RunOpts) -> i32 {
     let code = handle.exit_code(&mut vm);
     restore_tty_on_exit();
     code
-}
-
-fn locate_aot_rt_lib(explicit: Option<PathBuf>, optimize_size: bool) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("specified --aot-rt does not exist: {}", p.display()));
-    }
-    if let Ok(p) = env::var("IBEX_STANDALONE_AOT_RT_LIB") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-    }
-    let mut cands = Vec::new();
-    let host = host_target_name();
-    if let Ok(home) = env::var("HOME") {
-        cands.push(
-            PathBuf::from(&home)
-                .join(".ibex")
-                .join("stubs")
-                .join(host)
-                .join("libibex_standalone_aot_rt.a"),
-        );
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        cands.push(dir.join("libibex_standalone_aot_rt.a"));
-        if let Some(td) = dir.parent() {
-            if optimize_size {
-                cands.push(td.join("release-size/libibex_standalone_aot_rt.a"));
-            }
-            cands.push(td.join("release-size/libibex_standalone_aot_rt.a"));
-            cands.push(td.join("release/libibex_standalone_aot_rt.a"));
-            cands.push(td.join("debug/libibex_standalone_aot_rt.a"));
-        }
-    }
-    cands.push(PathBuf::from("target/release-size/libibex_standalone_aot_rt.a"));
-    cands.push(PathBuf::from("target/release/libibex_standalone_aot_rt.a"));
-    cands.push(PathBuf::from("target/debug/libibex_standalone_aot_rt.a"));
-    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
-        "could not locate libibex_standalone_aot_rt.a; run `cargo build --profile release-size -p ibex-standalone-aot-rt` or pass `--aot-rt <path>`".to_string()
-    })
-}
-
-fn build_aot_cli_binary(
-    ibc_bytes: &[u8],
-    output_path: &Path,
-    rt_lib: &Path,
-    aot_opts: &CompileAotOptions,
-    flags: u32,
-) -> Result<u64, String> {
-    let emit_opts = EmitOptions {
-        emit_main: false,
-        embed_abi_header: true,
-        symbol_prefix: "ibex_aot".to_string(),
-        compile_mask: None,
-        ..EmitOptions::default()
-    };
-    let mut c_src = emit_c_module_with_options(ibc_bytes, &emit_opts)?;
-    c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");
-    for chunk in ibc_bytes.chunks(16) {
-        c_src.push_str("    ");
-        for b in chunk {
-            let _ = write!(c_src, "0x{b:02x}, ");
-        }
-        c_src.push('\n');
-    }
-    c_src.push_str("};\n");
-    let _ = writeln!(
-        c_src,
-        "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags);\nint main(void) {{\n    return ibex_standalone_aot_main(ibex_standalone_ibc_bytes, sizeof(ibex_standalone_ibc_bytes), ibex_aot_ibc_hash, ibex_aot_abi_version, ibex_aot_fns, ibex_aot_num_fns, {flags}u);\n}}"
-    );
-
-    ibex_aot::link_c_with_runtime(&c_src, fnv1a64(ibc_bytes), output_path, rt_lib, aot_opts)?;
-    Ok(fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
-}
-
-fn locate_stub(
-    explicit: Option<PathBuf>,
-    profile: StubProfile,
-    target: Option<&str>,
-) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(format!("specified --stub does not exist: {}", p.display()));
-    }
-    if let Ok(env_p) = env::var("IBEX_STUB") {
-        let p = PathBuf::from(env_p);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    let preferred = profile.stub_filename();
-    let fallbacks: &[&str] = match profile {
-        StubProfile::Sqlite => &[preferred, "ibex-stub"],
-        StubProfile::Net => &[preferred, "ibex-stub-sqlite", "ibex-stub"],
-        StubProfile::Crypto => &[preferred, "ibex-stub-net", "ibex-stub-sqlite", "ibex-stub"],
-        StubProfile::Cli | StubProfile::Auto => &[
-            preferred,
-            "ibex-stub-crypto",
-            "ibex-stub-net",
-            "ibex-stub-sqlite",
-            "ibex-stub",
-        ],
-    };
-
-    let effective_target: &str = match target {
-        Some(t) => t,
-        None => host_target_name(),
-    };
-    let mut dirs = Vec::new();
-    if let Ok(stubs_dir) = env::var("IBEX_STUBS_DIR") {
-        let base = PathBuf::from(stubs_dir);
-        dirs.push(base.join(effective_target));
-        dirs.push(base);
-    }
-    if let Ok(home) = env::var("HOME") {
-        // Always search `~/.ibex/stubs/<host_target>/` where `ibex stubs pull host` installs (LLP 0022 §2.2).
-        dirs.push(
-            PathBuf::from(home)
-                .join(".ibex")
-                .join("stubs")
-                .join(effective_target),
-        );
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        if let Some(t) = target {
-            dirs.push(dir.join("stubs").join(t));
-            if let Some(td) = dir.parent() {
-                dirs.push(td.join("release-size").join(t));
-            }
-        } else {
-            dirs.push(dir.to_path_buf());
-        }
-    }
-    if let Some(t) = target {
-        dirs.push(PathBuf::from("target/release-size").join(t));
-    } else {
-        dirs.push(PathBuf::from("target/release-size"));
-        dirs.push(PathBuf::from("target/release"));
-        dirs.push(PathBuf::from("target/debug"));
-    }
-
-    for name in fallbacks {
-        for dir in &dirs {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    let msg = match target {
-        Some(t) => format!(
-            "could not locate prebuilt `{preferred}` for target `{t}`; run `ibex stubs pull {t}` or set `IBEX_STUBS_DIR` / `--stub <path>`"
-        ),
-        None => format!(
-            "could not locate prebuilt `{preferred}`; run `ibex stubs pull host`, `./scripts/build-standalone-stubs.sh`, or pass `--stub <path>`"
-        ),
-    };
-    Err(msg)
-}
-
-fn json_escape(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-fn format_diagnostics_array(out: &mut String, diagnostics: &[CompileDiagnostic]) {
-    out.push('[');
-    for (i, d) in diagnostics.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"file\":");
-        json_escape(out, &d.file);
-        let _ = write!(out, ",\"line\":{},\"col\":{}", d.line, d.col);
-        if let Some(el) = d.end_line {
-            let _ = write!(out, ",\"endLine\":{el}");
-        }
-        if let Some(ec) = d.end_col {
-            let _ = write!(out, ",\"endCol\":{ec}");
-        }
-        out.push_str(",\"code\":");
-        json_escape(out, &d.code);
-        out.push_str(",\"message\":");
-        json_escape(out, &d.message);
-        if let Some(ref sl) = d.source_line {
-            out.push_str(",\"sourceLine\":");
-            json_escape(out, sl);
-        }
-        out.push('}');
-    }
-    out.push(']');
-}
-
-fn emit_build_error(json: bool, exit_code: i32, message: &str, diagnostics: &[CompileDiagnostic]) -> i32 {
-    if json {
-        let mut out = format!("{{\"ok\":false,\"exitCode\":{exit_code},\"error\":");
-        json_escape(&mut out, message);
-        out.push_str(",\"diagnostics\":");
-        format_diagnostics_array(&mut out, diagnostics);
-        out.push('}');
-        println!("{out}");
-    } else {
-        eprintln!("{message}");
-    }
-    exit_code
-}
-
-fn format_build_ok_json(
-    mode: &str,
-    output: Option<&Path>,
-    bytes: u64,
-    profile: StubProfile,
-    compiled: &CompiledEntry,
-    total_ms: f64,
-) -> String {
-    let mut out = String::from("{\"ok\":true,\"exitCode\":0,\"mode\":");
-    json_escape(&mut out, mode);
-    if let Some(p) = output {
-        out.push_str(",\"output\":");
-        json_escape(&mut out, &p.to_string_lossy());
-    }
-    let _ = write!(out, ",\"bytes\":{bytes},\"profile\":");
-    json_escape(&mut out, profile.as_str());
-    out.push_str(",\"bundler\":");
-    json_escape(&mut out, compiled.bundler_used);
-    let _ = write!(
-        out,
-        ",\"ibcBytes\":{},\"bundleMs\":{:.2},\"compileMs\":{:.2},\"totalMs\":{:.2},\"usedNode\":[",
-        compiled.ibc_bytes.len(),
-        compiled.bundle_ms,
-        compiled.compile_ms,
-        total_ms
-    );
-    for (i, n) in compiled.used_node.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        json_escape(&mut out, n);
-    }
-    out.push_str("],\"diagnostics\":[]}");
-    out
 }
 
 fn execute_build(opts: BuildOpts) -> i32 {
@@ -1044,6 +847,19 @@ fn execute_build(opts: BuildOpts) -> i32 {
 
     // 4. Native C11 AOT path (`ibex build --aot`)
     if opts.aot {
+        if let Some(ref t) = opts.target
+            && t != host_target_name()
+        {
+            return emit_build_error(
+                json,
+                EXIT_USAGE_OR_IO,
+                &format!(
+                    "ibex: `--aot` does not support cross-target `--target {t}` (host is `{}`)",
+                    host_target_name()
+                ),
+                &[],
+            );
+        }
         if opts.snapshot {
             return emit_build_error(
                 json,
@@ -1245,72 +1061,6 @@ fn execute_build(opts: BuildOpts) -> i32 {
     EXIT_OK
 }
 
-fn capture_snapshot_payload(
-    ibc_bytes: &[u8],
-    vfs: &EmbeddedVfs,
-    chosen_profile: StubProfile,
-    opts: &BuildOpts,
-) -> Result<Vec<u8>, String> {
-    set_embedded_vfs(vfs.clone());
-    let cfg = VmConfig {
-        lockdown: false,
-        ..VmConfig::default()
-    };
-    let mut vm = Vm::new(cfg).map_err(|e| format!("snapshot VM init failed: {e}"))?;
-    let snap_crypto = matches!(
-        chosen_profile,
-        StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
-    );
-    install_cli_host_with_profile(
-        &mut vm,
-        Vec::new(),
-        opts.web_fetch,
-        snap_crypto,
-        !opts.no_lockdown,
-    )
-    .map_err(|e| format!("snapshot CLI host init failed: {e}"))?;
-
-    let a_snap = vm.roots.atoms.intern("__ibex_snapshotting");
-    let g = vm.roots.intrinsics.global_obj;
-    let _ = put_own_prop_unchecked(&mut vm, g, a_snap, ibex_value::Value::from_bool(true));
-    let ns = vm
-        .run_module(ibc_bytes.to_vec())
-        .map_err(|e| format!("snapshot module init failed: {e}"))?;
-    let g = vm.roots.intrinsics.global_obj;
-    let _ = put_own_prop_unchecked(&mut vm, g, a_snap, ibex_value::Value::from_bool(false));
-
-    let r_ns = vm.push_root(ns);
-    let entry_fn = if let Some(ref name) = opts.snapshot_entry {
-        let a = vm.roots.atoms.intern(name);
-        let ns_live = vm.root_at(r_ns);
-        get_prop_by_atom(&mut vm, ns_live, a)
-    } else {
-        let a_main = vm.roots.atoms.intern("main");
-        let ns_live = vm.root_at(r_ns);
-        let v_main = get_prop_by_atom(&mut vm, ns_live, a_main);
-        if v_main.is_object() {
-            v_main
-        } else {
-            let a_def = vm.roots.atoms.intern("default");
-            let ns_live = vm.root_at(r_ns);
-            get_prop_by_atom(&mut vm, ns_live, a_def)
-        }
-    };
-    vm.pop_roots(r_ns);
-    if !entry_fn.is_object() {
-        return Err(
-            "--snapshot requires the module to export `main()` or `default` (or specify `--entry <name>`)"
-                .to_string(),
-        );
-    }
-    let a_entry = vm.roots.atoms.intern("__ibex_entry");
-    let g = vm.roots.intrinsics.global_obj;
-    put_own_prop_unchecked(&mut vm, g, a_entry, entry_fn)
-        .map_err(|_| "OOM registering __ibex_entry".to_string())?;
-    CliHostHandle::check_snapshot_clean()?;
-    save_snapshot(&mut vm).map_err(|e| format!("save_snapshot failed: {e}"))
-}
-
 fn main() {
     let raw_cli: Vec<String> = env::args().skip(1).collect();
     let wants_json = raw_cli.first().map(String::as_str) == Some("build")
@@ -1453,3 +1203,7 @@ mod tests {
         );
     }
 }
+
+#[path = "ibex_support/helpers.rs"]
+mod ibex_support;
+use ibex_support::*;

@@ -11,9 +11,11 @@ use crate::direct::{BufferOwnership, DetachedBufferScope};
 use crate::views::{ArrayView, RecordView, as_str_cow};
 use crate::{
     ContractShape, RegisteredRecordShape, RowWriter, SeamError, push_record_with,
-    push_rows_array_with, register_record_shape,
+    push_rows_array_with, try_register_record_shape,
 };
 use ibex_value::Value;
+use ibex_vm::abi::{DISPATCH_BUDGET, DISPATCH_OOM};
+use ibex_vm::object::get_prop_result;
 use ibex_vm::{RealmTemplate, Vm, VmConfig, VmError};
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -108,10 +110,20 @@ impl IbexField for i32 {
     #[inline]
     fn read_slot(view: &RecordView<'_>, slot: usize, field_name: &'static str) -> Result<Self, SeamError> {
         view.get_f64(slot)
-            .map(|n| n as i32)
+            .and_then(|n| {
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= f64::from(i32::MIN)
+                    && n <= f64::from(i32::MAX)
+                {
+                    Some(n as i32)
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| SeamError::TypeMismatch {
                 path: field_name.to_owned(),
-                expected: "number",
+                expected: "i32",
             })
     }
 }
@@ -128,10 +140,16 @@ impl IbexField for u32 {
     #[inline]
     fn read_slot(view: &RecordView<'_>, slot: usize, field_name: &'static str) -> Result<Self, SeamError> {
         view.get_f64(slot)
-            .map(|n| n as u32)
+            .and_then(|n| {
+                if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= f64::from(u32::MAX) {
+                    Some(n as u32)
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| SeamError::TypeMismatch {
                 path: field_name.to_owned(),
-                expected: "number",
+                expected: "u32",
             })
     }
 }
@@ -238,31 +256,31 @@ macro_rules! ibex_record {
 
         impl $crate::embed::IbexRecord for $name {
             fn contract_shape() -> $crate::ContractShape {
-                $crate::ContractShape::Record(vec![
-                    $( (stringify!($field).to_owned(), <$fty as $crate::embed::IbexField>::field_shape()) ),*
+                $crate::ContractShape::Record(::std::vec![
+                    $( (::std::string::String::from(::core::stringify!($field)), <$fty as $crate::embed::IbexField>::field_shape()) ),*
                 ])
             }
 
             #[inline]
-            fn write_fields(&self, writer: &mut $crate::RowWriter<'_>) -> Result<(), $crate::SeamError> {
+            fn write_fields(&self, writer: &mut $crate::RowWriter<'_>) -> ::core::result::Result<(), $crate::SeamError> {
                 let mut _slot: usize = 0;
                 $(
                     <$fty as $crate::embed::IbexField>::write_slot(&self.$field, writer, _slot)?;
                     _slot += 1;
                 )*
                 let _ = _slot;
-                Ok(())
+                ::core::result::Result::Ok(())
             }
 
             #[inline]
-            fn read_view(view: &$crate::RecordView<'_>) -> Result<Self, $crate::SeamError> {
+            fn read_view(view: &$crate::RecordView<'_>) -> ::core::result::Result<Self, $crate::SeamError> {
                 let mut _slot: usize = 0;
                 $(
-                    let $field = <$fty as $crate::embed::IbexField>::read_slot(view, _slot, stringify!($field))?;
+                    let $field = <$fty as $crate::embed::IbexField>::read_slot(view, _slot, ::core::stringify!($field))?;
                     _slot += 1;
                 )*
                 let _ = _slot;
-                Ok(Self { $( $field ),* })
+                ::core::result::Result::Ok(Self { $( $field ),* })
             }
         }
     };
@@ -362,23 +380,19 @@ impl IbexHost {
                 }));
             }
         };
-        let reg = register_record_shape(&mut self.vm, &fields);
+        let reg = try_register_record_shape(&mut self.vm, &fields, "record")?;
         self.shapes.insert(tid, reg.clone());
         Ok(reg)
     }
 
     fn lookup_fn(&mut self, name: &str) -> Result<Value, EmbedError> {
-        let f = self.vm.get_global(name);
-        if f.is_undefined() || f.is_null() {
-            return Err(EmbedError::MissingFunction(name.to_owned()));
-        }
-        Ok(f)
+        lookup_fn_in(&mut self.vm, name)
     }
 
     fn call_checked(&mut self, func: Value, args: &[Value]) -> Result<Value, EmbedError> {
         self.vm
             .call_value(func, Value::UNDEFINED, args)
-            .map_err(|exc| EmbedError::JsThrown(self.vm.format_value(exc)))
+            .map_err(|exc| map_call_err(&mut self.vm, exc))
     }
 
     /// Call a global JS/TS function taking numeric `f64` arguments and returning an `f64`.
@@ -396,7 +410,14 @@ impl IbexHost {
 
     /// Call a global JS/TS function taking a string and returning a string.
     pub fn call_str(&mut self, name: &str, arg: &str) -> Result<String, EmbedError> {
-        let s = crate::intern_host_string(&mut self.vm, arg)?;
+        let ptr = if arg.is_ascii() {
+            self.vm
+                .alloc_ascii_fast(arg.as_bytes())
+                .map_err(SeamError::from)?
+        } else {
+            self.vm.alloc_str(arg).map_err(SeamError::from)?
+        };
+        let s = Value::from_string(ptr);
         let saved = self.vm.push_root(s);
         let res = (|| {
             let func = self.lookup_fn(name)?;
@@ -461,13 +482,23 @@ impl IbexHost {
         })();
         self.vm.pop_roots(saved);
         let ret = res?;
+        const MAX_DECODE_ROWS: usize = 262_144;
         let arr_view = ArrayView::new(&self.vm, ret).ok_or_else(|| {
             EmbedError::Seam(SeamError::TypeMismatch {
                 path: format!("{name}()"),
                 expected: "Array",
             })
         })?;
-        let mut out = Vec::with_capacity(arr_view.len());
+        if arr_view.len() > arr_view.backing_len() {
+            return Err(EmbedError::Seam(SeamError::TypeMismatch {
+                path: format!("{name}()[]"),
+                expected: "dense Array of objects",
+            }));
+        }
+        if arr_view.len() > MAX_DECODE_ROWS {
+            return Err(EmbedError::Seam(SeamError::OutOfMemory));
+        }
+        let mut out = Vec::with_capacity(arr_view.len().min(1024));
         for rec in arr_view.iter_records(&out_reg) {
             let view = rec.ok_or_else(|| {
                 EmbedError::Seam(SeamError::TypeMismatch {
@@ -482,21 +513,32 @@ impl IbexHost {
 
     /// Pass `&[u8]` as a cap-checked `Uint8Array` that is deterministically detached on return.
     pub fn call_with_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<Value, EmbedError> {
-        let mut scope = DetachedBufferScope::new(&mut self.vm);
-        let ta = scope.alloc_uint8_array(bytes, BufferOwnership::DetachedOnReturn)?;
-        let saved = scope.vm().push_root(ta);
-        let func = scope.vm().get_global(name);
-        let res = if func.is_undefined() || func.is_null() {
-            Err(EmbedError::MissingFunction(name.to_owned()))
-        } else {
-            let ta_live = scope.vm().root_at(saved);
-            scope
-                .vm()
-                .call_value(func, Value::UNDEFINED, &[ta_live])
-                .map_err(|exc| EmbedError::JsThrown(scope.vm().format_value(exc)))
+        enum InnerErr {
+            Thrown(Value),
+            Other(EmbedError),
+        }
+        let raw_res = {
+            let mut scope = DetachedBufferScope::new(&mut self.vm);
+            let ta = scope.alloc_uint8_array(bytes, BufferOwnership::DetachedOnReturn)?;
+            let saved = scope.vm().push_root(ta);
+            let res = match lookup_fn_in(scope.vm(), name) {
+                Ok(func) => {
+                    let ta_live = scope.vm().root_at(saved);
+                    scope
+                        .vm()
+                        .call_value(func, Value::UNDEFINED, &[ta_live])
+                        .map_err(InnerErr::Thrown)
+                }
+                Err(e) => Err(InnerErr::Other(e)),
+            };
+            scope.vm().pop_roots(saved);
+            res
         };
-        scope.vm().pop_roots(saved);
-        res
+        match raw_res {
+            Ok(v) => Ok(v),
+            Err(InnerErr::Thrown(exc)) => Err(map_call_err(&mut self.vm, exc)),
+            Err(InnerErr::Other(e)) => Err(e),
+        }
     }
 
     /// Expose a Rust `Arc<[u8]>` as an **O(1) zero-copy** read-only `Uint8Array`
@@ -506,21 +548,32 @@ impl IbexHost {
         name: &str,
         bytes: Arc<[u8]>,
     ) -> Result<Value, EmbedError> {
-        let mut scope = DetachedBufferScope::new(&mut self.vm);
-        let ta = scope.alloc_shared_uint8_array(bytes, BufferOwnership::DetachedOnReturn)?;
-        let saved = scope.vm().push_root(ta);
-        let func = scope.vm().get_global(name);
-        let res = if func.is_undefined() || func.is_null() {
-            Err(EmbedError::MissingFunction(name.to_owned()))
-        } else {
-            let ta_live = scope.vm().root_at(saved);
-            scope
-                .vm()
-                .call_value(func, Value::UNDEFINED, &[ta_live])
-                .map_err(|exc| EmbedError::JsThrown(scope.vm().format_value(exc)))
+        enum InnerErr {
+            Thrown(Value),
+            Other(EmbedError),
+        }
+        let raw_res = {
+            let mut scope = DetachedBufferScope::new(&mut self.vm);
+            let ta = scope.alloc_shared_uint8_array(bytes, BufferOwnership::DetachedOnReturn)?;
+            let saved = scope.vm().push_root(ta);
+            let res = match lookup_fn_in(scope.vm(), name) {
+                Ok(func) => {
+                    let ta_live = scope.vm().root_at(saved);
+                    scope
+                        .vm()
+                        .call_value(func, Value::UNDEFINED, &[ta_live])
+                        .map_err(InnerErr::Thrown)
+                }
+                Err(e) => Err(InnerErr::Other(e)),
+            };
+            scope.vm().pop_roots(saved);
+            res
         };
-        scope.vm().pop_roots(saved);
-        res
+        match raw_res {
+            Ok(v) => Ok(v),
+            Err(InnerErr::Thrown(exc)) => Err(map_call_err(&mut self.vm, exc)),
+            Err(InnerErr::Other(e)) => Err(e),
+        }
     }
 
     /// Call a global JS/TS function using direct zero-JSON `serde` bridging (`features = ["serde"]`).
@@ -541,6 +594,28 @@ impl IbexHost {
         let ret = res?;
         Ok(crate::serde_bridge::from_js(&self.vm, ret)?)
     }
+}
+
+fn map_call_err(vm: &mut Vm, exc: Value) -> EmbedError {
+    if vm.heap.is_poisoned() || vm.state.status == DISPATCH_OOM {
+        return EmbedError::Vm(VmError::OutOfMemory);
+    }
+    if vm.state.status == DISPATCH_BUDGET {
+        return EmbedError::Vm(VmError::BudgetExceeded);
+    }
+    EmbedError::JsThrown(vm.format_value_inert(exc))
+}
+
+fn lookup_fn_in(vm: &mut Vm, name: &str) -> Result<Value, EmbedError> {
+    let Some(atom) = vm.roots.atoms.lookup(name) else {
+        return Err(EmbedError::MissingFunction(name.to_owned()));
+    };
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let f = get_prop_result(vm, global, atom, None).map_err(|exc| map_call_err(vm, exc))?;
+    if f.is_undefined() || f.is_null() {
+        return Err(EmbedError::MissingFunction(name.to_owned()));
+    }
+    Ok(f)
 }
 
 #[cfg(test)]

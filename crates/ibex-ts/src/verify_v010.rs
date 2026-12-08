@@ -314,9 +314,10 @@ pub(crate) fn prove_clamp_bounds_ordered(
     if let (Some(fl), Some(fh)) = (
         eval_lin_form(lo, facts, state, vmap),
         eval_lin_form(hi, facts, state, vmap),
-    ) {
-        let diff = fl.add(&fh, -1);
-        let ineq = LinIneq::from_terms(diff.coeffs, -diff.constant);
+    ) && let Some(diff) = fl.checked_add(&fh, -1)
+        && let Some(rhs) = diff.constant.checked_neg()
+    {
+        let ineq = LinIneq::from_terms(diff.coeffs, rhs);
         if prove_farkas(facts, state, &ineq).is_some() {
             return true;
         }

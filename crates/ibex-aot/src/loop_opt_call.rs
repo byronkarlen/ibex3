@@ -56,24 +56,34 @@ pub fn is_pure_numeric_leaf(fa: &FuncAnalysis) -> bool {
     if !fa.is_fast_leaf || fa.meta.num_params > 3 {
         return false;
     }
-    let mut num_regs = [false; 24];
-    for slot in num_regs.iter_mut().take(fa.meta.num_params as usize) {
-        *slot = true;
-    }
-    // Straight-line or forward-branching pure numeric body with zero heap/upval/global reads.
+    let mut cur_mask: u32 = if fa.meta.num_params == 0 {
+        0
+    } else {
+        (1u32 << fa.meta.num_params) - 1
+    };
+    let mut join_masks: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
     let mut has_ret = false;
     let mut prev_uncond_term = false;
     for inst in &fa.insts {
         if fa.label_pcs.contains(&inst.pc) {
-            prev_uncond_term = false;
+            match (prev_uncond_term, join_masks.get(&inst.pc).copied()) {
+                (true, Some(jm)) => {
+                    cur_mask = jm;
+                    prev_uncond_term = false;
+                }
+                (true, None) => continue, // unreachable label
+                (false, Some(jm)) => cur_mask &= jm,
+                (false, None) => {}
+            }
         }
         if prev_uncond_term {
-            // Skip unreachable trailing `RetUndef`.
+            // Skip unreachable trailing instructions.
             continue;
         }
+        let has_reg = |m: u32, r: u8| (r as usize) < 24 && (m & (1u32 << r)) != 0;
         match inst.op {
             DecodedOp::Ret(r) => {
-                if !num_regs.get(r as usize).copied().unwrap_or(false) {
+                if !has_reg(cur_mask, r) {
                     return false;
                 }
                 has_ret = true;
@@ -81,24 +91,19 @@ pub fn is_pure_numeric_leaf(fa: &FuncAnalysis) -> bool {
             }
             DecodedOp::RetUndef => return false,
             DecodedOp::Mov { dst, src } => {
-                if !num_regs.get(src as usize).copied().unwrap_or(false) {
+                if !has_reg(cur_mask, src) || (dst as usize) >= 24 {
                     return false;
                 }
-                if (dst as usize) < num_regs.len() {
-                    num_regs[dst as usize] = true;
-                } else {
-                    return false;
-                }
+                cur_mask |= 1u32 << dst;
             }
             DecodedOp::LoadZero(dst)
             | DecodedOp::LoadI8 { dst, .. }
             | DecodedOp::LoadI32 { dst, .. }
             | DecodedOp::LoadConstF64 { dst, .. } => {
-                if (dst as usize) < num_regs.len() {
-                    num_regs[dst as usize] = true;
-                } else {
+                if (dst as usize) >= 24 {
                     return false;
                 }
+                cur_mask |= 1u32 << dst;
             }
             DecodedOp::Add { dst, a, b }
             | DecodedOp::AddN { dst, a, b }
@@ -115,29 +120,28 @@ pub fn is_pure_numeric_leaf(fa: &FuncAnalysis) -> bool {
             | DecodedOp::Shl { dst, a, b }
             | DecodedOp::Shr { dst, a, b }
             | DecodedOp::UShr { dst, a, b } => {
-                if !num_regs.get(a as usize).copied().unwrap_or(false)
-                    || !num_regs.get(b as usize).copied().unwrap_or(false)
-                    || (dst as usize) >= num_regs.len()
-                {
+                if !has_reg(cur_mask, a) || !has_reg(cur_mask, b) || (dst as usize) >= 24 {
                     return false;
                 }
-                num_regs[dst as usize] = true;
+                cur_mask |= 1u32 << dst;
             }
             DecodedOp::Neg { dst, src }
             | DecodedOp::BitNot { dst, src }
             | DecodedOp::AddI8N { dst, src, .. }
             | DecodedOp::BitAndI8N { dst, src, .. } => {
-                if !num_regs.get(src as usize).copied().unwrap_or(false)
-                    || (dst as usize) >= num_regs.len()
-                {
+                if !has_reg(cur_mask, src) || (dst as usize) >= 24 {
                     return false;
                 }
-                num_regs[dst as usize] = true;
+                cur_mask |= 1u32 << dst;
             }
             DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => {
                 if target <= inst.pc {
                     return false;
                 }
+                join_masks
+                    .entry(target)
+                    .and_modify(|m| *m &= cur_mask)
+                    .or_insert(cur_mask);
                 prev_uncond_term = true;
             }
             DecodedOp::JLess { a, b, target }
@@ -145,12 +149,13 @@ pub fn is_pure_numeric_leaf(fa: &FuncAnalysis) -> bool {
             | DecodedOp::JLeN { a, b, target }
             | DecodedOp::JStrictEq { a, b, target }
             | DecodedOp::JStrictNeq { a, b, target } => {
-                if target <= inst.pc
-                    || !num_regs.get(a as usize).copied().unwrap_or(false)
-                    || !num_regs.get(b as usize).copied().unwrap_or(false)
-                {
+                if target <= inst.pc || !has_reg(cur_mask, a) || !has_reg(cur_mask, b) {
                     return false;
                 }
+                join_masks
+                    .entry(target)
+                    .and_modify(|m| *m &= cur_mask)
+                    .or_insert(cur_mask);
             }
             _ => return false,
         }
@@ -347,9 +352,9 @@ pub fn emit_pure_int_leaf(
     let _ = writeln!(out, "    (void)_p0; (void)_p1; (void)_p2;");
     for r in 0..nregs {
         if r < fa.meta.num_params as usize {
-            let _ = writeln!(out, "    int64_t _i{r} = _p{r};");
+            let _ = writeln!(out, "    int64_t _i{r} = _p{r}; (void)_i{r};");
         } else {
-            let _ = writeln!(out, "    int64_t _i{r} = 0;");
+            let _ = writeln!(out, "    int64_t _i{r} = 0; (void)_i{r};");
         }
     }
     for inst in &fa.insts {
@@ -956,13 +961,13 @@ pub(crate) fn emit_call_leaf_loop(
             );
         }
         LoopTargetSource::Global { ic_idx, .. } => {
-            let _ = writeln!(out, "                {{ const uint8_t *_go = cage + vm->global_obj; uint32_t _gsh; memcpy(&_gsh, _go + 4u, 4);");
+            let _ = writeln!(out, "                {{ const uint8_t *_go = cage + vm->global_obj; uint32_t _gm, _gsh; memcpy(&_gm, _go, 4); memcpy(&_gsh, _go + 4u, 4);");
             let _ = writeln!(out, "                  const Pic4 *_gpic = &ics[{ic_idx}u];");
             let _ = writeln!(out, "                  for (uint32_t _pi = 0u; _pi < 4u; _pi++) {{");
             let _ = writeln!(out, "                      if (_gpic->entries[_pi].shape_id == _gsh) {{");
             let _ = writeln!(out, "                          uint32_t _pk = _gpic->entries[_pi].kind_epoch & 0xffu; uint32_t _ps = _gpic->entries[_pi].slot;");
-            let _ = writeln!(out, "                          if (_pk == PIC_OWN_INLINE) {{ uint32_t _sv; memcpy(&_sv, _go + 16u + (size_t)_ps * 4u, 4); _cl_tgt = unpack_sv(cage, _sv); }}");
-            let _ = writeln!(out, "                          else if (_pk == PIC_OWN_OVERFLOW) {{ uint32_t _ov; memcpy(&_ov, _go + 8u, 4); if (_ov != 0u) {{ uint32_t _sv; memcpy(&_sv, cage + _ov + 16u + (size_t)_ps * 4u, 4); _cl_tgt = unpack_sv(cage, _sv); }} }}");
+            let _ = writeln!(out, "                          if (_pk == PIC_OWN_INLINE) {{ (void)inline_read_own_slot(cage, _go, _gm >> 16, _ps, &_cl_tgt); }}");
+            let _ = writeln!(out, "                          else if (_pk == PIC_OWN_OVERFLOW) {{ (void)inline_read_own_slot(cage, _go, _gm >> 16, _gpic->entries[_pi].aux_u32 + _ps, &_cl_tgt); }}");
             let _ = writeln!(out, "                          break;");
             let _ = writeln!(out, "                      }}");
             let _ = writeln!(out, "                  }} }}");
@@ -1000,7 +1005,7 @@ pub(crate) fn emit_call_leaf_loop(
             );
             let _ = writeln!(
                 out,
-                "                              if (_pk == PIC_OWN_INLINE) {{ uint32_t _sv; memcpy(&_sv, _mo + 16u + (size_t)_ps * 4u, 4); _cl_cv = unpack_sv(cage, _sv); }}"
+                "                              if (_pk == PIC_OWN_INLINE) {{ (void)inline_read_own_slot(cage, _mo, _mm >> 16, _ps, &_cl_cv); }}"
             );
             let _ = writeln!(
                 out,
@@ -1080,9 +1085,9 @@ pub(crate) fn emit_call_leaf_loop(
                     continue;
                 }
                 if live_in_nums.contains(&r) {
-                    let _ = writeln!(out, "                                        int64_t _i{r} = (int64_t)_d{r};");
+                    let _ = writeln!(out, "                                        int64_t _i{r} = (int64_t)_d{r}; (void)_i{r};");
                 } else {
-                    let _ = writeln!(out, "                                        int64_t _i{r} = 0;");
+                    let _ = writeln!(out, "                                        int64_t _i{r} = 0; (void)_i{r};");
                 }
             }
             let _ = writeln!(out, "                                        for (uint32_t _k = 0u; _k < _chunk; _k++) {{");

@@ -168,10 +168,6 @@ pub struct LinForm {
 }
 
 impl LinForm {
-    pub(crate) fn add(&self, other: &Self, sign: i128) -> Self {
-        self.checked_add(other, sign).unwrap_or_default()
-    }
-
     pub(crate) fn checked_add(&self, other: &Self, sign: i128) -> Option<Self> {
         let mut coeffs = self.coeffs.clone();
         for (&v, &c) in &other.coeffs {
@@ -187,10 +183,6 @@ impl LinForm {
             coeffs,
             constant: self.constant.checked_add(cdelta)?,
         })
-    }
-
-    pub(crate) fn scale(&self, k: i128) -> Self {
-        self.checked_scale(k).unwrap_or_default()
     }
 
     pub(crate) fn checked_scale(&self, k: i128) -> Option<Self> {
@@ -287,29 +279,34 @@ pub(crate) fn eval_lin_form(
         ExprKind::Bin { op, left, right } if matches!(op, BinOp::Add | BinOp::Sub) => {
             let lf = eval_lin_form(left, store, state, vmap)?;
             let rf = eval_lin_form(right, store, state, vmap)?;
-            let combined = lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 });
+            let combined = lf.checked_add(&rf, if *op == BinOp::Add { 1 } else { -1 })?;
             let (ll, lh) = eval_interval(left, state, vmap)?;
             let (rl, rh) = eval_interval(right, state, vmap)?;
             let (rlo, rhi) = if *op == BinOp::Add {
-                (ll + rl, lh + rh)
+                (ll.checked_add(rl)?, lh.checked_add(rh)?)
             } else {
-                (ll - rh, lh - rl)
+                (ll.checked_sub(rh)?, lh.checked_sub(rl)?)
             };
             let (tlo, thi) = ty_int_bounds(e.ty)?;
             let lo_ok = rlo >= tlo
-                || prove_farkas(
-                    store,
-                    state,
-                    &LinIneq::from_terms(combined.scale(-1).coeffs, combined.constant - tlo),
-                )
-                .is_some();
+                || combined
+                    .checked_scale(-1)
+                    .and_then(|neg| {
+                        let rhs = combined.constant.checked_sub(tlo)?;
+                        prove_farkas(store, state, &LinIneq::from_terms(neg.coeffs, rhs))
+                    })
+                    .is_some();
             let hi_ok = rhi <= thi
-                || prove_farkas(
-                    store,
-                    state,
-                    &LinIneq::from_terms(combined.coeffs.clone(), thi - combined.constant),
-                )
-                .is_some();
+                || thi
+                    .checked_sub(combined.constant)
+                    .and_then(|rhs| {
+                        prove_farkas(
+                            store,
+                            state,
+                            &LinIneq::from_terms(combined.coeffs.clone(), rhs),
+                        )
+                    })
+                    .is_some();
             if lo_ok && hi_ok {
                 Some(combined)
             } else {
@@ -326,7 +323,7 @@ pub(crate) fn eval_lin_form(
             let _ = spec_exact;
             let lf = eval_lin_form(left, store, state, vmap)?;
             let rf = eval_lin_form(right, store, state, vmap)?;
-            Some(lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 }))
+            lf.checked_add(&rf, if *op == BinOp::Add { 1 } else { -1 })
         }
         ExprKind::I53Bin {
             op: BinOp::Mul,
@@ -379,7 +376,7 @@ pub(crate) fn eval_lin_form(
     }
 }
 
-fn ty_int_bounds(ty: crate::types::Ty) -> Option<(i128, i128)> {
+pub(crate) fn ty_int_bounds(ty: crate::types::Ty) -> Option<(i128, i128)> {
     match ty {
         crate::types::Ty::I32 => Some((I32_MIN_128, I32_MAX_128)),
         crate::types::Ty::U32 => Some((0, U32_MAX_128)),
@@ -408,19 +405,20 @@ fn lin_form_fits_ty(
         return true;
     }
     let lo_ok = eval_interval(e, state, vmap).is_some_and(|(lo, _)| lo >= tlo)
-        || prove_farkas(
-            store,
-            state,
-            &LinIneq::from_terms(form.scale(-1).coeffs, form.constant - tlo),
-        )
-        .is_some();
+        || form
+            .checked_scale(-1)
+            .and_then(|neg| {
+                let rhs = form.constant.checked_sub(tlo)?;
+                prove_farkas(store, state, &LinIneq::from_terms(neg.coeffs, rhs))
+            })
+            .is_some();
     let hi_ok = eval_interval(e, state, vmap).is_some_and(|(_, hi)| hi <= thi)
-        || prove_farkas(
-            store,
-            state,
-            &LinIneq::from_terms(form.coeffs.clone(), thi - form.constant),
-        )
-        .is_some();
+        || thi
+            .checked_sub(form.constant)
+            .and_then(|rhs| {
+                prove_farkas(store, state, &LinIneq::from_terms(form.coeffs.clone(), rhs))
+            })
+            .is_some();
     lo_ok && hi_ok
 }
 
@@ -534,22 +532,45 @@ impl LinFactStore {
                 ) else {
                     return;
                 };
-                let diff = lf.add(&rf, -1); // `lhs - rhs`
+                let Some(diff) = lf.checked_add(&rf, -1) else {
+                    return;
+                }; // `lhs - rhs`
                 match eff_op {
-                    BinOp::Le => self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant)),
-                    BinOp::Lt => self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant - 1)),
+                    BinOp::Le => {
+                        if let Some(rhs) = diff.constant.checked_neg() {
+                            self.add_fact(LinIneq::from_terms(diff.coeffs, rhs));
+                        }
+                    }
+                    BinOp::Lt => {
+                        if let Some(rhs) =
+                            diff.constant.checked_neg().and_then(|c| c.checked_sub(1))
+                        {
+                            self.add_fact(LinIneq::from_terms(diff.coeffs, rhs));
+                        }
+                    }
                     BinOp::Ge => {
-                        let neg = diff.scale(-1);
-                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant));
+                        if let Some(neg) = diff.checked_scale(-1)
+                            && let Some(rhs) = neg.constant.checked_neg()
+                        {
+                            self.add_fact(LinIneq::from_terms(neg.coeffs, rhs));
+                        }
                     }
                     BinOp::Gt => {
-                        let neg = diff.scale(-1);
-                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant - 1));
+                        if let Some(neg) = diff.checked_scale(-1)
+                            && let Some(rhs) =
+                                neg.constant.checked_neg().and_then(|c| c.checked_sub(1))
+                        {
+                            self.add_fact(LinIneq::from_terms(neg.coeffs, rhs));
+                        }
                     }
                     BinOp::Eq => {
-                        let neg = diff.scale(-1);
-                        self.add_fact(LinIneq::from_terms(diff.coeffs, -diff.constant));
-                        self.add_fact(LinIneq::from_terms(neg.coeffs, -neg.constant));
+                        if let Some(neg) = diff.checked_scale(-1)
+                            && let Some(r1) = diff.constant.checked_neg()
+                            && let Some(r2) = neg.constant.checked_neg()
+                        {
+                            self.add_fact(LinIneq::from_terms(diff.coeffs, r1));
+                            self.add_fact(LinIneq::from_terms(neg.coeffs, r2));
+                        }
                     }
                     _ => {}
                 }
@@ -863,18 +884,23 @@ pub(crate) fn prove_farkas_or_2d_index(
     // 2. Try general multi-variable linear Farkas certificate!
     let form = eval_lin_form(index, store, dbm, vmap)?;
     // Lower bound: `index >= 0` -> `-index <= 0` (`-coeffs <= constant`).
-    let lo_ok = eval_interval(index, dbm, vmap).is_some_and(|(lo, _)| lo >= 0) || {
-        let neg = form.scale(-1);
-        let lo_goal = LinIneq::from_terms(neg.coeffs, -neg.constant);
-        prove_farkas(store, dbm, &lo_goal).is_some()
-    };
+    let lo_ok = eval_interval(index, dbm, vmap).is_some_and(|(lo, _)| lo >= 0)
+        || form
+            .checked_scale(-1)
+            .and_then(|neg| {
+                let rhs = neg.constant.checked_neg()?;
+                prove_farkas(store, dbm, &LinIneq::from_terms(neg.coeffs, rhs))
+            })
+            .is_some();
     if !lo_ok {
         return None;
     }
     // Upper bound: `index + width <= buf.length` -> `index - buf.length <= -width`.
     let mut u_coeffs = form.coeffs.clone();
-    *u_coeffs.entry(len_v).or_insert(0) -= 1;
-    let hi_goal = LinIneq::from_terms(u_coeffs, -(width as i128) - form.constant);
+    let entry = u_coeffs.entry(len_v).or_insert(0);
+    *entry = entry.checked_sub(1)?;
+    let hi_rhs = (-(width as i128)).checked_sub(form.constant)?;
+    let hi_goal = LinIneq::from_terms(u_coeffs, hi_rhs);
     let cert = prove_farkas(store, dbm, &hi_goal)?;
     let desc = cert.format_human(&vmap.names);
     Some((desc, Some(cert)))
@@ -986,11 +1012,14 @@ pub(crate) fn prove_farkas_buf_bytes(
 
     let form = eval_lin_form(offset, store, dbm, vmap)?;
     // Lower bound: `offset >= 0`.
-    let lo_ok = eval_interval(offset, dbm, vmap).is_some_and(|(lo, _)| lo >= 0) || {
-        let neg = form.scale(-1);
-        let lo_goal = LinIneq::from_terms(neg.coeffs, -neg.constant);
-        prove_farkas(store, dbm, &lo_goal).is_some()
-    };
+    let lo_ok = eval_interval(offset, dbm, vmap).is_some_and(|(lo, _)| lo >= 0)
+        || form
+            .checked_scale(-1)
+            .and_then(|neg| {
+                let rhs = neg.constant.checked_neg()?;
+                prove_farkas(store, dbm, &LinIneq::from_terms(neg.coeffs, rhs))
+            })
+            .is_some();
     if !lo_ok {
         return None;
     }
@@ -998,7 +1027,7 @@ pub(crate) fn prove_farkas_buf_bytes(
     // Fast DBM path: constant offset `c` + `src.length - buf.length <= -c`.
     if form.coeffs.is_empty() {
         if let Some(d) = dbm.diff_upper(src_len_v, len_v)
-            && d + form.constant <= 0
+            && d.checked_add(form.constant).is_some_and(|s| s <= 0)
         {
             return Some((
                 format!(
@@ -1009,7 +1038,7 @@ pub(crate) fn prove_farkas_buf_bytes(
             ));
         }
         if let (Some(bl_lo), (_, Some(sl_hi))) = (dbm.bounds(len_v).0, dbm.bounds(src_len_v))
-            && form.constant + sl_hi <= bl_lo
+            && form.constant.checked_add(sl_hi).is_some_and(|s| s <= bl_lo)
         {
             return Some((
                 format!("fmt-const:{}+{sl_hi}<={bl_lo}", form.constant),
@@ -1020,9 +1049,11 @@ pub(crate) fn prove_farkas_buf_bytes(
 
     // General multi-variable Farkas path: `offset + src.length - buf.length <= 0`.
     let mut u_coeffs = form.coeffs.clone();
-    *u_coeffs.entry(src_len_v).or_insert(0) += 1;
-    *u_coeffs.entry(len_v).or_insert(0) -= 1;
-    let hi_goal = LinIneq::from_terms(u_coeffs, -form.constant);
+    let e_src = u_coeffs.entry(src_len_v).or_insert(0);
+    *e_src = e_src.checked_add(1)?;
+    let e_len = u_coeffs.entry(len_v).or_insert(0);
+    *e_len = e_len.checked_sub(1)?;
+    let hi_goal = LinIneq::from_terms(u_coeffs, form.constant.checked_neg()?);
     let cert = prove_farkas(store, dbm, &hi_goal)?;
     let desc = cert.format_human(&vmap.names);
     Some((desc, Some(cert)))
@@ -1153,13 +1184,18 @@ pub(crate) fn apply_buf_format_assign(
             }
             if let Some(of) = off_form
                 && !of.coeffs.contains_key(&dv)
+                && let Some(neg) = of.checked_scale(-1)
             {
-                let mut hi_c = of.scale(-1).coeffs;
-                *hi_c.entry(dv).or_insert(0) += 1;
-                facts.add_fact(LinIneq::from_terms(hi_c, of.constant.saturating_add(max_w)));
-                let mut lo_c = of.coeffs;
-                *lo_c.entry(dv).or_insert(0) -= 1;
-                facts.add_fact(LinIneq::from_terms(lo_c, (-of.constant).saturating_sub(min_w)));
+                if let Some(hi_rhs) = of.constant.checked_add(max_w) {
+                    let mut hi_c = neg.coeffs;
+                    *hi_c.entry(dv).or_insert(0) += 1;
+                    facts.add_fact(LinIneq::from_terms(hi_c, hi_rhs));
+                }
+                if let Some(lo_rhs) = of.constant.checked_neg().and_then(|c| c.checked_sub(min_w)) {
+                    let mut lo_c = of.coeffs;
+                    *lo_c.entry(dv).or_insert(0) -= 1;
+                    facts.add_fact(LinIneq::from_terms(lo_c, lo_rhs));
+                }
             }
         }
         return;
@@ -1251,15 +1287,30 @@ pub(crate) fn apply_buf_format_assign(
             }
             if let Some(of) = off_form
                 && !of.coeffs.contains_key(&dv)
+                && let Some(neg) = of.checked_scale(-1)
             {
-                let mut hi_c = of.scale(-1).coeffs;
-                *hi_c.entry(dv).or_insert(0) += 1;
-                *hi_c.entry(slv).or_insert(0) -= 1;
-                facts.add_fact(LinIneq::from_terms(hi_c, of.constant));
-                let mut lo_c = of.coeffs;
-                *lo_c.entry(dv).or_insert(0) -= 1;
-                *lo_c.entry(slv).or_insert(0) += 1;
-                facts.add_fact(LinIneq::from_terms(lo_c, -of.constant));
+                let mut hi_c = neg.coeffs;
+                let e_dv = hi_c.entry(dv).or_insert(0);
+                if let Some(ndv) = e_dv.checked_add(1) {
+                    *e_dv = ndv;
+                    let e_slv = hi_c.entry(slv).or_insert(0);
+                    if let Some(nslv) = e_slv.checked_sub(1) {
+                        *e_slv = nslv;
+                        facts.add_fact(LinIneq::from_terms(hi_c, of.constant));
+                    }
+                }
+                if let Some(lo_rhs) = of.constant.checked_neg() {
+                    let mut lo_c = of.coeffs;
+                    let e_dv = lo_c.entry(dv).or_insert(0);
+                    if let Some(ndv) = e_dv.checked_sub(1) {
+                        *e_dv = ndv;
+                        let e_slv = lo_c.entry(slv).or_insert(0);
+                        if let Some(nslv) = e_slv.checked_add(1) {
+                            *e_slv = nslv;
+                            facts.add_fact(LinIneq::from_terms(lo_c, lo_rhs));
+                        }
+                    }
+                }
             }
         }
         return;

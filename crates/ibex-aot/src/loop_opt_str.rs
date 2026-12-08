@@ -352,8 +352,13 @@ pub fn emit_string_byte_loop(
             delta,
         } => {
             let cmp = if match_eq { "==" } else { "!=" };
+            let delta_i32 = delta as i32;
+            let abs_delta = delta_i32.unsigned_abs();
             let _ = writeln!(out, "                        double _dacc = u64_to_f64(r{acc});");
-            let _ = writeln!(out, "                        if (__builtin_expect(_dacc == _dacc && fabs(_dacc) < 4503599627370496.0, 1)) {{");
+            let _ = writeln!(
+                out,
+                "                        if (__builtin_expect(r{acc} != UINT64_C(0x8000000000000000) && floor(_dacc) == _dacc && fabs(_dacc) + (double)(_vlim - 1u - _vi) * (double){abs_delta}u <= 9007199254740992.0, 1)) {{"
+            );
             let _ = writeln!(out, "                            while (_vi + 1u < _vlim) {{");
             let _ = writeln!(out, "                                uint32_t _rem = (_vlim - 1u) - _vi;");
             let _ = writeln!(out, "                                uint32_t _chunk = _rem < budget ? _rem : budget;");
@@ -366,14 +371,14 @@ pub fn emit_string_byte_loop(
                 out,
                 "                                for (uint32_t _k = _vi; _k < _vend; _k++) {{ _cnt += (uint32_t)(_sdata[_k] {cmp} {needle}u); }}"
             );
-            let _ = writeln!(out, "                                _dacc += (double)_cnt * (double)({delta});");
+            let _ = writeln!(out, "                                if (_cnt != 0u) _dacc += (double)_cnt * (double)({delta_i32});");
             let _ = writeln!(out, "                                _vi = _vend;");
             let _ = writeln!(out, "                                budget -= _chunk;");
             let _ = writeln!(out, "                                if (__builtin_expect(budget == 0u, 0)) {{");
             let _ = writeln!(out, "                                    vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
             let _ = writeln!(out, "                                    budget = ibex_slow_budget(vm);");
             let _ = writeln!(out, "                                    if (__builtin_expect(budget == 0u, 0)) {{");
-            let _ = writeln!(out, "                                        r{ra} = f64_to_u64_no_nan((double)_vi);");
+            let _ = writeln!(out, "                                        r{ra} = f64_to_u64((double)_vi);");
             let _ = writeln!(out, "                                        r{acc} = f64_to_u64(_dacc);");
             emit_live_spill_line(
                 out,
@@ -394,7 +399,7 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                    if (!str_raw_view(vm, cage, _sc, _smeta, &_sdata, &_slen, &_sbytes) || _vlim > _slen) break;");
             let _ = writeln!(out, "                                }}");
             let _ = writeln!(out, "                            }}");
-            let _ = writeln!(out, "                            r{ra} = f64_to_u64_no_nan((double)_vi);");
+            let _ = writeln!(out, "                            r{ra} = f64_to_u64((double)_vi);");
             let _ = writeln!(out, "                            r{acc} = f64_to_u64(_dacc);");
             let _ = writeln!(out, "                        }}");
         }
@@ -419,8 +424,8 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                    vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
             let _ = writeln!(out, "                                    budget = ibex_slow_budget(vm);");
             let _ = writeln!(out, "                                    if (__builtin_expect(budget == 0u, 0)) {{");
-            let _ = writeln!(out, "                                        r{ra} = f64_to_u64_no_nan((double)_vi);");
-            let _ = writeln!(out, "                                        r{acc} = f64_to_u64_no_nan((double)(int32_t)_ih);");
+            let _ = writeln!(out, "                                        r{ra} = f64_to_u64((double)_vi);");
+            let _ = writeln!(out, "                                        r{acc} = f64_to_u64((double)(int32_t)_ih);");
             emit_live_spill_line(
                 out,
                 "                                        ",
@@ -440,8 +445,8 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                    if (!str_raw_view(vm, cage, _sc, _smeta, &_sdata, &_slen, &_sbytes) || _vlim > _slen) break;");
             let _ = writeln!(out, "                                }}");
             let _ = writeln!(out, "                            }}");
-            let _ = writeln!(out, "                            r{ra} = f64_to_u64_no_nan((double)_vi);");
-            let _ = writeln!(out, "                            r{acc} = f64_to_u64_no_nan((double)(int32_t)_ih);");
+            let _ = writeln!(out, "                            r{ra} = f64_to_u64((double)_vi);");
+            let _ = writeln!(out, "                            r{acc} = f64_to_u64((double)(int32_t)_ih);");
             let _ = writeln!(out, "                        }}");
         }
         StringByteKind::Reduce32 { op } => {
@@ -476,8 +481,8 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                    vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
             let _ = writeln!(out, "                                    budget = ibex_slow_budget(vm);");
             let _ = writeln!(out, "                                    if (__builtin_expect(budget == 0u, 0)) {{");
-            let _ = writeln!(out, "                                        r{ra} = f64_to_u64_no_nan((double)_vi);");
-            let _ = writeln!(out, "                                        r{acc} = f64_to_u64_no_nan((double)(int32_t)_ih);");
+            let _ = writeln!(out, "                                        r{ra} = f64_to_u64((double)_vi);");
+            let _ = writeln!(out, "                                        r{acc} = f64_to_u64((double)(int32_t)_ih);");
             emit_live_spill_line(
                 out,
                 "                                        ",
@@ -497,8 +502,8 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                    if (!str_raw_view(vm, cage, _sc, _smeta, &_sdata, &_slen, &_sbytes) || _vlim > _slen) break;");
             let _ = writeln!(out, "                                }}");
             let _ = writeln!(out, "                            }}");
-            let _ = writeln!(out, "                            r{ra} = f64_to_u64_no_nan((double)_vi);");
-            let _ = writeln!(out, "                            r{acc} = f64_to_u64_no_nan((double)(int32_t)_ih);");
+            let _ = writeln!(out, "                            r{ra} = f64_to_u64((double)_vi);");
+            let _ = writeln!(out, "                            r{acc} = f64_to_u64((double)(int32_t)_ih);");
             let _ = writeln!(out, "                        }}");
         }
         StringByteKind::CopyToTypedArray { dst_arr } => {
@@ -519,7 +524,7 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                            vm->fp = fp; vm->cur_ip = fm->code + {loop_top}u;");
             let _ = writeln!(out, "                                            budget = ibex_slow_budget(vm);");
             let _ = writeln!(out, "                                            if (__builtin_expect(budget == 0u, 0)) {{");
-            let _ = writeln!(out, "                                                r{ra} = f64_to_u64_no_nan((double)_vi);");
+            let _ = writeln!(out, "                                                r{ra} = f64_to_u64((double)_vi);");
             emit_live_spill_line(
                 out,
                 "                                                ",
@@ -540,7 +545,7 @@ pub fn emit_string_byte_loop(
             let _ = writeln!(out, "                                            if (!str_raw_view(vm, cage, _sc, _smeta, &_sdata, &_slen, &_sbytes) || _vlim > _slen || !ept_resolve_typed_array_rw(vm, _ao, &_dp, &_av) || _vlim > _av) break;");
             let _ = writeln!(out, "                                        }}");
             let _ = writeln!(out, "                                    }}");
-            let _ = writeln!(out, "                                    r{ra} = f64_to_u64_no_nan((double)_vi);");
+            let _ = writeln!(out, "                                    r{ra} = f64_to_u64((double)_vi);");
             let _ = writeln!(out, "                                }}");
             let _ = writeln!(out, "                            }}");
             let _ = writeln!(out, "                        }}");

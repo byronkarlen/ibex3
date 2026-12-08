@@ -1001,19 +1001,18 @@ pub(crate) fn prove_expr_in_range(
     }
     if let Some(form) = eval_lin_form(e, facts, state, vmap) {
         let lo_ok = iv.is_some_and(|(l, _)| l >= lo)
-            || prove_farkas(
-                facts,
-                state,
-                &LinIneq::from_terms(form.scale(-1).coeffs, form.constant - lo),
-            )
-            .is_some();
+            || form
+                .checked_scale(-1)
+                .and_then(|neg| {
+                    let rhs = form.constant.checked_sub(lo)?;
+                    prove_farkas(facts, state, &LinIneq::from_terms(neg.coeffs, rhs))
+                })
+                .is_some();
         let hi_ok = iv.is_some_and(|(_, h)| h <= hi)
-            || prove_farkas(
-                facts,
-                state,
-                &LinIneq::from_terms(form.coeffs, hi - form.constant),
-            )
-            .is_some();
+            || hi
+                .checked_sub(form.constant)
+                .and_then(|rhs| prove_farkas(facts, state, &LinIneq::from_terms(form.coeffs, rhs)))
+                .is_some();
         return lo_ok && hi_ok;
     }
     false

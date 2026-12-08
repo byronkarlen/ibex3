@@ -269,10 +269,15 @@ fn eval_immut_term(
         ExprKind::Un { op: UnOp::Neg, arg } => {
             let inner = eval_immut_term(arg, module, func, assigned_locals, vmap)?;
             if inner.var == 0 {
-                Some(LinVal {
-                    var: 0,
-                    off: inner.off.checked_neg()?,
-                })
+                if e.ty == Ty::U32 && inner.off != 0 {
+                    return None;
+                }
+                let neg = inner.off.checked_neg()?;
+                let (tlo, thi) = crate::verify_farkas::ty_int_bounds(e.ty)?;
+                if neg < tlo || neg > thi {
+                    return None;
+                }
+                Some(LinVal { var: 0, off: neg })
             } else {
                 None
             }

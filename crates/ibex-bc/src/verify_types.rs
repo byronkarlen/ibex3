@@ -689,14 +689,25 @@ fn analyze_fn_types(
                 Opcode::IterNext | Opcode::IterNext8 => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
                     check_js_val(state.get(ins[3] as usize), &mut my_demands)?;
-                    state.set(ins[1] as usize, RegType::Any);
                     let rel = if op == Opcode::IterNext {
                         i16::from_le_bytes([ins[4], ins[5]]) as isize
                     } else {
                         (ins[4] as i8) as isize
                     };
                     let tgt = ((pc as isize) + rel) as usize;
-                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                    // On the taken (`done`) edge, C dispatch & AOT jump WITHOUT writing `dst`.
+                    // Join the pre-write `state` into `tidx` so internal cells/uninit closures
+                    // in `dst` cannot be silently coerced to `RegType::Any` along the taken edge.
+                    join_into(
+                        decoded.pc_to_idx[tgt] as usize,
+                        &state,
+                        leader_states,
+                        leader_non_any,
+                        leader_visited,
+                        in_worklist,
+                        worklist,
+                    );
+                    state.set(ins[1] as usize, RegType::Any);
                 }
                 Opcode::NewCell => {
                     check_js_val(state.get(ins[2] as usize), &mut my_demands)?;
@@ -714,10 +725,10 @@ fn analyze_fn_types(
                     state.set(ins[1] as usize, RegType::Upval(ins[2]));
                 }
                 Opcode::GetUpvals => {
-                    let dst = ins[1];
-                    let start = ins[2];
-                    for i in 0..ins[3] {
-                        state.set((dst + i) as usize, RegType::Upval(start + i));
+                    let dst = ins[1] as usize;
+                    let start = ins[2] as usize;
+                    for i in 0..(ins[3] as usize) {
+                        state.set(dst + i, RegType::Upval((start + i) as u8));
                     }
                 }
                 Opcode::NewClosure

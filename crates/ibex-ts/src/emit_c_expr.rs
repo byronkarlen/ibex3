@@ -23,6 +23,7 @@ use crate::types::*;
 pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
     match &e.kind {
         ExprKind::Call { .. }
+        | ExprKind::CallParam { .. }
         | ExprKind::OpenSlab { .. }
         | ExprKind::NewTypedArray { .. }
         | ExprKind::NewValueArray { .. }
@@ -47,8 +48,24 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
                 || expr_may_trap_or_call(start, allow_unchecked)
                 || expr_may_trap_or_call(end, allow_unchecked)
         }
-        ExprKind::SlabAtField { slab, index, unchecked, .. }
-        | ExprKind::SlabRowRev { slab, index, unchecked, .. } => {
+        ExprKind::SlabAtField {
+            slab,
+            index,
+            unchecked,
+            range,
+            ..
+        } => {
+            !(allow_unchecked && *unchecked)
+                || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
+                || range.is_some()
+                || expr_may_trap_or_call(slab, allow_unchecked)
+                || expr_may_trap_or_call(index, allow_unchecked)
+        }
+        ExprKind::SlabRowRev {
+            slab,
+            index,
+            unchecked,
+        } => {
             !(allow_unchecked && *unchecked)
                 || expr_may_trap_or_call(slab, allow_unchecked)
                 || expr_may_trap_or_call(index, allow_unchecked)
@@ -122,10 +139,29 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
         }
         ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => {
+        | ExprKind::SimdOp { args, .. }
+        | ExprKind::FloatBits { args, .. }
+        | ExprKind::Closure { captures: args, .. } => {
             args.iter().any(|x| expr_may_trap_or_call(x, allow_unchecked))
         }
-        _ => false,
+        ExprKind::Wrap64Bin { left, right, .. } => {
+            expr_may_trap_or_call(left, allow_unchecked)
+                || expr_may_trap_or_call(right, allow_unchecked)
+        }
+        ExprKind::Bit64Un { arg, .. } => expr_may_trap_or_call(arg, allow_unchecked),
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => false,
     }
 }
 

@@ -170,7 +170,29 @@ pub fn check_and_certify_path_with_entry_src(
     strict_certify: bool,
 ) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
     let linked = link_module_path_with_entry_src(entry_path, entry_override).map_err(|d| (d, None))?;
-    match check_and_certify_with_report(&linked.entry_name, &linked.combined, strict_certify) {
+    check_and_certify_linked_with_report(&linked, strict_certify)
+}
+
+/// Check and certify a [`LinkedSource`] produced by [`link_module_path`], remapping diagnostics,
+/// spans, and `CertReport` entries back to original module files.
+pub fn check_and_certify_linked(
+    linked: &LinkedSource,
+    strict_certify: bool,
+) -> Result<CheckedModule, Vec<Diagnostic>> {
+    check_and_certify_linked_with_report(linked, strict_certify).map_err(|(diags, _)| diags)
+}
+
+/// Same as [`check_and_certify_linked`], preserving the remapped `CertReport` on failure.
+pub fn check_and_certify_linked_with_report(
+    linked: &LinkedSource,
+    strict_certify: bool,
+) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
+    match check_and_certify_with_report_inner(
+        &linked.entry_name,
+        &linked.combined,
+        strict_certify,
+        true,
+    ) {
         Ok(mut cm) => {
             linked.remap_module(&mut cm.module);
             linked.remap_report(&mut cm.report);
@@ -206,7 +228,17 @@ pub fn check_and_certify_with_report(
     src: &str,
     strict_certify: bool,
 ) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
-    let (maybe_module, mut type_diags) = check::check_source_with_partial(filename, src);
+    check_and_certify_with_report_inner(filename, src, strict_certify, false)
+}
+
+fn check_and_certify_with_report_inner(
+    filename: &str,
+    src: &str,
+    strict_certify: bool,
+    allow_mangled_imports: bool,
+) -> Result<CheckedModule, (Vec<Diagnostic>, Option<Box<CertReport>>)> {
+    let (maybe_module, mut type_diags) =
+        check::check_source_with_partial(filename, src, allow_mangled_imports);
     let Some(mut module) = maybe_module else {
         return Err((type_diags, None));
     };
@@ -284,6 +316,8 @@ mod v0105_tests;
 #[cfg(test)]
 mod v0107_tests;
 #[cfg(test)]
+mod v0108_tests;
+#[cfg(test)]
 mod v01010_tests;
 #[cfg(test)]
 mod v011_tests;
@@ -307,3 +341,5 @@ mod v012_std_tests;
 mod v013_profiles_tests;
 #[cfg(test)]
 mod v013_struct_view_tests;
+#[cfg(test)]
+mod pass12_tests;

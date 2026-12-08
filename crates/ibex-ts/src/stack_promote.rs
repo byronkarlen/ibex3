@@ -11,7 +11,7 @@ use crate::certify_scan::scan_stmts_alloc_calls;
 use crate::diag::DiagBag;
 use crate::ir::*;
 use crate::trap::compute_recursive_fns;
-use crate::types::FnId;
+use crate::types::{FnId, Ty, TypeArena};
 
 pub(crate) const FRAME_STACK_MAX_BYTES: u32 = 16_384;
 pub(crate) const RECURSIVE_FIXED_MAX_BYTES: u32 = 256;
@@ -140,7 +140,15 @@ pub(crate) fn promote_stack_arrays_and_check_budgets(module: &mut Module, diags:
             if byte_size > SCRATCH_MAX_BYTES {
                 continue;
             }
-            if local_root_escapes(f, *local, &global_roots, &roots, &mutated, &ret_summaries) {
+            if local_root_escapes(
+                f,
+                *local,
+                &module.types,
+                &global_roots,
+                &roots,
+                &mutated,
+                &ret_summaries,
+            ) {
                 continue;
             }
             candidates.push((i, s_idx, byte_size));
@@ -366,10 +374,32 @@ fn compute_dag_max_stack(
     memo.into_iter().map(|v| v.unwrap_or(0)).collect()
 }
 
+/// True if `ty` is or transitively contains a borrowed buffer/view (`StrSlice`, `BytesView`,
+/// `TypedArray`, `SlabView`) that could carry a dangling pointer to a stack-promoted buffer.
+fn ty_contains_view(ty: Ty, types: &TypeArena) -> bool {
+    match ty {
+        Ty::StrSlice | Ty::BytesView | Ty::TypedArray(_) | Ty::SlabView(_) => true,
+        Ty::ValueArray(elem) => ty_contains_view(elem.ty(), types),
+        Ty::Struct(sid) => types
+            .struct_def(sid)
+            .fields
+            .iter()
+            .any(|f| ty_contains_view(f.ty, types)),
+        Ty::Union(uid) => types
+            .union_def(uid)
+            .arms
+            .iter()
+            .any(|a| ty_contains_view(Ty::Struct(a.struct_id), types)),
+        Ty::FixedArray(fa_id, _) => ty_contains_view(types.fixed_array_def(fa_id).elem, types),
+        _ => false,
+    }
+}
+
 /// Sound interprocedural escape check for `BufRoot::Fresh(target)` (`LLP 0020.014 §3.1(5)`).
 fn local_root_escapes(
     func: &Function,
     target: LocalId,
+    types: &TypeArena,
     global_roots: &[RootSet],
     roots: &BTreeMap<LocalId, RootSet>,
     mutated: &BTreeSet<LocalId>,
@@ -383,6 +413,7 @@ fn local_root_escapes(
         func: &Function,
         target: LocalId,
         root: BufRoot,
+        types: &TypeArena,
         global_roots: &[RootSet],
         roots: &BTreeMap<LocalId, RootSet>,
         mutated: &BTreeSet<LocalId>,
@@ -398,7 +429,7 @@ fn local_root_escapes(
                             return true;
                         }
                     }
-                    if walk_expr(v, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(v, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
@@ -411,7 +442,7 @@ fn local_root_escapes(
                             return true;
                         }
                     }
-                    if walk_expr(value, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(value, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
@@ -424,74 +455,74 @@ fn local_root_escapes(
                             return true;
                         }
                     }
-                    if walk_expr(init, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(init, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
                 Stmt::IndexAssign { buf, index, value, .. }
                 | Stmt::BinaryWrite { buf, offset: index, value, .. }
                 | Stmt::SimdStore { buf, index, value, .. } => {
-                    if walk_expr(buf, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_expr(index, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_expr(value, func, global_roots, roots, mutated, ret_summaries, carries)
+                    if walk_expr(buf, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_expr(index, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_expr(value, func, types, global_roots, roots, mutated, ret_summaries, carries)
                     {
                         return true;
                     }
                 }
                 Stmt::If { cond, then_body, else_body, .. } => {
-                    if walk_expr(cond, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_stmts(then_body, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_stmts(else_body, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
+                    if walk_expr(cond, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_stmts(then_body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_stmts(else_body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries)
                     {
                         return true;
                     }
                 }
                 Stmt::While { cond, body, .. } => {
-                    if walk_expr(cond, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_stmts(body, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
+                    if walk_expr(cond, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_stmts(body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries)
                     {
                         return true;
                     }
                 }
                 Stmt::ForCounted(cf) => {
-                    if walk_expr(&cf.init, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_expr(&cf.limit, func, global_roots, roots, mutated, ret_summaries, carries)
-                        || walk_stmts(&cf.body, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
+                    if walk_expr(&cf.init, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_expr(&cf.limit, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                        || walk_stmts(&cf.body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries)
                     {
                         return true;
                     }
                 }
                 Stmt::SwitchUnion { arms, default_body, .. } => {
                     for a in arms {
-                        if walk_stmts(&a.body, func, target, root, global_roots, roots, mutated, ret_summaries, carries) {
+                        if walk_stmts(&a.body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries) {
                             return true;
                         }
                     }
-                    if walk_stmts(default_body, func, target, root, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_stmts(default_body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
                 Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
-                    if walk_expr(scrutinee, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(scrutinee, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                     for (_, b) in arms {
-                        if walk_stmts(b, func, target, root, global_roots, roots, mutated, ret_summaries, carries) {
+                        if walk_stmts(b, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries) {
                             return true;
                         }
                     }
-                    if walk_stmts(default_body, func, target, root, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_stmts(default_body, func, target, root, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
                 Stmt::ExprStmt { expr, .. } | Stmt::Fail { code: expr, .. } => {
-                    if walk_expr(expr, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(expr, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
                 Stmt::Print { args, .. } => {
                     for a in args {
-                        if walk_expr(a, func, global_roots, roots, mutated, ret_summaries, carries) {
+                        if walk_expr(a, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                             return true;
                         }
                     }
@@ -505,9 +536,11 @@ fn local_root_escapes(
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_expr(
         e: &Expr,
         func: &Function,
+        types: &TypeArena,
         global_roots: &[RootSet],
         roots: &BTreeMap<LocalId, RootSet>,
         mutated: &BTreeSet<LocalId>,
@@ -515,7 +548,9 @@ fn local_root_escapes(
         carries: &dyn Fn(&RootSet) -> bool,
     ) -> bool {
         match &e.kind {
-            ExprKind::StructLit { fields, .. } | ExprKind::UnionLit { fields, .. } => {
+            ExprKind::StructLit { fields, .. }
+            | ExprKind::UnionLit { fields, .. }
+            | ExprKind::FixedArrayLit { elems: fields, .. } => {
                 for f in fields {
                     if f.ty.is_buffer() {
                         let rs = expr_buf_roots(f, func, global_roots, roots, mutated, ret_summaries);
@@ -523,11 +558,21 @@ fn local_root_escapes(
                             return true;
                         }
                     }
-                    if walk_expr(f, func, global_roots, roots, mutated, ret_summaries, carries) {
+                    if walk_expr(f, func, types, global_roots, roots, mutated, ret_summaries, carries) {
                         return true;
                     }
                 }
                 false
+            }
+            ExprKind::FixedArrayRepeat { fill: arg, .. }
+            | ExprKind::FixedArrayInit { body: arg, .. } => {
+                if arg.ty.is_buffer() {
+                    let rs = expr_buf_roots(arg, func, global_roots, roots, mutated, ret_summaries);
+                    if carries(&rs) {
+                        return true;
+                    }
+                }
+                walk_expr(arg, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }
             ExprKind::ValueArrayPush { arr, value } => {
                 if value.ty.is_buffer() {
@@ -536,8 +581,8 @@ fn local_root_escapes(
                         return true;
                     }
                 }
-                walk_expr(arr, func, global_roots, roots, mutated, ret_summaries, carries)
-                    || walk_expr(value, func, global_roots, roots, mutated, ret_summaries, carries)
+                walk_expr(arr, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                    || walk_expr(value, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }
             ExprKind::Closure { captures, .. } => captures.iter().any(|c| {
                 if c.ty.is_buffer() {
@@ -546,16 +591,39 @@ fn local_root_escapes(
                         return true;
                     }
                 }
-                walk_expr(c, func, global_roots, roots, mutated, ret_summaries, carries)
+                walk_expr(c, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }),
-            ExprKind::Call { args, .. }
-            | ExprKind::CallParam { args, .. }
-            | ExprKind::Math { args, .. }
+            ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } => {
+                let passes_target = args.iter().any(|a| {
+                    a.ty.is_buffer()
+                        && carries(&expr_buf_roots(
+                            a,
+                            func,
+                            global_roots,
+                            roots,
+                            mutated,
+                            ret_summaries,
+                        ))
+                });
+                if passes_target {
+                    if ty_contains_view(e.ty, types) {
+                        return true;
+                    }
+                    if args.iter().any(|a| {
+                        matches!(a.ty, Ty::ValueArray(el) if ty_contains_view(el.ty(), types))
+                    }) {
+                        return true;
+                    }
+                }
+                args.iter()
+                    .any(|a| walk_expr(a, func, types, global_roots, roots, mutated, ret_summaries, carries))
+            }
+            ExprKind::Math { args, .. }
             | ExprKind::FloatBits { args, .. }
             | ExprKind::StrOp { args, .. }
-            | ExprKind::FixedArrayLit { elems: args, .. } => args
+            | ExprKind::SimdOp { args, .. } => args
                 .iter()
-                .any(|a| walk_expr(a, func, global_roots, roots, mutated, ret_summaries, carries)),
+                .any(|a| walk_expr(a, func, types, global_roots, roots, mutated, ret_summaries, carries)),
             ExprKind::Bin { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
@@ -563,9 +631,10 @@ fn local_root_escapes(
             | ExprKind::IndexGet { buf: left, index: right, .. }
             | ExprKind::SlabAtField { slab: left, index: right, .. }
             | ExprKind::SlabRowRev { slab: left, index: right, .. }
-            | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-                walk_expr(left, func, global_roots, roots, mutated, ret_summaries, carries)
-                    || walk_expr(right, func, global_roots, roots, mutated, ret_summaries, carries)
+            | ExprKind::BinaryRead { buf: left, offset: right, .. }
+            | ExprKind::SimdLoad { buf: left, index: right, .. } => {
+                walk_expr(left, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                    || walk_expr(right, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }
             ExprKind::Un { arg, .. }
             | ExprKind::Bit64Un { arg, .. }
@@ -579,11 +648,9 @@ fn local_root_escapes(
             | ExprKind::NewValueArray { initial_cap: arg, .. }
             | ExprKind::ValueArrayPop { arr: arg }
             | ExprKind::ValueArrayClear { arr: arg }
-            | ExprKind::FixedArrayRepeat { fill: arg, .. }
-            | ExprKind::FixedArrayInit { body: arg, .. }
             | ExprKind::Old(arg)
             | ExprKind::RangedCheck { expr: arg, .. } => {
-                walk_expr(arg, func, global_roots, roots, mutated, ret_summaries, carries)
+                walk_expr(arg, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }
             ExprKind::Ternary { cond, then_expr, else_expr }
             | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
@@ -592,11 +659,23 @@ fn local_root_escapes(
             | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
             | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
             | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
-                walk_expr(cond, func, global_roots, roots, mutated, ret_summaries, carries)
-                    || walk_expr(then_expr, func, global_roots, roots, mutated, ret_summaries, carries)
-                    || walk_expr(else_expr, func, global_roots, roots, mutated, ret_summaries, carries)
+                walk_expr(cond, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                    || walk_expr(then_expr, func, types, global_roots, roots, mutated, ret_summaries, carries)
+                    || walk_expr(else_expr, func, types, global_roots, roots, mutated, ret_summaries, carries)
             }
-            _ => false,
+            ExprKind::LitF64(_)
+            | ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::LitI64(_)
+            | ExprKind::LitU64(_)
+            | ExprKind::LitBool(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::BytesLit(_)
+            | ExprKind::ConstTable(_)
+            | ExprKind::FnRef(_)
+            | ExprKind::ResultVal => false,
         }
     }
 
@@ -605,6 +684,7 @@ fn local_root_escapes(
         func,
         target,
         root,
+        types,
         global_roots,
         roots,
         mutated,

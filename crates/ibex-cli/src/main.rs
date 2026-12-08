@@ -522,7 +522,11 @@ fn main() {
             process::exit(EXIT_OK);
         }
         Ok(CliAction::Version) => {
-            println!("ibex3 {} (ibc v1)", env!("CARGO_PKG_VERSION"));
+            println!(
+                "ibex3 {} (ibc v{})",
+                env!("CARGO_PKG_VERSION"),
+                ibex_bc::format::IBC_VERSION
+            );
             process::exit(EXIT_OK);
         }
         Ok(CliAction::Run(opts)) => opts,

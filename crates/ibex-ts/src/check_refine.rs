@@ -784,7 +784,7 @@ impl Checker {
         // cannot silently collide with an entry-module struct name.
         let mut struct_pub_owners: HashMap<String, StructId> = HashMap::default();
         for s in &module.types.structs {
-            if !s.is_internal_only && !s.is_skolem && !s.name.starts_with("ibxm_") {
+            if !s.is_skolem && !s.name.starts_with("ibxm_") {
                 struct_pub_owners.insert(s.name.clone(), s.id);
             }
         }
@@ -816,7 +816,7 @@ impl Checker {
 
         let mut union_pub_owners: HashMap<String, UnionId> = HashMap::default();
         for u in &module.types.unions {
-            if !u.is_internal_only && !u.name.starts_with("ibxm_") {
+            if !u.name.starts_with("ibxm_") {
                 union_pub_owners.insert(u.name.clone(), u.id);
             }
         }

@@ -429,6 +429,7 @@ globalThis.aotRes = countedLoop(40000) + branchyLoop(40000);
             embed_abi_header: true,
             symbol_prefix: "real_aot".to_owned(),
             compile_mask: Some(compile_mask),
+            ..Default::default()
         },
     )
     .expect("emit_c_module_with_options failed");

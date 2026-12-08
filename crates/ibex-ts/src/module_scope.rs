@@ -227,6 +227,7 @@ impl<'a> ScopeRewriter<'a> {
     }
 
     fn resolve_val_rewrite(&mut self, name: &str, span: u32) -> Option<String> {
+        self.check_reserved(name, span);
         if self.is_local_val(name) {
             return None;
         }
@@ -252,6 +253,7 @@ impl<'a> ScopeRewriter<'a> {
     }
 
     fn resolve_ty_rewrite(&mut self, name: &str, span: u32) -> Option<String> {
+        self.check_reserved(name, span);
         if self.is_local_ty(name) {
             return None;
         }

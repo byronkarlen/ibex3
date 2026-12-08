@@ -858,12 +858,12 @@ impl Checker {
         let start = self.check_arg(&args[0], Some(Ty::I32), ctx);
         let start_label = if allow_one { "`.subarray` start" } else { "`.slice` start" };
         let end_label = if allow_one { "`.subarray` end" } else { "`.slice` end" };
-        if !start.ty.is_int() && start.ty != Ty::Error {
+        if !start.ty.is_index_int() && start.ty != Ty::Error {
             self.expect_type(Ty::I32, start.ty, start.span, start_label);
         }
         let end = if let Some(arg1) = args.get(1) {
             let e = self.check_arg(arg1, Some(Ty::I32), ctx);
-            if !e.ty.is_int() && e.ty != Ty::Error {
+            if !e.ty.is_index_int() && e.ty != Ty::Error {
                 self.expect_type(Ty::I32, e.ty, e.span, end_label);
             }
             e

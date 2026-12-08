@@ -511,7 +511,16 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         args.aot_text_budget_kb
     };
 
+    let stdout_is_ibc =
+        !args.aot && args.output.as_deref() == Some(std::path::Path::new("-"));
     if args.aot_report || args.aot_report_json {
+        if stdout_is_ibc {
+            return Err(
+                "--aot-report/--aot-report-json cannot be combined with `-o -` (stdout carries binary .ibc)"
+                    .to_owned()
+                    .into(),
+            );
+        }
         let rep = ibex_aot::analyze_module_report(&bytes)?;
         if args.aot_report_json {
             println!("{}", rep.to_json());
@@ -592,6 +601,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
             }
         }
         if args.aot_text_report
+            && !stdout_is_ibc
             && let Some(report) = selective_report
         {
             print!("{}", report.format_report());
@@ -624,7 +634,11 @@ fn main() -> ExitCode {
     match arguments(raw_args) {
         Ok(Some(args)) => {
             if args.show_version {
-                println!("ibex3c {} (ibc v1)", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "ibex3c {} (ibc v{})",
+                    env!("CARGO_PKG_VERSION"),
+                    ibex_bc::format::IBC_VERSION
+                );
                 return ExitCode::SUCCESS;
             }
             let diag_json = args.diagnostics_json;

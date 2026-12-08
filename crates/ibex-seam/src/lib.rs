@@ -127,7 +127,7 @@ impl From<OutOfMemory> for SeamError {
     }
 }
 
-fn try_register_record_shape(
+pub(crate) fn try_register_record_shape(
     vm: &mut Vm,
     fields: &[(String, ContractShape)],
     path: &str,

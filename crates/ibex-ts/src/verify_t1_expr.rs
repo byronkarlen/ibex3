@@ -156,23 +156,36 @@ impl<'a> FnVerifier<'a> {
                                 && eval_lin_form(left, &self.facts, state, self.vmap)
                                     .zip(eval_lin_form(right, &self.facts, state, self.vmap))
                                     .is_some_and(|(lf, rf)| {
-                                        let comb = lf.add(&rf, if *op == BinOp::Add { 1 } else { -1 });
+                                        let Some(comb) =
+                                            lf.checked_add(&rf, if *op == BinOp::Add { 1 } else { -1 })
+                                        else {
+                                            return false;
+                                        };
                                         let lo_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
                                             .is_some_and(|(l, _)| l >= tlo)
-                                            || prove_farkas(
-                                                &self.facts,
-                                                state,
-                                                &LinIneq::from_terms(comb.scale(-1).coeffs, comb.constant - tlo),
-                                            )
-                                            .is_some();
+                                            || comb
+                                                .checked_scale(-1)
+                                                .and_then(|neg| {
+                                                    let rhs = comb.constant.checked_sub(tlo)?;
+                                                    prove_farkas(
+                                                        &self.facts,
+                                                        state,
+                                                        &LinIneq::from_terms(neg.coeffs, rhs),
+                                                    )
+                                                })
+                                                .is_some();
                                         let hi_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
                                             .is_some_and(|(_, h)| h <= thi)
-                                            || prove_farkas(
-                                                &self.facts,
-                                                state,
-                                                &LinIneq::from_terms(comb.coeffs, thi - comb.constant),
-                                            )
-                                            .is_some();
+                                            || thi
+                                                .checked_sub(comb.constant)
+                                                .and_then(|rhs| {
+                                                    prove_farkas(
+                                                        &self.facts,
+                                                        state,
+                                                        &LinIneq::from_terms(comb.coeffs, rhs),
+                                                    )
+                                                })
+                                                .is_some();
                                         lo_ok && hi_ok
                                     })));
                     let (line, col) = self.diags.line_col(span);

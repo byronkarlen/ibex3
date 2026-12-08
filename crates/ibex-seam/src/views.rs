@@ -516,6 +516,17 @@ impl<'a> ArrayView<'a> {
         self.len == 0
     }
 
+    /// Number of physically backed dense elements in the array storage (`<= len()`).
+    /// When `backing_len() < len()`, the array is sparse / unbacked beyond `backing_len()`.
+    #[inline]
+    pub fn backing_len(&self) -> usize {
+        match self.storage {
+            ArrayStorage::Empty => 0,
+            ArrayStorage::Doubles(ds) => ds.len(),
+            ArrayStorage::Values(svs) => svs.len(),
+        }
+    }
+
     /// Read element at `idx`, returning `None` if `idx >= self.len()`.
     #[inline]
     pub fn get(&self, idx: usize) -> Option<Value> {

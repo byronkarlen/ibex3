@@ -622,7 +622,10 @@ export default take(a as any);
     .unwrap();
     let view = ibex_bc::verify_module_header(&ibc).unwrap();
     let dis = ibex_bc::disassemble_module(&view);
-    assert!(dis.contains("#404") || dis.contains("404"), "expected InternalThrowTypeError 404 in:\n{dis}");
+    assert!(
+        dis.contains("ThrowError") || dis.contains("#404") || dis.contains("404"),
+        "expected ThrowError / InternalThrowTypeError 404 in:\n{dis}"
+    );
     assert!(dis.contains("#408") || dis.contains("408"), "expected IsFastArray 408 in:\n{dis}");
     let sum_meta = (0..view.header.num_functions)
         .filter_map(|id| view.function_meta(id))

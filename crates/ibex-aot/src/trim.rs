@@ -50,6 +50,8 @@ const DYNAMIC_ESCAPE_STRINGS: &[&str] = &[
     "globalThis",
     "eval",
     "Function",
+    "Reflect",
+    "Proxy",
     "structuredClone",
 ];
 
@@ -155,16 +157,38 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
         let Ok(insts) = decode_all(code) else {
             return RequiredSubsystems::all();
         };
+        let mut has_global_or_this = false;
+        let mut has_dynamic_lookup = false;
         for inst in insts {
-            if let DecodedOp::CallBuiltin { bid, .. } = inst.op {
-                match bid {
+            match inst.op {
+                DecodedOp::LoadGlobal(_) | DecodedOp::LoadThis(_) => {
+                    has_global_or_this = true;
+                }
+                DecodedOp::GetByVal { .. } => {
+                    has_dynamic_lookup = true;
+                }
+                DecodedOp::GetById { atom, .. } => {
+                    if view
+                        .string_entry(u32::from(atom))
+                        .is_some_and(|e| !e.is_two_byte && e.raw == b"constructor")
+                    {
+                        return RequiredSubsystems::all();
+                    }
+                }
+                DecodedOp::CallBuiltin { bid, .. } => match bid {
                     170 | 410 => req.regexp = true,          // RegExpCtor, RegExpLitTest
                     110 => req.json = true,                  // JsonParse
                     315 => req.date = true,                  // DateCtor
                     400..=403 => req.collections = true,     // PrivateBrand* (WeakMap fallback)
+                    406 => req.typed_array = true,           // InternalBytesFromHex
+                    572 | 573 => req.promise = true,         // AwaitPromiseThen, AsyncFromSyncFulfill
                     _ => {}
-                }
+                },
+                _ => {}
             }
+        }
+        if has_global_or_this && has_dynamic_lookup {
+            return RequiredSubsystems::all();
         }
     }
 

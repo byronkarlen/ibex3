@@ -449,6 +449,20 @@ pub fn link_module_path_with_entry_src(
                         );
                         continue;
                     }
+                    if imported_types.contains_key(&sp.local) || unit.own_top_types.contains(&sp.local)
+                    {
+                        bag.error(
+                            "IBX1024",
+                            sp.span,
+                            format!(
+                                "Duplicate type binding `{}` in module `{}`",
+                                sp.local, unit.display
+                            ),
+                            "Imported type bindings must be unique and cannot collide with local top-level type declarations.",
+                            format!("Alias the import with `import type {{ {} as ... }}`.", sp.imported),
+                        );
+                        continue;
+                    }
                     imported_types.insert(sp.local.clone(), mangled);
                 } else {
                     if !entry.has_value && entry.has_type {
@@ -462,9 +476,39 @@ pub fn link_module_path_with_entry_src(
                         continue;
                     }
                     if entry.has_value {
+                        if imported_values.contains_key(&sp.local)
+                            || unit.own_top_values.contains(&sp.local)
+                        {
+                            bag.error(
+                                "IBX1024",
+                                sp.span,
+                                format!(
+                                    "Duplicate value binding `{}` in module `{}`",
+                                    sp.local, unit.display
+                                ),
+                                "Imported value bindings must be unique and cannot collide with local top-level declarations.",
+                                format!("Alias the import with `import {{ {} as ... }}`.", sp.imported),
+                            );
+                            continue;
+                        }
                         imported_values.insert(sp.local.clone(), mangled.clone());
                     }
                     if entry.has_type {
+                        if imported_types.contains_key(&sp.local)
+                            || unit.own_top_types.contains(&sp.local)
+                        {
+                            bag.error(
+                                "IBX1024",
+                                sp.span,
+                                format!(
+                                    "Duplicate type binding `{}` in module `{}`",
+                                    sp.local, unit.display
+                                ),
+                                "Imported type bindings must be unique and cannot collide with local top-level type declarations.",
+                                format!("Alias the import with `import {{ {} as ... }}`.", sp.imported),
+                            );
+                            continue;
+                        }
                         imported_types.insert(sp.local.clone(), mangled);
                     }
                 }
@@ -546,9 +590,6 @@ pub fn link_module_path_with_entry_src(
         }
         cur_line += total_lines;
     }
-    // Tail marker sits past the last segment's byte end, shifting zero line numbers or chunks.
-    combined.push_str("/*ibx-linked*/\n");
-
     Ok(LinkedSource {
         entry_name: entry_path.display().to_string(),
         combined,

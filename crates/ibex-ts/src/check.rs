@@ -19,7 +19,7 @@ use crate::types::*;
 
 /// Check and lower an `.ibx.ts` source string into a `TypedIR` [`Module`].
 pub fn check_source(filename: &str, src: &str) -> Result<Module, Vec<Diagnostic>> {
-    let (module, diags) = check_source_with_partial(filename, src);
+    let (module, diags) = check_source_with_partial(filename, src, false);
     if !diags.is_empty() {
         Err(diags)
     } else {
@@ -29,7 +29,11 @@ pub fn check_source(filename: &str, src: &str) -> Result<Module, Vec<Diagnostic>
 
 /// Check and lower an `.ibx.ts` source string, returning the partial `TypedIR` [`Module`]
 /// even when type errors occurred (so structural certification diagnostics can run in one pass).
-pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Module>, Vec<Diagnostic>) {
+pub(crate) fn check_source_with_partial(
+    filename: &str,
+    src: &str,
+    allow_mangled_imports: bool,
+) -> (Option<Module>, Vec<Diagnostic>) {
     let allocator = Allocator::default();
     let source_type = SourceType::ts().with_module(true);
     let parsed = Parser::new(&allocator, src, source_type)
@@ -77,7 +81,7 @@ pub(crate) fn check_source_with_partial(filename: &str, src: &str) -> (Option<Mo
         );
     }
 
-    let mut checker = Checker::new(filename, src, diags, req_by_line);
+    let mut checker = Checker::new(filename, src, diags, req_by_line, allow_mangled_imports);
     let module = checker.check_program(&parsed.program);
     (Some(module), checker.diags.into_vec())
 }
@@ -333,6 +337,7 @@ impl Checker {
         src: &str,
         diags: DiagBag,
         req_by_line: HashMap<u32, CertReq>,
+        allow_mangled_imports: bool,
     ) -> Self {
         let mut interner = Interner::new();
         let kind_sym = interner.intern("kind");
@@ -381,7 +386,7 @@ impl Checker {
             generic_template_specs: Vec::new(),
             in_skolem_check: false,
             parse_f64_result_struct: None,
-            allow_mangled_imports: src.ends_with("/*ibx-linked*/\n"),
+            allow_mangled_imports,
         }
     }
 

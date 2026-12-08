@@ -1233,7 +1233,7 @@ static inline int inline_in_dense_array(
 }
 
 /* `JTypeOf` test: does `typeof v` match tag `t` (`ibex_bc::spec::TYPEOF_TAG_*`, bit 7 negates)? */
-IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const uint8_t *cage, uint64_t v, uint32_t t) {
+IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t t) {
     uint32_t idx;
     if (v < FIRST_TAG_BITS) idx = 3u;
     else if ((v & PTAG_MASK) == PTAG_STRING) idx = 4u;
@@ -1243,7 +1243,9 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const uint8_t *cage, uint64_t 
     else if ((v & PTAG_MASK) == PTAG_OBJECT) {
         uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
         uint32_t k = meta & 0xffu;
-        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN) || (k == CELL_PROXY && (meta >> 16) != 0u);
+        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN)
+                  || (k == CELL_PROXY && (meta >> 16) != 0u)
+                  || ((uint32_t)v == vm->function_proto);
         idx = is_fn ? 7u : 1u;
     } else if ((v & ETAG_MASK) == ETAG_SYMBOL) idx = 5u;
     else if ((v & PTAG_MASK) == PTAG_BIGINT) idx = 6u;

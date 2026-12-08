@@ -311,15 +311,18 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
             ExprKind::Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
+            | ExprKind::Wrap64Bin { left, right, .. }
             | ExprKind::IndexGet { buf: left, index: right, .. }
             | ExprKind::SlabAtField { slab: left, index: right, .. }
             | ExprKind::SlabRowRev { slab: left, index: right, .. }
             | ExprKind::ValueArrayPush { arr: left, value: right }
-            | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            | ExprKind::BinaryRead { buf: left, offset: right, .. }
+            | ExprKind::SimdLoad { buf: left, index: right, .. } => {
                 scan_expr(left, basic, f64_fmt);
                 scan_expr(right, basic, f64_fmt);
             }
             ExprKind::Un { arg, .. }
+            | ExprKind::Bit64Un { arg, .. }
             | ExprKind::Cast { arg, .. }
             | ExprKind::FieldGet { base: arg, .. }
             | ExprKind::UnionTag { base: arg, .. }
@@ -330,11 +333,14 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
             | ExprKind::NewValueArray { initial_cap: arg, .. }
             | ExprKind::ValueArrayPop { arr: arg }
             | ExprKind::ValueArrayClear { arr: arg }
+            | ExprKind::FixedArrayRepeat { fill: arg, .. }
+            | ExprKind::FixedArrayInit { body: arg, .. }
             | ExprKind::Old(arg)
             | ExprKind::RangedCheck { expr: arg, .. } => scan_expr(arg, basic, f64_fmt),
             ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
             | ExprKind::StrSlice { base: a, start: b, end: c }
             | ExprKind::Subarray { base: a, start: b, end: c, .. }
+            | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
             | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
             | ExprKind::Quantifier { lo: a, hi: b, body: c, .. } => {
                 scan_expr(a, basic, f64_fmt);
@@ -342,15 +348,32 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
                 scan_expr(c, basic, f64_fmt);
             }
             ExprKind::Call { args, .. }
+            | ExprKind::CallParam { args, .. }
+            | ExprKind::Closure { captures: args, .. }
             | ExprKind::Math { args, .. }
+            | ExprKind::FloatBits { args, .. }
             | ExprKind::StrOp { args, .. }
             | ExprKind::StructLit { fields: args, .. }
-            | ExprKind::UnionLit { fields: args, .. } => {
+            | ExprKind::UnionLit { fields: args, .. }
+            | ExprKind::FixedArrayLit { elems: args, .. }
+            | ExprKind::SimdOp { args, .. } => {
                 for a in args {
                     scan_expr(a, basic, f64_fmt);
                 }
             }
-            _ => {}
+            ExprKind::LitF64(_)
+            | ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::LitI64(_)
+            | ExprKind::LitU64(_)
+            | ExprKind::LitBool(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::BytesLit(_)
+            | ExprKind::ConstTable(_)
+            | ExprKind::FnRef(_)
+            | ExprKind::ResultVal => {}
         }
     }
     fn scan_stmts(stmts: &[Stmt], basic: &mut bool, f64_fmt: &mut bool) {

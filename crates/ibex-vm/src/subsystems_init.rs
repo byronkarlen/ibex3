@@ -428,7 +428,6 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("lastIndexOf", BuiltinId::TypedArrayLastIndexOf),
         ("includes", BuiltinId::TypedArrayIncludes),
         ("join", BuiltinId::TypedArrayJoin),
-        ("toString", BuiltinId::TypedArrayJoin),
         ("toLocaleString", BuiltinId::TypedArrayToLocaleString),
         ("copyWithin", BuiltinId::TypedArrayCopyWithin),
         ("reverse", BuiltinId::TypedArrayReverse),
@@ -452,7 +451,18 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     }
     let a_vals = vm.roots.atoms.intern("values");
     let ta_vals = crate::object::get_prop_by_atom(vm, vm.root_at(r_ta_proto), a_vals);
-    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), &iter_sym_key, ta_vals)?;
+    let r_vals = vm.push_root(ta_vals);
+    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), &iter_sym_key, vm.root_at(r_vals))?;
+    vm.pop_roots(r_vals);
+    let a_tostr = vm.roots.atoms.intern("toString");
+    let arr_tostr = crate::object::get_prop_by_atom(
+        vm,
+        Value::from_object(vm.roots.intrinsics.array_proto),
+        a_tostr,
+    );
+    let r_tostr = vm.push_root(arr_tostr);
+    def_non_enum_val(vm, vm.root_at(r_ta_proto).as_ptr().unwrap(), "toString", vm.root_at(r_tostr))?;
+    vm.pop_roots(r_tostr);
     for (n, id) in [
         ("buffer", BuiltinId::TypedArrayBufferGetter),
         ("byteLength", BuiltinId::TypedArrayByteLengthGetter),

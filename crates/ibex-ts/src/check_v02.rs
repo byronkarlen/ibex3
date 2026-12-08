@@ -335,10 +335,10 @@ impl Checker {
             }
             let start = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
             let end = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
-            if !start.ty.is_int() && start.ty != Ty::Error {
+            if !start.ty.is_index_int() && start.ty != Ty::Error {
                 self.expect_type(Ty::I32, start.ty, start.span, "`strSlice` start");
             }
-            if !end.ty.is_int() && end.ty != Ty::Error {
+            if !end.ty.is_index_int() && end.ty != Ty::Error {
                 self.expect_type(Ty::I32, end.ty, end.span, "`strSlice` end");
             }
             return Some(Expr {
@@ -368,10 +368,10 @@ impl Checker {
             let base = self.check_arg_v02(&c.arguments[0], None, ctx);
             let start = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
             let end = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
-            if !start.ty.is_int() && start.ty != Ty::Error {
+            if !start.ty.is_index_int() && start.ty != Ty::Error {
                 self.expect_type(Ty::I32, start.ty, start.span, "`subview` start");
             }
-            if !end.ty.is_int() && end.ty != Ty::Error {
+            if !end.ty.is_index_int() && end.ty != Ty::Error {
                 self.expect_type(Ty::I32, end.ty, end.span, "`subview` end");
             }
             return match base.ty {

@@ -578,9 +578,10 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         DecodedOp::IterNext {
             dst, iter, next, ..
         } => {
+            // `dst` is NOT overwritten along the taken (`done`) edge, so preserve liveness into `target`.
+            u.insert(dst);
             u.insert(iter);
             u.insert(next);
-            d.insert(dst);
         }
         DecodedOp::DefineOwn { obj, key, val, .. } => {
             u.insert(obj);

@@ -564,11 +564,13 @@ pub(crate) fn scan_loop_expr(
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. } => {
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. } => {
             scan_loop_expr(left, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             scan_loop_expr(right, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -576,17 +578,22 @@ pub(crate) fn scan_loop_expr(
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_loop_expr(arg, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed)
         }
         ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Closure { captures: args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. } => {
             for a in args {
                 if let Some(bref) = expr_buf_ref(a) {
                     read_bufs.insert(bref);
@@ -672,16 +679,16 @@ pub(crate) fn scan_loop_expr(
             scan_loop_expr(offset, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             scan_loop_expr(value, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
         }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             scan_loop_expr(cond, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             scan_loop_expr(then_expr, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             scan_loop_expr(else_expr, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
         }
-        _ => {}
+        ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_) | ExprKind::ResultVal => {}
     }
 }
 
@@ -1000,10 +1007,12 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. } => {
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. } => {
             has_any_checked_indexing_expr(left) || has_any_checked_indexing_expr(right)
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -1011,17 +1020,22 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => has_any_checked_indexing_expr(arg),
         ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Closure { captures: args, .. }
         | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. } => {
             args.iter().any(has_any_checked_indexing_expr)
         }
         ExprKind::StrSlice { base, start, end }
@@ -1071,16 +1085,16 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         ExprKind::ValueArrayPush { arr, value } => {
             has_any_checked_indexing_expr(arr) || has_any_checked_indexing_expr(value)
         }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
+        ExprKind::Ternary { cond, then_expr, else_expr }
+        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             has_any_checked_indexing_expr(cond)
                 || has_any_checked_indexing_expr(then_expr)
                 || has_any_checked_indexing_expr(else_expr)
         }
-        _ => false,
+        ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_) | ExprKind::ResultVal => false,
     }
 }
 
@@ -1366,13 +1380,37 @@ pub(crate) fn scan_expr_written_params(
             scan_expr_written_params(offset, params, written, forwards);
             scan_expr_written_params(value, params, written, forwards);
         }
+        ExprKind::ValueArrayPush { arr, value } => {
+            if let ExprKind::Local(l) = arr.kind
+                && let Some(idx) = params.iter().position(|&p| p == l)
+            {
+                written[idx] = true;
+            }
+            scan_expr_written_params(arr, params, written, forwards);
+            scan_expr_written_params(value, params, written, forwards);
+        }
+        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
+            if let ExprKind::Local(l) = arr.kind
+                && let Some(idx) = params.iter().position(|&p| p == l)
+            {
+                written[idx] = true;
+            }
+            scan_expr_written_params(arr, params, written, forwards);
+        }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. } => {
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. } => {
             scan_expr_written_params(left, params, written, forwards);
             scan_expr_written_params(right, params, written, forwards);
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -1380,60 +1418,39 @@ pub(crate) fn scan_expr_written_params(
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray {
-            initial_cap: arg, ..
-        }
-        | ExprKind::ValueArrayPop { arr: arg }
-        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_expr_written_params(arg, params, written, forwards)
         }
-        ExprKind::IndexGet { buf, index, .. }
-        | ExprKind::SlabAtField {
-            slab: buf, index, ..
-        }
-        | ExprKind::SlabRowRev {
-            slab: buf, index, ..
-        } => {
-            scan_expr_written_params(buf, params, written, forwards);
-            scan_expr_written_params(index, params, written, forwards);
-        }
         ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. }
+        | ExprKind::SimdOp { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Closure { captures: args, .. } => {
             for a in args {
                 scan_expr_written_params(a, params, written, forwards);
             }
         }
         ExprKind::StrSlice { base, start, end }
-        | ExprKind::Subarray {
-            base, start, end, ..
-        }
-        | ExprKind::Clamp {
-            val: base,
-            lo: start,
-            hi: end,
-            ..
-        } => {
+        | ExprKind::Subarray { base, start, end, .. }
+        | ExprKind::Clamp { val: base, lo: start, hi: end, .. }
+        | ExprKind::Ternary { cond: base, then_expr: start, else_expr: end }
+        | ExprKind::Quantifier { lo: base, hi: start, body: end, .. } => {
             scan_expr_written_params(base, params, written, forwards);
             scan_expr_written_params(start, params, written, forwards);
             scan_expr_written_params(end, params, written, forwards);
         }
-        ExprKind::BinaryRead { buf, offset, .. } => {
-            scan_expr_written_params(buf, params, written, forwards);
-            scan_expr_written_params(offset, params, written, forwards);
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            scan_expr_written_params(cond, params, written, forwards);
-            scan_expr_written_params(then_expr, params, written, forwards);
-            scan_expr_written_params(else_expr, params, written, forwards);
-        }
-        _ => {}
+        ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_) | ExprKind::ResultVal => {}
     }
 }
 

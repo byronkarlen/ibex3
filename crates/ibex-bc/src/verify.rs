@@ -286,6 +286,12 @@ fn verify_function_structure(
             "num_params exceeds num_regs",
         ));
     }
+    if meta.num_upvalues > 255 {
+        return Err(VerifyError::new(
+            "func.upvals",
+            format!("num_upvalues {} exceeds maximum 255", meta.num_upvalues),
+        ));
+    }
     if func_id == module.header.entry_func && meta.num_upvalues != 0 {
         return Err(VerifyError::new(
             "func.entry_upvals",
@@ -513,7 +519,7 @@ fn verify_function_structure(
                         format!("fn {func_id} pc {pc}: GetUpvals dst range overflows num_regs {nr}"),
                     ));
                 }
-                if start + count > meta.num_upvalues as usize {
+                if start + count > 255 || start + count > meta.num_upvalues as usize {
                     return Err(VerifyError::new(
                         "inst.upval",
                         format!("fn {func_id} pc {pc}: GetUpvals overflows num_upvalues"),

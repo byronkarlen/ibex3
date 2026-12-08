@@ -212,7 +212,7 @@ export function run(x: i32): i32 {
     )
     .expect("write entry");
     let linked = link_module_path(&entry_path).expect("link multi-file Option<T>");
-    let checked = check_and_certify(&linked.entry_name, &linked.combined, false)
+    let checked = crate::check_and_certify_linked(&linked, false)
         .expect("check linked Option<T>");
     assert_eq!(checked.report.functions.len(), 1);
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1078,7 +1078,7 @@ export function run(x: i32): i32 {
     )
     .expect("write main");
     let linked = link_module_path(&entry_path).expect("link cross-file generic fn");
-    let checked = check_and_certify(&linked.entry_name, &linked.combined, false)
+    let checked = crate::check_and_certify_linked(&linked, false)
         .expect("check linked generic fn");
     assert!(checked.report.functions.iter().any(|f| f.name == "run"));
     let _ = std::fs::remove_dir_all(&tmp);

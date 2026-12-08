@@ -191,6 +191,7 @@ impl<'a> AliasScanCtx<'a> {
             ExprKind::Bin { left, right, .. }
             | ExprKind::IntDiv { left, right, .. }
             | ExprKind::I53Bin { left, right, .. }
+            | ExprKind::Wrap64Bin { left, right, .. }
             | ExprKind::IndexGet { buf: left, index: right, .. }
             | ExprKind::SlabAtField { slab: left, index: right, .. }
             | ExprKind::SlabRowRev { slab: left, index: right, .. }
@@ -200,6 +201,7 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(right);
             }
             ExprKind::Un { arg, .. }
+            | ExprKind::Bit64Un { arg, .. }
             | ExprKind::Cast { arg, .. }
             | ExprKind::FieldGet { base: arg, .. }
             | ExprKind::UnionTag { base: arg, .. }
@@ -210,20 +212,25 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::NewValueArray { initial_cap: arg, .. }
             | ExprKind::FixedArrayRepeat { fill: arg, .. }
             | ExprKind::FixedArrayInit { body: arg, .. }
+            | ExprKind::Old(arg)
             | ExprKind::RangedCheck { expr: arg, .. } => self.scan_expr(arg),
             ExprKind::Math { args, .. }
+            | ExprKind::FloatBits { args, .. }
             | ExprKind::StrOp { args, .. }
             | ExprKind::StructLit { fields: args, .. }
             | ExprKind::UnionLit { fields: args, .. }
             | ExprKind::FixedArrayLit { elems: args, .. }
-            | ExprKind::SimdOp { args, .. } => {
+            | ExprKind::SimdOp { args, .. }
+            | ExprKind::CallParam { args, .. }
+            | ExprKind::Closure { captures: args, .. } => {
                 for a in args {
                     self.scan_expr(a);
                 }
             }
             ExprKind::StrSlice { base, start, end }
             | ExprKind::Subarray { base, start, end, .. }
-            | ExprKind::Clamp { val: base, lo: start, hi: end, .. } => {
+            | ExprKind::Clamp { val: base, lo: start, hi: end, .. }
+            | ExprKind::Quantifier { lo: base, hi: start, body: end, .. } => {
                 self.scan_expr(base);
                 self.scan_expr(start);
                 self.scan_expr(end);
@@ -233,7 +240,19 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(then_expr);
                 self.scan_expr(else_expr);
             }
-            _ => {}
+            ExprKind::LitF64(_)
+            | ExprKind::LitI32(_)
+            | ExprKind::LitU32(_)
+            | ExprKind::LitI53(_)
+            | ExprKind::LitI64(_)
+            | ExprKind::LitU64(_)
+            | ExprKind::LitBool(_)
+            | ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::BytesLit(_)
+            | ExprKind::ConstTable(_)
+            | ExprKind::FnRef(_)
+            | ExprKind::ResultVal => {}
         }
     }
 }
@@ -284,6 +303,9 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
         | ExprKind::IndexGet {
             buf: left,
             index: right,
@@ -308,19 +330,24 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
             collect_spec_calls_expr(right, out);
         }
         ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::Cast { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. }
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::ValueArrayPop { arr: arg }
         | ExprKind::ValueArrayClear { arr: arg } => collect_spec_calls_expr(arg, out),
-        ExprKind::Clamp { val, lo, hi, .. } => {
+        ExprKind::Clamp { val, lo, hi, .. }
+        | ExprKind::BufFormatWrite { buf: val, offset: lo, value: hi, .. }
+        | ExprKind::ParseF64 { buf: val, start: lo, end: hi, .. } => {
             collect_spec_calls_expr(val, out);
             collect_spec_calls_expr(lo, out);
             collect_spec_calls_expr(hi, out);
@@ -348,14 +375,30 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
             collect_spec_calls_expr(end, out);
         }
         ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::FixedArrayLit { elems: args, .. } => {
+        | ExprKind::FixedArrayLit { elems: args, .. }
+        | ExprKind::SimdOp { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Closure { captures: args, .. } => {
             for a in args {
                 collect_spec_calls_expr(a, out);
             }
         }
-        _ => {}
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => {}
     }
 }

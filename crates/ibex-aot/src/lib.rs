@@ -880,15 +880,18 @@ fn compile_aot_sharded(
         return Err(err);
     }
 
-    // 5. Link all shard `.o` files + `libibex_aot_rt.a` into `output`.
+    // 5. Link all shard `.o` files + `libibex_aot_rt.a` into `output` atomically.
+    let (tmp_out, mut tmp_guard) = create_unique_sibling_temp(output)?;
+    let safe_rt = cc_safe_path(rt_lib);
+    let safe_tmp = cc_safe_path(&tmp_out);
     let mut cmd = Command::new(cc);
     if opts.ubsan {
         cmd.arg("-fsanitize=undefined").arg("-fsanitize-trap=undefined");
     }
     for (_, op) in &shard_files {
-        cmd.arg(op);
+        cmd.arg(cc_safe_path(op));
     }
-    cmd.arg(rt_lib).arg("-o").arg(output);
+    cmd.arg(&safe_rt).arg("-o").arg(&safe_tmp);
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");
@@ -909,8 +912,11 @@ fn compile_aot_sharded(
     }
     #[cfg(target_os = "macos")]
     if opts.optimize_size && !opts.ubsan {
-        let _ = Command::new("strip").arg("-x").arg(output).status();
+        let _ = Command::new("strip").arg("-x").arg(&safe_tmp).status();
     }
+    std::fs::rename(&tmp_out, output)
+        .map_err(|e| format!("failed to rename AOT binary to {}: {e}", output.display()))?;
+    tmp_guard.0 = None;
     Ok(())
 }
 
@@ -939,44 +945,54 @@ pub fn compile_aot_binary_with_emit(
     }
 
     let c_src = emit_single_tu(ibc_bytes, &prep, emit_opts)?;
-    let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
-        std::fs::write(p, &c_src)
-            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
-        (p.clone(), TempFileGuard(None))
-    } else {
-        create_unique_temp_c(prep.hash, &c_src)?
-    };
+    link_c_with_runtime(&c_src, prep.hash, output, &rt_lib, opts)
+}
 
-    let cc = opts.cc.as_deref().unwrap_or("clang");
-    let mut cmd = Command::new(cc);
-    configure_cc_common(&mut cmd, opts);
-    cmd.arg(&c_path).arg(&rt_lib).arg("-o").arg(output);
-    #[cfg(target_os = "linux")]
-    {
-        cmd.arg("-Wl,--gc-sections");
-        if !opts.ubsan {
-            cmd.arg("-s");
+fn cc_safe_path(p: &Path) -> PathBuf {
+    if p.is_relative() {
+        let b = p.as_os_str().as_encoded_bytes();
+        if b.starts_with(b"-") || b.starts_with(b"@") {
+            return PathBuf::from(".").join(p);
         }
-        cmd.args(["-lm", "-ldl", "-lpthread"]);
     }
-    #[cfg(target_os = "macos")]
-    {
-        cmd.arg("-Wl,-dead_strip");
-        cmd.args(["-lm", "-lpthread"]);
-    }
+    p.to_path_buf()
+}
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+fn create_unique_sibling_temp(output: &Path) -> Result<(PathBuf, TempFileGuard), String> {
+    if output.is_dir() {
+        return Err(format!("output path {} is a directory", output.display()));
     }
-    #[cfg(target_os = "macos")]
-    if opts.optimize_size && !opts.ubsan {
-        let _ = Command::new("strip").arg("-x").arg(output).status();
+    let file_name = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| format!("invalid output path {}", output.display()))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    static OUT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = OUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.aot.tmp-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok((candidate.clone(), TempFileGuard(Some(candidate)))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temporary output {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
     }
-    Ok(())
+    Err(format!(
+        "failed to allocate unique temporary output next to {}",
+        output.display()
+    ))
 }
 
 /// Link emitted GNU C11 source with a staticlib AOT runtime (`libibex_aot_rt.a` or
@@ -990,6 +1006,7 @@ pub fn link_c_with_runtime(
     rt_lib: &Path,
     opts: &CompileAotOptions,
 ) -> Result<(), String> {
+    let (tmp_out, mut tmp_guard) = create_unique_sibling_temp(output)?;
     let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
         std::fs::write(p, c_src)
             .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
@@ -998,18 +1015,13 @@ pub fn link_c_with_runtime(
         create_unique_temp_c(hash, c_src)?
     };
 
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
-    let tmp_out = output.with_extension(format!("aot.tmp.{}", std::process::id()));
-
+    let safe_c = cc_safe_path(&c_path);
+    let safe_rt = cc_safe_path(rt_lib);
+    let safe_tmp = cc_safe_path(&tmp_out);
     let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
     configure_cc_common(&mut cmd, opts);
-    cmd.arg(&c_path).arg(rt_lib).arg("-o").arg(&tmp_out);
+    cmd.arg(&safe_c).arg(&safe_rt).arg("-o").arg(&safe_tmp);
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");
@@ -1028,18 +1040,16 @@ pub fn link_c_with_runtime(
         .output()
         .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp_out);
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
     }
     #[cfg(target_os = "macos")]
     if opts.optimize_size && !opts.ubsan {
-        let _ = Command::new("strip").arg("-x").arg(&tmp_out).status();
+        let _ = Command::new("strip").arg("-x").arg(&safe_tmp).status();
     }
-    std::fs::rename(&tmp_out, output).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_out);
-        format!("failed to rename AOT binary to {}: {e}", output.display())
-    })?;
+    std::fs::rename(&tmp_out, output)
+        .map_err(|e| format!("failed to rename AOT binary to {}: {e}", output.display()))?;
+    tmp_guard.0 = None;
     Ok(())
 }
 
