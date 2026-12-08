@@ -536,6 +536,81 @@ function testNativeTrapCatchable() {{
     let _ = std::fs::remove_file(&st_dylib);
 }
 
+pub(crate) fn find_matching_ibex_rlib(
+    deps_dir: &Path,
+    crate_name: &str,
+    vm_rlib: &Path,
+) -> std::path::PathBuf {
+    let extract_profile = |rlib: &Path, cname: &str| -> Option<String> {
+        let stem = rlib.file_stem()?.to_str()?;
+        let hash = stem.strip_prefix(&format!("lib{cname}-"))?;
+        let pkg = cname.replace('_', "-");
+        let fp = deps_dir
+            .parent()?
+            .join(".fingerprint")
+            .join(format!("{pkg}-{hash}"))
+            .join(format!("lib-{cname}.json"));
+        let text = std::fs::read_to_string(fp).ok()?;
+        let start = text.find("\"profile\":")?;
+        let rest = &text[start + 10..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (!digits.is_empty()).then_some(digits)
+    };
+    let vm_profile = extract_profile(vm_rlib, "ibex_vm");
+    let vm_mtime = vm_rlib
+        .metadata()
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let prefix = format!("lib{crate_name}-");
+    let mut cands = Vec::new();
+    for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
+        let s = entry.file_name().to_string_lossy().into_owned();
+        if s.starts_with(&prefix) && s.ends_with(".rlib") {
+            let p = entry.path();
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            let prof_match = vm_profile.is_some() && extract_profile(&p, crate_name) == vm_profile;
+            cands.push((prof_match, mtime, p));
+        }
+    }
+    if let Some((_, _, p)) = cands
+        .iter()
+        .filter(|(pm, _, _)| *pm)
+        .max_by_key(|(_, t, _)| *t)
+    {
+        return p.clone();
+    }
+    cands
+        .into_iter()
+        .min_by_key(|(_, t, _)| {
+            t.duration_since(vm_mtime)
+                .or_else(|_| vm_mtime.duration_since(*t))
+                .unwrap_or_default()
+        })
+        .unwrap_or_else(|| panic!("missing rlib for {crate_name} in {}", deps_dir.display()))
+        .2
+}
+
+pub(crate) fn find_latest_vm_rlib(deps_dir: &Path) -> std::path::PathBuf {
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
+        let s = entry.file_name().to_string_lossy().into_owned();
+        if s.starts_with("libibex_vm-") && s.ends_with(".rlib") {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
+                best = Some((mtime, entry.path()));
+            }
+        }
+    }
+    best.unwrap_or_else(|| panic!("missing rlib for ibex_vm in {}", deps_dir.display()))
+        .1
+}
+
 #[test]
 fn v018_seam_v3_end_to_end_live_vm_pod_i64_bundle_utf8_and_perf() {
     use crate::{emit_bundle, format_diagnostics_human};
@@ -699,39 +774,14 @@ export function hotSpin(xs: In<Int32Array>, rounds: i32): i32 {
     // compiled via `ibex_compile`, and asserts native parity + decline safety + throughput!
     let exe_path = std::env::current_exe().expect("current_exe");
     let deps_dir = exe_path.parent().expect("deps dir");
-    let list_rlibs = |crate_name: &str| -> Vec<(std::time::SystemTime, std::path::PathBuf)> {
-        let prefix = format!("lib{crate_name}-");
-        let mut items = Vec::new();
-        for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
-            let s = entry.file_name().to_string_lossy().into_owned();
-            if s.starts_with(&prefix) && s.ends_with(".rlib") {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                items.push((mtime, entry.path()));
-            }
-        }
-        items.sort_by_key(|a| std::cmp::Reverse(a.0));
-        items
-    };
-    let (vm_mtime, vm_rlib) = list_rlibs("ibex_vm")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("missing rlib for ibex_vm in {}", deps_dir.display()));
+    let vm_rlib = find_latest_vm_rlib(deps_dir);
     let find_rlib = |crate_name: &str| -> std::path::PathBuf {
-        let items = list_rlibs(crate_name);
-        items
-            .into_iter()
-            .min_by_key(|(t, _)| {
-                t.duration_since(vm_mtime)
-                    .or_else(|_| vm_mtime.duration_since(*t))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_else(|| panic!("missing rlib for {crate_name} in {}", deps_dir.display()))
-            .1
+        if crate_name == "ibex_vm" {
+            vm_rlib.clone()
+        } else {
+            find_matching_ibex_rlib(deps_dir, crate_name, &vm_rlib)
+        }
     };
-    let _ = &vm_rlib;
 
     // Convert `seam_v3_demo.seam.mjs` from ESM exports into global script functions for `ibex-vm`!
     let seam_script = crate::emit_seam_js_with_meta(

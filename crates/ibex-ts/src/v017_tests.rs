@@ -365,36 +365,13 @@ int main(void) {
 
     let exe_path = std::env::current_exe().expect("current_exe");
     let deps_dir = exe_path.parent().expect("deps dir");
-    let list_rlibs = |crate_name: &str| -> Vec<(std::time::SystemTime, PathBuf)> {
-        let prefix = format!("lib{crate_name}-");
-        let mut items = Vec::new();
-        for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
-            let s = entry.file_name().to_string_lossy().into_owned();
-            if s.starts_with(&prefix) && s.ends_with(".rlib") {
-                let mtime = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                items.push((mtime, entry.path()));
-            }
-        }
-        items.sort_by_key(|a| std::cmp::Reverse(a.0));
-        items
-    };
-    let (vm_mtime, _) = list_rlibs("ibex_vm")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("missing rlib ibex_vm"));
+    let vm_rlib = crate::seam_bridge_test::find_latest_vm_rlib(deps_dir);
     let find_rlib = |crate_name: &str| -> PathBuf {
-        list_rlibs(crate_name)
-            .into_iter()
-            .min_by_key(|(t, _)| {
-                t.duration_since(vm_mtime)
-                    .or_else(|_| vm_mtime.duration_since(*t))
-                    .unwrap_or_default()
-            })
-            .unwrap_or_else(|| panic!("missing rlib {crate_name}"))
-            .1
+        if crate_name == "ibex_vm" {
+            vm_rlib.clone()
+        } else {
+            crate::seam_bridge_test::find_matching_ibex_rlib(deps_dir, crate_name, &vm_rlib)
+        }
     };
 
     let host_rs = format!(
