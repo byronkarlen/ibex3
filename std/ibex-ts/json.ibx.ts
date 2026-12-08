@@ -27,6 +27,7 @@ export const JsonTokenKind = {
     Null: 12,
 } as const;
 
+/** Token returned by `jsonNextToken`/`jsonScan*`. For `JsonTokenKind.String`, `buf[start..end)` is already the unquoted string contents (excluding surrounding `"` quotes) and `next` is the byte offset just past the closing `"`. */
 export type JsonToken = Value<{
     readonly kind: i32;
     readonly start: i32;
@@ -56,6 +57,7 @@ export function jsonSkipWs(buf: In<Uint8Array>, pos: i32, end: i32): i32 {
     return p;
 }
 
+/** Scan a JSON string starting at `buf[pos] === 34` (`"`). On success returns `kind = JsonTokenKind.String` with `start..end` as the unquoted interior slice (`pos + 1 .. closingQuote`) and `next = closingQuote + 1`. */
 export function jsonScanString(buf: In<Uint8Array>, pos: i32, end: i32): JsonToken {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
     requires(0 <= pos && pos <= end && end <= buf.length);
@@ -201,6 +203,7 @@ export function jsonScanKeyword(buf: In<Uint8Array>, pos: i32, end: i32): JsonTo
     return { kind: JsonTokenKind.Error, start: pos, end: pos, next: pos };
 }
 
+/** Skip ASCII whitespace and scan the next RFC 8259 JSON token in `buf[pos..end)`. For `JsonTokenKind.String`, `start..end` is already unquoted (excluding `"` quotes) and `next` advances past the closing `"`. */
 export function jsonNextToken(buf: In<Uint8Array>, pos: i32, end: i32): JsonToken {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
     requires(0 <= pos && pos <= end && end <= buf.length);

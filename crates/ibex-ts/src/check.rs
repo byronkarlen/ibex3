@@ -664,7 +664,9 @@ impl Checker {
             gen_sms: std::mem::take(&mut self.gen_sms),
         };
         crate::monomorph::monomorphize_module(&mut module, &self.diags);
-        crate::comptime_eval::eval_comptime_tables(&mut module, &mut self.diags);
+        if !self.diags.has_errors() {
+            crate::comptime_eval::eval_comptime_tables(&mut module, &mut self.diags);
+        }
         self.canonicalize_exported_boundary_types(&mut module);
         self.validate_cross_target_names(&module);
         module

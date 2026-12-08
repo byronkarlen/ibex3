@@ -9,6 +9,8 @@
 
 pub mod certify;
 mod certify_alias;
+mod certify_diag;
+mod certify_diag_sites;
 mod certify_effects;
 mod certify_out;
 mod certify_scan;
@@ -73,6 +75,7 @@ pub mod emit_wasm;
 pub mod emit_wasm_js;
 pub mod emit_worklet;
 pub mod falsify;
+pub mod guide;
 pub mod ir;
 pub mod module_link;
 mod module_scope;
@@ -127,6 +130,7 @@ pub use emit_wasm::{
 pub use emit_wasm_js::{emit_wasm_dts, emit_wasm_mjs};
 pub use emit_worklet::emit_audio_worklet_js;
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
+pub use guide::{StdExportItem, StdModuleCatalog, format_ibex_guide, std_catalog};
 pub use repair_packet::{
     LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_file_line,
     format_facts_at_file_line_json, format_facts_at_line, format_repair_packets_json,
@@ -365,3 +369,5 @@ mod v015_tests;
 mod v016_tests;
 #[cfg(test)]
 mod v017_tests;
+#[cfg(test)]
+mod agent_dx_tests;

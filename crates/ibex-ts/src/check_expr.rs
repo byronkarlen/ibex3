@@ -454,9 +454,9 @@ impl Checker {
                 self.diags.error(
                     "IBX1005",
                     other.span().start,
-                    "Unsupported expression construct in `.ibx.ts` v0.1",
-                    "Only statically typed scalar, `Value<T>`, union, and buffer expressions are admitted.",
-                    "Rewrite using supported arithmetic, field access, indexing, and function calls.",
+                    "Unsupported expression construct in `.ibx.ts`",
+                    "Only statically typed scalar, `Value<T>`, union, `FixedArray`, and buffer expressions are admitted (run `ibex3c --ibx --guide` for supported syntax).",
+                    "Rewrite using supported arithmetic, field access, indexing, `matchBytes`, `fmt`/`jsonFmt`, and function calls.",
                 );
                 err_expr(span)
             }
@@ -769,13 +769,34 @@ impl Checker {
             BinaryOperator::GreaterThan => BinOp::Gt,
             BinaryOperator::GreaterEqualThan => BinOp::Ge,
             BinaryOperator::Equality | BinaryOperator::Inequality => {
-                self.diags.error(
-                    "IBX1005",
-                    span,
-                    "Loose `==`/`!=` is forbidden in Ibex TS",
-                    "Loose equality performs implicit runtime JS coercions.",
-                    "Use strict `===` or `!==`.",
-                );
+                let strict_op = if b.operator == BinaryOperator::Equality { "===" } else { "!==" };
+                let ls = b.left.span();
+                let rs = b.right.span();
+                if let (Some(l_src), Some(r_src)) = (
+                    self.src.get(ls.start as usize..ls.end as usize),
+                    self.src.get(rs.start as usize..rs.end as usize),
+                ) {
+                    self.diags.error_with_edit(
+                        "IBX1005",
+                        span,
+                        "Loose `==`/`!=` is forbidden in Ibex TS",
+                        "Loose equality performs implicit runtime JS coercions.",
+                        format!("Use strict `{strict_op}` (or run `ibex3c --ibx --fix`)."),
+                        TextEdit {
+                            start: b.span.start,
+                            end: b.span.end,
+                            replacement: format!("{l_src} {strict_op} {r_src}"),
+                        },
+                    );
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        span,
+                        "Loose `==`/`!=` is forbidden in Ibex TS",
+                        "Loose equality performs implicit runtime JS coercions.",
+                        "Use strict `===` or `!==`.",
+                    );
+                }
                 return err_expr(span);
             }
             _ => {

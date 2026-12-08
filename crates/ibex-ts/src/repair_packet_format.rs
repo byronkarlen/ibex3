@@ -217,6 +217,14 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
         ExprKind::ValueArrayPop { arr } => format!("{}.pop()", pretty_ir_expr(arr, ctx, false)),
         ExprKind::ValueArrayClear { arr } => format!("{}.clear()", pretty_ir_expr(arr, ctx, false)),
         ExprKind::Old(inner) => format!("old({})", pretty_ir_expr(inner, ctx, false)),
+        ExprKind::BytesLit(bs) => {
+            let s = String::from_utf8_lossy(bs);
+            if s.len() > 24 {
+                format!("bytes({:?}...)", &s[..21])
+            } else {
+                format!("bytes({s:?})")
+            }
+        }
         ExprKind::ResultVal => "result".to_owned(),
         _ => "expr".to_owned(),
     }

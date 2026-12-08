@@ -128,17 +128,21 @@ impl FarkasCert {
 /// Independent 20-line trusted kernel checker for `FarkasCert` (identical algorithm to
 /// `formal/IbexFormal/FarkasChecker.lean::checkFarkasCert`, zero search!).
 pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
-    if cert.multipliers.is_empty() {
+    verify_farkas_mults(&cert.hyps, &cert.goal, &cert.multipliers)
+}
+
+fn verify_farkas_mults(hyps: &[LinIneq], goal: &LinIneq, multipliers: &[(usize, u64)]) -> bool {
+    if multipliers.is_empty() {
         return false;
     }
     let mut sum_coeffs: BTreeMap<usize, i128> = BTreeMap::new();
     let mut sum_rhs: i128 = 0;
-    for &(idx, mult) in &cert.multipliers {
-        if mult == 0 || idx >= cert.hyps.len() {
+    for &(idx, mult) in multipliers {
+        if mult == 0 || idx >= hyps.len() {
             return false;
         }
         let m = mult as i128;
-        let h = &cert.hyps[idx];
+        let h = &hyps[idx];
         let Some(mr) = m.checked_mul(h.rhs).and_then(|x| sum_rhs.checked_add(x)) else {
             return false;
         };
@@ -157,7 +161,7 @@ pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
             }
         }
     }
-    sum_coeffs == cert.goal.coeffs && sum_rhs <= cert.goal.rhs
+    sum_coeffs == goal.coeffs && sum_rhs <= goal.rhs
 }
 
 /// Linear combination `sum(c_v * x_v) + constant`.
@@ -750,20 +754,57 @@ fn unwrap_mul_vars(
 /// Searches 1-, 2-, and 3-hypothesis positive integer combinations + Fourier-Motzkin elimination
 /// over intermediate variables, verifying EVERY returned `FarkasCert` with `verify_farkas_cert`!
 pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<FarkasCert> {
+    prove_farkas_inner(store, dbm, goal, false).or_else(|| {
+        if store.facts.is_empty() {
+            None
+        } else {
+            prove_farkas_inner(store, dbm, goal, true)
+        }
+    })
+}
+
+fn prove_farkas_inner(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    goal: &LinIneq,
+    expand_dbm_hop: bool,
+) -> Option<FarkasCert> {
     if dbm.is_bottom() {
         return None;
     }
-    // 1. Slice hypotheses: include all multi-var facts sharing a variable with `goal`,
-    //    plus DBM bounds/diffs on the slice's variables (up to 1 hop).
     let mut slice_vars: BTreeSet<usize> = goal.vars().collect();
     let mut hyps: Vec<LinIneq> = Vec::new();
-    for f in &store.facts {
-        if f.vars().any(|v| slice_vars.contains(&v)) {
-            slice_vars.extend(f.vars());
-            hyps.push(f.clone());
+    let mut picked_store = vec![false; store.facts.len()];
+    let slice_passes = if expand_dbm_hop { 2 } else { 1 };
+    for _ in 0..slice_passes {
+        let mut added = false;
+        for (idx, f) in store.facts.iter().enumerate() {
+            if picked_store[idx] {
+                continue;
+            }
+            let touches = f.vars().any(|fv| {
+                slice_vars.contains(&fv)
+                    || (expand_dbm_hop
+                        && slice_vars.iter().any(|&gv| {
+                            gv != fv
+                                && (dbm.diff_upper(gv, fv).is_some()
+                                    || dbm.diff_upper(fv, gv).is_some())
+                        }))
+            });
+            if touches {
+                picked_store[idx] = true;
+                slice_vars.extend(f.vars());
+                hyps.push(f.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
         }
     }
-    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(10).collect();
+    let num_store_hyps = hyps.len();
+    let max_vars = if expand_dbm_hop { 14 } else { 10 };
+    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(max_vars).collect();
     for &a in &vars_vec {
         let (lo, hi) = dbm.bounds(a);
         if let Some(h) = hi {
@@ -780,11 +821,15 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
             }
         }
     }
-    hyps.truncate(64);
+    hyps.truncate(if expand_dbm_hop { 180 } else { 64 });
     let m = hyps.len();
 
-    // Helper: check a candidate multiplier list and return verified `FarkasCert`.
+    // Helper: check a candidate multiplier list without cloning `hyps` on misses,
+    // and verify every returned `FarkasCert` with `verify_farkas_cert`.
     let try_cert = |mults: Vec<(usize, u64)>| -> Option<FarkasCert> {
+        if !verify_farkas_mults(&hyps, goal, &mults) {
+            return None;
+        }
         let cert = FarkasCert {
             hyps: hyps.clone(),
             goal: goal.clone(),
@@ -807,6 +852,186 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
                 return Some(cert);
             }
         }
+    }
+
+    // Collect DBM unit bounds (`-x <= -lo` / `x <= hi`) for slack elimination (`LLP 0020.018 §3.1`);
+    // every returned cert is verified by `verify_farkas_cert`.
+    let (mut unit_lo, mut unit_hi) = (BTreeMap::new(), BTreeMap::new());
+    for (idx, h) in hyps.iter().enumerate() {
+        if h.coeffs.len() == 1
+            && let Some((&v, &c)) = h.coeffs.iter().next()
+        {
+            if c == -1 { unit_lo.entry(v).or_insert(idx); }
+            else if c == 1 { unit_hi.entry(v).or_insert(idx); }
+        }
+    }
+    let try_slack = |base: &[(usize, u64)]| -> Option<FarkasCert> {
+        let mut sum_c: BTreeMap<usize, i128> = BTreeMap::new();
+        for &(hi, mult) in base {
+            for (&v, &c) in &hyps[hi].coeffs { *sum_c.entry(v).or_insert(0) += c * (mult as i128); }
+        }
+        let mut mults = base.to_vec();
+        for v in sum_c.keys().chain(goal.coeffs.keys()).copied().collect::<BTreeSet<_>>() {
+            let diff = goal.coeffs.get(&v).copied().unwrap_or(0) - sum_c.get(&v).copied().unwrap_or(0);
+            if diff == 0 { continue; }
+            let (&idx, m) = if diff < 0 {
+                (unit_lo.get(&v)?, u64::try_from(-diff).ok()?)
+            } else {
+                (unit_hi.get(&v)?, u64::try_from(diff).ok()?)
+            };
+            if m > 65_536 { return None; }
+            mults.push((idx, m));
+        }
+        try_cert(mults)
+    };
+
+    if expand_dbm_hop {
+        if num_store_hyps > 0 {
+            // Index strictly tight DBM diff edges `pos - neg <= rhs` (skipping vacuous closure edges
+            // where `rhs >= hi(pos) - lo(neg)`) for O(1) multi-variable substitution.
+            let is_tight = |pos_v: usize, neg_v: usize, rhs: i128| -> bool {
+                match (dbm.bounds(pos_v).1, dbm.bounds(neg_v).0) {
+                    (Some(hi), Some(lo)) => rhs < hi.saturating_sub(lo),
+                    _ => true,
+                }
+            };
+            let mut by_neg: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut by_pos: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut exact_edge: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            for (idx, h) in hyps.iter().enumerate().skip(num_store_hyps) {
+                if h.coeffs.len() == 2 {
+                    let mut it = h.coeffs.iter();
+                    if let (Some((&v1, &c1)), Some((&v2, &c2))) = (it.next(), it.next()) {
+                        let (pos_v, neg_v) = if c1 == 1 && c2 == -1 {
+                            (v1, v2)
+                        } else if c1 == -1 && c2 == 1 {
+                            (v2, v1)
+                        } else {
+                            continue;
+                        };
+                        if is_tight(pos_v, neg_v, h.rhs) {
+                            by_neg.entry(neg_v).or_default().push((pos_v, idx));
+                            by_pos.entry(pos_v).or_default().push((neg_v, idx));
+                            exact_edge
+                                .entry((pos_v, neg_v))
+                                .and_modify(|cur| {
+                                    if h.rhs < hyps[*cur].rhs {
+                                        *cur = idx;
+                                    }
+                                })
+                                .or_insert(idx);
+                        }
+                    }
+                }
+            }
+            let try_dbm_subst = |base: &[(usize, u64)]| -> Option<FarkasCert> {
+                let mut mults: Vec<(usize, u64)> = base.to_vec();
+                let mut sum_c: BTreeMap<usize, i128> = BTreeMap::new();
+                for &(hi, m) in base {
+                    for (&v, &c) in &hyps[hi].coeffs {
+                        *sum_c.entry(v).or_insert(0) += c * (m as i128);
+                    }
+                }
+                for _ in 0..4 {
+                    let mut best: Option<(i128, usize)> = None;
+                    let negs: Vec<usize> = sum_c
+                        .iter()
+                        .filter(|&(&v, &c)| c == -1 && goal.coeffs.get(&v).copied().unwrap_or(0) == 0)
+                        .map(|(&v, _)| v)
+                        .collect();
+                    let poss: Vec<usize> = sum_c
+                        .iter()
+                        .filter(|&(&v, &c)| c == 1 && goal.coeffs.get(&v).copied().unwrap_or(0) == 0)
+                        .map(|(&v, _)| v)
+                        .collect();
+                    for &vn in &negs {
+                        for &vp in &poss {
+                            if let Some(&eidx) = exact_edge.get(&(vn, vp)) {
+                                let rhs = hyps[eidx].rhs;
+                                if best.is_none_or(|(br, _)| rhs < br) {
+                                    best = Some((rhs, eidx));
+                                }
+                            }
+                        }
+                    }
+                    let Some((_, eidx)) = best else {
+                        break;
+                    };
+                    mults.push((eidx, 1));
+                    for (&ev, &ec) in &hyps[eidx].coeffs {
+                        let e = sum_c.entry(ev).or_insert(0);
+                        *e += ec;
+                        if *e == 0 {
+                            sum_c.remove(&ev);
+                        }
+                    }
+                }
+                let rem_vars: Vec<(usize, i128)> = sum_c.iter().map(|(&v, &c)| (v, c)).collect();
+                for (v, c) in rem_vars {
+                    let cur = sum_c.get(&v).copied().unwrap_or(0);
+                    let want = goal.coeffs.get(&v).copied().unwrap_or(0);
+                    if cur != c || want == c {
+                        continue;
+                    }
+                    if c == 1 && want == 0 {
+                        if let Some(edges) = by_neg.get(&v)
+                            && let Some(&(_, eidx)) = edges
+                                .iter()
+                                .filter(|&&(u, _)| {
+                                    goal.coeffs.get(&u).copied().unwrap_or(0)
+                                        > sum_c.get(&u).copied().unwrap_or(0)
+                                })
+                                .min_by_key(|&&(_, ei)| hyps[ei].rhs)
+                        {
+                            mults.push((eidx, 1));
+                            for (&ev, &ec) in &hyps[eidx].coeffs {
+                                let e = sum_c.entry(ev).or_insert(0);
+                                *e += ec;
+                                if *e == 0 {
+                                    sum_c.remove(&ev);
+                                }
+                            }
+                        }
+                    } else if c == -1 && want == 0
+                        && let Some(edges) = by_pos.get(&v)
+                        && let Some(&(_, eidx)) = edges
+                            .iter()
+                            .filter(|&&(u, _)| {
+                                goal.coeffs.get(&u).copied().unwrap_or(0)
+                                    < sum_c.get(&u).copied().unwrap_or(0)
+                            })
+                            .min_by_key(|&&(_, ei)| hyps[ei].rhs)
+                    {
+                        mults.push((eidx, 1));
+                        for (&ev, &ec) in &hyps[eidx].coeffs {
+                            let e = sum_c.entry(ev).or_insert(0);
+                            *e += ec;
+                            if *e == 0 {
+                                sum_c.remove(&ev);
+                            }
+                        }
+                    }
+                }
+                try_slack(&mults)
+            };
+            let multi_store: Vec<usize> = (0..num_store_hyps)
+                .filter(|&i| hyps[i].coeffs.len() >= 2)
+                .take(16)
+                .collect();
+            for &fi in &multi_store {
+                if let Some(cert) = try_dbm_subst(&[(fi, 1)]) {
+                    return Some(cert);
+                }
+            }
+            for (a, &fi) in multi_store.iter().enumerate() {
+                for &fj in multi_store.iter().skip(a + 1) {
+                    if let Some(cert) = try_dbm_subst(&[(fi, 1), (fj, 1)]) {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+        return None;
     }
 
     // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
@@ -843,37 +1068,6 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
             }
         }
     }
-
-    // Collect DBM unit bounds (`-x <= -lo` / `x <= hi`) for slack elimination (`LLP 0020.018 §3.1`);
-    // every returned cert is verified by `verify_farkas_cert`.
-    let (mut unit_lo, mut unit_hi) = (BTreeMap::new(), BTreeMap::new());
-    for (idx, h) in hyps.iter().enumerate() {
-        if h.coeffs.len() == 1
-            && let Some((&v, &c)) = h.coeffs.iter().next()
-        {
-            if c == -1 { unit_lo.entry(v).or_insert(idx); }
-            else if c == 1 { unit_hi.entry(v).or_insert(idx); }
-        }
-    }
-    let try_slack = |base: &[(usize, u64)]| -> Option<FarkasCert> {
-        let mut sum_c: BTreeMap<usize, i128> = BTreeMap::new();
-        for &(hi, mult) in base {
-            for (&v, &c) in &hyps[hi].coeffs { *sum_c.entry(v).or_insert(0) += c * (mult as i128); }
-        }
-        let mut mults = base.to_vec();
-        for v in sum_c.keys().chain(goal.coeffs.keys()).copied().collect::<BTreeSet<_>>() {
-            let diff = goal.coeffs.get(&v).copied().unwrap_or(0) - sum_c.get(&v).copied().unwrap_or(0);
-            if diff == 0 { continue; }
-            let (&idx, m) = if diff < 0 {
-                (unit_lo.get(&v)?, u64::try_from(-diff).ok()?)
-            } else {
-                (unit_hi.get(&v)?, u64::try_from(diff).ok()?)
-            };
-            if m > 65_536 { return None; }
-            mults.push((idx, m));
-        }
-        try_cert(mults)
-    };
 
     // Pass 5: exact 2-hypothesis Fourier-Motzkin variable-cancelling multipliers (+ unit slack)
     // Covers fixed-stride indexing (`stride*(i - n <= -1) + (stride*n - len <= 0) + (col <= stride - 1)`).

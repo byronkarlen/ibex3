@@ -13,6 +13,7 @@ Read [rules/RULES.md](./rules/RULES.md) and [rules/NOT-DOING.md](./rules/NOT-DOI
   - `node scripts/issue.mjs close issues/<file>.md --resolution "<one line>"`
   - `node scripts/issue.mjs check --fix`
 - Project workflow skills under `skills/` (capped at 1,100 words each by `caps.mjs`):
+  - `ibex-ts-lifter` — writing & lifting hot TypeScript kernels into certified `.ibx.ts` modules (pairs with `ibex3c --ibx --guide`)
   - `orchestrate` — multi-lane program supervision
   - `panel` — four-family blind directional / RFC review (replaces `llp-super-refine` in most cases)
   - `style` — structural judgment, load before large-scale work

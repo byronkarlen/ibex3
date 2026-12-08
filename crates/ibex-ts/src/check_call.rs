@@ -184,11 +184,11 @@ impl Checker {
                         "IBX1005",
                         span,
                         format!(
-                            "Unsupported method `.{method}()` on `{}` in v0.1",
+                            "Unsupported method `.{method}()` on `{}`",
                             obj.ty.display(&self.types)
                         ),
-                        "Only `Math.*`, `ValueArray.push`, `SlabView.at(i).field`, and `SlabView.rowRev(i)` are built-in methods in v0.1.",
-                        "Write a standalone top-level function or an explicit `for` loop.",
+                        "Supported methods: `Math.*`, `.subarray()`, `StrSlice`/`Bytes` helpers (`.eq`/`.startsWith`/`.contains`/`.compare`/`.hash32`), `StructView.get()`, `SlabView.at(i).field`/`.rowRev(i)`, and `ValueArray` (`.push`/`.get`/`.set`/`.pop`/`.clear`).",
+                        "Write a standalone top-level function or an explicit `for` loop (run `ibex3c --ibx --guide` for supported APIs).",
                     );
                     return err_expr(span);
                 }
@@ -604,12 +604,17 @@ impl Checker {
 
         // User-defined static or generic function call.
         let Some(sym) = self.interner.get(cname) else {
+            let fix = if let Some(std_mod) = crate::guide::find_std_symbol_module(cname) {
+                format!("Import `{cname}` from `{std_mod}`: `import {{ {cname} }} from \"{std_mod}\";` (inspect with `ibex3c --ibx --guide {std_mod}`).")
+            } else {
+                format!("Declare `function {cname}(...): ...` or import it from `@ibex/prelude` / `@ibex/std/*` (see `ibex3c --ibx --guide std`).")
+            };
             self.diags.error(
                 "IBX1009",
                 span,
                 format!("Unknown function `{cname}`"),
-                "Every called function must be declared in this module or be a built-in intrinsic.",
-                format!("Declare `function {cname}(...): ...` in this file."),
+                "Every called function must be declared in this module, imported, or be a built-in intrinsic.",
+                fix,
             );
             return err_expr(span);
         };
@@ -638,6 +643,25 @@ impl Checker {
                 sig.ret_brand,
             );
         }
+        let param_labels: Vec<String> = sig
+            .params
+            .iter()
+            .map(|p| {
+                let t = p.2.display(&self.types);
+                let wrapped = match p.3 {
+                    ParamMode::In if matches!(p.2, Ty::TypedArray(_)) => format!("In<{t}>"),
+                    ParamMode::Out if matches!(p.2, Ty::TypedArray(_)) => format!("Out<{t}>"),
+                    ParamMode::InOut if matches!(p.2, Ty::TypedArray(_)) => format!("InOut<{t}>"),
+                    _ => t,
+                };
+                format!("{}: {wrapped}", p.0)
+            })
+            .collect();
+        let sig_str = format!(
+            "{cname}({}): {}",
+            param_labels.join(", "),
+            sig.ret_ty.display(&self.types)
+        );
         if c.arguments.len() != sig.params.len() {
             self.diags.error(
                 "IBX1010",
@@ -647,8 +671,8 @@ impl Checker {
                     sig.params.len(),
                     c.arguments.len()
                 ),
-                "Calls must match the exact parameter count.",
-                format!("Pass {} argument(s) to `{cname}`.", sig.params.len()),
+                format!("Signature is `{sig_str}`."),
+                format!("Pass {} argument(s) matching `{sig_str}`.", sig.params.len()),
             );
             return Expr::branded(
                 sig.ret_ty,
@@ -663,8 +687,14 @@ impl Checker {
         let mut args = Vec::with_capacity(sig.params.len());
         for (idx, a) in c.arguments.iter().enumerate() {
             let expected_ty = sig.params[idx].2;
+            let param_label = &param_labels[idx];
             let expr = self.check_arg(a, Some(expected_ty), ctx);
-            self.expect_type(expected_ty, expr.ty, expr.span, &format!("argument {} of `{cname}`", idx + 1));
+            self.expect_type(
+                expected_ty,
+                expr.ty,
+                expr.span,
+                &format!("argument {} (`{param_label}`) of `{sig_str}`", idx + 1),
+            );
             self.expect_brand(
                 sig.param_brands.get(idx).copied().flatten(),
                 self.infer_expr_brand(&expr, ctx),

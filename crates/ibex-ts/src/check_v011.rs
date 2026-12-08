@@ -1329,22 +1329,32 @@ pub(crate) fn validate_prelude_import(
                         );
                     }
                 } else if PRELUDE_PURE_TYPES.contains(&imported) {
-                    diags.error(
+                    diags.error_with_edit(
                         "IBX1015",
                         s.span.start,
                         format!(
                             "Pure type `{imported}` from `{spec}` must be imported with `import type` or inline `type {imported}`"
                         ),
                         "Under `verbatimModuleSyntax` and stock Node native type-stripping, value-position imports of pure types fail at runtime because `@ibex/prelude` exports no JS value for them.",
-                        format!("Change to `import {{ type {imported} }} from \"{spec}\";` or `import type {{ {imported} }} from \"{spec}\";`."),
+                        format!("Change to `import {{ type {imported} }} from \"{spec}\";` (or run `ibex3c --ibx --fix`)."),
+                        crate::diag::TextEdit {
+                            start: s.span.start,
+                            end: s.span.start,
+                            replacement: "type ".to_owned(),
+                        },
                     );
                 } else if !PRELUDE_VALUE_EXPORTS.contains(&imported) {
+                    let fix = if let Some(std_mod) = crate::guide::find_std_symbol_module(imported) {
+                        format!("`{imported}` is exported by `{std_mod}`, not `{spec}`. Import from `{std_mod}` (see `ibex3c --ibx --guide {std_mod}`).")
+                    } else {
+                        "Verify the export name against `ibex3c --ibx --guide` or `--ibx-prelude`.".to_owned()
+                    };
                     diags.error(
                         "IBX1015",
                         s.span.start,
                         format!("Unknown runtime export `{imported}` in `{spec}`"),
                         "Every value import from `@ibex/prelude` must correspond to a real export of `IBEX_TS_PRELUDE_JS`.",
-                        "Verify the export name against `@ibex/prelude`.",
+                        fix,
                     );
                 }
             }

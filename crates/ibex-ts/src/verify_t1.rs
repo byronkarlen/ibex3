@@ -547,7 +547,7 @@ impl<'a> FnVerifier<'a> {
                     self.facts.equalities.insert(dv, form.clone());
                 }
                 if form.coeffs.len() >= 2
-                    || form.coeffs.values().any(|&c| c != 1 && c != -1)
+                    || form.coeffs.values().any(|&c| c != 1)
                 {
                     let mut pos = form.coeffs.clone();
                     pos.insert(dv, -1);
