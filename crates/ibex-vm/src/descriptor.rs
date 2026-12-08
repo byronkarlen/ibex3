@@ -397,19 +397,22 @@ pub(crate) fn add_own_prop_with_attrs(
                 vm.pop_roots(val_r);
                 vm.make_range_error("Out of memory")
             })?;
-        {
-            let sh = vm.shapes.get_mut(shape_id);
-            sh.prop_count = next_count;
-            if (attrs & PROP_ACCESSOR) != 0 {
-                sh.flags |= SHAPE_FLAG_HAS_ACCESSOR;
-            }
-            if let Some(ref mut map) = sh.prop_map {
-                map.insert(atom, PropDesc { slot, attrs });
-            }
-        }
+        let extra_flags = if (attrs & PROP_ACCESSOR) != 0 {
+            SHAPE_FLAG_HAS_ACCESSOR
+        } else {
+            0
+        };
+        vm.shapes.dict_insert_prop(
+            shape_id,
+            atom,
+            PropDesc { slot, attrs },
+            next_count,
+            extra_flags,
+        );
         crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.note_dict_shape_growth_no_gc();
     } else if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -421,30 +424,28 @@ pub(crate) fn add_own_prop_with_attrs(
         if (attrs & PROP_ACCESSOR) != 0 {
             flags |= SHAPE_FLAG_HAS_ACCESSOR;
         }
-        let dict_id = vm.shapes.new_dict_shape(flags);
-        let mut next_slot = 0u32;
-        {
-            let sh = vm.shapes.get_mut(dict_id);
-            let map = sh.prop_map.as_mut().unwrap();
-            for (k, d) in keys {
-                if d.slot >= next_slot {
-                    next_slot = d.slot + 1;
-                }
-                map.insert(k, d);
-            }
-            map.insert(
-                atom,
-                PropDesc {
-                    slot: next_slot,
-                    attrs,
-                },
-            );
-            sh.prop_count = next_slot + 1;
-        }
+        let next_slot = keys
+            .iter()
+            .map(|(_, d)| d.slot.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         write_own_slot(vm, obj_ptr, next_slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let dict_id = vm.shapes.new_dict_shape(flags);
+        vm.shapes.populate_dict_shape(dict_id, keys, None);
+        vm.shapes.dict_insert_prop(
+            dict_id,
+            atom,
+            PropDesc {
+                slot: next_slot,
+                attrs,
+            },
+            next_slot + 1,
+            0,
+        );
         let obj_live = vm.root_at(obj_root).as_ptr().unwrap();
         unsafe { let c = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell; (*c).header.extra = dict_id; (*c).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG; }
+        vm.note_dict_shape_growth_no_gc();
     }
     vm.pop_roots(val_r);
     if is_proto {

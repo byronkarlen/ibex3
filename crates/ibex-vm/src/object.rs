@@ -384,12 +384,13 @@ pub fn put_own_prop_with_attrs(
         write_own_slot(scope.vm(), obj_ptr, slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
-        {
-            let sh = vm.shapes.get_mut(shape_id);
-            sh.prop_count = next_count;
-            sh.flags |= extra_flags;
-            if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
-        }
+        vm.shapes.dict_insert_prop(
+            shape_id,
+            atom,
+            crate::shape::PropDesc { slot, attrs },
+            next_count,
+            extra_flags,
+        );
         if (attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
             unsafe {
                 (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
@@ -397,6 +398,7 @@ pub fn put_own_prop_with_attrs(
         }
         crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
+        vm.note_dict_shape_growth_no_gc();
         return Ok(());
     }
     if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
@@ -417,26 +419,32 @@ pub fn put_own_prop_with_attrs(
     } else {
         let keys = vm.shapes.own_keys_in_order(shape_id);
         let flags = vm.shapes.get(shape_id).flags | extra_flags;
-        let dict_id = vm.shapes.new_dict_shape(flags);
-        let mut next_slot = 0u32;
-        {
-            let sh = vm.shapes.get_mut(dict_id);
-            let map = sh.prop_map.as_mut().unwrap();
-            for (k, d) in keys { if d.slot >= next_slot { next_slot = d.slot + 1; } map.insert(k, d); }
-            map.insert(atom, crate::shape::PropDesc { slot: next_slot, attrs });
-            sh.prop_count = next_slot + 1;
-        }
+        let next_slot = keys
+            .iter()
+            .map(|(_, d)| d.slot.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let mut scope = vm.root_scope();
         let h_obj = scope.root(Value::from_object(obj_ptr));
         write_own_slot(scope.vm(), obj_ptr, next_slot, val)?;
         let obj_live = scope.get_ptr(h_obj);
         let vm = scope.vm();
+        let dict_id = vm.shapes.new_dict_shape(flags);
+        vm.shapes.populate_dict_shape(dict_id, keys, None);
+        vm.shapes.dict_insert_prop(
+            dict_id,
+            atom,
+            crate::shape::PropDesc { slot: next_slot, attrs },
+            next_slot + 1,
+            0,
+        );
         unsafe {
             let cell = vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell;
             (*cell).header.extra = dict_id;
             (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
         }
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
+        vm.note_dict_shape_growth_no_gc();
         Ok(())
     }
 }
@@ -1077,24 +1085,26 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         return false;
     }
     let is_proto = vm.shapes.is_proto(shape_id);
-    // Transition to dictionary shape and remove `atom`
+    if vm.shapes.is_dict(shape_id) {
+        // Unshared dictionary shape: remove `atom` in place rather than cloning a fresh shape.
+        let _ = vm.shapes.dict_remove_prop(shape_id, atom);
+        let _ = write_own_slot(vm, obj_ptr, desc.slot, Value::EMPTY);
+        if matches!(hdr.kind(), Some(CellKind::Closure | CellKind::NativeFn)) {
+            crate::descriptor::fn_mark_implicit_deleted(vm, ptr, atom);
+        }
+        if is_proto {
+            vm.shapes.bump_proto_epoch();
+            vm.sync_epoch_and_caches();
+        } else {
+            vm.invalidate_dict_caches_for_shape(shape_id);
+        }
+        return true;
+    }
+    // Transition to dictionary shape and remove `atom`.
     let keys = vm.shapes.own_keys_in_order(shape_id);
     let flags = vm.shapes.get(shape_id).flags;
     let dict_id = vm.shapes.new_dict_shape(flags);
-    {
-        let sh = vm.shapes.get_mut(dict_id);
-        let map = sh.prop_map.as_mut().unwrap();
-        let mut max_slot = 0u32;
-        for (k, d) in keys {
-            if k != atom {
-                if d.slot >= max_slot {
-                    max_slot = d.slot + 1;
-                }
-                map.insert(k, d);
-            }
-        }
-        sh.prop_count = max_slot;
-    }
+    vm.shapes.populate_dict_shape(dict_id, keys, Some(atom));
     unsafe {
         let cell = vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell;
         (*cell).header.extra = dict_id;
@@ -1108,6 +1118,7 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
         vm.shapes.bump_proto_epoch();
         vm.sync_epoch_and_caches();
     }
+    vm.note_dict_shape_growth_no_gc();
     true
 }
 

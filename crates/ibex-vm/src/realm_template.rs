@@ -583,6 +583,7 @@ impl Vm {
         }
         let relocated_root = self.root_at(saved_root);
         self.pop_roots(saved_root);
+        self.reclaim_dead_dict_shapes_after_major();
         self.shapes.bump_proto_epoch();
         self.sync_state_from_heap();
         verify_host_caps(self, relocated_root, prelude_caps)?;

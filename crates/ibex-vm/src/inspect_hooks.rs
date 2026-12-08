@@ -428,6 +428,9 @@ impl Vm {
         self.sync_heap_from_state();
         if collect_first {
             let gc_res = self.heap.collect_major(&mut self.roots);
+            if gc_res.is_ok() {
+                self.reclaim_dead_dict_shapes_after_major();
+            }
             self.shapes.bump_proto_epoch();
             self.sync_state_from_heap();
             gc_res.map_err(|_| VmError::OutOfMemory)?;

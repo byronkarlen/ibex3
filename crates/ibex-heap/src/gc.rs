@@ -825,7 +825,9 @@ impl Heap {
             let cell_sz = unsafe { cell_byte_size(p) };
             let mut evac = MajorEvac { heap: self, oom: &mut oom };
             unsafe { scan_cell_pointers(evac.heap.cage_base(), HeapPtr32::new(tscan), &mut evac) };
-            if hdr.kind() == Some(CellKind::NativeFn) {
+            if hdr.kind() == Some(CellKind::Object) {
+                roots.on_live_object_shape(hdr.extra);
+            } else if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
                 if nf.header.aux() != 0 {

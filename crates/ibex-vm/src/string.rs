@@ -408,6 +408,9 @@ impl RootVisitor for WithOnePtrRoot<'_> {
     fn on_live_host_cap(&mut self, builtin_id: u32, slot: u32, aux: u16) {
         self.inner.on_live_host_cap(builtin_id, slot, aux);
     }
+    fn on_live_object_shape(&mut self, shape_id: u32) {
+        self.inner.on_live_object_shape(shape_id);
+    }
     fn finish_major_gc(&mut self, commit: bool) {
         self.inner.finish_major_gc(commit);
     }

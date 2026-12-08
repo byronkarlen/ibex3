@@ -591,7 +591,11 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                     atom,
                 )?));
             }
-            Ok(Value::from_bool(delete_prop_by_atom(scope.vm(), tv, atom)))
+            let deleted = delete_prop_by_atom(scope.vm(), tv, atom);
+            if scope.vm().sync_shapes_gc().is_err() {
+                return Err(Value::UNDEFINED);
+            }
+            Ok(Value::from_bool(deleted))
         }
         4 => {
             // Reflect.apply(target, thisArg, argList)

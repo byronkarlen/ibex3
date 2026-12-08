@@ -56,6 +56,8 @@ pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
+/// Dormant slot reclaimed from a dead dictionary shape during major GC and awaiting reuse.
+pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 
@@ -238,9 +240,20 @@ pub struct ShapeTable {
     pub(crate) regexp_proto_clean: (u32, bool),
     /// Cached `(proto_epoch, proto_ok, pc_props_shape, resolve_slot, species_slot)` for Promise fast paths.
     pub(crate) promise_comb_clean: (u32, bool, u32, u32, u32, u32),
+    /// Reusable reclaimed dictionary shape IDs (`>= rewind_base_len`) swept by major GC.
+    pub(crate) free_dict_shapes: Vec<u32>,
+    /// Count of active (`SHAPE_FLAG_DICT`) shapes currently in `shapes`.
+    pub(crate) live_dict_shapes: usize,
 }
 
 impl ShapeTable {
+    #[inline]
+    pub(crate) fn dict_map_approx_bytes(map: &FxHashMap<u32, PropDesc>) -> usize {
+        core::mem::size_of::<FxHashMap<u32, PropDesc>>()
+            .saturating_add(map.capacity().saturating_mul(16))
+            .saturating_add(64)
+    }
+
     pub(crate) fn empty_for_init() -> Self {
         Self::from_parts(Vec::new(), 1, 0)
     }
@@ -250,6 +263,19 @@ impl ShapeTable {
         proto_epoch: u32,
         frozen_empty_shape: u32,
     ) -> Self {
+        let mut live_dict_shapes = 0usize;
+        let mut approx_bytes = 0usize;
+        let mut free_dict_shapes = Vec::new();
+        for sh in &shapes {
+            if (sh.flags & SHAPE_FLAG_DICT) != 0 {
+                live_dict_shapes += 1;
+                if let Some(ref map) = sh.prop_map {
+                    approx_bytes = approx_bytes.saturating_add(Self::dict_map_approx_bytes(map));
+                }
+            } else if (sh.flags & SHAPE_FLAG_RECLAIMED) != 0 && sh.id >= 2 {
+                free_dict_shapes.push(sh.id);
+            }
+        }
         Self {
             shapes,
             proto_epoch,
@@ -257,7 +283,7 @@ impl ShapeTable {
             integrity_transitions: FxHashMap::default(),
             args_shapes: [0; 9],
             mutation_epoch: 0,
-            approx_bytes: 0,
+            approx_bytes,
             charged_bytes: 0,
             rewind_base_len: 0,
             rewind_tainted: false,
@@ -265,6 +291,8 @@ impl ShapeTable {
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
             promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
+            free_dict_shapes,
+            live_dict_shapes,
         }
     }
 
@@ -277,6 +305,8 @@ impl ShapeTable {
         self.rewind_tainted = false;
         self.rewind_trans_log.clear();
         self.rewind_enum_log.clear();
+        // Never recycle pre-template reclaimed slots during a turn, keeping O(Δ) rewind sound.
+        self.free_dict_shapes.clear();
     }
 
     /// Strip rewind logs before storing a `ShapeTable` snapshot inside a `RealmTemplate`.
@@ -286,6 +316,7 @@ impl ShapeTable {
         self.rewind_tainted = false;
         self.rewind_trans_log.clear();
         self.rewind_enum_log.clear();
+        self.free_dict_shapes.clear();
     }
 
     /// Returns `true` iff `self` can be rewound to `tmpl` in O(Δ) without cloning `tmpl.shapes`.
@@ -328,6 +359,8 @@ impl ShapeTable {
         self.rewind_tainted = false;
         self.regexp_proto_clean = (u32::MAX, false);
         self.promise_comb_clean = (u32::MAX, false, 0, 0, 0, 0);
+        self.free_dict_shapes.clear();
+        self.live_dict_shapes = tmpl.live_dict_shapes;
     }
 
     pub fn new() -> Self {
@@ -373,6 +406,8 @@ impl ShapeTable {
             rewind_enum_log: Vec::new(),
             regexp_proto_clean: (u32::MAX, false),
             promise_comb_clean: (u32::MAX, false, 0, 0, 0, 0),
+            free_dict_shapes: Vec::new(),
+            live_dict_shapes: 0,
         }
     }
 
@@ -1046,9 +1081,11 @@ impl ShapeTable {
         let keys = self.own_keys_in_order(base_id);
         let dict_id = self.new_dict_shape(old_flags | extra_flags);
         let mut max_slot = 0u32;
-        {
+        let (old_b, new_b) = {
             let sh = &mut self.shapes[dict_id as usize];
             let map = sh.prop_map.as_mut().unwrap();
+            let old_b = Self::dict_map_approx_bytes(map);
+            map.reserve(keys.len());
             for (k, mut d) in keys {
                 if k == key {
                     d.attrs = new_attrs;
@@ -1059,12 +1096,11 @@ impl ShapeTable {
                 map.insert(k, d);
             }
             sh.prop_count = max_slot;
+            (old_b, Self::dict_map_approx_bytes(map))
+        };
+        if new_b > old_b {
+            self.approx_bytes = self.approx_bytes.saturating_add(new_b - old_b);
         }
-        let extra_b = self.shapes[dict_id as usize]
-            .prop_map
-            .as_ref()
-            .map_or(0, |m| m.capacity() * 16);
-        self.approx_bytes = self.approx_bytes.saturating_add(extra_b);
         dict_id
     }
 
@@ -1096,46 +1132,215 @@ impl ShapeTable {
             }
         }
         let dict_id = self.new_dict_shape(flags);
+        self.populate_dict_shape(dict_id, keys, None);
+        dict_id
+    }
+
+    /// Allocate or reuse a reclaimed slot for an unshared dictionary shape.
+    fn alloc_dict_shape_with_map(
+        &mut self,
+        flags: u16,
+        prop_count: u32,
+        map: Box<FxHashMap<u32, PropDesc>>,
+    ) -> u32 {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add(Self::dict_map_approx_bytes(&map));
+        self.live_dict_shapes += 1;
+        let shape_flags = (flags & !SHAPE_FLAG_RECLAIMED) | SHAPE_FLAG_DICT;
+        if let Some(id) = self.free_dict_shapes.pop() {
+            if id < self.rewind_base_len {
+                self.rewind_tainted = true;
+            }
+            self.shapes[id as usize] = Shape {
+                id,
+                parent: 0,
+                key: u32::MAX,
+                slot: 0,
+                prop_count,
+                attrs: 0,
+                flags: shape_flags,
+                transitions: ShapeTransitions::Empty,
+                prop_map: Some(map),
+                enum_cache: None,
+            };
+            id
+        } else {
+            let id = self.shapes.len() as u32;
+            self.shapes.push(Shape {
+                id,
+                parent: 0,
+                key: u32::MAX,
+                slot: 0,
+                prop_count,
+                attrs: 0,
+                flags: shape_flags,
+                transitions: ShapeTransitions::Empty,
+                prop_map: Some(map),
+                enum_cache: None,
+            });
+            id
+        }
+    }
+
+    /// Populate a freshly created dictionary shape with `keys` (optionally excluding `skip_key`),
+    /// updating `prop_count` and `approx_bytes` to reflect map capacity growth.
+    pub(crate) fn populate_dict_shape(
+        &mut self,
+        dict_id: u32,
+        keys: Vec<(u32, PropDesc)>,
+        skip_key: Option<u32>,
+    ) -> u32 {
         let mut max_slot = 0u32;
-        {
+        let (old_b, new_b) = {
             let sh = &mut self.shapes[dict_id as usize];
             let map = sh.prop_map.as_mut().unwrap();
+            let old_b = Self::dict_map_approx_bytes(map);
+            let reserve_n = keys.len().saturating_sub(usize::from(skip_key.is_some()));
+            map.reserve(reserve_n);
             for (k, d) in keys {
+                if Some(k) == skip_key {
+                    continue;
+                }
                 if d.slot >= max_slot {
                     max_slot = d.slot + 1;
                 }
                 map.insert(k, d);
             }
             sh.prop_count = max_slot;
+            (old_b, Self::dict_map_approx_bytes(map))
+        };
+        if new_b > old_b {
+            self.approx_bytes = self.approx_bytes.saturating_add(new_b - old_b);
         }
-        dict_id
+        max_slot
+    }
+
+    /// Insert or update `(key, desc)` in an existing unshared dictionary shape in place,
+    /// updating `prop_count`, `flags`, and `approx_bytes` on map growth.
+    #[inline]
+    pub(crate) fn dict_insert_prop(
+        &mut self,
+        dict_id: u32,
+        key: u32,
+        desc: PropDesc,
+        next_count: u32,
+        extra_flags: u16,
+    ) {
+        if dict_id < self.rewind_base_len {
+            self.rewind_tainted = true;
+        }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        let (old_b, new_b) = {
+            let sh = &mut self.shapes[dict_id as usize];
+            sh.prop_count = next_count;
+            sh.flags |= extra_flags;
+            if let Some(ref mut map) = sh.prop_map {
+                let old_b = Self::dict_map_approx_bytes(map);
+                map.insert(key, desc);
+                (old_b, Self::dict_map_approx_bytes(map))
+            } else {
+                (0, 0)
+            }
+        };
+        if new_b > old_b {
+            self.approx_bytes = self.approx_bytes.saturating_add(new_b - old_b);
+        }
+    }
+
+    /// Delete `key` in place from an existing unshared dictionary shape without allocating a new
+    /// `Shape`, reclaiming trailing `prop_count` slots when the highest slot is removed.
+    #[inline]
+    pub(crate) fn dict_remove_prop(&mut self, dict_id: u32, key: u32) -> Option<PropDesc> {
+        if dict_id < self.rewind_base_len {
+            self.rewind_tainted = true;
+        }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        let sh = &mut self.shapes[dict_id as usize];
+        let map = sh.prop_map.as_mut()?;
+        let removed = map.remove(&key)?;
+        if removed.slot.saturating_add(1) == sh.prop_count {
+            sh.prop_count = map
+                .values()
+                .map(|d| d.slot.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+        }
+        Some(removed)
+    }
+
+    /// Reclaim unreachable dictionary shapes (`id >= rewind_base_len`) after a compacting major GC,
+    /// freeing their `prop_map` allocations and recycling or popping their shape IDs.
+    pub(crate) fn sweep_dead_dict_shapes(&mut self, live_bits: &[u64]) -> usize {
+        if self.live_dict_shapes == 0 {
+            return 0;
+        }
+        let start = (self.rewind_base_len as usize).max(2);
+        let mut reclaimed = 0usize;
+        for id in start..self.shapes.len() {
+            let sh = &mut self.shapes[id];
+            if (sh.flags & SHAPE_FLAG_DICT) == 0 {
+                continue;
+            }
+            let word = id >> 6;
+            let is_live = live_bits
+                .get(word)
+                .is_some_and(|&w| (w & (1u64 << (id & 63))) != 0);
+            if !is_live {
+                if let Some(old_map) = sh.prop_map.take() {
+                    self.approx_bytes = self
+                        .approx_bytes
+                        .saturating_sub(Self::dict_map_approx_bytes(&old_map));
+                }
+                if let Some(old_cache) = sh.enum_cache.take() {
+                    let freed = core::mem::size_of::<ShapeEnumCache>()
+                        .saturating_add(old_cache.str_keys.len().saturating_mul(8))
+                        .saturating_add(old_cache.sym_keys.len().saturating_mul(8));
+                    self.approx_bytes = self.approx_bytes.saturating_sub(freed);
+                }
+                sh.parent = 0;
+                sh.key = u32::MAX;
+                sh.slot = 0;
+                sh.prop_count = 0;
+                sh.attrs = 0;
+                sh.flags = SHAPE_FLAG_RECLAIMED;
+                sh.transitions = ShapeTransitions::Empty;
+                self.live_dict_shapes = self.live_dict_shapes.saturating_sub(1);
+                reclaimed += 1;
+            }
+        }
+        if reclaimed == 0 {
+            return 0;
+        }
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        while self.shapes.len() > start
+            && (self.shapes.last().unwrap().flags & SHAPE_FLAG_RECLAIMED) != 0
+        {
+            self.shapes.pop();
+        }
+        self.free_dict_shapes.clear();
+        for id in start..self.shapes.len() {
+            if (self.shapes[id].flags & SHAPE_FLAG_RECLAIMED) != 0 {
+                self.free_dict_shapes.push(id as u32);
+            }
+        }
+        if self.shapes.capacity() > 4096 && self.shapes.len().saturating_mul(4) < self.shapes.capacity() {
+            let target = self.shapes.len().max(512);
+            self.shapes.shrink_to(target);
+        }
+        reclaimed
     }
 
     /// Create an unshared dictionary-mode shape for objects exceeding 64 properties or deleting keys.
     pub fn new_dict_shape(&mut self, flags: u16) -> u32 {
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.approx_bytes = self
-            .approx_bytes
-            .saturating_add(core::mem::size_of::<FxHashMap<u32, PropDesc>>() + 64);
-        let id = self.shapes.len() as u32;
-        self.shapes.push(Shape {
-            id,
-            parent: 0,
-            key: u32::MAX,
-            slot: 0,
-            prop_count: 0,
-            attrs: 0,
-            flags: flags | SHAPE_FLAG_DICT,
-            transitions: ShapeTransitions::Empty,
-            prop_map: Some(Box::new(FxHashMap::with_hasher(FxBuildHasher))),
-            enum_cache: None,
-        });
-        id
+        self.alloc_dict_shape_with_map(flags, 0, Box::new(FxHashMap::with_hasher(FxBuildHasher)))
     }
 
-    /// Clone a dictionary shape whose entries are all enumerable data properties into a fresh
-    /// mutable dictionary shape with `PROP_DEFAULT` attributes (for fast `Object.assign({}, dict)`).
-    pub fn clone_dict_for_assign(&mut self, src_id: u32) -> Option<(u32, usize)> {
+    /// Check whether `src_id` is eligible for [`clone_dict_for_assign`] and return its `prop_count`
+    /// without mutating the `ShapeTable` (lets callers allocate overflow storage before creating
+    /// the cloned dictionary shape so a GC during allocation cannot sweep the unattached shape).
+    pub fn can_clone_dict_for_assign(&self, src_id: u32) -> Option<usize> {
         let src = self.shapes.get(src_id as usize)?;
         if (src.flags & SHAPE_FLAG_DICT) == 0 || src.prop_count == 0 {
             return None;
@@ -1146,29 +1351,18 @@ impl ShapeTable {
                 return None;
             }
         }
-        let prop_count = src.prop_count;
-        let mut cloned = src_map.clone();
+        Some(src.prop_count as usize)
+    }
+
+    /// Clone a dictionary shape whose entries are all enumerable data properties into a fresh
+    /// mutable dictionary shape with `PROP_DEFAULT` attributes (for fast `Object.assign({}, dict)`).
+    pub fn clone_dict_for_assign(&mut self, src_id: u32) -> Option<(u32, usize)> {
+        let prop_count = self.can_clone_dict_for_assign(src_id)? as u32;
+        let mut cloned = self.shapes[src_id as usize].prop_map.as_ref()?.clone();
         for desc in cloned.values_mut() {
             desc.attrs = PROP_DEFAULT;
         }
-        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
-        self.approx_bytes = self.approx_bytes.saturating_add(
-            core::mem::size_of::<FxHashMap<u32, PropDesc>>()
-                + cloned.capacity() * (core::mem::size_of::<u32>() + core::mem::size_of::<PropDesc>() + 1),
-        );
-        let id = self.shapes.len() as u32;
-        self.shapes.push(Shape {
-            id,
-            parent: 0,
-            key: u32::MAX,
-            slot: 0,
-            prop_count,
-            attrs: 0,
-            flags: SHAPE_FLAG_DICT,
-            transitions: ShapeTransitions::Empty,
-            prop_map: Some(cloned),
-            enum_cache: None,
-        });
+        let id = self.alloc_dict_shape_with_map(SHAPE_FLAG_DICT, prop_count, cloned);
         Some((id, prop_count as usize))
     }
 }

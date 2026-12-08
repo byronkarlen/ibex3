@@ -499,6 +499,7 @@ impl Vm {
                 console_state,
                 kernel_aux_charged_bytes,
                 last_major_live_callbacks,
+                last_major_live_dict_shapes,
                 callback_gc_threshold: _callback_gc_threshold_preserved,
                 bound_fn_fast: _bound_fn_fast_invalidated,
                 ephemeral_pic_dirty,
@@ -539,6 +540,8 @@ impl Vm {
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
+                live_object_shapes,
+                live_object_shapes_committed,
             } = roots;
 
             *active_frames = 0;
@@ -651,6 +654,9 @@ impl Vm {
             *last_template_id = tmpl.id;
             *kernel_aux_charged_bytes = 0;
             *last_major_live_callbacks = 0;
+            *last_major_live_dict_shapes = tmpl.shapes.live_dict_shapes;
+            live_object_shapes.clear();
+            *live_object_shapes_committed = false;
             #[cfg(feature = "intl")]
             {
                 *intl_state = crate::intl_bridge::IntlState::default();

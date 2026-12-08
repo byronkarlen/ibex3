@@ -495,6 +495,7 @@ pub fn save_snapshot_with_prelude_caps(
     vm.heap
         .collect_major(&mut vm.roots)
         .map_err(|_| VmError::OutOfMemory)?;
+    vm.reclaim_dead_dict_shapes_after_major();
     vm.shapes.bump_proto_epoch();
     vm.sync_state_from_heap();
     let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps)?;

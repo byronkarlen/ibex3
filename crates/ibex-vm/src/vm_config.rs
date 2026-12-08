@@ -424,6 +424,8 @@ impl RootVisitor for VmRoots {
 
     fn begin_major_gc(&mut self) {
         self.cap_table.begin_gc_mark();
+        self.live_object_shapes.clear();
+        self.live_object_shapes_committed = false;
         self.callback_gc.begin(
             &mut self.bound_callbacks,
             &mut self.promise_settled,
@@ -449,9 +451,21 @@ impl RootVisitor for VmRoots {
         }
     }
 
+    fn on_live_object_shape(&mut self, shape_id: u32) {
+        let word = (shape_id >> 6) as usize;
+        if word >= self.live_object_shapes.len() {
+            self.live_object_shapes.resize(word + 1, 0);
+        }
+        self.live_object_shapes[word] |= 1u64 << (shape_id & 63);
+    }
+
     fn finish_major_gc(&mut self, commit: bool) {
         if commit {
             self.cap_table.sweep_unmarked();
+            self.live_object_shapes_committed = true;
+        } else {
+            self.live_object_shapes.clear();
+            self.live_object_shapes_committed = false;
         }
         self.callback_gc.finish(
             commit,

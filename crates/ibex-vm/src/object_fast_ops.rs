@@ -40,7 +40,7 @@ pub(crate) fn fast_object_assign_object(
         if pc > 32 && vm.charge_runtime_fuel((pc / 32) as u64).is_err() {
             return Err(Value::UNDEFINED);
         }
-        let Some((new_sh, prop_count)) = vm.shapes.clone_dict_for_assign(src_sh) else {
+        let Some(prop_count) = vm.shapes.can_clone_dict_for_assign(src_sh) else {
             return Ok(false);
         };
         vm.sync_kernel_aux_bytes()
@@ -66,6 +66,9 @@ pub(crate) fn fast_object_assign_object(
             }
             ov_ptr = ov;
         }
+        let Some((new_sh, _)) = vm.shapes.clone_dict_for_assign(src_sh) else {
+            return Ok(false);
+        };
         let tgt_live = vm.root_at(tgt_root).as_ptr().unwrap();
         let src_live = vm.root_at(src_root).as_ptr().unwrap();
         let src_icap =
@@ -112,6 +115,7 @@ pub(crate) fn fast_object_assign_object(
             (*t_cell).header.extra = new_sh;
             (*t_cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
         }
+        vm.note_dict_shape_growth_no_gc();
         if !ov_ptr.is_null() {
             vm.heap.write_barrier_ptr(tgt_live, ov_ptr);
         }

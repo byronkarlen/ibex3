@@ -45,6 +45,7 @@ pub trait RootVisitor {
     ) {
     }
     fn on_live_host_cap(&mut self, _builtin_id: u32, _slot: u32, _aux: u16) {}
+    fn on_live_object_shape(&mut self, _shape_id: u32) {}
     fn finish_major_gc(&mut self, _commit: bool) {}
 }
 

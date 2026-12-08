@@ -1385,7 +1385,11 @@ pub(crate) fn delete_by_atom(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool,
     if crate::proxy::is_proxy(vm, obj) {
         crate::proxy::proxy_delete(vm, obj.as_ptr().unwrap(), atom)
     } else {
-        Ok(crate::object::delete_prop_by_atom(vm, obj, atom))
+        let deleted = crate::object::delete_prop_by_atom(vm, obj, atom);
+        if vm.sync_shapes_gc().is_err() {
+            return Err(Value::UNDEFINED);
+        }
+        Ok(deleted)
     }
 }
 

@@ -145,6 +145,10 @@ pub struct VmRoots {
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
     pub template_cache_bytes: usize,
+    /// Bitset of `ObjectCell` shape IDs marked live during the most recent major GC.
+    pub(crate) live_object_shapes: Vec<u64>,
+    /// True iff `live_object_shapes` corresponds to a committed major GC awaiting dict-shape sweep.
+    pub(crate) live_object_shapes_committed: bool,
 }
 
 include!("vm_config.rs");
@@ -251,6 +255,8 @@ pub struct Vm {
     pub(crate) kernel_aux_charged_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
+    /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
+    pub(crate) last_major_live_dict_shapes: usize,
     /// Host-configurable floor for proactive `bound_callbacks` major-GC compaction.
     pub(crate) callback_gc_threshold: usize,
     pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
@@ -429,6 +435,8 @@ impl Vm {
                 unhandled_rejections: Vec::new(),
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
+                live_object_shapes: Vec::new(),
+                live_object_shapes_committed: false,
             },
             shapes: ShapeTable::empty_for_init(),
             wk,
@@ -517,6 +525,7 @@ impl Vm {
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
             last_major_live_callbacks: 0,
+            last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
             ephemeral_pic_dirty: false,
@@ -805,6 +814,119 @@ impl Vm {
         }
     }
 
+    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
+    /// `aux_bytes` back to `Heap`.
+    #[inline]
+    pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
+        if self.roots.live_object_shapes_committed {
+            self.roots.live_object_shapes_committed = false;
+            let reclaimed = self
+                .shapes
+                .sweep_dead_dict_shapes(&self.roots.live_object_shapes);
+            self.roots.live_object_shapes.clear();
+            if reclaimed > 0 {
+                self.state.ctor_proto_shapes = [0; 4];
+                self.state.ctor_proto_slots = [0; 4];
+            }
+            self.last_major_live_dict_shapes = self.shapes.live_dict_shapes;
+            let _ = self.shapes.sync_to_heap(&mut self.heap);
+        }
+    }
+
+    /// Invalidate cached entries for an in-place mutated dictionary shape `shape_id` without
+    /// bumping `proto_epoch` (preserving unrelated PICs and `RealmTemplate` O(Δ) rewind).
+    #[inline]
+    pub(crate) fn invalidate_dict_caches_for_shape(&mut self, shape_id: u32) {
+        let dirty = self.caches_dirty;
+        if (dirty & 1) != 0 {
+            for e in &mut self.caches.by_val_get {
+                if e.shape_id == shape_id {
+                    *e = crate::abi::ByValEntry::default();
+                }
+            }
+        }
+        if (dirty & 2) != 0 {
+            for e in &mut self.caches.by_val_put {
+                if e.shape_id == shape_id {
+                    *e = crate::abi::ByValEntry::default();
+                }
+            }
+        }
+        if (dirty & 4) != 0 {
+            for e in &mut self.caches.mega_get {
+                if e.shape_id == shape_id {
+                    *e = crate::abi::MegaGetEntry::default();
+                }
+            }
+        }
+        if (dirty & 16) != 0 {
+            for e in &mut self.caches.mega_put {
+                if e.shape_id == shape_id {
+                    *e = crate::abi::MegaGetEntry::default();
+                }
+            }
+        }
+    }
+
+    /// Charge dictionary-shape growth to `Heap::aux_bytes` without triggering GC (safe from
+    /// contexts holding unrooted pointers) and clamp `state.nursery_end` when headroom drops or
+    /// live dictionary shapes hit the proactive major-GC reclamation threshold.
+    #[inline]
+    pub(crate) fn note_dict_shape_growth_no_gc(&mut self) {
+        let dict_threshold = self
+            .last_major_live_dict_shapes
+            .saturating_mul(2)
+            .max(1024);
+        if self.shapes.sync_to_heap(&mut self.heap).is_err()
+            || self.shapes.live_dict_shapes >= dict_threshold
+        {
+            self.state.nursery_end = self.state.nursery_ptr;
+            return;
+        }
+        let rem = self
+            .heap
+            .max_heap_bytes
+            .saturating_sub(self.heap.charged_bytes());
+        let cap_end = self
+            .state
+            .nursery_ptr
+            .saturating_add(rem.min(u32::MAX as usize) as u32);
+        if cap_end < self.state.nursery_end {
+            self.state.nursery_end = cap_end;
+        }
+    }
+
+    /// GC-safe `ShapeTable` aux-byte sync: if charging fails, runs a major GC to reclaim dead
+    /// nursery/old cells and dead dictionary shapes before retrying and failing with OOM.
+    #[inline]
+    pub(crate) fn sync_shapes_gc(&mut self) -> Result<(), OutOfMemory> {
+        if self.shapes.sync_to_heap(&mut self.heap).is_ok() {
+            return Ok(());
+        }
+        self.sync_heap_from_state();
+        if !self.heap.is_poisoned() {
+            let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+            if self.heap.collect_major(&mut self.roots).is_err() {
+                self.state.nursery_ptr = self.heap.nursery_ptr;
+                if self.heap.is_poisoned() {
+                    self.state.nursery_end = self.heap.nursery_ptr;
+                }
+                self.state.status = DISPATCH_OOM;
+                return Err(OutOfMemory);
+            }
+            self.after_gc_caches(prev_minor, prev_major);
+            self.sync_state_from_heap();
+            if self.shapes.sync_to_heap(&mut self.heap).is_ok() {
+                self.sync_state_from_heap();
+                return Ok(());
+            }
+        }
+        self.heap.latch_oom();
+        self.state.nursery_end = self.state.nursery_ptr;
+        self.state.status = DISPATCH_OOM;
+        Err(OutOfMemory)
+    }
+
     /// Reconcile PICs and C runtime caches after a GC-capable allocation (`LLP 0007.024` §2.1).
     ///
     /// On a minor GC with no nursery `Pic4` holders, keeps `proto_epoch` (and all tenured PIC /
@@ -814,6 +936,7 @@ impl Vm {
     #[inline]
     pub(crate) fn after_gc_caches(&mut self, prev_minor: u64, prev_major: u64) {
         if self.heap.major_gcs != prev_major {
+            self.reclaim_dead_dict_shapes_after_major();
             self.shapes.bump_proto_epoch();
             self.has_nursery_pic_holders.set(false);
             self.state.nursery_epoch_refs = 0;
@@ -888,7 +1011,13 @@ impl Vm {
             .last_major_live_callbacks
             .saturating_mul(2)
             .max(self.callback_gc_threshold);
-        if self.roots.bound_callbacks.len() >= cb_threshold {
+        let dict_threshold = self
+            .last_major_live_dict_shapes
+            .saturating_mul(2)
+            .max(1024);
+        if self.roots.bound_callbacks.len() >= cb_threshold
+            || self.shapes.live_dict_shapes >= dict_threshold
+        {
             let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
             if self.heap.collect_major(&mut self.roots).is_err() {
                 self.state.nursery_ptr = self.heap.nursery_ptr;
@@ -1184,6 +1313,7 @@ impl Vm {
             .heap
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
+        self.reclaim_dead_dict_shapes_after_major();
         self.shapes.bump_proto_epoch();
         self.last_major_live_callbacks = self.roots.bound_callbacks.len();
         let _ = self.sync_kernel_aux_bytes();
