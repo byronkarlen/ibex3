@@ -64,7 +64,6 @@ impl<'a> Analysis<'a> {
                 loop {
                     if resumable_ids.contains(&cur) {
                         uses_this_set.insert(cur);
-                        break;
                     }
                     if !self.functions[cur as usize].is_arrow() {
                         break;

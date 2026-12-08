@@ -775,3 +775,32 @@ fn object_literal_proto_spread_and_tagged_template_regressions() {
         &ts_opts,
     );
 }
+
+#[test]
+fn async_arrow_inside_async_method_captures_lexical_this() {
+    check(
+        r#"
+        class Boxed {
+            constructor(v) {
+                this.v = v;
+            }
+            async doubleAsync(x) {
+                return (await Promise.resolve(x)) + this.v;
+            }
+            async runNested(items) {
+                const runOne = async (item) => {
+                    const inner = async () => await this.doubleAsync(item);
+                    return await inner();
+                };
+                return await Promise.all(items.map(runOne));
+            }
+        }
+        async function benchMain() {
+            const b = new Boxed(10);
+            const res = await b.runNested([1, 2, 3]);
+            return res.join(",");
+        }
+        "#,
+        "11,12,13",
+    );
+}
