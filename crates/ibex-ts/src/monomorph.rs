@@ -545,6 +545,12 @@ impl<'a> RewriteCtx<'a> {
             }
             ExprKind::BufFormatWrite {
                 buf, offset, value, ..
+            }
+            | ExprKind::ParseF64 {
+                buf,
+                start: offset,
+                end: value,
+                ..
             } => {
                 self.rewrite_expr(buf);
                 self.rewrite_expr(offset);
@@ -744,6 +750,12 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
+        }
+        | ExprKind::ParseF64 {
+            buf,
+            start: offset,
+            end: value,
+            ..
         } => {
             remap_expr(buf, map);
             remap_expr(offset, map);

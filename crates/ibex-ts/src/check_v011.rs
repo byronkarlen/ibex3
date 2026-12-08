@@ -1026,6 +1026,7 @@ const PRELUDE_PURE_TYPES: &[&str] = &[
     "Bytes",
     "BytesView",
     "StrSlice",
+    "ParseF64Result",
     "SlabFieldSpec",
     "CertProperty",
 ];
@@ -1147,6 +1148,7 @@ const PRELUDE_VALUE_EXPORTS: &[&str] = &[
     "writeBytes",
     "writeI32Dec",
     "writeF64Dec",
+    "parseF64",
     "print",
 ];
 

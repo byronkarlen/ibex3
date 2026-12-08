@@ -371,6 +371,17 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             unchecked,
             ..
         } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(offset),
+        ExprKind::ParseF64 {
+            buf,
+            start,
+            end,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(buf)
+                || expr_has_direct_trap(start)
+                || expr_has_direct_trap(end)
+        }
         ExprKind::BufFormatWrite {
             buf,
             offset,
@@ -583,6 +594,17 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         } => {
             scan_expr_atomic(buf, ctx, written)
                 || scan_expr_atomic(offset, ctx, written)
+                || (!*unchecked && *written)
+        }
+        ExprKind::ParseF64 {
+            buf,
+            start,
+            end,
+            unchecked,
+        } => {
+            scan_expr_atomic(buf, ctx, written)
+                || scan_expr_atomic(start, ctx, written)
+                || scan_expr_atomic(end, ctx, written)
                 || (!*unchecked && *written)
         }
         ExprKind::BufFormatWrite {
@@ -976,6 +998,9 @@ fn expr_writes_buf(e: &Expr, ctx: &AtomicCtx<'_>) -> bool {
                 || expr_writes_buf(arr, ctx)
                 || expr_writes_buf(value, ctx)
         }
+        ExprKind::ParseF64 {
+            buf, start, end, ..
+        } => expr_writes_buf(buf, ctx) || expr_writes_buf(start, ctx) || expr_writes_buf(end, ctx),
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
         } => {
@@ -1257,6 +1282,13 @@ fn scan_expr_effects(
         } => {
             scan_expr_effects(module, left, has_non_bit_exact, has_impure_io_or_global);
             scan_expr_effects(module, right, has_non_bit_exact, has_impure_io_or_global);
+        }
+        ExprKind::ParseF64 {
+            buf, start, end, ..
+        } => {
+            scan_expr_effects(module, buf, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, start, has_non_bit_exact, has_impure_io_or_global);
+            scan_expr_effects(module, end, has_non_bit_exact, has_impure_io_or_global);
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..

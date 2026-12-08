@@ -310,6 +310,12 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
             offset: then_expr,
             value: else_expr,
             ..
+        }
+        | ExprKind::ParseF64 {
+            buf: cond,
+            start: then_expr,
+            end: else_expr,
+            ..
         } => {
             collect_callees_expr(cond, out);
             collect_callees_expr(then_expr, out);

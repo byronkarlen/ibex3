@@ -720,6 +720,14 @@ pub enum ExprKind {
         value: Box<Expr>,
         unchecked: bool,
     },
+    /// Zero-libc Eisel-Lemire + exact decimal `f64` parser (`parseF64(buf, start, end)` — `LLP 0020.011`).
+    /// Returns `ParseF64Result` (`{ ok: boolean, value: f64, next: i32 }`).
+    ParseF64 {
+        buf: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        unchecked: bool,
+    },
     /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
     ConstTable(ConstTableData),
     /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).

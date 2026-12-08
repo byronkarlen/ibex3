@@ -415,6 +415,52 @@ impl<'a> FnCEmitter<'a> {
         self.out.push_str("}\n");
         res
     }
+
+    pub(crate) fn emit_parse_f64(
+        &mut self,
+        res_ty: Ty,
+        buf: &Expr,
+        start: &Expr,
+        end: &Expr,
+        unchecked: bool,
+    ) -> String {
+        let bv = self.eval_expr_for_lhs(buf, &[start, end]);
+        let sv_raw = self.eval_expr_for_lhs(start, &[end]);
+        let sv = self.emit_narrow_spec_i128(start, &sv_raw);
+        let ev_raw = self.eval_expr(end);
+        let ev = self.emit_narrow_spec_i128(end, &ev_raw);
+        let s64 = match start.ty {
+            Ty::I32 => format!("(int64_t)({sv})"),
+            Ty::U32 => format!("(int64_t)(uint64_t)({sv})"),
+            _ => format!("(int64_t)({sv})"),
+        };
+        let e64 = match end.ty {
+            Ty::I32 => format!("(int64_t)({ev})"),
+            Ty::U32 => format!("(int64_t)(uint64_t)({ev})"),
+            _ => format!("(int64_t)({ev})"),
+        };
+        let cname = c_type(&self.module.types, res_ty, &self.opts.symbol_prefix);
+        let res = self.fresh("pf64");
+        self.write_indent();
+        let _ = writeln!(self.out, "{cname} {res};");
+        if unchecked && self.allow_unchecked() {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "ibx_parse_f64_unchecked((const uint8_t *)({bv}).ptr, {s64}, {e64}, &{res}.f_ok, &{res}.f_value, &{res}.f_next);"
+            );
+        } else {
+            let st = self.fresh("st");
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "uint32_t {st} = ibx_parse_f64((const uint8_t *)({bv}).ptr, ({bv}).len, {s64}, {e64}, &{res}.f_ok, &{res}.f_value, &{res}.f_next, ibx_msg);"
+            );
+            self.write_indent();
+            let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+        res
+    }
 }
 
 

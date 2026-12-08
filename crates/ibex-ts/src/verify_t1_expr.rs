@@ -309,6 +309,40 @@ impl<'a> FnVerifier<'a> {
                     self.check_expr(a, state);
                 }
             }
+            ExprKind::ParseF64 {
+                buf,
+                start,
+                end,
+                unchecked,
+            } => {
+                self.check_expr(buf, state);
+                self.check_expr(start, state);
+                self.check_expr(end, state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(span);
+                    if let Some(reason) = prove_subarray_bounds(state, buf, start, end, self.vmap) {
+                        *unchecked = true;
+                        self.push_obligation(
+                            "parse-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "parseF64",
+                            &reason,
+                        );
+                    } else {
+                        self.push_obligation(
+                            "parse-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Residual,
+                            "parseF64",
+                            "",
+                        );
+                        self.emit_subarray_residual(buf, start, end, line, col, state);
+                    }
+                }
+            }
             ExprKind::BufFormatWrite {
                 kind,
                 buf,

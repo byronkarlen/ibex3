@@ -808,6 +808,34 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
                 }
                 crate::verify_t1_loops::apply_parallel_field_updates(state, &updates);
             }
+            ExprKind::ParseF64 { start, end, .. } => {
+                // `parseF64(buf, start, end)` guarantees `start <= r.next <= end` (`LLP 0020.011 §3`).
+                let s_lin = eval_lin_expr(start, state, vmap);
+                let e_lin = eval_lin_expr(end, state, vmap);
+                let s_iv = eval_interval(start, state, vmap);
+                let e_iv = eval_interval(end, state, vmap);
+                for &(_, fv) in &field_vars {
+                    state.forget(fv);
+                }
+                if let Some(&(_, nv)) = field_vars.iter().find(|&&(fi, _)| fi == 2) {
+                    if let Some(sl) = s_lin
+                        && sl.var != nv
+                    {
+                        state.add_diff(sl.var, nv, -sl.off);
+                    }
+                    if let Some(el) = e_lin
+                        && el.var != nv
+                    {
+                        state.add_diff(nv, el.var, el.off);
+                    }
+                    let lo = s_iv.map(|(a, _)| a).unwrap_or(0).max(0);
+                    let hi = e_iv.map(|(_, b)| b).unwrap_or(I32_MAX_128).min(I32_MAX_128);
+                    if lo <= hi {
+                        state.add_range(nv, lo, hi);
+                    }
+                    state.close_canonical();
+                }
+            }
             ExprKind::Local(src) if *src != dst => {
                 for (fi, fv) in field_vars {
                     if let Some(&sfv) = vmap.struct_field_var.get(&(*src, fi)) {

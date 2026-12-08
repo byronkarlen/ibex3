@@ -176,6 +176,13 @@ impl<'a> AliasScanCtx<'a> {
                 self.scan_expr(offset);
                 self.scan_expr(value);
             }
+            ExprKind::ParseF64 {
+                buf, start, end, ..
+            } => {
+                self.scan_expr(buf);
+                self.scan_expr(start);
+                self.scan_expr(end);
+            }
             ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
                 self.check_write(arr, e.span);
                 self.scan_expr(arr);

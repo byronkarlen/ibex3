@@ -17,7 +17,9 @@ use crate::emit_c_ops::i64_offset_str;
 use crate::ir::*;
 use crate::types::*;
 
-/// True if evaluating `e` may trap, call a user function, or perform a side effect.
+/// True if evaluating `e` may trap, call a user function, emit statements (including when
+/// `allow_unchecked() == false`), or perform a guarded memory/division op that MUST respect
+/// short-circuit `&&` / `||` / `?:` evaluation order.
 pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call { .. }
@@ -30,46 +32,15 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::StrSlice { .. }
         | ExprKind::StrOp { .. }
         | ExprKind::BinaryRead { .. }
-        | ExprKind::BufFormatWrite { .. } => true,
-        ExprKind::IndexGet {
-            buf,
-            index,
-            unchecked,
-        } => {
-            !*unchecked
-                || is_spec_i128(index)
-                || expr_may_trap_or_call(buf)
-                || expr_may_trap_or_call(index)
-        }
-        ExprKind::Subarray {
-            base,
-            start,
-            end,
-            unchecked,
-        } => {
-            !*unchecked
-                || expr_may_trap_or_call(base)
-                || expr_may_trap_or_call(start)
-                || expr_may_trap_or_call(end)
-        }
-        ExprKind::SlabAtField {
-            slab,
-            index,
-            unchecked,
-            range,
-            ..
-        } => {
-            !*unchecked
-                || range.is_some()
-                || matches!(e.ty, Ty::StrSlice | Ty::BytesView)
-                || expr_may_trap_or_call(slab)
-                || expr_may_trap_or_call(index)
-        }
-        ExprKind::SlabRowRev {
-            slab,
-            index,
-            unchecked,
-        } => !*unchecked || expr_may_trap_or_call(slab) || expr_may_trap_or_call(index),
+        | ExprKind::BufFormatWrite { .. }
+        | ExprKind::ParseF64 { .. }
+        | ExprKind::IndexGet { .. }
+        | ExprKind::Subarray { .. }
+        | ExprKind::SlabAtField { .. }
+        | ExprKind::SlabRowRev { .. }
+        | ExprKind::IntDiv { .. }
+        | ExprKind::Clamp { .. }
+        | ExprKind::Quantifier { .. } => true,
         ExprKind::Un { arg, .. } => is_spec_i128(arg) || expr_may_trap_or_call(arg),
         ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
@@ -82,22 +53,10 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         ExprKind::RangedCheck {
             expr: arg,
             runtime_checked,
-            unchecked,
             ..
-        } => (*runtime_checked && !*unchecked) || expr_may_trap_or_call(arg),
-        ExprKind::Clamp {
-            val,
-            lo,
-            hi,
-            unchecked,
-        } => {
-            !*unchecked
-                || expr_may_trap_or_call(val)
-                || expr_may_trap_or_call(lo)
-                || expr_may_trap_or_call(hi)
-        }
+        } => *runtime_checked || expr_may_trap_or_call(arg),
         ExprKind::Cast { to, arg, mode } => {
-            matches!(mode, CastMode::Checked { unchecked: false } if *to != arg.ty)
+            matches!(mode, CastMode::Checked { .. } if *to != arg.ty)
                 || (*to == Ty::I53 && arg.ty == Ty::F64)
                 || is_spec_i128(arg)
                 || expr_may_trap_or_call(arg)
@@ -109,31 +68,12 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
             ) && (is_spec_i128(left) || is_spec_i128(right));
             narrows_spec || expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
         }
-        ExprKind::IntDiv {
-            left,
-            right,
-            unchecked,
-            ..
-        } => {
-            !*unchecked
-                || is_spec_i128(left)
-                || is_spec_i128(right)
-                || expr_may_trap_or_call(left)
-                || expr_may_trap_or_call(right)
-        }
         ExprKind::I53Bin {
             left,
             right,
-            unchecked,
             spec_exact,
             ..
-        } => {
-            (!*unchecked && !*spec_exact)
-                || (!*spec_exact && (is_spec_i128(left) || is_spec_i128(right)))
-                || expr_may_trap_or_call(left)
-                || expr_may_trap_or_call(right)
-        }
-        ExprKind::Quantifier { .. } => true,
+        } => !*spec_exact || expr_may_trap_or_call(left) || expr_may_trap_or_call(right),
         ExprKind::Ternary {
             cond,
             then_expr,
@@ -1317,6 +1257,12 @@ impl<'a> FnCEmitter<'a> {
                 }
                 res
             }
+            ExprKind::ParseF64 {
+                buf,
+                start,
+                end,
+                unchecked,
+            } => self.emit_parse_f64(e.ty, buf, start, end, *unchecked),
             ExprKind::ConstTable(data) => {
                 let kind = data.ta_kind();
                 let len = match data {

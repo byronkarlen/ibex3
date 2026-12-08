@@ -213,6 +213,12 @@ pub(crate) fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
             offset: then_expr,
             value: else_expr,
             ..
+        }
+        | ExprKind::ParseF64 {
+            buf: cond,
+            start: then_expr,
+            end: else_expr,
+            ..
         } => {
             collect_direct_callees_expr(cond, out);
             collect_direct_callees_expr(then_expr, out);

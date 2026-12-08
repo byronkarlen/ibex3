@@ -350,6 +350,7 @@ impl Checker {
                     "Ranged" => self.resolve_ranged_type(r),
                     "Brand" => self.resolve_brand_type(r),
                     "FixedArray" => self.resolve_fixed_array_type(r),
+                    "ParseF64Result" => Ty::Struct(self.ensure_parse_f64_result_struct()),
                     "ValueArray" | "SlabView" => {
                         let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) else {
                             self.diags.error(

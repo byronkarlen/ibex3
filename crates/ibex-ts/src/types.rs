@@ -1208,6 +1208,18 @@ declare function writeF64Dec(
   value: f64,
 ): i32;
 
+/** Zero-libc shortest-round-trip ASCII decimal float parser (LLP 0020.011). */
+type ParseF64Result = Value<{
+  readonly ok: boolean;
+  readonly value: f64;
+  readonly next: i32;
+}>;
+declare function parseF64(
+  buf: BytesView | StrSlice | Uint8Array | In<Uint8Array> | InOut<Uint8Array>,
+  start: IntIndex,
+  end: IntIndex,
+): ParseF64Result;
+
 /** Compile-time read-only constant lookup tables (zero runtime allocation). */
 declare function f64Table(values: readonly number[]): Float64Array;
 declare function f32Table(values: readonly number[]): Float32Array;

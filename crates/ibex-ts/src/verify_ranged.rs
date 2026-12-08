@@ -331,7 +331,8 @@ fn expr_has_ranged_obligations(
         }
         ExprKind::StrSlice { base, start, end }
         | ExprKind::Subarray { base, start, end, .. }
-        | ExprKind::BufFormatWrite { buf: base, offset: start, value: end, .. } => {
+        | ExprKind::BufFormatWrite { buf: base, offset: start, value: end, .. }
+        | ExprKind::ParseF64 { buf: base, start, end, .. } => {
             expr_has_ranged_obligations(module, base, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, start, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, end, summaries, include_runtime_checked)
@@ -522,6 +523,7 @@ fn verify_global_expr_ranged(
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             verify_global_expr_ranged(types, gname, cond, state, facts, vmap, fn_summaries, diags);
             verify_global_expr_ranged(types, gname, then_expr, state, facts, vmap, fn_summaries, diags);
@@ -637,7 +639,8 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
             check_ranged_in_contract(v, cond, state);
             check_ranged_in_contract(v, then_expr, state);
             check_ranged_in_contract(v, else_expr, state);

@@ -218,6 +218,70 @@ impl Checker {
             ));
         }
 
+        // 0b. Zero-libc shortest-round-trip decimal `f64` parser (`parseF64(buf, start, end)` — `LLP 0020.011`).
+        if cname == "parseF64" {
+            if c.arguments.len() != 3 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    "`parseF64(buf, start, end)` expects 3 arguments",
+                    "`parseF64` scans a byte slice `[start, end)` and returns `ParseF64Result` (`{ ok, value, next }`).",
+                    "Call `parseF64(buf, start, end)`.",
+                );
+                return Some(err_expr(span));
+            }
+            let buf = self.check_arg_v02(&c.arguments[0], None, ctx);
+            if !buf.ty.is_byte_source() && buf.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1008",
+                    buf.span,
+                    format!(
+                        "`parseF64` requires `BytesView`, `StrSlice`, or `Uint8Array`, found `{}`",
+                        buf.ty.display(&self.types)
+                    ),
+                    "`parseF64` parses ASCII bytes from a byte buffer without copying.",
+                    "Pass a `BytesView`, `StrSlice`, or `Uint8Array` buffer.",
+                );
+            }
+            let start = self.check_arg_v02(&c.arguments[1], Some(Ty::I32), ctx);
+            if !start.ty.is_index_int() && start.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1092",
+                    start.span,
+                    format!(
+                        "`parseF64` `start` offset must be `i32`/`u32`/`i53`, found `{}`",
+                        start.ty.display(&self.types)
+                    ),
+                    "Byte slice indices must be 32/53-bit integers.",
+                    "Pass an `i32` or `u32` byte offset.",
+                );
+            }
+            let end = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
+            if !end.ty.is_index_int() && end.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1092",
+                    end.span,
+                    format!(
+                        "`parseF64` `end` offset must be `i32`/`u32`/`i53`, found `{}`",
+                        end.ty.display(&self.types)
+                    ),
+                    "Byte slice indices must be 32/53-bit integers.",
+                    "Pass an `i32` or `u32` byte offset.",
+                );
+            }
+            let sid = self.ensure_parse_f64_result_struct();
+            return Some(Expr::unbranded(
+                Ty::Struct(sid),
+                span,
+                ExprKind::ParseF64 {
+                    buf: Box::new(buf),
+                    start: Box::new(start),
+                    end: Box::new(end),
+                    unchecked: false,
+                },
+            ));
+        }
+
         // 1. Compile-time UTF-8 byte literal: `bytes("...")`
         if cname == "bytes" {
             if c.arguments.len() != 1 {

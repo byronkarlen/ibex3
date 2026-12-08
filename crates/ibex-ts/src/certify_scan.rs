@@ -240,6 +240,12 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
+        }
+        | ExprKind::ParseF64 {
+            buf,
+            start: offset,
+            end: value,
+            ..
         } => {
             scan_expr_alloc_calls(buf, alloc, calls);
             scan_expr_alloc_calls(offset, alloc, calls);
@@ -592,6 +598,16 @@ pub(crate) fn scan_loop_expr(
             *non_iv_indexed = true;
             scan_loop_expr(offset, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
         }
+        ExprKind::ParseF64 {
+            buf, start, end, ..
+        } => {
+            if let Some(bref) = expr_buf_ref(buf) {
+                read_bufs.insert(bref);
+            }
+            *non_iv_indexed = true;
+            scan_loop_expr(start, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            scan_loop_expr(end, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+        }
         ExprKind::BufFormatWrite {
             kind,
             buf,
@@ -780,6 +796,12 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
+        }
+        | ExprKind::ParseF64 {
+            buf,
+            start: offset,
+            end: value,
+            ..
         } => {
             mark_unchecked_in_expr(buf, iv, hoisted);
             mark_unchecked_in_expr(offset, iv, hoisted);
@@ -981,6 +1003,17 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
                 || has_any_checked_indexing_expr(buf)
                 || has_any_checked_indexing_expr(offset)
         }
+        ExprKind::ParseF64 {
+            buf,
+            start,
+            end,
+            unchecked,
+        } => {
+            !*unchecked
+                || has_any_checked_indexing_expr(buf)
+                || has_any_checked_indexing_expr(start)
+                || has_any_checked_indexing_expr(end)
+        }
         ExprKind::BufFormatWrite {
             buf,
             offset,
@@ -1115,6 +1148,14 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
     fn expr_uses(e: &Expr, target: BufRef) -> bool {
         match &e.kind {
             ExprKind::BinaryRead { buf, offset, .. } => is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target),
+            ExprKind::ParseF64 {
+                buf, start, end, ..
+            } => {
+                is_ref(buf, target)
+                    || expr_uses(buf, target)
+                    || expr_uses(start, target)
+                    || expr_uses(end, target)
+            }
             ExprKind::BufFormatWrite {
                 buf, offset, value, ..
             } => {
@@ -1261,6 +1302,13 @@ pub(crate) fn scan_expr_written_params(
                 }
                 scan_expr_written_params(a, params, written, forwards);
             }
+        }
+        ExprKind::ParseF64 {
+            buf, start, end, ..
+        } => {
+            scan_expr_written_params(buf, params, written, forwards);
+            scan_expr_written_params(start, params, written, forwards);
+            scan_expr_written_params(end, params, written, forwards);
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..

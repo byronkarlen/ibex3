@@ -291,6 +291,8 @@ pub(crate) struct Checker {
     pub generic_fn_inst_count: usize,
     pub generic_template_specs: Vec<crate::ir::TemplateSpecSurface>,
     pub in_skolem_check: bool,
+    /// On-demand builtin `ParseF64Result` struct ID (`LLP 0020.011`).
+    pub parse_f64_result_struct: Option<StructId>,
 }
 
 impl Checker {
@@ -345,7 +347,63 @@ impl Checker {
             generic_fn_inst_count: 0,
             generic_template_specs: Vec::new(),
             in_skolem_check: false,
+            parse_f64_result_struct: None,
         }
+    }
+
+    pub(crate) fn ensure_parse_f64_result_struct(&mut self) -> StructId {
+        if let Some(sid) = self.parse_f64_result_struct {
+            return sid;
+        }
+        let name = "ParseF64Result".to_owned();
+        let sym = self.interner.intern(&name);
+        let ok_sym = self.interner.intern("ok");
+        let val_sym = self.interner.intern("value");
+        let next_sym = self.interner.intern("next");
+        let sid = self.types.add_struct(StructDef {
+            id: StructId(0),
+            name,
+            sym,
+            fields: vec![
+                FieldDef {
+                    name: "ok".to_owned(),
+                    sym: ok_sym,
+                    ty: Ty::Bool,
+                    brand: None,
+                    range: None,
+                    c_offset: 0,
+                    slab_offset: 0,
+                },
+                FieldDef {
+                    name: "value".to_owned(),
+                    sym: val_sym,
+                    ty: Ty::F64,
+                    brand: None,
+                    range: None,
+                    c_offset: 8,
+                    slab_offset: 8,
+                },
+                FieldDef {
+                    name: "next".to_owned(),
+                    sym: next_sym,
+                    ty: Ty::I32,
+                    brand: None,
+                    range: None,
+                    c_offset: 16,
+                    slab_offset: 16,
+                },
+            ],
+            kind_tag: None,
+            kind_str_tag: None,
+            c_size: 24,
+            c_align: 8,
+            slab_stride: Some(24),
+            is_internal_only: false,
+            is_skolem: false,
+            span_start: 0,
+        });
+        self.parse_f64_result_struct = Some(sid);
+        sid
     }
 
     pub(crate) fn lookup_slab_layout<'a>(

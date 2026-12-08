@@ -75,6 +75,9 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     }
     out.push_str(crate::emit_c_u128::IBX_UMUL128_H);
     out.push_str(crate::emit_c_u128::IBX_I64_RT_H);
+    if crate::emit_c_parse_f64::module_uses_parse_f64(module) {
+        out.push_str(crate::emit_c_parse_f64::ibx_parse_f64_h());
+    }
     if uses_print_f64 {
         out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }

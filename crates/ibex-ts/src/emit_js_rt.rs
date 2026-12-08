@@ -67,6 +67,7 @@ pub(crate) struct UsedHelpers {
     pub fmt_write_bytes: bool,
     pub fmt_write_i32_dec: bool,
     pub fmt_write_f64_dec: bool,
+    pub parse_f64: bool,
     pub bin_read_f64_be: bool,
     pub bin_write_u16_be: bool,
     pub bin_write_i16_be: bool,
@@ -398,6 +399,9 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.fmt_write_f64_dec {
         out.push_str("function __ibxWriteF64Dec(b, o, v) { const s = String(v); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
     }
+    if u.parse_f64 {
+        out.push_str(crate::emit_c_parse_f64::IBX_PARSE_F64_JS);
+    }
     emit_js_i64_helpers(&u.i64, out);
     for (idx, bytes) in byte_lits.iter().enumerate() {
         let _ = write!(out, "const __ibxB{idx} = new Uint8Array([");
@@ -513,6 +517,12 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
             buf: cond,
             offset: then_expr,
             value: else_expr,
+            ..
+        }
+        | ExprKind::ParseF64 {
+            buf: cond,
+            start: then_expr,
+            end: else_expr,
             ..
         }
         | ExprKind::Clamp {
@@ -751,6 +761,12 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
             buf: cond,
             offset: then_expr,
             value: else_expr,
+            ..
+        }
+        | ExprKind::ParseF64 {
+            buf: cond,
+            start: then_expr,
+            end: else_expr,
             ..
         }
         | ExprKind::Clamp {

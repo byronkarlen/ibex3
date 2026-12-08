@@ -128,6 +128,12 @@ fn collect_targets_expr(
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
+        }
+        | ExprKind::ParseF64 {
+            buf,
+            start: offset,
+            end: value,
+            ..
         } => {
             collect_targets_expr(buf, func, in_old, capture_vals, bufs, vals);
             collect_targets_expr(offset, func, in_old, capture_vals, bufs, vals);
@@ -995,6 +1001,12 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             buf: cond,
             offset: then_expr,
             value: else_expr,
+            ..
+        }
+        | ExprKind::ParseF64 {
+            buf: cond,
+            start: then_expr,
+            end: else_expr,
             ..
         } => {
             collect_va_temps_expr(cond, false, out);

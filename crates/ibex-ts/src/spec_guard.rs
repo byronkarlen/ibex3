@@ -837,6 +837,12 @@ fn canonical_expr_rec(
             canonical_expr_rec(offset, func, module, visited),
             canonical_expr_rec(value, func, module, visited)
         ),
+        ExprKind::ParseF64 { buf, start, end, .. } => format!(
+            "parseF64({},{},{})",
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(start, func, module, visited),
+            canonical_expr_rec(end, func, module, visited)
+        ),
         ExprKind::OpenSlab { bytes, struct_id } => format!(
             "openSlab<{}>({})",
             ty_lock_sig(Ty::Struct(*struct_id), module),

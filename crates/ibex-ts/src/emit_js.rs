@@ -1030,6 +1030,19 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(value);
                 self.out.push(')');
             }
+            ExprKind::ParseF64 {
+                buf, start, end, ..
+            } => {
+                self.used.trap = true;
+                self.used.parse_f64 = true;
+                self.out.push_str("__ibxParseF64(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(start);
+                self.out.push_str(", ");
+                self.emit_expr(end);
+                self.out.push(')');
+            }
             ExprKind::ConstTable(data) => emit_js_const_table(data, self.out),
             ExprKind::Old(inner) => {
                 let key = std::ptr::from_ref(e) as usize;

@@ -112,9 +112,15 @@ fn check_out_expr(
             }
             check_out_expr(module, arg, out_params, roots, diags, func);
         }
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice { base, start, end }
+        | ExprKind::ParseF64 {
+            buf: base,
+            start,
+            end,
+            ..
+        } => {
             if let Some(p) = expr_out_param_root(base, out_params, roots) {
-                emit_out_read_error(diags, func, p, e.span, "slice-read from");
+                emit_out_read_error(diags, func, p, e.span, "read bytes from");
             }
             check_out_expr(module, base, out_params, roots, diags, func);
             check_out_expr(module, start, out_params, roots, diags, func);

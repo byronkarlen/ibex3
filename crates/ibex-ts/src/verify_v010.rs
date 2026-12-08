@@ -260,6 +260,10 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
         | (
             ExprKind::BufFormatWrite { buf: fa, offset: fb, value: fc, .. },
             ExprKind::BufFormatWrite { buf: ta, offset: tb, value: tc, .. },
+        )
+        | (
+            ExprKind::ParseF64 { buf: fa, start: fb, end: fc, .. },
+            ExprKind::ParseF64 { buf: ta, start: tb, end: tc, .. },
         ) => {
             sync_checked_brand_expr(fa, ta);
             sync_checked_brand_expr(fb, tb);
@@ -523,6 +527,7 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
         }
@@ -579,6 +584,7 @@ pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_touches_global_va(cond)
                 || expr_touches_global_va(then_expr)
@@ -672,7 +678,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
             havoc_push_effects(state, cond, vmap);
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
@@ -796,7 +803,8 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. } => {
+        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
             collect_pushed_locals_expr(cond, out);
             collect_pushed_locals_expr(then_expr, out);
             collect_pushed_locals_expr(else_expr, out);
@@ -897,6 +905,17 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
             reset_runtime_unchecked_expr(val);
             reset_runtime_unchecked_expr(lo);
             reset_runtime_unchecked_expr(hi);
+        }
+        ExprKind::ParseF64 {
+            buf,
+            start,
+            end,
+            unchecked,
+        } => {
+            *unchecked = false;
+            reset_runtime_unchecked_expr(buf);
+            reset_runtime_unchecked_expr(start);
+            reset_runtime_unchecked_expr(end);
         }
         ExprKind::BufFormatWrite {
             buf,
@@ -1072,6 +1091,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             taint_callees_in_expr(cond, summaries);
             taint_callees_in_expr(then_expr, summaries);
@@ -1218,6 +1238,17 @@ fn subst_expr_checked_inner(
             kind: *kind,
             buf: Box::new(subst_expr_checked_inner(buf, map)?),
             offset: Box::new(subst_expr_checked_inner(offset, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::ParseF64 {
+            buf,
+            start,
+            end,
+            unchecked,
+        } => ExprKind::ParseF64 {
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            start: Box::new(subst_expr_checked_inner(start, map)?),
+            end: Box::new(subst_expr_checked_inner(end, map)?),
             unchecked: *unchecked,
         },
         ExprKind::BufFormatWrite {

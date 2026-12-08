@@ -443,6 +443,7 @@ fn local_root_escapes(
             | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
             | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
             | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
+            | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
             | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
             | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
                 walk_expr(cond, func, target, root, global_roots, roots, mutated, ret_summaries, carries)

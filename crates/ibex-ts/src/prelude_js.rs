@@ -709,6 +709,91 @@ export function writeF64Dec(buf, off, v) {
   for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
   return (off + n) | 0;
 }
+export function parseF64(buf, start, end) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > buf.length) {
+    _trap("parseF64 slice out of bounds");
+  }
+  let p = start;
+  let neg = false;
+  if (p < end && (buf[p] === 43 || buf[p] === 45)) {
+    neg = buf[p] === 45;
+    p++;
+  }
+  let hasDigits = false;
+  let sig = "";
+  let dp = 0;
+  let sticky = false;
+  while (p < end && buf[p] >= 48 && buf[p] <= 57) {
+    const d = buf[p] - 48;
+    hasDigits = true;
+    p++;
+    if (sig.length === 0 && d === 0) continue;
+    if (sig.length < 768) {
+      sig += String.fromCharCode(48 + d);
+    } else if (d !== 0) {
+      sticky = true;
+    }
+    dp += 1;
+  }
+  if (p < end && buf[p] === 46) {
+    p++;
+    while (p < end && buf[p] >= 48 && buf[p] <= 57) {
+      const d = buf[p] - 48;
+      hasDigits = true;
+      p++;
+      if (sig.length === 0 && d === 0) {
+        dp -= 1;
+        continue;
+      }
+      if (sig.length < 768) {
+        sig += String.fromCharCode(48 + d);
+      } else if (d !== 0) {
+        sticky = true;
+      }
+    }
+  }
+  if (!hasDigits) {
+    return { ok: false, value: 0.0, next: start | 0 };
+  }
+  let explicitExp = 0;
+  if (p < end && (buf[p] === 101 || buf[p] === 69)) {
+    const saved = p;
+    p++;
+    let expNeg = false;
+    if (p < end && (buf[p] === 43 || buf[p] === 45)) {
+      expNeg = buf[p] === 45;
+      p++;
+    }
+    let hasExpDigits = false;
+    let absExp = 0;
+    while (p < end && buf[p] >= 48 && buf[p] <= 57) {
+      hasExpDigits = true;
+      if (absExp < 1000000000000) {
+        absExp = absExp * 10 + (buf[p] - 48);
+        if (absExp > 1000000000000) absExp = 1000000000000;
+      }
+      p++;
+    }
+    if (!hasExpDigits) {
+      p = saved;
+    } else {
+      explicitExp = expNeg ? -absExp : absExp;
+    }
+  }
+  const next = p | 0;
+  if (sig.length === 0) {
+    return { ok: true, value: neg ? -0.0 : 0.0, next };
+  }
+  const sciExp = dp + explicitExp;
+  if (sciExp > 309) {
+    return { ok: true, value: neg ? -Infinity : Infinity, next };
+  }
+  if (sciExp <= -324) {
+    return { ok: true, value: neg ? -0.0 : 0.0, next };
+  }
+  const norm = (neg ? "-0." : "0.") + sig + (sticky ? "1" : "") + "e" + sciExp;
+  return { ok: true, value: Number(norm), next };
+}
 export function print(...args) {
   const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;
   console.log(...args.map((a) => (a instanceof Uint8Array && dec ? dec.decode(a) : a)));

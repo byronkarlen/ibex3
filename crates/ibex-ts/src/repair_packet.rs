@@ -310,25 +310,18 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
                 pretty_ir_expr(offset, ctx, true)
             )
         }
-        ExprKind::BufFormatWrite {
-            kind,
-            buf,
-            offset,
-            value,
-            ..
-        } => {
-            let helper = match kind {
+        ExprKind::BufFormatWrite { kind, buf, offset, value, .. } => {
+            let h = match kind {
                 BufFormatKind::Bytes => "writeBytes",
                 BufFormatKind::I32Dec => "writeI32Dec",
                 BufFormatKind::F64Dec => "writeF64Dec",
             };
-            format!(
-                "{helper}({}, {}, {})",
-                pretty_ir_expr(buf, ctx, false),
-                pretty_ir_expr(offset, ctx, true),
-                pretty_ir_expr(value, ctx, true)
-            )
+            format!("{h}({}, {}, {})", pretty_ir_expr(buf, ctx, false), pretty_ir_expr(offset, ctx, true), pretty_ir_expr(value, ctx, true))
         }
+        ExprKind::ParseF64 { buf, start, end, .. } => format!(
+            "parseF64({}, {}, {})",
+            pretty_ir_expr(buf, ctx, false), pretty_ir_expr(start, ctx, true), pretty_ir_expr(end, ctx, true)
+        ),
         ExprKind::LengthGet { buf } => format!("{}.length", pretty_ir_expr(buf, ctx, false)),
         ExprKind::Call { callee, args } => {
             let fname = ctx

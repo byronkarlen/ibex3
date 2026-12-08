@@ -222,6 +222,12 @@ fn count_discharged_in_expr(e: &Expr) -> usize {
             value,
             unchecked,
             ..
+        }
+        | ExprKind::ParseF64 {
+            buf,
+            start: offset,
+            end: value,
+            unchecked,
         } => {
             usize::from(*unchecked)
                 + count_discharged_in_expr(buf)
