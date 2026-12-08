@@ -401,6 +401,10 @@ pub(crate) struct ModuleAliasEffects {
     pub fn_roots: Vec<BTreeMap<LocalId, BufRoot>>,
     pub global_roots: Vec<Option<BufRoot>>,
     pub unproved_export_alias_spans: Vec<BTreeSet<u32>>,
+    /// Immutable integer `ConstTable` globals provably sealed (non-exported, never passed to any
+    /// mutating parameter in functions or global initializers, never escaped via return/export).
+    /// @ref LLP 0020.019#a-sealed-consttable-invariants--concrete-min-max-range-facts
+    pub sealed_const_tables: BTreeSet<GlobalId>,
 }
 
 /// Compute interprocedural written-param propagation, local alias diagnostics (`IBX2010`, `IBX1040`),
@@ -823,6 +827,81 @@ pub(crate) fn analyze_module_aliasing_and_effects(
         }
     }
 
+    // Validate top-level global initializer call sites for readonly-to-mutating (`IBX1040`, LLP 0020.019 §3.1A).
+    let mut global_call_sites: Vec<CallSiteArgs> = Vec::new();
+    for g in &module.globals {
+        collect_global_init_calls(&g.init, g, &global_root_sets, &mut global_call_sites);
+    }
+    for site in &global_call_sites {
+        let ci = site.callee.0 as usize;
+        for (k, (rs, arg_span)) in site.args.iter().enumerate() {
+            let callee_writes = written_params[ci].get(k).copied().unwrap_or(false);
+            if callee_writes && rs.readonly {
+                diags.error(
+                    "IBX1040",
+                    *arg_span,
+                    format!(
+                        "Cannot pass readonly buffer to mutating parameter {} of `{}` in global initializer",
+                        k + 1,
+                        module.functions[ci].name
+                    ),
+                    "Parameter is mutated inside the callee; passing a `constTable` / readonly buffer in a top-level initializer violates immutability.",
+                    "Pass a writable buffer or remove mutation of this constant table.",
+                );
+            }
+        }
+    }
+
+    // Compute sealed immutable integer `ConstTable` globals (`LLP 0020.019 §3.1A`).
+    let mut unsealed_globals: BTreeSet<GlobalId> = BTreeSet::new();
+    for g in &module.globals {
+        if g.exported {
+            unsealed_globals.insert(g.id);
+            for r in &global_root_sets[g.id.0 as usize].roots {
+                if let BufRoot::ConstGlobal(cg) = *r {
+                    unsealed_globals.insert(cg);
+                }
+            }
+        }
+    }
+    for ret in &ret_summaries {
+        for r in &ret.fixed.roots {
+            if let BufRoot::ConstGlobal(cg) = *r {
+                unsealed_globals.insert(cg);
+            }
+        }
+    }
+    for site in call_sites.iter().flatten().chain(global_call_sites.iter()) {
+        let ci = site.callee.0 as usize;
+        for (k, (rs, _)) in site.args.iter().enumerate() {
+            if written_params[ci].get(k).copied().unwrap_or(false) {
+                if rs.unknown {
+                    for g in &module.globals {
+                        unsealed_globals.insert(g.id);
+                    }
+                } else {
+                    for r in &rs.roots {
+                        if let BufRoot::ConstGlobal(cg) = *r {
+                            unsealed_globals.insert(cg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut sealed_const_tables = BTreeSet::new();
+    for g in &module.globals {
+        let is_nonempty_int_table = match &g.init.kind {
+            ExprKind::ConstTable(ConstTableData::I32(v)) => !v.is_empty(),
+            ExprKind::ConstTable(ConstTableData::U32(v)) => !v.is_empty(),
+            ExprKind::ConstTable(ConstTableData::U8(v)) => !v.is_empty(),
+            _ => false,
+        };
+        if g.is_const && !g.exported && !unsealed_globals.contains(&g.id) && is_nonempty_int_table {
+            sealed_const_tables.insert(g.id);
+        }
+    }
+
     let guaranteed_disjoint = disjoint_sets
         .into_iter()
         .map(|s| s.into_iter().collect())
@@ -839,6 +918,125 @@ pub(crate) fn analyze_module_aliasing_and_effects(
         fn_roots,
         global_roots,
         unproved_export_alias_spans,
+        sealed_const_tables,
+    }
+}
+
+fn collect_global_init_calls(
+    e: &Expr,
+    gd: &GlobalDecl,
+    global_roots: &[RootSet],
+    out: &mut Vec<CallSiteArgs>,
+) {
+    match &e.kind {
+        ExprKind::Call { callee, args } => {
+            let mut arg_roots = Vec::with_capacity(args.len());
+            for a in args {
+                collect_global_init_calls(a, gd, global_roots, out);
+                let rs = if a.ty.is_buffer() {
+                    global_init_roots(a, gd, global_roots)
+                } else {
+                    RootSet::default()
+                };
+                arg_roots.push((rs, a.span));
+            }
+            out.push(CallSiteArgs {
+                callee: *callee,
+                span: e.span,
+                args: arg_roots,
+            });
+        }
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. } => {
+            collect_global_init_calls(left, gd, global_roots, out);
+            collect_global_init_calls(right, gd, global_roots, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::Old(arg) => collect_global_init_calls(arg, gd, global_roots, out),
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_global_init_calls(cond, gd, global_roots, out);
+            collect_global_init_calls(then_expr, gd, global_roots, out);
+            collect_global_init_calls(else_expr, gd, global_roots, out);
+        }
+        ExprKind::IndexGet { buf, index, .. }
+        | ExprKind::SlabAtField { slab: buf, index, .. }
+        | ExprKind::SlabRowRev { slab: buf, index, .. }
+        | ExprKind::BinaryRead { buf, offset: index, .. }
+        | ExprKind::SimdLoad { buf, index, .. }
+        | ExprKind::ValueArrayPush { arr: buf, value: index } => {
+            collect_global_init_calls(buf, gd, global_roots, out);
+            collect_global_init_calls(index, gd, global_roots, out);
+        }
+        ExprKind::Subarray { base, start, end, .. }
+        | ExprKind::StrSlice { base, start, end, .. }
+        | ExprKind::ParseF64 { buf: base, start, end, .. } => {
+            collect_global_init_calls(base, gd, global_roots, out);
+            collect_global_init_calls(start, gd, global_roots, out);
+            collect_global_init_calls(end, gd, global_roots, out);
+        }
+        ExprKind::BufFormatWrite { buf, offset, value, .. }
+        | ExprKind::FixedArrayWith { base: buf, index: offset, value, .. } => {
+            collect_global_init_calls(buf, gd, global_roots, out);
+            collect_global_init_calls(offset, gd, global_roots, out);
+            collect_global_init_calls(value, gd, global_roots, out);
+        }
+        ExprKind::Clamp { val, lo, hi, .. } => {
+            collect_global_init_calls(val, gd, global_roots, out);
+            collect_global_init_calls(lo, gd, global_roots, out);
+            collect_global_init_calls(hi, gd, global_roots, out);
+        }
+        ExprKind::StructLit { fields, .. }
+        | ExprKind::UnionLit { fields, .. }
+        | ExprKind::FixedArrayLit { elems: fields, .. }
+        | ExprKind::Math { args: fields, .. }
+        | ExprKind::FloatBits { args: fields, .. }
+        | ExprKind::SimdOp { args: fields, .. }
+        | ExprKind::StrOp { args: fields, .. }
+        | ExprKind::Closure { captures: fields, .. }
+        | ExprKind::CallParam { args: fields, .. } => {
+            for a in fields {
+                collect_global_init_calls(a, gd, global_roots, out);
+            }
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_global_init_calls(lo, gd, global_roots, out);
+            collect_global_init_calls(hi, gd, global_roots, out);
+            collect_global_init_calls(body, gd, global_roots, out);
+        }
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::FnRef(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
+        | ExprKind::ResultVal => {}
     }
 }
 

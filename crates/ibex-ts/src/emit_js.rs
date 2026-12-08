@@ -9,9 +9,10 @@
 use std::fmt::Write as _;
 
 use crate::emit_js_rt::{
-    UsedHelpers, emit_js_const_table, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn,
-    is_spec_bigint, js_bin_read_helper, js_str_op_helper,
+    UsedHelpers, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn, is_spec_bigint,
+    js_bin_read_helper, js_str_op_helper,
 };
+use crate::emit_js_table::emit_js_const_table;
 use crate::ir::*;
 use crate::trap::{IBX_MAX_RECURSION_DEPTH, compute_recursive_fns};
 use crate::types::*;
@@ -153,6 +154,52 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             e.emit_fn_contract_ensures(None);
         }
         body.push_str("}\n\n");
+        if func.exported {
+            for spec in &func.max_out_specs {
+                let helper = if func.max_out_specs.len() == 1 {
+                    format!("{}_max_out", func.name)
+                } else {
+                    format!("{}_{}_max_out", func.name, spec.out_param_name)
+                };
+                let mut params = Vec::with_capacity(spec.terms.len());
+                let mut parts = vec![spec.constant.to_string()];
+                for term in &spec.terms {
+                    match term {
+                        MaxOutTerm::ParamLen { param_name, coeff, .. } => {
+                            let arg = format!("{param_name}_len");
+                            params.push(arg.clone());
+                            if *coeff == 1 {
+                                parts.push(arg);
+                            } else {
+                                parts.push(format!("{coeff} * {arg}"));
+                            }
+                        }
+                        MaxOutTerm::ParamScalar { param_name, param_ty, coeff, .. } => {
+                            params.push(param_name.clone());
+                            let val = if *param_ty == Ty::U32 {
+                                format!("({param_name} >>> 0)")
+                            } else {
+                                format!("({param_name} > 0 ? {param_name} : 0)")
+                            };
+                            if *coeff == 1 {
+                                parts.push(val);
+                            } else {
+                                parts.push(format!("{coeff} * {val}"));
+                            }
+                        }
+                    }
+                }
+                if opts.esm_exports {
+                    body.push_str("export ");
+                }
+                let _ = writeln!(
+                    body,
+                    "function {helper}({}) {{ return {}; }}\n",
+                    params.join(", "),
+                    parts.join(" + ")
+                );
+            }
+        }
     }
 
     let mut out = String::with_capacity(body.len() + 1024);
@@ -921,6 +968,36 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(body);
                 let _ = write!(self.out, "; return __fa; }})()");
             }
+            ExprKind::FixedArrayWith {
+                fa_id,
+                base,
+                index,
+                value,
+                unchecked,
+            } => {
+                let n = self.module.types.fixed_array_def(*fa_id).len;
+                let skip = *unchecked && self.allow_unchecked() && !self.opts.force_checked_bounds;
+                if !skip {
+                    self.used.trap = true;
+                }
+                self.out.push_str("(() => { const __fb = ");
+                self.emit_expr(base);
+                self.out.push_str(", __fi = ");
+                self.emit_expr(index);
+                self.out.push_str(", __fv = ");
+                self.emit_expr(value);
+                if skip {
+                    let _ = write!(
+                        self.out,
+                        "; const __fa = __fb.slice(); __fa[__fi] = __fv; return __fa; }})()"
+                    );
+                } else {
+                    let _ = write!(
+                        self.out,
+                        "; if (!(__fi >= 0 && __fi < {n})) __ibxTrap(\"fixedArrayWith index out of bounds\"); const __fa = __fb.slice(); __fa[__fi] = __fv; return __fa; }})()"
+                    );
+                }
+            }
             ExprKind::NewValueArray { .. } => {
                 self.out.push_str("[]");
             }
@@ -1122,7 +1199,8 @@ impl<'a> JsEmitter<'a> {
                 }
                 self.out.push(')');
             }
-            ExprKind::ConstTable(data) => emit_js_const_table(data, self.out),
+            ExprKind::ConstTable(data) => emit_js_const_table(data, self.used, self.out),
+            ExprKind::ComptimeTable { .. } => unreachable!("ComptimeTable lowered before emit"),
             ExprKind::Old(inner) => {
                 let key = std::ptr::from_ref(e) as usize;
                 if let Some((_, snap)) = self.old_snapshots.iter().find(|(k, _)| *k == key) {

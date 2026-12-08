@@ -492,6 +492,7 @@ fn push_lock_viol(
         why: "The locked contract surface cannot be weakened silently during implementation repair.".to_owned(),
         fix_hint: "Repair the implementation or proof hints (`invariant`/`assert`) without altering `requires`/`ensures`, or regenerate the lock baseline if the contract change is intentional.".to_owned(),
         edits: Vec::new(),
+        origin: None,
     });
     violations.push(LockViolation {
         fn_name: fn_name.to_owned(),
@@ -730,6 +731,7 @@ fn canonical_expr_rec(
             s
         }
         ExprKind::ConstTable(data) => format!("const_table({data:?})"),
+        ExprKind::ComptimeTable { kind, len, .. } => format!("comptime_table({kind:?},{len})"),
         ExprKind::Local(l) => {
             if let Some(pi) = func.params.iter().position(|&p| p == *l) {
                 format!("p{pi}")
@@ -901,6 +903,14 @@ fn canonical_expr_rec(
         ExprKind::FixedArrayInit { body, .. } => {
             format!("fixedArrayInit({})", canonical_expr_rec(body, func, module, visited))
         }
+        ExprKind::FixedArrayWith {
+            base, index, value, ..
+        } => format!(
+            "fixedArrayWith({},{},{})",
+            canonical_expr_rec(base, func, module, visited),
+            canonical_expr_rec(index, func, module, visited),
+            canonical_expr_rec(value, func, module, visited)
+        ),
         ExprKind::NewValueArray { elem, initial_cap } => format!(
             "new_va<{}>({})",
             ty_lock_sig(elem.ty(), module),

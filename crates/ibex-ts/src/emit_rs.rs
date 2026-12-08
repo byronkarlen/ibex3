@@ -577,11 +577,64 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
             }
         }
         out.push_str("}\n\n");
+        emit_rs_max_out_helpers(f, &mut out);
     }
     if needs_slab {
         out.push_str("impl AsRef<[u8]> for IbxSlab<'_> {\n    fn as_ref(&self) -> &[u8] {\n        self.0\n    }\n}\n");
     }
     out
+}
+
+fn emit_rs_max_out_helpers(f: &crate::ir::Function, out: &mut String) {
+    use crate::ir::MaxOutTerm;
+    let base = to_snake_case(&f.name);
+    for spec in &f.max_out_specs {
+        let helper = if f.max_out_specs.len() == 1 {
+            format!("{base}_max_out")
+        } else {
+            format!("{base}_{}_max_out", to_snake_case(&spec.out_param_name))
+        };
+        let mut params = Vec::with_capacity(spec.terms.len());
+        let mut parts = vec![format!("{}u64", spec.constant)];
+        for term in &spec.terms {
+            match term {
+                MaxOutTerm::ParamLen { param_name, coeff, .. } => {
+                    let arg = format!("{}_len", to_snake_case(param_name));
+                    params.push(format!("{arg}: usize"));
+                    if *coeff == 1 {
+                        parts.push(format!("({arg} as u64)"));
+                    } else {
+                        parts.push(format!("{coeff}u64 * ({arg} as u64)"));
+                    }
+                }
+                MaxOutTerm::ParamScalar { param_name, param_ty, coeff, .. } => {
+                    let arg = to_snake_case(param_name);
+                    let rty = match param_ty {
+                        Ty::U32 => "u32",
+                        Ty::I53 => "i64",
+                        _ => "i32",
+                    };
+                    params.push(format!("{arg}: {rty}"));
+                    let val = if *param_ty == Ty::U32 {
+                        format!("({arg} as u64)")
+                    } else {
+                        format!("(if {arg} > 0 {{ {arg} as u64 }} else {{ 0u64 }})")
+                    };
+                    if *coeff == 1 {
+                        parts.push(val);
+                    } else {
+                        parts.push(format!("{coeff}u64 * {val}"));
+                    }
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "pub const fn {helper}({}) -> u64 {{\n    {}\n}}\n",
+            params.join(", "),
+            parts.join(" + ")
+        );
+    }
 }
 
 /// Emit standalone strict TypeScript `.d.ts` declarations for JS/TS callers importing the generated `.mjs`.

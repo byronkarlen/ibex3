@@ -134,6 +134,7 @@ pub(crate) struct FnCtx {
     pub allow_result: bool,
     pub result_alias: Option<SymId>,
     pub fn_req: CertReq,
+    pub max_out_specs: Vec<MaxOutSpec>,
     pub loop_req_stack: Vec<CertReq>,
 }
 
@@ -158,6 +159,7 @@ impl FnCtx {
             allow_result: false,
             result_alias: None,
             fn_req: CertReq::default(),
+            max_out_specs: Vec::new(),
             loop_req_stack: Vec::new(),
         }
     }
@@ -577,8 +579,8 @@ impl Checker {
         }
 
         // Pass 4: Check top-level globals (`const` / `let`).
-        for (vdecl, _exported) in top_vars {
-            self.check_top_var(vdecl);
+        for (vdecl, exported) in top_vars {
+            self.check_top_var(vdecl, exported);
         }
 
         // Pass 3.5 (`LLP 0020.009 M2.1`): Skolemized single-checker parametric verification of
@@ -605,6 +607,7 @@ impl Checker {
             template_specs: std::mem::take(&mut self.generic_template_specs),
         };
         crate::monomorph::monomorphize_module(&mut module, &self.diags);
+        crate::comptime_eval::eval_comptime_tables(&mut module, &mut self.diags);
         self.canonicalize_exported_boundary_types(&mut module);
         self.validate_cross_target_names(&module);
         module
@@ -1071,7 +1074,7 @@ impl Checker {
         })
     }
 
-    fn check_top_var(&mut self, vdecl: &VariableDeclaration<'_>) {
+    fn check_top_var(&mut self, vdecl: &VariableDeclaration<'_>, exported: bool) {
         if vdecl.kind == VariableDeclarationKind::Var {
             self.diags.error(
                 "IBX1005",
@@ -1221,6 +1224,20 @@ impl Checker {
                 );
             }
             let is_const = vdecl.kind == VariableDeclarationKind::Const;
+            if exported
+                && matches!(
+                    init.kind,
+                    ExprKind::ConstTable(_) | ExprKind::ComptimeTable { .. }
+                )
+            {
+                self.diags.error(
+                    "IBX1154",
+                    d.span.start,
+                    format!("Constant table `{name}` cannot be exported from an entry module (`LLP 0020.019 §3.1A`)"),
+                    "Exporting a `ConstTable` leaks a writable `TypedArray` view on Stock Node, breaking cross-arm ROM immutability.",
+                    format!("Remove `export` from `{name}` (module-private `const` tables remain sealed across all 7 arms)."),
+                );
+            }
             if is_const {
                 match init.kind {
                     ExprKind::LitI32(v) => {
@@ -1253,6 +1270,7 @@ impl Checker {
                 sym,
                 ty,
                 is_const,
+                exported,
                 is_readonly,
                 range: eff_range,
                 brand: eff_brand,
@@ -1264,7 +1282,7 @@ impl Checker {
 
     fn expr_is_readonly_global_init(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::ConstTable(_) | ExprKind::BytesLit(_) => true,
+            ExprKind::ConstTable(_) | ExprKind::ComptimeTable { .. } | ExprKind::BytesLit(_) => true,
             ExprKind::Global(g) => self.globals[g.0 as usize].is_readonly,
             ExprKind::Subarray { base, .. }
             | ExprKind::StrSlice { base, .. }
@@ -1340,6 +1358,8 @@ impl Checker {
             unchecked_depends_on_requires: false,
             is_monomorph_clone: false,
             is_synthetic_cb: false,
+            is_comptime_only: false,
+            max_out_specs: ctx.max_out_specs,
             source_template_sym: None,
             span: sig.span,
         }

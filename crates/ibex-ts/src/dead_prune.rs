@@ -32,7 +32,7 @@ pub fn prune_dead_items(module: &mut Module, roots: PruneRoots) {
 
     for (i, f) in module.functions.iter().enumerate() {
         let is_root = match roots {
-            PruneRoots::EntryAll => !f.name.starts_with("ibxm_"),
+            PruneRoots::EntryAll => !f.name.starts_with("ibxm_") && !f.is_comptime_only,
             PruneRoots::ExportsOnly => f.exported,
         };
         if is_root {
@@ -267,7 +267,8 @@ fn collect_refs_expr(e: &Expr, fns: &mut Vec<FnId>, globs: &mut Vec<GlobalId>) {
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
-        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. } => {
+        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. } => {
             collect_refs_expr(a, fns, globs);
             collect_refs_expr(b, fns, globs);
             collect_refs_expr(c, fns, globs);
@@ -435,7 +436,8 @@ fn remap_expr(e: &mut Expr, fn_map: &[Option<FnId>], g_map: &[Option<GlobalId>])
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
-        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. } => {
+        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. } => {
             remap_expr(a, fn_map, g_map);
             remap_expr(b, fn_map, g_map);
             remap_expr(c, fn_map, g_map);

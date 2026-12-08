@@ -39,6 +39,9 @@ pub struct Diagnostic {
     pub why: String,
     pub fix_hint: String,
     pub edits: Vec<TextEdit>,
+    /// Optional source-spec provenance from preceding `// @origin <spec-ref>` comments
+    /// (`LLP 0020.019 §3.5`).
+    pub origin: Option<String>,
 }
 
 impl Diagnostic {
@@ -52,6 +55,9 @@ impl Diagnostic {
             self.code,
             self.message
         );
+        if let Some(ref origin) = self.origin {
+            let _ = write!(out, "\n  origin: {origin}");
+        }
         if !self.why.is_empty() {
             let _ = write!(out, "\n  why: {}", self.why);
         }
@@ -62,9 +68,11 @@ impl Diagnostic {
     }
 }
 
-/// Fast O(N)-build, O(log N)-query byte-offset to 1-based `(line, col)` index.
+/// Fast O(N)-build, O(log N)-query byte-offset to 1-based `(line, col)` index, plus sparse
+/// `// @origin <spec-ref>` provenance tracking (zero overhead when absent, `LLP 0020.019 §3.5`).
 pub struct LineIndex {
     starts: Vec<u32>,
+    origins: Vec<(u32, Option<String>)>,
 }
 
 impl LineIndex {
@@ -76,7 +84,39 @@ impl LineIndex {
                 starts.push((i + 1) as u32);
             }
         }
-        Self { starts }
+        let mut origins = Vec::new();
+        if src.contains("@origin") {
+            for (idx, &start) in starts.iter().enumerate() {
+                let end = starts
+                    .get(idx + 1)
+                    .copied()
+                    .map(|n| n as usize)
+                    .unwrap_or(src.len());
+                let line_str = src.get(start as usize..end).unwrap_or("").trim();
+                if let Some(rest) = line_str.strip_prefix("// @origin") {
+                    let r = rest.trim();
+                    let line_num = (idx + 1) as u32;
+                    if r.is_empty() {
+                        origins.push((line_num, None));
+                    } else {
+                        origins.push((line_num, Some(r.to_owned())));
+                    }
+                }
+            }
+        }
+        Self { starts, origins }
+    }
+
+    pub fn origin_at_line(&self, line: u32) -> Option<String> {
+        if self.origins.is_empty() {
+            return None;
+        }
+        let pos = self.origins.partition_point(|(l, _)| *l <= line);
+        if pos == 0 {
+            None
+        } else {
+            self.origins[pos - 1].1.clone()
+        }
     }
 
     pub fn line_col(&self, offset: u32) -> (u32, u32) {
@@ -145,6 +185,7 @@ impl DiagBag {
         fix_hint: impl Into<String>,
     ) {
         let (line, col) = self.lines.line_col(offset);
+        let origin = self.lines.origin_at_line(line);
         self.items.push(Diagnostic {
             code,
             severity: Severity::Error,
@@ -155,6 +196,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            origin,
         });
     }
 
@@ -168,6 +210,7 @@ impl DiagBag {
         edit: TextEdit,
     ) {
         let (line, col) = self.lines.line_col(offset);
+        let origin = self.lines.origin_at_line(line);
         self.items.push(Diagnostic {
             code,
             severity: Severity::Error,
@@ -178,6 +221,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: vec![edit],
+            origin,
         });
     }
 
@@ -190,6 +234,7 @@ impl DiagBag {
         why: impl Into<String>,
         fix_hint: impl Into<String>,
     ) {
+        let origin = self.lines.origin_at_line(line);
         self.items.push(Diagnostic {
             code,
             severity: Severity::Error,
@@ -200,6 +245,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            origin,
         });
     }
 
@@ -212,6 +258,7 @@ impl DiagBag {
         fix_hint: impl Into<String>,
     ) {
         let (line, col) = self.lines.line_col(offset);
+        let origin = self.lines.origin_at_line(line);
         self.items.push(Diagnostic {
             code,
             severity: Severity::Warning,
@@ -222,6 +269,7 @@ impl DiagBag {
             why: why.into(),
             fix_hint: fix_hint.into(),
             edits: Vec::new(),
+            origin,
         });
     }
 
@@ -280,6 +328,10 @@ pub fn format_diagnostics_json(diags: &[Diagnostic]) -> String {
         push_json_str(&mut out, &d.why);
         out.push_str(",\"fix\":");
         push_json_str(&mut out, &d.fix_hint);
+        if let Some(ref origin) = d.origin {
+            out.push_str(",\"origin\":");
+            push_json_str(&mut out, origin);
+        }
         if !d.edits.is_empty() {
             out.push_str(",\"edits\":[");
             for (ei, ed) in d.edits.iter().enumerate() {

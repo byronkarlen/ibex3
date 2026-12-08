@@ -53,6 +53,11 @@ pub(crate) enum GenericTypeExpr {
         kind_str_tag: Option<String>,
         span: u32,
     },
+    FixedArray {
+        elem: Box<GenericTypeExpr>,
+        len: u16,
+        span: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -574,6 +579,18 @@ impl Checker {
                 }
                 if let TSTypeName::IdentifierReference(id) = &r.type_name {
                     let name = id.name.as_str();
+                    if name == "FixedArray"
+                        && let Some(ta) = &r.type_arguments
+                        && ta.params.len() == 2
+                        && let Some(n) = self.eval_fixed_len_ts_type(&ta.params[1])
+                    {
+                        let elem = self.lower_generic_type_expr(&ta.params[0], type_params);
+                        return GenericTypeExpr::FixedArray {
+                            elem: Box::new(elem),
+                            len: n as u16,
+                            span: r.span.start,
+                        };
+                    }
                     if let Some(sym) = self.interner.get(name) {
                         if let Some(idx) = type_params.iter().position(|&p| p == sym) {
                             return GenericTypeExpr::Param(idx);
@@ -671,9 +688,12 @@ impl Checker {
             | Ty::I32
             | Ty::U32
             | Ty::I53
+            | Ty::I64
+            | Ty::U64
             | Ty::F64
             | Ty::Struct(_)
             | Ty::Union(_)
+            | Ty::FixedArray(_, _)
             | Ty::StrSlice
             | Ty::BytesView => true,
             other => {
@@ -962,6 +982,32 @@ impl Checker {
                 let ty = self.instantiate_generic_type_nom(*template, resolved_args, use_span);
                 QualTy::plain(ty)
             }
+            GenericTypeExpr::FixedArray { elem, len, span } => {
+                let eq = self.eval_generic_type_expr(elem, args, use_span);
+                let elem_ty = eq.nom.ty;
+                if elem_ty == Ty::Error {
+                    return QualTy::plain(Ty::Error);
+                }
+                if !self.validate_fixed_elem_ty(elem_ty, *span) {
+                    return QualTy::plain(Ty::Error);
+                }
+                let fid = self.types.intern_fixed_array(elem_ty, *len);
+                let c_sz = self.types.fixed_array_def(fid).c_size;
+                if c_sz > crate::check_fixed::FIXED_ARRAY_MAX_BYTES {
+                    self.diags.error(
+                        "IBX1080",
+                        use_span,
+                        format!(
+                            "`FixedArray<{}, {len}>` size ({c_sz} bytes) exceeds 4,096-byte value cap",
+                            elem_ty.display(&self.types)
+                        ),
+                        "Single `FixedArray<T, N>` values are capped at 4,096 bytes (`LLP 0020.014 §2.1`).",
+                        "Reduce `N` or use a caller-owned buffer.",
+                    );
+                    return QualTy::plain(Ty::Error);
+                }
+                QualTy::plain(Ty::FixedArray(fid, *len))
+            }
             GenericTypeExpr::InlineStruct {
                 fields,
                 kind_tag,
@@ -1092,6 +1138,7 @@ const PRELUDE_VALUE_EXPORTS: &[&str] = &[
     "f64TotalCmp",
     "certify",
     "requires",
+    "maxOut",
     "ensures",
     "invariant",
     "decreases",
@@ -1151,10 +1198,16 @@ const PRELUDE_VALUE_EXPORTS: &[&str] = &[
     "i32Table",
     "u32Table",
     "u8Table",
+    "comptimeU8Table",
+    "comptimeI32Table",
+    "comptimeU32Table",
+    "comptimeF64Table",
+    "assertTableRange",
     "ValueArray",
     "fixedArray",
     "fixedArrayOf",
     "fixedArrayInit",
+    "fixedArrayWith",
     "writeBytes",
     "writeI32Dec",
     "writeU32Dec",

@@ -171,6 +171,12 @@ impl<'a> AliasScanCtx<'a> {
             }
             ExprKind::BufFormatWrite {
                 buf, offset, value, ..
+            }
+            | ExprKind::FixedArrayWith {
+                base: buf,
+                index: offset,
+                value,
+                ..
             } => {
                 self.check_write(buf, e.span);
                 self.scan_expr(buf);
@@ -251,6 +257,7 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
+            | ExprKind::ComptimeTable { .. }
             | ExprKind::FnRef(_)
             | ExprKind::ResultVal => {}
         }
@@ -347,7 +354,8 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         | ExprKind::ValueArrayClear { arr: arg } => collect_spec_calls_expr(arg, out),
         ExprKind::Clamp { val, lo, hi, .. }
         | ExprKind::BufFormatWrite { buf: val, offset: lo, value: hi, .. }
-        | ExprKind::ParseF64 { buf: val, start: lo, end: hi, .. } => {
+        | ExprKind::ParseF64 { buf: val, start: lo, end: hi, .. }
+        | ExprKind::FixedArrayWith { base: val, index: lo, value: hi, .. } => {
             collect_spec_calls_expr(val, out);
             collect_spec_calls_expr(lo, out);
             collect_spec_calls_expr(hi, out);
@@ -398,6 +406,7 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_)
         | ExprKind::ResultVal => {}
     }

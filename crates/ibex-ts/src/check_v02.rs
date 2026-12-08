@@ -546,7 +546,231 @@ impl Checker {
             return Some(self.check_const_table_call(cname, ta_kind, &c.arguments, span));
         }
 
+        // 6. Certified `comptime` frozen ROM tables & compile-time range assertions (`LLP 0020.019 §3.1C`)
+        if let Some(ta_kind) = match cname {
+            "comptimeU8Table" => Some(TaKind::U8),
+            "comptimeI32Table" => Some(TaKind::I32),
+            "comptimeU32Table" => Some(TaKind::U32),
+            "comptimeF64Table" => Some(TaKind::F64),
+            _ => None,
+        } {
+            return Some(self.check_comptime_table_call(cname, ta_kind, &c.arguments, span, ctx));
+        }
+        if cname == "assertTableRange" {
+            return Some(self.check_assert_table_range_call(&c.arguments, span, ctx));
+        }
+
         None
+    }
+
+    fn check_comptime_table_call(
+        &mut self,
+        cname: &str,
+        kind: TaKind,
+        arguments: &[Argument<'_>],
+        span: u32,
+        ctx: &mut FnCtx,
+    ) -> Expr {
+        if arguments.len() != 2 {
+            self.diags.error(
+                "IBX1010",
+                span,
+                format!("`{cname}(len, fill)` expects exactly 2 arguments"),
+                "Specify a compile-time constant element length `len` and pure builder function `(out) => void`.",
+                format!("Write `const T = {cname}(256, fillFn);`."),
+            );
+            return err_expr(span);
+        }
+        let Some(len_ast) = arguments[0].as_expression() else {
+            self.diags.error(
+                "IBX1150",
+                span,
+                format!("`{cname}` length cannot be a spread argument"),
+                "Pass a positive compile-time integer constant length.",
+                format!("Write `{cname}(256, fillFn)`."),
+            );
+            return err_expr(span);
+        };
+        let Some(len_cs) = self.eval_const_scalar_ast(len_ast, true) else {
+            self.diags.error(
+                "IBX1150",
+                len_ast.span().start,
+                format!("`{cname}` length must be a compile-time integer constant"),
+                "Frozen ROM table lengths must be statically known at compile time (`LLP 0020.019 §3.1C`).",
+                "Use an integer literal or `const` integer expression (e.g. `4 * 256`).",
+            );
+            return err_expr(span);
+        };
+        let len_i128 = len_cs.as_i128();
+        let elem_bytes = crate::comptime_eval::ta_elem_bytes(kind) as i128;
+        if len_i128 < 1
+            || len_i128.saturating_mul(elem_bytes)
+                > crate::comptime_eval::MAX_COMPTIME_TABLE_BYTES as i128
+        {
+            self.diags.error(
+                "IBX1150",
+                len_ast.span().start,
+                format!(
+                    "`{cname}` length `{len_i128}` is out of valid ROM range (1..={} elements, max 256 KiB)",
+                    crate::comptime_eval::MAX_COMPTIME_TABLE_BYTES as i128 / elem_bytes
+                ),
+                "Single `comptime` ROM tables must be non-empty and at most 256 KiB (`LLP 0020.019 §3.1C`).",
+                "Keep table byte size within 256 KiB.",
+            );
+            return err_expr(span);
+        }
+        let Some(fill_ast) = arguments[1].as_expression() else {
+            self.diags.error(
+                "IBX1150",
+                span,
+                format!("`{cname}` builder argument cannot be a spread"),
+                "Pass a top-level function or inline arrow `(out) => void`.",
+                format!("Write `{cname}({len_i128}, fillFn)`."),
+            );
+            return err_expr(span);
+        };
+        let expected_sig = self.types.intern_fn_sig_qual(
+            vec![QualTy::plain(Ty::TypedArray(kind))],
+            QualTy::plain(Ty::Void),
+        );
+        let prev_in_call = self.in_fn_call_arg;
+        self.in_fn_call_arg = true;
+        let fill_expr = self.check_expr(fill_ast, Some(Ty::Fn(expected_sig)), ctx);
+        self.in_fn_call_arg = prev_in_call;
+        let fill_fn = match fill_expr.kind {
+            ExprKind::FnRef(fid) => {
+                // Validate named function signature matches `(TypedArray(kind)) => void` and is writable.
+                if let Some(sig) = self.fn_sigs.get(fid.0 as usize)
+                    && (sig.params.len() != 1
+                        || sig.params[0].2 != Ty::TypedArray(kind)
+                        || sig.ret_ty != Ty::Void
+                        || sig.params[0].3 == ParamMode::In)
+                {
+                    self.diags.error(
+                        "IBX1150",
+                        fill_ast.span().start,
+                        format!(
+                            "`{cname}` builder `{}` must have signature `(out: Out<{}>) => void`",
+                            sig.name,
+                            kind.js_name()
+                        ),
+                        "Comptime table builders receive a single writable output buffer and return `void`.",
+                        format!("Declare `function {}(out: Out<{}>): void`.", sig.name, kind.js_name()),
+                    );
+                    return err_expr(span);
+                }
+                fid
+            }
+            ExprKind::Closure { .. } => {
+                self.diags.error(
+                    "IBX1150",
+                    fill_ast.span().start,
+                    format!("`{cname}` builder arrow cannot capture runtime local variables"),
+                    "Comptime builders run at compile time and may only reference module `const` values and pure helpers.",
+                    "Move captured constants to top-level `const` bindings.",
+                );
+                return err_expr(span);
+            }
+            _ => {
+                self.diags.error(
+                    "IBX1150",
+                    fill_ast.span().start,
+                    format!("`{cname}` second argument must be a builder function or inline arrow"),
+                    "Pass a named top-level function or `(out) => ...` inline arrow.",
+                    format!("Write `const T = {cname}({len_i128}, (out) => {{ ... }});`."),
+                );
+                return err_expr(span);
+            }
+        };
+        Expr::unbranded(
+            Ty::TypedArray(kind),
+            span,
+            ExprKind::ComptimeTable {
+                kind,
+                len: len_i128 as u32,
+                fill_fn,
+                assert_range: None,
+            },
+        )
+    }
+
+    fn check_assert_table_range_call(
+        &mut self,
+        arguments: &[Argument<'_>],
+        span: u32,
+        ctx: &mut FnCtx,
+    ) -> Expr {
+        if arguments.len() != 3 {
+            self.diags.error(
+                "IBX1010",
+                span,
+                "`assertTableRange(table, lo, hi)` expects exactly 3 arguments",
+                "Pass a constant/comptime integer table plus compile-time integer bounds `[lo, hi]`.",
+                "Write `const T = assertTableRange(comptimeI32Table(256, fill), -1, 3);`.",
+            );
+            return err_expr(span);
+        }
+        let Some(tbl_ast) = arguments[0].as_expression() else {
+            return err_expr(span);
+        };
+        let Some(lo_ast) = arguments[1].as_expression() else {
+            return err_expr(span);
+        };
+        let Some(hi_ast) = arguments[2].as_expression() else {
+            return err_expr(span);
+        };
+        let Some(lo_cs) = self.eval_const_scalar_ast(lo_ast, true) else {
+            self.diags.error(
+                "IBX1151",
+                lo_ast.span().start,
+                "`assertTableRange` lower bound `lo` must be a compile-time integer constant",
+                "Range bounds are verified concretely at compile time.",
+                "Pass an integer literal or `const` integer expression.",
+            );
+            return err_expr(span);
+        };
+        let Some(hi_cs) = self.eval_const_scalar_ast(hi_ast, true) else {
+            self.diags.error(
+                "IBX1151",
+                hi_ast.span().start,
+                "`assertTableRange` upper bound `hi` must be a compile-time integer constant",
+                "Range bounds are verified concretely at compile time.",
+                "Pass an integer literal or `const` integer expression.",
+            );
+            return err_expr(span);
+        };
+        let (lo, hi) = (lo_cs.as_i128(), hi_cs.as_i128());
+        if lo > hi {
+            self.diags.error(
+                "IBX1151",
+                span,
+                format!("`assertTableRange` lower bound `{lo}` exceeds upper bound `{hi}`"),
+                "The asserted range `[lo, hi]` must be non-empty.",
+                "Ensure `lo <= hi`.",
+            );
+            return err_expr(span);
+        }
+        let mut tbl = self.check_expr(tbl_ast, None, ctx);
+        match &mut tbl.kind {
+            ExprKind::ConstTable(data) => {
+                crate::comptime_eval::check_const_table_range(data, lo, hi, span, &mut self.diags);
+                tbl
+            }
+            ExprKind::ComptimeTable { assert_range, .. } => {
+                *assert_range = Some((lo, hi));
+                tbl
+            }
+            _ => {
+                self.diags.error(
+                    "IBX1151",
+                    tbl_ast.span().start,
+                    "`assertTableRange` first argument must be an `i32Table`/`u32Table`/`u8Table` or `comptime*Table` expression",
+                    "Compile-time range assertions check constant ROM tables directly at declaration.",
+                    "Wrap a constant or `comptime` integer table call with `assertTableRange(..., lo, hi)`.",
+                );
+                err_expr(span)
+            }
+        }
     }
 
     pub(crate) fn check_const_table_call(
@@ -1026,6 +1250,8 @@ impl Checker {
             unchecked_depends_on_requires: false,
             is_monomorph_clone: false,
             is_synthetic_cb: true,
+            is_comptime_only: false,
+            max_out_specs: Vec::new(),
             source_template_sym: None,
             span,
         });

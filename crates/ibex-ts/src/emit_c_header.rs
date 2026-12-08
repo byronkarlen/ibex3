@@ -115,12 +115,64 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
         if f.exported {
             emit_flat_export_sig(f, &module.types, prefix, true, &mut out);
             out.push_str(";\n");
+            emit_c_max_out_helpers(f, prefix, &mut out);
         }
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n");
     out.push_str("#undef IBX_NULLABLE\n#undef IBX_NONNULL\n");
     let _ = writeln!(out, "#endif /* IBX_MOD_{upper}_H */");
     out
+}
+
+fn emit_c_max_out_helpers(f: &crate::ir::Function, prefix: &str, out: &mut String) {
+    use crate::ir::MaxOutTerm;
+    let sym = c_fn_symbol(f, prefix);
+    for spec in &f.max_out_specs {
+        let helper = if f.max_out_specs.len() == 1 {
+            format!("{sym}_max_out")
+        } else {
+            format!("{sym}_{}_max_out", spec.out_param_name)
+        };
+        let mut params = Vec::with_capacity(spec.terms.len());
+        let mut expr_parts = vec![format!("UINT64_C({})", spec.constant)];
+        for term in &spec.terms {
+            match term {
+                MaxOutTerm::ParamLen { param_name, coeff, .. } => {
+                    let arg = format!("{param_name}_len");
+                    params.push(format!("size_t {arg}"));
+                    if *coeff == 1 {
+                        expr_parts.push(format!("(uint64_t){arg}"));
+                    } else {
+                        expr_parts.push(format!("UINT64_C({coeff}) * (uint64_t){arg}"));
+                    }
+                }
+                MaxOutTerm::ParamScalar { param_name, param_ty, coeff, .. } => {
+                    let cty = c_scalar_ty(*param_ty);
+                    params.push(format!("{cty} {param_name}"));
+                    let val = if *param_ty == Ty::U32 {
+                        format!("(uint64_t){param_name}")
+                    } else {
+                        format!("({param_name} > 0 ? (uint64_t){param_name} : UINT64_C(0))")
+                    };
+                    if *coeff == 1 {
+                        expr_parts.push(val);
+                    } else {
+                        expr_parts.push(format!("UINT64_C({coeff}) * {val}"));
+                    }
+                }
+            }
+        }
+        let plist = if params.is_empty() {
+            "void".to_owned()
+        } else {
+            params.join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "static inline uint64_t {helper}({plist}) {{ return {}; }}",
+            expr_parts.join(" + ")
+        );
+    }
 }
 
 /// Compile emitted strict ISO C11 source to a native executable using Clang via stdin pipe.

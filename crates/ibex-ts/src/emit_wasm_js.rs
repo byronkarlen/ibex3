@@ -56,6 +56,48 @@ pub fn emit_wasm_mjs(module: &Module, prefix: &str, trans: WasmTranscendentals) 
         emit_js_fn_wrapper(f, &module.types, prefix, true, &mut out);
         export_names.push(f.name.clone());
         export_names.push(format!("{}Fueled", f.name));
+        for spec in &f.max_out_specs {
+            let helper = if f.max_out_specs.len() == 1 {
+                format!("{}_max_out", f.name)
+            } else {
+                format!("{}_{}_max_out", f.name, spec.out_param_name)
+            };
+            let mut params = Vec::with_capacity(spec.terms.len());
+            let mut parts = vec![spec.constant.to_string()];
+            for term in &spec.terms {
+                match term {
+                    crate::ir::MaxOutTerm::ParamLen { param_name, coeff, .. } => {
+                        let arg = format!("{param_name}_len");
+                        params.push(arg.clone());
+                        if *coeff == 1 {
+                            parts.push(arg);
+                        } else {
+                            parts.push(format!("{coeff} * {arg}"));
+                        }
+                    }
+                    crate::ir::MaxOutTerm::ParamScalar { param_name, param_ty, coeff, .. } => {
+                        params.push(param_name.clone());
+                        let val = if *param_ty == Ty::U32 {
+                            format!("({param_name} >>> 0)")
+                        } else {
+                            format!("({param_name} > 0 ? {param_name} : 0)")
+                        };
+                        if *coeff == 1 {
+                            parts.push(val);
+                        } else {
+                            parts.push(format!("{coeff} * {val}"));
+                        }
+                    }
+                }
+            }
+            let _ = writeln!(
+                out,
+                "  function {helper}({}) {{ return {}; }}",
+                params.join(", "),
+                parts.join(" + ")
+            );
+            export_names.push(helper);
+        }
     }
 
     out.push_str("  return {\n");
@@ -145,6 +187,26 @@ pub fn emit_wasm_dts(module: &Module) -> String {
             format!("{}, fuel: number | bigint", params.join(", "))
         };
         let _ = writeln!(out, "  {}Fueled({}): {};", f.name, fueled_params, ret);
+        for spec in &f.max_out_specs {
+            let helper = if f.max_out_specs.len() == 1 {
+                format!("{}_max_out", f.name)
+            } else {
+                format!("{}_{}_max_out", f.name, spec.out_param_name)
+            };
+            let mparams: Vec<String> = spec
+                .terms
+                .iter()
+                .map(|t| match t {
+                    crate::ir::MaxOutTerm::ParamLen { param_name, .. } => {
+                        format!("{param_name}_len: number")
+                    }
+                    crate::ir::MaxOutTerm::ParamScalar { param_name, .. } => {
+                        format!("{param_name}: number")
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "  {helper}({}): number;", mparams.join(", "));
+        }
     }
     out.push_str("}\n\n");
     out.push_str("export function instantiate(source: Uint8Array | ArrayBuffer | WebAssembly.Module | URL | string, opts?: WasmInstantiateOptions): Promise<WasmModuleInstance>;\n");

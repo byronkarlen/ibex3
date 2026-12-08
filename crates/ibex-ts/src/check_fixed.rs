@@ -69,7 +69,7 @@ impl Checker {
         Ty::FixedArray(fid, n as u16)
     }
 
-    fn eval_fixed_len_ts_type(&self, ty: &TSType<'_>) -> Option<u32> {
+    pub(crate) fn eval_fixed_len_ts_type(&self, ty: &TSType<'_>) -> Option<u32> {
         match ty {
             TSType::TSLiteralType(lit) => match &lit.literal {
                 TSLiteral::NumericLiteral(n) => {
@@ -102,8 +102,13 @@ impl Checker {
         }
     }
 
-    fn validate_fixed_elem_ty(&mut self, elem: Ty, span: u32) -> bool {
+    pub(crate) fn validate_fixed_elem_ty(&mut self, elem: Ty, span: u32) -> bool {
         let is_skolem = matches!(elem, Ty::Struct(sid) if self.types.struct_def(sid).is_skolem);
+        // Allow rigid Skolem `T` inside `FixedArray<T, N>` during Pass 3.5 generic template
+        // checking (`LLP 0020.019 §3.2`); concrete monomorphization re-validates POD + 4 KiB cap!
+        if is_skolem && self.in_skolem_check {
+            return true;
+        }
         if is_skolem || !elem.is_pod() || ty_contains_view(elem, &self.types) {
             self.diags.error(
                 "IBX1006",
@@ -117,7 +122,8 @@ impl Checker {
         true
     }
 
-    /// Check `fixedArray<T, N>(len, fill)`, `fixedArrayOf<T>(...)`, `fixedArrayInit<T, N>(len, (i) => expr)`.
+    /// Check `fixedArray<T, N>(len, fill)`, `fixedArrayOf<T>(...)`, `fixedArrayInit<T, N>(len, (i) => expr)`,
+    /// and `fixedArrayWith(arr, index, value)` (`LLP 0020.019 §3.2`).
     pub(crate) fn try_check_fixed_array_call(
         &mut self,
         cname: &str,
@@ -129,8 +135,68 @@ impl Checker {
             "fixedArray" => Some(self.check_fixed_array_repeat(c, expected, ctx)),
             "fixedArrayOf" => Some(self.check_fixed_array_of(c, expected, ctx)),
             "fixedArrayInit" => Some(self.check_fixed_array_init(c, expected, ctx)),
+            "fixedArrayWith" => Some(self.check_fixed_array_with(c, expected, ctx)),
             _ => None,
         }
+    }
+
+    fn check_fixed_array_with(
+        &mut self,
+        c: &CallExpression<'_>,
+        expected: Option<Ty>,
+        ctx: &mut FnCtx,
+    ) -> Expr {
+        let span = c.span.start;
+        if c.arguments.len() != 3 {
+            self.diags.error(
+                "IBX1010",
+                span,
+                "`fixedArrayWith(arr, index, value)` expects 3 arguments",
+                "Returns a copy of `arr` with element `index` replaced by `value` (`LLP 0020.019 §3.2`).",
+                "Call `fixedArrayWith(arr, idx, val)`.",
+            );
+            return err_expr(span);
+        }
+        let base = self.check_arg(&c.arguments[0], expected, ctx);
+        let Ty::FixedArray(fa_id, n) = base.ty else {
+            if base.ty != Ty::Error {
+                self.diags.error(
+                    "IBX1003",
+                    base.span,
+                    format!(
+                        "`fixedArrayWith` first argument must be a `FixedArray<T, N>`, got `{}`",
+                        base.ty.display(&self.types)
+                    ),
+                    "`fixedArrayWith` performs functional slot updates on immutable `FixedArray<T, N>` values.",
+                    "Pass a `FixedArray<T, N>` value as the first argument.",
+                );
+            }
+            return err_expr(span);
+        };
+        let elem_ty = self.types.fixed_array_def(fa_id).elem;
+        let index = self.check_arg(&c.arguments[1], Some(Ty::I32), ctx);
+        if !index.ty.is_int() && index.ty != Ty::Error {
+            self.diags.error(
+                "IBX1003",
+                index.span,
+                format!("`fixedArrayWith` index must be an integer, got `{}`", index.ty.display(&self.types)),
+                "Indices into `FixedArray<T, N>` must be integer values in `0..N`.",
+                "Pass an `i32` or `u32` index.",
+            );
+        }
+        let value = self.check_arg(&c.arguments[2], Some(elem_ty), ctx);
+        self.expect_type(elem_ty, value.ty, value.span, "`fixedArrayWith` replacement value");
+        Expr::unbranded(
+            Ty::FixedArray(fa_id, n),
+            span,
+            ExprKind::FixedArrayWith {
+                fa_id,
+                base: Box::new(base),
+                index: Box::new(index),
+                value: Box::new(value),
+                unchecked: false,
+            },
+        )
     }
 
     fn check_fixed_array_repeat(

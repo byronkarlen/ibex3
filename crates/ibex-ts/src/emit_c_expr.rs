@@ -35,6 +35,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
         | ExprKind::BinaryRead { .. }
         | ExprKind::BufFormatWrite { .. }
         | ExprKind::ParseF64 { .. }
+        | ExprKind::FixedArrayWith { .. }
         | ExprKind::Quantifier { .. } => true,
         ExprKind::IndexGet { buf, index, unchecked }
         | ExprKind::SimdLoad { buf, index, unchecked, .. } => {
@@ -160,6 +161,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_)
         | ExprKind::ResultVal => false,
     }
@@ -1059,6 +1061,13 @@ impl<'a> FnCEmitter<'a> {
             ExprKind::FixedArrayInit { fa_id, iv, body } => {
                 self.emit_fixed_array_init(*fa_id, *iv, body)
             }
+            ExprKind::FixedArrayWith {
+                fa_id,
+                base,
+                index,
+                value,
+                unchecked,
+            } => self.emit_fixed_array_with(*fa_id, base, index, value, *unchecked),
             ExprKind::NewValueArray {
                 elem,
                 initial_cap,
@@ -1357,6 +1366,7 @@ impl<'a> FnCEmitter<'a> {
                 unchecked,
             } => self.emit_simd_load(*kind, buf, index, *unchecked),
             ExprKind::SimdOp { op, args } => self.emit_simd_op(*op, args),
+            ExprKind::ComptimeTable { .. } => unreachable!("ComptimeTable lowered before emit"),
             ExprKind::ConstTable(data) => {
                 let kind = data.ta_kind();
                 let len = match data {

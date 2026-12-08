@@ -760,6 +760,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                             why: "Differential audit between checked and optimized lowerings detected a soundness or parity mismatch.".to_owned(),
                             fix_hint: "Report this compiler soundness violation with the minimal reproducer.".to_owned(),
                             edits: Vec::new(),
+                            origin: None,
                         });
                     }
                 }

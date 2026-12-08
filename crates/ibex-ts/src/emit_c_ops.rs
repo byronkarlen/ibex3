@@ -416,6 +416,39 @@ impl<'a> FnCEmitter<'a> {
         res
     }
 
+    pub(crate) fn emit_fixed_array_with(
+        &mut self,
+        fa_id: FixedArrayId,
+        base: &Expr,
+        index: &Expr,
+        value: &Expr,
+        unchecked: bool,
+    ) -> String {
+        let fa = self.module.types.fixed_array_def(fa_id);
+        let n = fa.len;
+        let cname = crate::emit_c_contracts::c_fixed_array_name(fa_id, &self.opts.symbol_prefix);
+        let bv = self.eval_expr_for_lhs(base, &[index, value]);
+        let iv_raw = self.eval_expr_for_lhs(index, &[value]);
+        let iv = self.emit_narrow_spec_i128(index, &iv_raw);
+        let vv = self.eval_expr(value);
+        let idx_t = self.fresh("fi");
+        let res = self.fresh("fa");
+        self.write_indent();
+        let _ = writeln!(self.out, "int64_t {idx_t} = (int64_t)({iv});");
+        if !(unchecked && self.allow_unchecked()) {
+            self.write_indent();
+            let _ = writeln!(
+                self.out,
+                "if (IBX_UNLIKELY({idx_t} < 0 || {idx_t} >= {n})) {{ if (ibx_msg) *ibx_msg = \"fixedArrayWith index out of bounds\"; return IBX_TRAP_BOUNDS; }}"
+            );
+        }
+        self.write_indent();
+        let _ = writeln!(self.out, "{cname} {res} = {bv};");
+        self.write_indent();
+        let _ = writeln!(self.out, "{res}.v[(uint32_t){idx_t}] = {vv};");
+        res
+    }
+
     pub(crate) fn emit_parse_f64(
         &mut self,
         res_ty: Ty,

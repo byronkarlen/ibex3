@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use crate::emit_js::{JsEmitter, js_local_name};
 use crate::emit_js_i64::{UsedI64Helpers, emit_js_i64_helpers};
 use crate::ir::{
-    BinOp, BinaryKind, CertReq, ConstTableData, ContractKind, ContractMode, Expr, ExprKind,
-    Function, LocalId, Module, Stmt, StrOp,
+    BinOp, BinaryKind, CertReq, ContractKind, ContractMode, Expr, ExprKind, Function, LocalId,
+    Module, Stmt, StrOp,
 };
 use crate::types::{FnId, SymId, Ty};
 
@@ -79,6 +79,11 @@ pub(crate) struct UsedHelpers {
     pub bin_write_u32_be: bool,
     pub bin_write_f32_be: bool,
     pub bin_write_f64_be: bool,
+    pub b64_table: bool,
+    pub b64_table_i32: bool,
+    pub b64_table_u32: bool,
+    pub b64_table_f32: bool,
+    pub b64_table_f64: bool,
     pub i64: UsedI64Helpers,
 }
 
@@ -92,6 +97,8 @@ impl UsedHelpers {
             || self.bin_read_f64_be
             || self.bin_write_f32_be
             || self.bin_write_f64_be
+            || self.b64_table_f32
+            || self.b64_table_f64
             || self.f64_total_cmp
             || self.i64.needs_float_conv()
     }
@@ -317,6 +324,7 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
             "const __ibxConvU8 = new Uint8Array(8); const __ibxConvDv = new DataView(__ibxConvU8.buffer);\n",
         );
     }
+    crate::emit_js_table::emit_js_b64_table_helpers(u, out);
     if u.bin_read_u16 {
         out.push_str(
             "function __ibxReadU16LE(b, o) { if (o < 0 || o + 2 > b.length) __ibxTrap(\"binary read out of bounds\"); return (b[o] | (b[o + 1] << 8)) >>> 0; }\n",
@@ -833,6 +841,8 @@ pub(crate) fn empty_js_fn() -> Function {
         unchecked_depends_on_requires: false,
         is_monomorph_clone: false,
         is_synthetic_cb: false,
+        is_comptime_only: false,
+        max_out_specs: Vec::new(),
         source_template_sym: None,
         span: 0,
     }
@@ -934,62 +944,6 @@ pub(crate) fn js_bin_read_helper(kind: BinaryKind, used: &mut UsedHelpers) -> &'
             "__ibxReadU64BE"
         }
     }
-}
-
-pub(crate) fn emit_js_const_table(data: &ConstTableData, out: &mut String) {
-    let push_f64 = |v: f64, buf: &mut String| {
-        if v.is_nan() {
-            buf.push_str("NaN");
-        } else if v.is_infinite() {
-            buf.push_str(if v < 0.0 { "-Infinity" } else { "Infinity" });
-        } else {
-            let _ = write!(buf, "{v:?}");
-        }
-    };
-    let _ = write!(out, "new {}([", data.ta_kind().js_name());
-    match data {
-        ConstTableData::F64(vals) => {
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_f64(*v, out);
-            }
-        }
-        ConstTableData::F32(vals) => {
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                push_f64(*v as f64, out);
-            }
-        }
-        ConstTableData::I32(vals) => {
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "{v}");
-            }
-        }
-        ConstTableData::U32(vals) => {
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "{v}");
-            }
-        }
-        ConstTableData::U8(vals) => {
-            for (i, v) in vals.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "{v}");
-            }
-        }
-    }
-    out.push_str("])");
 }
 
 pub(crate) fn is_spec_bigint(e: &Expr) -> bool {

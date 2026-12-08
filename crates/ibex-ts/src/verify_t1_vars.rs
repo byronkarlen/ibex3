@@ -10,8 +10,60 @@ use crate::verify_summary::collect_fn_thresholds;
 use crate::verify_t1::{FnVarMap, LinVal};
 use crate::verify_t1_eval::*;
 
+/// Compute concrete `[min, max]` element-range bounds for every sealed integer `ConstTable` global.
+/// @ref LLP 0020.019#a-sealed-consttable-invariants--concrete-min-max-range-facts
+pub(crate) fn compute_sealed_global_elem_ranges(
+    module: &Module,
+    sealed_const_tables: &BTreeSet<GlobalId>,
+) -> BTreeMap<GlobalId, (i128, i128)> {
+    let mut out = BTreeMap::new();
+    for g in &module.globals {
+        if !sealed_const_tables.contains(&g.id) {
+            continue;
+        }
+        let bounds = match &g.init.kind {
+            ExprKind::ConstTable(ConstTableData::I32(vals)) if !vals.is_empty() => {
+                let mut lo = i32::MAX;
+                let mut hi = i32::MIN;
+                for &v in vals {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                Some((lo as i128, hi as i128))
+            }
+            ExprKind::ConstTable(ConstTableData::U32(vals)) if !vals.is_empty() => {
+                let mut lo = u32::MAX;
+                let mut hi = u32::MIN;
+                for &v in vals {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                Some((lo as i128, hi as i128))
+            }
+            ExprKind::ConstTable(ConstTableData::U8(vals)) if !vals.is_empty() => {
+                let mut lo = u8::MAX;
+                let mut hi = u8::MIN;
+                for &v in vals {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                Some((lo as i128, hi as i128))
+            }
+            _ => None,
+        };
+        if let Some(b) = bounds {
+            out.insert(g.id, b);
+        }
+    }
+    out
+}
+
 impl FnVarMap {
-    pub(crate) fn build(module: &Module, func: &Function) -> Option<Self> {
+    pub(crate) fn build(
+        module: &Module,
+        func: &Function,
+        sealed_const_tables: &BTreeSet<GlobalId>,
+    ) -> Option<Self> {
         let mut names = vec!["0".to_owned()];
         let mut local_var = BTreeMap::new();
         let mut len_var = BTreeMap::new();
@@ -149,6 +201,15 @@ impl FnVarMap {
                 thresholds.push(hi);
             }
         }
+        let global_elem_ranges = compute_sealed_global_elem_ranges(module, sealed_const_tables);
+        for &(lo, hi) in global_elem_ranges.values() {
+            if !thresholds.contains(&lo) {
+                thresholds.push(lo);
+            }
+            if !thresholds.contains(&hi) {
+                thresholds.push(hi);
+            }
+        }
         thresholds.sort_unstable();
 
         Some(Self {
@@ -167,6 +228,7 @@ impl FnVarMap {
             result_var,
             result_field_vars,
             elem_ranges: BTreeMap::new(),
+            global_elem_ranges,
             names,
             thresholds,
         })

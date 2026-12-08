@@ -21,7 +21,8 @@ use crate::check_refine::unwrap_const_assertion;
 use crate::ir::*;
 use crate::types::*;
 
-const MAX_MATCH_KEYS: usize = 256;
+const TRIE_KEY_LIMIT: usize = 128;
+const MAX_MATCH_KEYS: usize = 4_096;
 
 /// True when a type annotation is omitted, `readonly string[]`, `string[]`,
 /// `ReadonlyArray<string>`, or `Array<string>`.
@@ -137,8 +138,8 @@ impl Checker {
                     "`{fn_name}` key set has {} entries (must be between 1 and {MAX_MATCH_KEYS})",
                     keys.len()
                 ),
-                "Closed-set dispatch bounds the generated decision trie to at most 256 static keys.",
-                "Use between 1 and 256 keys, or `@ibex/std/map` for larger dynamic tables.",
+                "Closed-set dispatch supports up to 4,096 static keys (inline decision trie <= 128, sealed ROM table binary search 129..=4,096).",
+                "Use between 1 and 4,096 keys, or `@ibex/std/map` for dynamic runtime tables.",
             );
             return None;
         }
@@ -377,71 +378,82 @@ impl Checker {
             (None, None, len_e)
         };
 
-        // Group keys by exact UTF-8 byte length.
-        let mut by_len: BTreeMap<usize, Vec<(i32, &[u8])>> = BTreeMap::new();
-        for (idx, k) in keys.iter().enumerate() {
-            by_len.entry(k.len()).or_default().push((idx as i32, k.as_slice()));
-        }
-
-        let mut len_arms = Vec::with_capacity(by_len.len());
-        for (len, cands) in by_len {
-            let mut arm_stmts = Vec::new();
-            if len > 0
-                && let (Some(s_lid), Some(e_lid)) = (start_lid_opt, end_lid_opt)
-            {
-                // Establish `end >= len && start <= end - len` in 2-variable DBM so every
-                // `buf[start + k]` (`0 <= k < len`) proves `bounds-eliminated` + `no-trap`.
-                // LLVM/Clang folds this check away since `end - start == len && start >= 0`.
-                let l_i32 = len as i32;
-                let dbm_bridge = mk_or(
-                    mk_cmp(BinOp::Lt, mk_local(e_lid, Ty::I32, span), mk_i32(l_i32, span), span),
-                    mk_cmp(
-                        BinOp::Gt,
-                        mk_local(s_lid, Ty::I32, span),
-                        Expr::unbranded(
-                            Ty::I32,
-                            span,
-                            ExprKind::I53Bin {
-                                op: BinOp::Sub,
-                                left: Box::new(mk_local(e_lid, Ty::I32, span)),
-                                right: Box::new(mk_i32(l_i32, span)),
-                                unchecked: false,
-                                spec_exact: false,
-                            },
-                        ),
-                        span,
-                    ),
-                    span,
-                );
-                arm_stmts.push(Stmt::If {
-                    cond: dbm_bridge,
-                    then_body: vec![mk_ret_i32(-1, span)],
-                    else_body: Vec::new(),
-                    then_braced: true,
-                    else_braced: false,
-                    span,
-                });
-            }
-            let mut checked = vec![false; len];
-            build_byte_trie(
+        if keys.len() > TRIE_KEY_LIMIT {
+            self.emit_rom_bsearch_match_body(
+                &fn_name,
                 buf_lid,
                 buf_ty,
                 start_lid_opt,
-                &cands,
-                &mut checked,
+                len_expr,
+                keys,
                 span,
-                &mut arm_stmts,
+                &mut locals,
+                &mut body,
             );
-            len_arms.push((len as i32, arm_stmts));
-        }
+        } else {
+            // Group keys by exact UTF-8 byte length.
+            let mut by_len: BTreeMap<usize, Vec<(i32, &[u8])>> = BTreeMap::new();
+            for (idx, k) in keys.iter().enumerate() {
+                by_len.entry(k.len()).or_default().push((idx as i32, k.as_slice()));
+            }
 
-        body.push(Stmt::SwitchInt {
-            scrutinee: len_expr,
-            arms: len_arms,
-            default_body: vec![mk_ret_i32(-1, span)],
-            exhaustive_proved: false,
-            span,
-        });
+            let mut len_arms = Vec::with_capacity(by_len.len());
+            for (len, cands) in by_len {
+                let mut arm_stmts = Vec::new();
+                if len > 0
+                    && let (Some(s_lid), Some(e_lid)) = (start_lid_opt, end_lid_opt)
+                {
+                    let l_i32 = len as i32;
+                    let dbm_bridge = mk_or(
+                        mk_cmp(BinOp::Lt, mk_local(e_lid, Ty::I32, span), mk_i32(l_i32, span), span),
+                        mk_cmp(
+                            BinOp::Gt,
+                            mk_local(s_lid, Ty::I32, span),
+                            Expr::unbranded(
+                                Ty::I32,
+                                span,
+                                ExprKind::I53Bin {
+                                    op: BinOp::Sub,
+                                    left: Box::new(mk_local(e_lid, Ty::I32, span)),
+                                    right: Box::new(mk_i32(l_i32, span)),
+                                    unchecked: false,
+                                    spec_exact: false,
+                                },
+                            ),
+                            span,
+                        ),
+                        span,
+                    );
+                    arm_stmts.push(Stmt::If {
+                        cond: dbm_bridge,
+                        then_body: vec![mk_ret_i32(-1, span)],
+                        else_body: Vec::new(),
+                        then_braced: true,
+                        else_braced: false,
+                        span,
+                    });
+                }
+                let mut checked = vec![false; len];
+                build_byte_trie(
+                    buf_lid,
+                    buf_ty,
+                    start_lid_opt,
+                    &cands,
+                    &mut checked,
+                    span,
+                    &mut arm_stmts,
+                );
+                len_arms.push((len as i32, arm_stmts));
+            }
+
+            body.push(Stmt::SwitchInt {
+                scrutinee: len_expr,
+                arms: len_arms,
+                default_body: vec![mk_ret_i32(-1, span)],
+                exhaustive_proved: false,
+                span,
+            });
+        }
 
         let req = CertReq {
             no_alloc: true,
@@ -471,6 +483,8 @@ impl Checker {
             unchecked_depends_on_requires: false,
             is_monomorph_clone: false,
             is_synthetic_cb: false,
+            is_comptime_only: false,
+            max_out_specs: Vec::new(),
             source_template_sym: None,
             span,
         });
@@ -479,6 +493,405 @@ impl Checker {
             self.match_bytes_cache.insert(cache_key, fn_id);
         }
         fn_id
+    }
+
+    /// Lower large closed key sets (`129..=4,096` keys) to sealed ROM `ConstTable`s plus one
+    /// fixed O(1)-size binary-search loop (`LLP 0020.019 §3.5`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rom_bsearch_match_body(
+        &mut self,
+        fn_name: &str,
+        buf_lid: LocalId,
+        buf_ty: Ty,
+        start_lid_opt: Option<LocalId>,
+        len_expr: Expr,
+        keys: &[Vec<u8>],
+        span: u32,
+        locals: &mut Vec<LocalDecl>,
+        body: &mut Vec<Stmt>,
+    ) {
+        let mut sorted: Vec<(i32, &[u8])> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (i as i32, k.as_slice()))
+            .collect();
+        sorted.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(b.1)));
+
+        let k_count = sorted.len() as i32;
+        let min_klen = sorted.first().map_or(0, |x| x.1.len() as i32);
+        let max_klen = sorted.last().map_or(0, |x| x.1.len() as i32);
+        let mut packed_bytes: Vec<u8> = Vec::new();
+        let mut offs: Vec<i32> = Vec::with_capacity(sorted.len());
+        let mut lens: Vec<i32> = Vec::with_capacity(sorted.len());
+        let mut ids: Vec<i32> = Vec::with_capacity(sorted.len());
+        for (orig_idx, kb) in &sorted {
+            offs.push(packed_bytes.len() as i32);
+            lens.push(kb.len() as i32);
+            ids.push(*orig_idx);
+            packed_bytes.extend_from_slice(kb);
+        }
+        if packed_bytes.is_empty() {
+            packed_bytes.push(0);
+        }
+
+        let g_bytes = self.push_rom_match_global(
+            &format!("{fn_name}_bytes"),
+            Ty::TypedArray(TaKind::U8),
+            ConstTableData::U8(packed_bytes),
+            span,
+        );
+        let g_offs = self.push_rom_match_global(
+            &format!("{fn_name}_offs"),
+            Ty::TypedArray(TaKind::I32),
+            ConstTableData::I32(offs),
+            span,
+        );
+        let g_lens = self.push_rom_match_global(
+            &format!("{fn_name}_lens"),
+            Ty::TypedArray(TaKind::I32),
+            ConstTableData::I32(lens),
+            span,
+        );
+        let g_ids = self.push_rom_match_global(
+            &format!("{fn_name}_ids"),
+            Ty::TypedArray(TaKind::I32),
+            ConstTableData::I32(ids),
+            span,
+        );
+
+        let mut add_i32_local = |name: &str, is_const: bool| -> LocalId {
+            let lid = LocalId(locals.len() as u32);
+            let sym = self.interner.intern(name);
+            locals.push(LocalDecl {
+                id: lid,
+                name: name.to_owned(),
+                sym,
+                ty: Ty::I32,
+                is_const,
+                is_param: false,
+                is_readonly: false,
+                param_mode: ParamMode::In,
+                range: None,
+                brand: None,
+                is_capture: false,
+            });
+            lid
+        };
+
+        let len_lid = add_i32_local("mb_len", true);
+        let lo_lid = add_i32_local("mb_lo", false);
+        let hi_lid = add_i32_local("mb_hi", false);
+        let step_lid = add_i32_local("mb_step", false);
+        let mid_lid = add_i32_local("mb_mid", true);
+        let klen_lid = add_i32_local("mb_klen", true);
+        let koff_lid = add_i32_local("mb_koff", true);
+        let cmp_lid = add_i32_local("mb_cmp", false);
+        let i_lid = add_i32_local("mb_i", false);
+        let bi_lid = add_i32_local("mb_bi", true);
+        let qi_lid = add_i32_local("mb_qi", true);
+        let a_lid = add_i32_local("mb_a", true);
+        let b_lid = add_i32_local("mb_b", true);
+        let id_lid = add_i32_local("mb_id", true);
+
+        body.push(Stmt::Let { local: len_lid, init: len_expr, span });
+        body.push(Stmt::If {
+            cond: mk_or(
+                mk_cmp(BinOp::Lt, mk_local(len_lid, Ty::I32, span), mk_i32(min_klen, span), span),
+                mk_cmp(BinOp::Gt, mk_local(len_lid, Ty::I32, span), mk_i32(max_klen, span), span),
+                span,
+            ),
+            then_body: vec![mk_ret_i32(-1, span)],
+            else_body: Vec::new(),
+            then_braced: true,
+            else_braced: false,
+            span,
+        });
+        body.push(Stmt::Let { local: lo_lid, init: mk_i32(0, span), span });
+        body.push(Stmt::Let { local: hi_lid, init: mk_i32(k_count, span), span });
+
+        let mk_glob = |gid: GlobalId, ty: Ty| Expr::unbranded(ty, span, ExprKind::Global(gid));
+        let mk_idx = |arr: Expr, idx: Expr| {
+            Expr::unbranded(
+                Ty::I32,
+                span,
+                ExprKind::IndexGet {
+                    buf: Box::new(arr),
+                    index: Box::new(idx),
+                    unchecked: false,
+                },
+            )
+        };
+        let mk_wrap_add = |l: Expr, r: Expr| {
+            Expr::unbranded(
+                Ty::I32,
+                span,
+                ExprKind::Bin { op: BinOp::Add, left: Box::new(l), right: Box::new(r) },
+            )
+        };
+
+        // Inner counted byte-comparison loop `for (let i = 0; i < len; i++)`.
+        let bi_init = match start_lid_opt {
+            Some(s_lid) => mk_wrap_add(mk_local(s_lid, Ty::I32, span), mk_local(i_lid, Ty::I32, span)),
+            None => mk_local(i_lid, Ty::I32, span),
+        };
+        let qi_init = mk_wrap_add(mk_local(koff_lid, Ty::I32, span), mk_local(i_lid, Ty::I32, span));
+        let buf_len_e = Expr::unbranded(
+            Ty::I32,
+            span,
+            ExprKind::LengthGet { buf: Box::new(mk_local(buf_lid, buf_ty, span)) },
+        );
+        let bytes_len_e = Expr::unbranded(
+            Ty::I32,
+            span,
+            ExprKind::LengthGet { buf: Box::new(mk_glob(g_bytes, Ty::TypedArray(TaKind::U8))) },
+        );
+        let inner_guard = mk_or(
+            mk_or(
+                mk_cmp(BinOp::Lt, mk_local(bi_lid, Ty::I32, span), mk_i32(0, span), span),
+                mk_cmp(BinOp::Ge, mk_local(bi_lid, Ty::I32, span), buf_len_e, span),
+                span,
+            ),
+            mk_or(
+                mk_cmp(BinOp::Lt, mk_local(qi_lid, Ty::I32, span), mk_i32(0, span), span),
+                mk_cmp(BinOp::Ge, mk_local(qi_lid, Ty::I32, span), bytes_len_e, span),
+                span,
+            ),
+            span,
+        );
+        let inner_body = vec![
+            Stmt::Let { local: bi_lid, init: bi_init, span },
+            Stmt::Let { local: qi_lid, init: qi_init, span },
+            Stmt::If {
+                cond: inner_guard,
+                then_body: vec![mk_ret_i32(-1, span)],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::Let {
+                local: a_lid,
+                init: mk_idx(mk_local(buf_lid, buf_ty, span), mk_local(bi_lid, Ty::I32, span)),
+                span,
+            },
+            Stmt::Let {
+                local: b_lid,
+                init: mk_idx(mk_glob(g_bytes, Ty::TypedArray(TaKind::U8)), mk_local(qi_lid, Ty::I32, span)),
+                span,
+            },
+            Stmt::If {
+                cond: mk_cmp(BinOp::Neq, mk_local(a_lid, Ty::I32, span), mk_local(b_lid, Ty::I32, span), span),
+                then_body: vec![
+                    Stmt::Assign {
+                        local: cmp_lid,
+                        value: Expr::unbranded(
+                            Ty::I32,
+                            span,
+                            ExprKind::Ternary {
+                                cond: Box::new(mk_cmp(
+                                    BinOp::Lt,
+                                    mk_local(a_lid, Ty::I32, span),
+                                    mk_local(b_lid, Ty::I32, span),
+                                    span,
+                                )),
+                                then_expr: Box::new(mk_i32(-1, span)),
+                                else_expr: Box::new(mk_i32(1, span)),
+                            },
+                        ),
+                        span,
+                    },
+                    Stmt::Break { span },
+                ],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+        ];
+
+        // Outer counted binary-search loop `for (let step = 0; step < 13; step++)` (2^13 = 8192 > 4096).
+        let mid_init = Expr::unbranded(
+            Ty::I32,
+            span,
+            ExprKind::Bin {
+                op: BinOp::Shr,
+                left: Box::new(mk_wrap_add(mk_local(lo_lid, Ty::I32, span), mk_local(hi_lid, Ty::I32, span))),
+                right: Box::new(mk_i32(1, span)),
+            },
+        );
+        let outer_body = vec![
+            Stmt::If {
+                cond: mk_or(
+                    mk_or(
+                        mk_cmp(BinOp::Lt, mk_local(lo_lid, Ty::I32, span), mk_i32(0, span), span),
+                        mk_cmp(BinOp::Gt, mk_local(hi_lid, Ty::I32, span), mk_i32(k_count, span), span),
+                        span,
+                    ),
+                    mk_cmp(BinOp::Ge, mk_local(lo_lid, Ty::I32, span), mk_local(hi_lid, Ty::I32, span), span),
+                    span,
+                ),
+                then_body: vec![Stmt::Break { span }],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::Let { local: mid_lid, init: mid_init, span },
+            Stmt::If {
+                cond: mk_or(
+                    mk_cmp(BinOp::Lt, mk_local(mid_lid, Ty::I32, span), mk_i32(0, span), span),
+                    mk_cmp(BinOp::Ge, mk_local(mid_lid, Ty::I32, span), mk_i32(k_count, span), span),
+                    span,
+                ),
+                then_body: vec![Stmt::Break { span }],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::Let {
+                local: klen_lid,
+                init: mk_idx(mk_glob(g_lens, Ty::TypedArray(TaKind::I32)), mk_local(mid_lid, Ty::I32, span)),
+                span,
+            },
+            Stmt::If {
+                cond: mk_cmp(BinOp::Lt, mk_local(len_lid, Ty::I32, span), mk_local(klen_lid, Ty::I32, span), span),
+                then_body: vec![
+                    Stmt::Assign { local: hi_lid, value: mk_local(mid_lid, Ty::I32, span), span },
+                    Stmt::Continue { span },
+                ],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::If {
+                cond: mk_cmp(BinOp::Gt, mk_local(len_lid, Ty::I32, span), mk_local(klen_lid, Ty::I32, span), span),
+                then_body: vec![
+                    Stmt::Assign {
+                        local: lo_lid,
+                        value: mk_wrap_add(mk_local(mid_lid, Ty::I32, span), mk_i32(1, span)),
+                        span,
+                    },
+                    Stmt::Continue { span },
+                ],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::Let {
+                local: koff_lid,
+                init: mk_idx(mk_glob(g_offs, Ty::TypedArray(TaKind::I32)), mk_local(mid_lid, Ty::I32, span)),
+                span,
+            },
+            Stmt::Let { local: cmp_lid, init: mk_i32(0, span), span },
+            Stmt::ForCounted(CountedFor {
+                iv: i_lid,
+                iv_ty: Ty::I32,
+                init: mk_i32(0, span),
+                limit: mk_local(len_lid, Ty::I32, span),
+                limit_buf: None,
+                inclusive: false,
+                step: 1,
+                body: inner_body,
+                req: CertReq::default(),
+                cert: LoopCert::default(),
+                body_open_brace_end: None,
+                span,
+            }),
+            Stmt::If {
+                cond: mk_cmp(BinOp::Eq, mk_local(cmp_lid, Ty::I32, span), mk_i32(0, span), span),
+                then_body: vec![
+                    Stmt::Let {
+                        local: id_lid,
+                        init: mk_idx(mk_glob(g_ids, Ty::TypedArray(TaKind::I32)), mk_local(mid_lid, Ty::I32, span)),
+                        span,
+                    },
+                    Stmt::If {
+                        cond: mk_and(
+                            mk_cmp(BinOp::Ge, mk_local(id_lid, Ty::I32, span), mk_i32(0, span), span),
+                            mk_cmp(BinOp::Lt, mk_local(id_lid, Ty::I32, span), mk_i32(k_count, span), span),
+                            span,
+                        ),
+                        then_body: vec![Stmt::Return {
+                            value: Some(mk_local(id_lid, Ty::I32, span)),
+                            span,
+                        }],
+                        else_body: Vec::new(),
+                        then_braced: true,
+                        else_braced: false,
+                        span,
+                    },
+                    mk_ret_i32(-1, span),
+                ],
+                else_body: Vec::new(),
+                then_braced: true,
+                else_braced: false,
+                span,
+            },
+            Stmt::If {
+                cond: mk_cmp(BinOp::Lt, mk_local(cmp_lid, Ty::I32, span), mk_i32(0, span), span),
+                then_body: vec![Stmt::Assign {
+                    local: hi_lid,
+                    value: mk_local(mid_lid, Ty::I32, span),
+                    span,
+                }],
+                else_body: vec![Stmt::Assign {
+                    local: lo_lid,
+                    value: mk_wrap_add(mk_local(mid_lid, Ty::I32, span), mk_i32(1, span)),
+                    span,
+                }],
+                then_braced: true,
+                else_braced: true,
+                span,
+            },
+        ];
+
+        body.push(Stmt::ForCounted(CountedFor {
+            iv: step_lid,
+            iv_ty: Ty::I32,
+            init: mk_i32(0, span),
+            limit: mk_i32(13, span),
+            limit_buf: None,
+            inclusive: false,
+            step: 1,
+            body: outer_body,
+            req: CertReq::default(),
+            cert: LoopCert::default(),
+            body_open_brace_end: None,
+            span,
+        }));
+        body.push(mk_ret_i32(-1, span));
+    }
+
+    fn push_rom_match_global(
+        &mut self,
+        name: &str,
+        ty: Ty,
+        data: ConstTableData,
+        span: u32,
+    ) -> GlobalId {
+        let sym = self.interner.intern(name);
+        if let Some(&gid) = self.global_by_sym.get(&sym) {
+            return gid;
+        }
+        let gid = GlobalId(self.globals.len() as u32);
+        self.global_by_sym.insert(sym, gid);
+        self.globals.push(GlobalDecl {
+            id: gid,
+            name: name.to_owned(),
+            sym,
+            ty,
+            is_const: true,
+            exported: false,
+            is_readonly: true,
+            range: None,
+            brand: None,
+            init: Expr::unbranded(ty, span, ExprKind::ConstTable(data)),
+            span,
+        });
+        gid
     }
 }
 
@@ -647,6 +1060,18 @@ fn mk_or(left: Expr, right: Expr, span: u32) -> Expr {
         span,
         ExprKind::Bin {
             op: BinOp::Or,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+    )
+}
+
+fn mk_and(left: Expr, right: Expr, span: u32) -> Expr {
+    Expr::unbranded(
+        Ty::Bool,
+        span,
+        ExprKind::Bin {
+            op: BinOp::And,
             left: Box::new(left),
             right: Box::new(right),
         },

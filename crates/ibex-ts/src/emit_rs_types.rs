@@ -275,6 +275,26 @@ pub(crate) fn emit_dts_v09(module: &Module) -> String {
         }
         let rty = dts_ty_annotated(module, f.ret_ty, f.ret_brand, f.ret_range);
         let _ = writeln!(out, "): {rty};");
+        for spec in &f.max_out_specs {
+            let helper = if f.max_out_specs.len() == 1 {
+                format!("{}_max_out", f.name)
+            } else {
+                format!("{}_{}_max_out", f.name, spec.out_param_name)
+            };
+            let params: Vec<String> = spec
+                .terms
+                .iter()
+                .map(|t| match t {
+                    crate::ir::MaxOutTerm::ParamLen { param_name, .. } => {
+                        format!("{param_name}_len: number")
+                    }
+                    crate::ir::MaxOutTerm::ParamScalar { param_name, .. } => {
+                        format!("{param_name}: number")
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "export declare function {helper}({}): number;", params.join(", "));
+        }
     }
     out
 }

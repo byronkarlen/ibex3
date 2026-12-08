@@ -337,6 +337,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                     why: "A concrete reachable state violated the written `invariant(...)` (either the invariant is too strong or the loop has a bug).".to_owned(),
                     fix_hint: format!("Weaken/fix the `invariant(...)` or fix the loop; repro: `{}({})`.", res.name, res.args_expr),
                     edits: Vec::new(),
+                    origin: None,
                 });
                 any_bug = true;
                 findings.push(FalsifyFinding {
@@ -362,6 +363,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                     why: "A concrete input satisfying all entry `requires(...)` preconditions triggered a contract violation, internal callee precondition failure, or runtime trap.".to_owned(),
                     fix_hint: format!("Fix the bug or strengthen `requires(...)`; repro: `{}({})`.", res.name, res.args_expr),
                     edits: Vec::new(),
+                    origin: None,
                 });
                 findings.push(FalsifyFinding {
                     kind: FindingKind::ConfirmedBug,
@@ -402,6 +404,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
                     why: "Tier 1 could not discharge this obligation inductively, and bounded falsification found no counterexample (may be a weak invariant, domain limit, or deep edge case).".to_owned(),
                     fix_hint: "Add or strengthen a loop `invariant(...)`, use a structured view, or inspect with `--explain`.".to_owned(),
                     edits: Vec::new(),
+                    origin: None,
                 });
                 findings.push(FalsifyFinding {
                     kind: FindingKind::NoCounterexampleFound,

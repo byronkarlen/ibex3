@@ -557,6 +557,38 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.check_expr(body, &mut inner);
             }
+            ExprKind::FixedArrayWith {
+                base,
+                index,
+                value,
+                unchecked,
+                ..
+            } => {
+                self.check_expr(base, state);
+                self.check_expr(index, state);
+                self.check_expr(value, state);
+                if let Ty::FixedArray(_, n) = e.ty {
+                    let proved = state.is_bottom()
+                        || eval_interval(index, state, self.vmap)
+                            .is_some_and(|(lo, hi)| lo >= 0 && hi < n as i128);
+                    if proved && self.discharge {
+                        *unchecked = true;
+                    }
+                    let (line, col) = self.diags.line_col(e.span);
+                    self.push_obligation(
+                        "bounds",
+                        line,
+                        col,
+                        if proved {
+                            ObligationStatus::Proved
+                        } else {
+                            ObligationStatus::Residual
+                        },
+                        "fixedArrayWith",
+                        &format!("0<=idx<{n}"),
+                    );
+                }
+            }
             ExprKind::Call { callee, args } => {
                 for a in args.iter_mut() {
                     self.check_expr(a, state);

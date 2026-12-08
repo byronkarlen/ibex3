@@ -358,6 +358,7 @@ pub fn link_module_path_with_entry_src(
             why: "The compiler needs to read the entry `.ibx.ts` file from disk.".into(),
             fix_hint: "Check that the file path exists and is readable.".into(),
             edits: Vec::new(),
+            origin: None,
         }]
     })?;
     let entry_dir = canonical_entry
@@ -588,7 +589,9 @@ pub fn link_module_path_with_entry_src(
         if !transformed.ends_with('\n') {
             combined.push('\n');
         }
-        cur_line += total_lines;
+        // Reset active `// @origin` provenance between linked modules (`LLP 0020.019 §3.5`).
+        combined.push_str("// @origin\n");
+        cur_line += total_lines + 1;
     }
     Ok(LinkedSource {
         entry_name: entry_path.display().to_string(),
@@ -628,6 +631,7 @@ impl LinkState {
                             why: "Imported `.ibx.ts` modules must be readable on disk.".into(),
                             fix_hint: "Verify the relative import path.".into(),
                             edits: Vec::new(),
+                            origin: None,
                         });
                         return;
                     };
@@ -643,8 +647,9 @@ impl LinkState {
                             col: 1,
                             message: format!("Unknown embedded `@ibex/std` module `{spec}`"),
                             why: "Only built-in `@ibex/std/*` modules are embedded in the compiler.".into(),
-                            fix_hint: "Use one of `@ibex/std/{result,algo,bitset,text,hash,json}`.".into(),
+                            fix_hint: "Use one of `@ibex/std/{result,algo,bitset,text,hash,json,pool,map,crypto,dfa}`.".into(),
                             edits: Vec::new(),
+                            origin: None,
                         });
                         return;
                     };

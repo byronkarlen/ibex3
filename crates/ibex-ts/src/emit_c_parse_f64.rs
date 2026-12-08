@@ -246,6 +246,12 @@ fn expr_uses_parse_f64(e: &Expr) -> bool {
             offset: b,
             value: c,
             ..
+        }
+        | ExprKind::FixedArrayWith {
+            base: a,
+            index: b,
+            value: c,
+            ..
         } => expr_uses_parse_f64(a) || expr_uses_parse_f64(b) || expr_uses_parse_f64(c),
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }

@@ -158,6 +158,9 @@ pub(crate) struct FnVarMap {
     /// Entry-checked `forall` element-range facts on immutable `In` integer buffers (`LLP 0020.017`).
     /// Never populated during `verify_ranged_without_requires` (`run_no_requires_ranged_closure`).
     pub(crate) elem_ranges: BTreeMap<LocalId, crate::verify_forall::ElemRangeFact>,
+    /// Concrete `[min, max]` element-range facts on sealed immutable integer `ConstTable` globals
+    /// (`LLP 0020.019 §3.1A`). Unconditional (not derived from erasable `requires`).
+    pub(crate) global_elem_ranges: BTreeMap<GlobalId, (i128, i128)>,
     pub(crate) names: Vec<String>,
     pub(crate) thresholds: Vec<i128>,
 }
@@ -173,6 +176,7 @@ impl FnVarMap {
 pub fn verify_module_t1(
     module: &mut Module,
     wrote_global: &[bool],
+    sealed_const_tables: &BTreeSet<GlobalId>,
     diags: &mut DiagBag,
 ) -> VerifyT1Summary {
     let nf = module.functions.len();
@@ -251,7 +255,7 @@ pub fn verify_module_t1(
     }
 
     // Verify top-level globals against `Ranged` bounds and nested `RangedCheck`/`StructLit`.
-    verify_globals_ranged(module, &mut fn_summaries, diags);
+    verify_globals_ranged(module, sealed_const_tables, &mut fn_summaries, diags);
     let global_names: Vec<String> = module.globals.iter().map(|g| g.name.clone()).collect();
     let global_brands: Vec<Option<SymId>> = module.globals.iter().map(|g| g.brand).collect();
     let immut_globals: Vec<String> = module
@@ -268,7 +272,7 @@ pub fn verify_module_t1(
     let order = topo_order_functions(module);
     for fi in order {
         let diag_before = diags.len();
-        let Some(mut vmap) = FnVarMap::build(module, &module.functions[fi]) else {
+        let Some(mut vmap) = FnVarMap::build(module, &module.functions[fi], sealed_const_tables) else {
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
             crate::verify_v010::taint_callees_in_stmts(&module.functions[fi].body, &mut fn_summaries);
             fail_closed_ranged_on_vmap_overflow(module, &module.functions[fi], &mut fn_summaries, fi, diags);
@@ -483,6 +487,7 @@ pub fn verify_module_t1(
         &mut fn_summaries,
         &fn_had_error,
         &global_const_lens,
+        sealed_const_tables,
         &struct_field_ranges,
         &global_names,
         &global_brands,

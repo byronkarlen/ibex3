@@ -366,3 +366,175 @@ fn eval_immut_term(
         _ => None,
     }
 }
+
+/// Discharge a callee `requires(...)` clause at a caller call site, concretely verifying any
+/// `forall(0, param.length, (k) => ...)` conjuncts when the caller supplies a sealed `ConstTable`
+/// global whose concrete `[min, max]` element range satisfies every comparison in the body
+/// (`LLP 0020.019 §3.1A`).
+///
+/// @ref LLP 0020.019#a-sealed-consttable-invariants--concrete-min-max-range-facts
+pub(crate) fn check_call_requires_clause_with_const_tables(
+    caller_state: &crate::verify_dbm::Dbm,
+    req_expr: &Expr,
+    formal_params: &[LocalId],
+    args: &[Expr],
+    caller_vmap: &FnVarMap,
+) -> bool {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(req_expr, &mut conjuncts);
+    if conjuncts.is_empty() {
+        return false;
+    }
+    for conj in conjuncts {
+        if let ExprKind::Quantifier {
+            is_forall: true,
+            var,
+            lo,
+            hi,
+            body,
+        } = &conj.kind
+        {
+            if !prove_call_forall_const_table(
+                caller_state,
+                *var,
+                lo,
+                hi,
+                body,
+                formal_params,
+                args,
+                caller_vmap,
+            ) {
+                return false;
+            }
+        } else {
+            let ok = crate::verify_v010::substitute_expr_args_checked(conj, formal_params, args)
+                .is_some_and(|subst| {
+                    crate::verify_t1_cond::is_cond_proved(caller_state, &subst, caller_vmap)
+                });
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_call_forall_const_table(
+    caller_state: &crate::verify_dbm::Dbm,
+    qvar: LocalId,
+    lo: &Expr,
+    hi: &Expr,
+    body: &Expr,
+    formal_params: &[LocalId],
+    args: &[Expr],
+    caller_vmap: &FnVarMap,
+) -> bool {
+    if !is_zero_const(lo) {
+        return false;
+    }
+    let idx_local = match &strip_lossless_int_cast(hi).kind {
+        ExprKind::LengthGet { buf } => match buf.kind {
+            ExprKind::Local(l) => l,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let Some(p_idx) = formal_params.iter().position(|&p| p == idx_local) else {
+        return false;
+    };
+    let Some(actual_buf) = args.get(p_idx) else {
+        return false;
+    };
+    let ExprKind::Global(gid) = actual_buf.kind else {
+        return false;
+    };
+    let Some(&(g_lo, g_hi)) = caller_vmap.global_elem_ranges.get(&gid) else {
+        return false;
+    };
+
+    let mut body_conjuncts = Vec::new();
+    collect_and_conjuncts(body, &mut body_conjuncts);
+    if body_conjuncts.is_empty() {
+        return false;
+    }
+    for c in body_conjuncts {
+        let ExprKind::Bin { op, left, right } = &c.kind else {
+            return false;
+        };
+        if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq) {
+            return false;
+        }
+        let (eff_op, other_expr) = if is_idx_elem(left, idx_local, qvar) {
+            (*op, right.as_ref())
+        } else if is_idx_elem(right, idx_local, qvar) {
+            let flipped = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                BinOp::Eq => BinOp::Eq,
+                _ => return false,
+            };
+            (flipped, left.as_ref())
+        } else {
+            return false;
+        };
+        if expr_mentions_local(other_expr, qvar) {
+            return false;
+        }
+        let Some(subst_other) =
+            crate::verify_v010::substitute_expr_args_checked(other_expr, formal_params, args)
+        else {
+            return false;
+        };
+        let Some((b_lo, b_hi)) =
+            crate::verify_t1_eval::eval_interval(&subst_other, caller_state, caller_vmap)
+        else {
+            return false;
+        };
+        let satisfied = match eff_op {
+            BinOp::Ge => g_lo >= b_hi,
+            BinOp::Gt => g_lo > b_hi,
+            BinOp::Le => g_hi <= b_lo,
+            BinOp::Lt => g_hi < b_lo,
+            BinOp::Eq => g_lo == g_hi && g_lo == b_lo && b_lo == b_hi,
+            _ => false,
+        };
+        if !satisfied {
+            return false;
+        }
+    }
+    true
+}
+
+fn expr_mentions_local(e: &Expr, target: LocalId) -> bool {
+    match &e.kind {
+        ExprKind::Local(l) => *l == target,
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. } => {
+            expr_mentions_local(left, target) || expr_mentions_local(right, target)
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::RangedCheck { expr: arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::Old(arg) => expr_mentions_local(arg, target),
+        ExprKind::IndexGet { buf, index, .. } => {
+            expr_mentions_local(buf, target) || expr_mentions_local(index, target)
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_mentions_local(cond, target)
+                || expr_mentions_local(then_expr, target)
+                || expr_mentions_local(else_expr, target)
+        }
+        ExprKind::Call { args, .. } => args.iter().any(|a| expr_mentions_local(a, target)),
+        _ => false,
+    }
+}

@@ -9,7 +9,7 @@ import { stripTypeScriptTypes } from "node:module";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const stdSrcDir = path.resolve(__dirname, "..", "std", "ibex-ts");
-const MODULES = ["result", "algo", "bitset", "text", "hash", "json", "pool", "map"];
+const MODULES = ["result", "algo", "bitset", "text", "hash", "json", "pool", "map", "crypto", "dfa"];
 
 let outDir = null;
 for (let i = 2; i < process.argv.length; i++) {

@@ -484,12 +484,13 @@ pub(crate) fn check_call_requires(
     let mut out = Vec::with_capacity(summary.requires_clauses.len());
     for (req_expr, req_label) in &summary.requires_clauses {
         let ok = !args_have_havoc
-            && crate::verify_v010::substitute_expr_args_checked(
+            && crate::verify_forall::check_call_requires_clause_with_const_tables(
+                caller_state,
                 req_expr,
                 &summary.formal_params,
                 args,
-            )
-            .is_some_and(|subst| is_cond_proved(caller_state, &subst, caller_vmap));
+                caller_vmap,
+            );
         let lbl = req_label
             .clone()
             .unwrap_or_else(|| format!("callee `{}` requires", summary.fn_name));
@@ -1063,6 +1064,7 @@ fn prove_diff_measure_decreases(
         result_var: vmap.result_var,
         result_field_vars: vmap.result_field_vars.clone(),
         elem_ranges: vmap.elem_ranges.clone(),
+        global_elem_ranges: vmap.global_elem_ranges.clone(),
         names: ext_names,
         thresholds: vmap.thresholds.clone(),
     };

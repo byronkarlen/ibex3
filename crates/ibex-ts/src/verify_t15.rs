@@ -552,6 +552,7 @@ fn eval_finite_expr(
         ExprKind::LitBool(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::Global(_)
         | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => FloatInterval::TOP,
@@ -718,6 +719,7 @@ fn eval_finite_expr(
         | ExprKind::Subarray { base: a, start: b, end: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
         | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. } => {
             let _ = eval_finite_expr(a, env, violations, false);
             let _ = eval_finite_expr(b, env, violations, false);

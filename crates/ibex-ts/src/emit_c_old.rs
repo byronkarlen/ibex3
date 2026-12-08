@@ -941,6 +941,7 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::LitBool(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::Local(_)
         | ExprKind::Global(_)
         | ExprKind::FnRef(_) | ExprKind::Closure { .. }
@@ -960,6 +961,13 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => collect_va_temps_expr(arg, false, out),
+        ExprKind::FixedArrayWith {
+            base, index, value, ..
+        } => {
+            collect_va_temps_expr(base, false, out);
+            collect_va_temps_expr(index, false, out);
+            collect_va_temps_expr(value, false, out);
+        }
         ExprKind::Bin { left, right, .. }
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::I53Bin { left, right, .. }

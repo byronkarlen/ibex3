@@ -657,6 +657,7 @@ fn local_root_escapes(
             | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
             | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
             | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+            | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
             | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
             | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
                 walk_expr(cond, func, types, global_roots, roots, mutated, ret_summaries, carries)
@@ -674,6 +675,7 @@ fn local_root_escapes(
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
+            | ExprKind::ComptimeTable { .. }
             | ExprKind::FnRef(_)
             | ExprKind::ResultVal => false,
         }

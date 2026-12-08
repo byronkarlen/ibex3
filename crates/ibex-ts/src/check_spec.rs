@@ -18,6 +18,210 @@ impl Checker {
     /// Check statement-position specification intrinsics:
     /// `requires(cond, label?)`, `ensures(cond, label?)`, `invariant(cond)`,
     /// `decreases(measure)`, `assert(cond, label?)`.
+    /// Check executable `maxOut(out, expr)` affine output-buffer capacity contract (`LLP 0020.019 §3.3`).
+    /// Lowers to an entry `Stmt::Contract { kind: Requires, cond: out.length >= expr }` with
+    /// `spec_exact: true` and records `MaxOutSpec` for exported FFI sizing helper emission.
+    ///
+    /// @ref LLP 0020.019#33-pillar-3--executable-maxoutout-expr--exported-ffi-sizing-helpers
+    fn check_max_out_stmt(
+        &mut self,
+        c: &CallExpression<'_>,
+        ctx: &mut FnCtx,
+        out: &mut Vec<Stmt>,
+    ) {
+        let span = c.span.start;
+        if !ctx.loop_req_stack.is_empty()
+            || !out.iter().all(|s| {
+                matches!(
+                    s,
+                    Stmt::Contract {
+                        kind: ContractKind::Requires | ContractKind::Ensures,
+                        ..
+                    }
+                )
+            })
+        {
+            self.diags.error(
+                "IBX1153",
+                span,
+                "`maxOut(out, expr)` must appear in the function's entry contract prefix",
+                "`maxOut` declares an entry capacity precondition exported as an FFI sizing helper (`LLP 0020.019 §3.3`).",
+                "Place `maxOut(out, ...)` at the top of the function alongside `certify(...)` / `requires(...)`.",
+            );
+            return;
+        }
+        if c.arguments.len() != 2 {
+            self.diags.error(
+                "IBX1010",
+                span,
+                "`maxOut(out, expr)` expects exactly 2 arguments: output buffer and affine byte bound",
+                "Specify the `Out<Uint8Array>` / `InOut<Uint8Array>` parameter and its worst-case byte capacity expression.",
+                "Write `maxOut(out, 6 * src.length + 64);`.",
+            );
+            return;
+        }
+        let Some(Expression::Identifier(out_id)) = c.arguments[0].as_expression() else {
+            self.diags.error(
+                "IBX1153",
+                c.arguments[0].span().start,
+                "`maxOut` first argument must be a writable `Uint8Array` parameter identifier",
+                "`maxOut` binds an output buffer parameter's required length for FFI sizing helpers.",
+                "Pass the `Out<Uint8Array>` or `InOut<Uint8Array>` parameter name directly.",
+            );
+            return;
+        };
+        let out_name = out_id.name.as_str().to_owned();
+        let Some(out_sym) = self.interner.get(&out_name) else {
+            self.diags.error(
+                "IBX1153",
+                out_id.span.start,
+                format!("Unknown buffer parameter `{out_name}` in `maxOut`"),
+                "`maxOut` first argument must be a parameter of this function.",
+                "Pass a writable `Uint8Array` parameter.",
+            );
+            return;
+        };
+        let Some(out_lid) = ctx.lookup(out_sym) else {
+            self.diags.error(
+                "IBX1153",
+                out_id.span.start,
+                format!("`{out_name}` in `maxOut` is not a function parameter"),
+                "`maxOut` first argument must be a parameter of this function.",
+                "Pass a writable `Uint8Array` parameter.",
+            );
+            return;
+        };
+        let out_decl = &ctx.locals[out_lid.0 as usize];
+        if !out_decl.is_param
+            || out_decl.ty != Ty::TypedArray(TaKind::U8)
+            || out_decl.param_mode == ParamMode::In
+        {
+            self.diags.error(
+                "IBX1153",
+                out_id.span.start,
+                format!("`maxOut` target `{out_name}` must be an `Out<Uint8Array>` or `InOut<Uint8Array>` parameter"),
+                "Output capacity sizing applies only to writable byte-buffer parameters (`LLP 0020.019 §3.3`).",
+                format!("Declare `{out_name}: Out<Uint8Array>` or `InOut<Uint8Array>`."),
+            );
+            return;
+        }
+        let param_lids: Vec<LocalId> = ctx
+            .locals
+            .iter()
+            .filter(|l| l.is_param && !l.is_capture)
+            .map(|l| l.id)
+            .collect();
+        let Some(out_param_idx) = param_lids.iter().position(|&id| id == out_lid) else {
+            return;
+        };
+        if ctx
+            .max_out_specs
+            .iter()
+            .any(|s| s.out_param_idx == out_param_idx)
+        {
+            self.diags.error(
+                "IBX1153",
+                span,
+                format!("Duplicate `maxOut` declaration for parameter `{out_name}`"),
+                "Each output buffer parameter admits at most one `maxOut` sizing contract.",
+                "Combine bounds into a single `maxOut` declaration.",
+            );
+            return;
+        }
+
+        let Some(bound_ast) = c.arguments[1].as_expression() else {
+            return;
+        };
+        let prev_in_spec = ctx.in_spec;
+        ctx.in_spec = true;
+        let bound_expr = self.check_expr(bound_ast, Some(Ty::I32), ctx);
+        ctx.in_spec = prev_in_spec;
+        if !bound_expr.ty.is_int() && bound_expr.ty != Ty::Error {
+            self.diags.error(
+                "IBX1153",
+                bound_expr.span,
+                format!(
+                    "`maxOut` bound must be an integer expression, got `{}`",
+                    bound_expr.ty.display(&self.types)
+                ),
+                "Output buffer capacity bounds must be non-negative affine integer expressions.",
+                "Write e.g. `6 * src.length + 64`.",
+            );
+            return;
+        }
+        if bound_expr.ty == Ty::Error {
+            return;
+        }
+
+        let mut constant: u64 = 0;
+        let mut terms: Vec<MaxOutTerm> = Vec::new();
+        if !extract_max_out_affine(
+            &bound_expr,
+            1,
+            ctx,
+            &param_lids,
+            out_lid,
+            &mut constant,
+            &mut terms,
+        ) {
+            self.diags.error(
+                "IBX1153",
+                bound_expr.span,
+                "`maxOut` bound must be a non-negative affine combination of input buffer lengths and integer parameters",
+                "Exported FFI sizing helpers require `c0 + c1 * p1.length + ... + ck * scalar_param` with `c_i >= 0` (`LLP 0020.019 §3.3`).",
+                "Express the bound as a sum of non-negative constants, `param.length`, and integer parameters multiplied by non-negative integer constants.",
+            );
+            return;
+        }
+
+        let len_raw = Expr::unbranded(
+            Ty::I32,
+            out_id.span.start,
+            ExprKind::LengthGet {
+                buf: Box::new(Expr::unbranded(
+                    Ty::TypedArray(TaKind::U8),
+                    out_id.span.start,
+                    ExprKind::Local(out_lid),
+                )),
+            },
+        );
+        let len_expr = if bound_expr.ty == Ty::I32 {
+            len_raw
+        } else {
+            Expr::unbranded(
+                bound_expr.ty,
+                out_id.span.start,
+                ExprKind::Cast {
+                    to: bound_expr.ty,
+                    arg: Box::new(len_raw),
+                    mode: CastMode::Checked { unchecked: true },
+                },
+            )
+        };
+        let cond = Expr::unbranded(
+            Ty::Bool,
+            span,
+            ExprKind::Bin {
+                op: BinOp::Ge,
+                left: Box::new(len_expr),
+                right: Box::new(bound_expr),
+            },
+        );
+        out.push(Stmt::Contract {
+            kind: ContractKind::Requires,
+            cond,
+            label: Some(format!("maxOut({out_name})")),
+            span,
+        });
+        ctx.max_out_specs.push(MaxOutSpec {
+            out_param_idx,
+            out_param_name: out_name,
+            constant,
+            terms,
+            span,
+        });
+    }
+
     pub(crate) fn try_check_contract_stmt(
         &mut self,
         c: &CallExpression<'_>,
@@ -109,6 +313,10 @@ impl Checker {
             } else {
                 ctx.fn_req.merge_from(req);
             }
+            return true;
+        }
+        if id.name.as_str() == "maxOut" {
+            self.check_max_out_stmt(c, ctx, out);
             return true;
         }
         let kind = match id.name.as_str() {
@@ -799,6 +1007,168 @@ pub(crate) fn scan_pragmas(
         }
     }
     (reqs, allows, errors)
+}
+
+/// Extract non-negative affine terms `constant + sum(c_i * term_i)` from a `spec_exact` expression.
+fn extract_max_out_affine(
+    e: &Expr,
+    scale: u64,
+    ctx: &FnCtx,
+    param_lids: &[LocalId],
+    out_lid: LocalId,
+    constant: &mut u64,
+    terms: &mut Vec<MaxOutTerm>,
+) -> bool {
+    match &e.kind {
+        ExprKind::LitI32(v) => {
+            if *v < 0 {
+                return false;
+            }
+            let Some(add) = (*v as u64).checked_mul(scale) else {
+                return false;
+            };
+            let Some(next) = constant.checked_add(add) else {
+                return false;
+            };
+            *constant = next;
+            true
+        }
+        ExprKind::LitU32(v) => {
+            let Some(add) = (*v as u64).checked_mul(scale) else {
+                return false;
+            };
+            let Some(next) = constant.checked_add(add) else {
+                return false;
+            };
+            *constant = next;
+            true
+        }
+        ExprKind::LitI53(v) => {
+            if *v < 0 {
+                return false;
+            }
+            let Some(add) = (*v as u64).checked_mul(scale) else {
+                return false;
+            };
+            let Some(next) = constant.checked_add(add) else {
+                return false;
+            };
+            *constant = next;
+            true
+        }
+        ExprKind::Cast { arg, .. } => {
+            extract_max_out_affine(arg, scale, ctx, param_lids, out_lid, constant, terms)
+        }
+        ExprKind::LengthGet { buf } => {
+            let ExprKind::Local(lid) = buf.kind else {
+                return false;
+            };
+            if lid == out_lid {
+                return false;
+            }
+            let Some(p_idx) = param_lids.iter().position(|&id| id == lid) else {
+                return false;
+            };
+            let decl = &ctx.locals[lid.0 as usize];
+            if !decl.ty.is_buffer() || matches!(decl.ty, Ty::ValueArray(_)) {
+                return false;
+            }
+            if let Some(existing) = terms.iter_mut().find(|t| {
+                matches!(t, MaxOutTerm::ParamLen { param_idx, .. } if *param_idx == p_idx)
+            }) {
+                if let MaxOutTerm::ParamLen { coeff, .. } = existing {
+                    let Some(next) = coeff.checked_add(scale) else {
+                        return false;
+                    };
+                    *coeff = next;
+                }
+            } else {
+                terms.push(MaxOutTerm::ParamLen {
+                    param_idx: p_idx,
+                    param_name: decl.name.clone(),
+                    coeff: scale,
+                });
+            }
+            true
+        }
+        ExprKind::Local(lid) => {
+            let Some(p_idx) = param_lids.iter().position(|&id| id == *lid) else {
+                return false;
+            };
+            let decl = &ctx.locals[lid.0 as usize];
+            if !matches!(decl.ty, Ty::I32 | Ty::U32 | Ty::I53) {
+                return false;
+            }
+            if let Some(existing) = terms.iter_mut().find(|t| {
+                matches!(t, MaxOutTerm::ParamScalar { param_idx, .. } if *param_idx == p_idx)
+            }) {
+                if let MaxOutTerm::ParamScalar { coeff, .. } = existing {
+                    let Some(next) = coeff.checked_add(scale) else {
+                        return false;
+                    };
+                    *coeff = next;
+                }
+            } else {
+                terms.push(MaxOutTerm::ParamScalar {
+                    param_idx: p_idx,
+                    param_name: decl.name.clone(),
+                    param_ty: decl.ty,
+                    coeff: scale,
+                });
+            }
+            true
+        }
+        ExprKind::I53Bin {
+            op: BinOp::Add,
+            left,
+            right,
+            ..
+        }
+        | ExprKind::Bin {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            extract_max_out_affine(left, scale, ctx, param_lids, out_lid, constant, terms)
+                && extract_max_out_affine(right, scale, ctx, param_lids, out_lid, constant, terms)
+        }
+        ExprKind::I53Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+            ..
+        }
+        | ExprKind::Bin {
+            op: BinOp::Mul,
+            left,
+            right,
+        } => {
+            if let Some(k) = eval_nonneg_const_u64(left) {
+                let Some(ns) = scale.checked_mul(k) else {
+                    return false;
+                };
+                extract_max_out_affine(right, ns, ctx, param_lids, out_lid, constant, terms)
+            } else if let Some(k) = eval_nonneg_const_u64(right) {
+                let Some(ns) = scale.checked_mul(k) else {
+                    return false;
+                };
+                extract_max_out_affine(left, ns, ctx, param_lids, out_lid, constant, terms)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn eval_nonneg_const_u64(e: &Expr) -> Option<u64> {
+    match &e.kind {
+        ExprKind::LitI32(v) if *v >= 0 => Some(*v as u64),
+        ExprKind::LitU32(v) => Some(*v as u64),
+        ExprKind::LitI53(v) if *v >= 0 => Some(*v as u64),
+        ExprKind::Cast { arg, .. } => eval_nonneg_const_u64(arg),
+        _ => None,
+    }
 }
 
 pub(crate) fn apply_cert_token(req: &mut CertReq, tok: &str) -> bool {

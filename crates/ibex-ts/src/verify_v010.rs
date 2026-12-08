@@ -25,6 +25,7 @@ pub(crate) fn run_no_requires_ranged_closure(
     fn_summaries: &mut [FnSummary],
     fn_had_error: &[bool],
     global_const_lens: &[Option<i128>],
+    sealed_const_tables: &BTreeSet<GlobalId>,
     struct_field_ranges: &[(StructId, usize, String, (i128, i128))],
     global_names: &[String],
     global_brands: &[Option<SymId>],
@@ -47,7 +48,7 @@ pub(crate) fn run_no_requires_ranged_closure(
         if module.functions[fi].unchecked_depends_on_requires
             && !fn_had_error[fi]
             && fn_has_ranged_or_checked(module, &module.functions[fi], fn_summaries)
-            && let Some(vmap) = FnVarMap::build(module, &module.functions[fi])
+            && let Some(vmap) = FnVarMap::build(module, &module.functions[fi], sealed_const_tables)
         {
             let f = &module.functions[fi];
             let local_brands: Vec<Option<SymId>> = f.locals.iter().map(|l| l.brand).collect();
@@ -264,6 +265,10 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
         | (
             ExprKind::BufFormatWrite { buf: fa, offset: fb, value: fc, .. },
             ExprKind::BufFormatWrite { buf: ta, offset: tb, value: tc, .. },
+        )
+        | (
+            ExprKind::FixedArrayWith { base: fa, index: fb, value: fc, .. },
+            ExprKind::FixedArrayWith { base: ta, index: tb, value: tc, .. },
         )
         | (
             ExprKind::ParseF64 { buf: fa, start: fb, end: fc, .. },
@@ -533,6 +538,7 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
         }
@@ -591,6 +597,7 @@ pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             expr_touches_global_va(cond)
                 || expr_touches_global_va(then_expr)
@@ -687,7 +694,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
             havoc_push_effects(state, cond, vmap);
             havoc_push_effects(state, then_expr, vmap);
             havoc_push_effects(state, else_expr, vmap);
@@ -814,7 +822,8 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
             collect_pushed_locals_expr(cond, out);
             collect_pushed_locals_expr(then_expr, out);
             collect_pushed_locals_expr(else_expr, out);
@@ -940,6 +949,13 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
             value,
             unchecked,
             ..
+        }
+        | ExprKind::FixedArrayWith {
+            base: buf,
+            index: offset,
+            value,
+            unchecked,
+            ..
         } => {
             *unchecked = false;
             reset_runtime_unchecked_expr(buf);
@@ -1008,6 +1024,7 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
@@ -1112,6 +1129,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             taint_callees_in_expr(cond, summaries);
             taint_callees_in_expr(then_expr, summaries);
@@ -1149,6 +1167,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
@@ -1185,6 +1204,7 @@ fn subst_expr_checked_inner(
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) | ExprKind::Closure { .. } => e.kind.clone(),
         ExprKind::Bin { op, left, right } => ExprKind::Bin {
@@ -1329,6 +1349,19 @@ fn subst_expr_checked_inner(
             fa_id: *fa_id,
             iv: *iv,
             body: Box::new(subst_expr_checked_inner(body, map)?),
+        },
+        ExprKind::FixedArrayWith {
+            fa_id,
+            base,
+            index,
+            value,
+            unchecked,
+        } => ExprKind::FixedArrayWith {
+            fa_id: *fa_id,
+            base: Box::new(subst_expr_checked_inner(base, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            value: Box::new(subst_expr_checked_inner(value, map)?),
+            unchecked: *unchecked,
         },
         ExprKind::NewValueArray { elem, initial_cap } => ExprKind::NewValueArray {
             elem: *elem,

@@ -126,10 +126,39 @@ pub struct GlobalDecl {
     pub sym: SymId,
     pub ty: Ty,
     pub is_const: bool,
+    pub exported: bool,
     pub is_readonly: bool,
     pub range: Option<(i128, i128)>,
     pub brand: Option<SymId>,
     pub init: Expr,
+    pub span: u32,
+}
+
+/// One affine term inside an executable `maxOut(out, expr)` capacity bound (`LLP 0020.019 §3.3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MaxOutTerm {
+    /// Length of a parameter buffer (`param.length`).
+    ParamLen {
+        param_idx: usize,
+        param_name: String,
+        coeff: u64,
+    },
+    /// Non-negative integer scalar parameter (`param`).
+    ParamScalar {
+        param_idx: usize,
+        param_name: String,
+        param_ty: Ty,
+        coeff: u64,
+    },
+}
+
+/// Canonical affine capacity bound declared by `maxOut(out, expr)` (`LLP 0020.019 §3.3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxOutSpec {
+    pub out_param_idx: usize,
+    pub out_param_name: String,
+    pub constant: u64,
+    pub terms: Vec<MaxOutTerm>,
     pub span: u32,
 }
 
@@ -165,6 +194,11 @@ pub struct Function {
     pub is_monomorph_clone: bool,
     /// `true` for synthetic arrow callback functions lowered from inline arrows (`LLP 0020.009 M1.3`).
     pub is_synthetic_cb: bool,
+    /// `true` for non-exported functions reachable ONLY from `comptime*Table` builders (stripped
+    /// by `dead_prune` even under `PruneRoots::EntryAll`, `LLP 0020.019 §3.1C`).
+    pub is_comptime_only: bool,
+    /// Certified affine output-buffer capacity contracts declared via `maxOut(out, expr)` (`LLP 0020.019 §3.3`).
+    pub max_out_specs: Vec<MaxOutSpec>,
     /// Source template symbol for monomorphized clones (used by `--spec-lock` and `RepairPacket`).
     pub source_template_sym: Option<SymId>,
     pub span: u32,
@@ -740,6 +774,15 @@ pub enum ExprKind {
         iv: LocalId,
         body: Box<Expr>,
     },
+    /// Functional single-slot update `fixedArrayWith(arr, index, value)` returning a modified copy
+    /// (`LLP 0020.019 §3.2`). Traps `IBX_TRAP_BOUNDS` unless `unchecked` is discharged by Tier-1 DBM.
+    FixedArrayWith {
+        fa_id: FixedArrayId,
+        base: Box<Expr>,
+        index: Box<Expr>,
+        value: Box<Expr>,
+        unchecked: bool,
+    },
     NewValueArray {
         elem: ValueElem,
         initial_cap: Box<Expr>,
@@ -824,6 +867,13 @@ pub enum ExprKind {
     },
     /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
     ConstTable(ConstTableData),
+    /// Pre-folding compile-time table evaluated post-monomorphization into `ConstTable` (`LLP 0020.019 §3.1C`).
+    ComptimeTable {
+        kind: TaKind,
+        len: u32,
+        fill_fn: FnId,
+        assert_range: Option<(i128, i128)>,
+    },
     /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).
     FnRef(FnId),
     /// Pre-monomorph read-only capturing callback passed directly to a `Ty::Fn` parameter

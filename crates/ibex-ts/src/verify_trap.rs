@@ -346,6 +346,18 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         ExprKind::FixedArrayLit { elems, .. } => elems.iter().any(expr_has_direct_trap),
         ExprKind::FixedArrayRepeat { fill, .. } => expr_has_direct_trap(fill),
         ExprKind::FixedArrayInit { body, .. } => expr_has_direct_trap(body),
+        ExprKind::FixedArrayWith {
+            base,
+            index,
+            value,
+            unchecked,
+            ..
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(base)
+                || expr_has_direct_trap(index)
+                || expr_has_direct_trap(value)
+        }
         ExprKind::ValueArrayClear { arr } => expr_has_direct_trap(arr),
         ExprKind::Clamp {
             val,
@@ -486,6 +498,7 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => false,
     }
@@ -507,6 +520,7 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => false,
         ExprKind::Un { arg, .. }
@@ -553,6 +567,18 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         }
         ExprKind::FixedArrayRepeat { fill, .. } => scan_expr_atomic(fill, ctx, written),
         ExprKind::FixedArrayInit { body, .. } => scan_expr_atomic(body, ctx, written),
+        ExprKind::FixedArrayWith {
+            base,
+            index,
+            value,
+            unchecked,
+            ..
+        } => {
+            scan_expr_atomic(base, ctx, written)
+                || scan_expr_atomic(index, ctx, written)
+                || scan_expr_atomic(value, ctx, written)
+                || (!*unchecked && *written)
+        }
         ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
@@ -1026,7 +1052,8 @@ fn expr_writes_buf(e: &Expr, ctx: &AtomicCtx<'_>) -> bool {
             expr_writes_buf(left, ctx) || expr_writes_buf(right, ctx)
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
+        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
             expr_writes_buf(cond, ctx)
                 || expr_writes_buf(then_expr, ctx)
                 || expr_writes_buf(else_expr, ctx)

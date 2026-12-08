@@ -161,6 +161,11 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         }
         ExprKind::FixedArrayRepeat { fill, .. } => scan_expr_alloc_calls(fill, alloc, calls),
         ExprKind::FixedArrayInit { body, .. } => scan_expr_alloc_calls(body, alloc, calls),
+        ExprKind::FixedArrayWith { base, index, value, .. } => {
+            scan_expr_alloc_calls(base, alloc, calls);
+            scan_expr_alloc_calls(index, alloc, calls);
+            scan_expr_alloc_calls(value, alloc, calls);
+        }
         ExprKind::NewValueArray { initial_cap, .. } => {
             *alloc = true;
             scan_expr_alloc_calls(initial_cap, alloc, calls);
@@ -286,6 +291,7 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::Closure { .. }
         | ExprKind::ResultVal => {}
     }
@@ -585,6 +591,11 @@ pub(crate) fn scan_loop_expr(
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_loop_expr(arg, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed)
         }
+        ExprKind::FixedArrayWith { base, index, value, .. } => {
+            scan_loop_expr(base, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            scan_loop_expr(index, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            scan_loop_expr(value, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+        }
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::Closure { captures: args, .. }
@@ -687,7 +698,7 @@ pub(crate) fn scan_loop_expr(
         }
         ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
         | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
-        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_) | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::ResultVal => {}
     }
 }
@@ -1027,6 +1038,9 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg)
         | ExprKind::RangedCheck { expr: arg, .. } => has_any_checked_indexing_expr(arg),
+        ExprKind::FixedArrayWith { base, index, value, unchecked, .. } => {
+            !*unchecked || has_any_checked_indexing_expr(base) || has_any_checked_indexing_expr(index) || has_any_checked_indexing_expr(value)
+        }
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::Closure { captures: args, .. }
@@ -1093,7 +1107,7 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         }
         ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
         | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
-        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_) | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::ResultVal => false,
     }
 }
@@ -1256,6 +1270,9 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::FixedArrayInit { body: arg, .. }
             | ExprKind::RangedCheck { expr: arg, .. }
             | ExprKind::Old(arg) => expr_uses(arg, target),
+            ExprKind::FixedArrayWith { base, index, value, .. } => {
+                expr_uses(base, target) || expr_uses(index, target) || expr_uses(value, target)
+            }
             ExprKind::Ternary { cond, then_expr, else_expr } => {
                 expr_uses(cond, target)
                     || is_ref(then_expr, target)
@@ -1289,6 +1306,7 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
+            | ExprKind::ComptimeTable { .. }
             | ExprKind::FnRef(_) | ExprKind::Closure { .. }
             | ExprKind::ResultVal => false,
         }
@@ -1425,6 +1443,11 @@ pub(crate) fn scan_expr_written_params(
         | ExprKind::RangedCheck { expr: arg, .. } => {
             scan_expr_written_params(arg, params, written, forwards)
         }
+        ExprKind::FixedArrayWith { base, index, value, .. } => {
+            scan_expr_written_params(base, params, written, forwards);
+            scan_expr_written_params(index, params, written, forwards);
+            scan_expr_written_params(value, params, written, forwards);
+        }
         ExprKind::Math { args, .. }
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -1449,7 +1472,7 @@ pub(crate) fn scan_expr_written_params(
         }
         ExprKind::LitF64(_) | ExprKind::LitI32(_) | ExprKind::LitU32(_) | ExprKind::LitI53(_)
         | ExprKind::LitI64(_) | ExprKind::LitU64(_) | ExprKind::LitBool(_) | ExprKind::Local(_)
-        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_)
+        | ExprKind::Global(_) | ExprKind::BytesLit(_) | ExprKind::ConstTable(_) | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_) | ExprKind::ResultVal => {}
     }
 }

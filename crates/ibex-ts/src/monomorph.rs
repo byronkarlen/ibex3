@@ -517,6 +517,13 @@ impl<'a> RewriteCtx<'a> {
             }
             ExprKind::FixedArrayRepeat { fill, .. } => self.rewrite_expr(fill),
             ExprKind::FixedArrayInit { body, .. } => self.rewrite_expr(body),
+            ExprKind::FixedArrayWith {
+                base, index, value, ..
+            } => {
+                self.rewrite_expr(base);
+                self.rewrite_expr(index);
+                self.rewrite_expr(value);
+            }
             ExprKind::NewValueArray { initial_cap, .. } => self.rewrite_expr(initial_cap),
             ExprKind::ValueArrayPush { arr, value } => {
                 self.rewrite_expr(arr);
@@ -572,6 +579,7 @@ impl<'a> RewriteCtx<'a> {
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
+            | ExprKind::ComptimeTable { .. }
             | ExprKind::FnRef(_)
             | ExprKind::ResultVal => {}
         }
@@ -727,6 +735,13 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         }
         ExprKind::FixedArrayRepeat { fill, .. } => remap_expr(fill, map),
         ExprKind::FixedArrayInit { body, .. } => remap_expr(body, map),
+        ExprKind::FixedArrayWith {
+            base, index, value, ..
+        } => {
+            remap_expr(base, map);
+            remap_expr(index, map);
+            remap_expr(value, map);
+        }
         ExprKind::NewValueArray { initial_cap, .. } => remap_expr(initial_cap, map),
         ExprKind::ValueArrayPush { arr, value } => {
             remap_expr(arr, map);
@@ -792,6 +807,7 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_)
         | ExprKind::ResultVal => {}
     }

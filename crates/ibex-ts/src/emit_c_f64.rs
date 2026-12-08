@@ -513,6 +513,7 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
             | ExprKind::Subarray { base: a, start: b, end: c, .. }
             | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
             | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
+            | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. }
             | ExprKind::Quantifier { lo: a, hi: b, body: c, .. } => {
                 scan_expr(a, basic, f64_fmt);
                 scan_expr(b, basic, f64_fmt);
@@ -543,6 +544,7 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
             | ExprKind::Global(_)
             | ExprKind::BytesLit(_)
             | ExprKind::ConstTable(_)
+            | ExprKind::ComptimeTable { .. }
             | ExprKind::FnRef(_)
             | ExprKind::ResultVal => {}
         }

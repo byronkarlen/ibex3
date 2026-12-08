@@ -278,6 +278,12 @@ export function requires(cond, msg) {
   if (!cond) _trap(msg ?? "requires failed");
 }
 
+export function maxOut(buf, minLen) {
+  if (!(buf && typeof buf.length === "number") || buf.length < minLen) {
+    _trap("maxOut capacity requirement failed");
+  }
+}
+
 export function ensures(condOrPred, msg) {
   if (typeof condOrPred === "boolean" && !condOrPred) {
     _trap(msg ?? "ensures failed");
@@ -605,6 +611,16 @@ export function f32Table(values) { return new Float32Array(values); }
 export function i32Table(values) { return new Int32Array(values); }
 export function u32Table(values) { return new Uint32Array(values); }
 export function u8Table(values) { return new Uint8Array(values); }
+export function comptimeU8Table(len, fill) { const a = new Uint8Array(len); fill(a); return a; }
+export function comptimeI32Table(len, fill) { const a = new Int32Array(len); fill(a); return a; }
+export function comptimeU32Table(len, fill) { const a = new Uint32Array(len); fill(a); return a; }
+export function comptimeF64Table(len, fill) { const a = new Float64Array(len); fill(a); return a; }
+export function assertTableRange(table, lo, hi) {
+  for (let i = 0; i < table.length; i++) {
+    if (table[i] < lo || table[i] > hi) _trap("assertTableRange failed at index " + i);
+  }
+  return table;
+}
 
 export function fixedArray(len, fill) {
   const a = new Array(len);
@@ -618,6 +634,12 @@ export function fixedArrayInit(len, init) {
   const a = new Array(len);
   for (let i = 0; i < len; i++) a[i] = init(i);
   return a;
+}
+export function fixedArrayWith(arr, index, value) {
+  const i = _parseArrayIdx(String(index), arr.length, "fixedArrayWith");
+  const out = arr.slice();
+  out[i] = value;
+  return out;
 }
 
 function _clonePod(v) {

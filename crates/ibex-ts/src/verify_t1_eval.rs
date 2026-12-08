@@ -546,6 +546,15 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 Ty::TypedArray(TaKind::I16) => Some((-32768, 32767)),
                 _ => type_bounds(e.ty),
             }?;
+            if let ExprKind::Global(gid) = buf.kind
+                && let Some(&(glo, ghi)) = vmap.global_elem_ranges.get(&gid)
+            {
+                let lo = base.0.max(glo);
+                let hi = base.1.min(ghi);
+                if lo <= hi {
+                    return Some((lo, hi));
+                }
+            }
             if let ExprKind::Local(idx_l) = buf.kind
                 && let Some(fact) = vmap.elem_ranges.get(&idx_l)
             {

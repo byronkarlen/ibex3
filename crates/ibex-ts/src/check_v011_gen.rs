@@ -629,6 +629,22 @@ impl Checker {
                     self.unify_ts_type_with_nom(inner, actual, tp_set, bindings, span, fn_name);
                     return;
                 }
+                if name == "FixedArray"
+                    && let Some(ta) = &r.type_arguments
+                    && let Some(elem_pat) = ta.params.first()
+                    && let Ty::FixedArray(fid, _) = actual.ty
+                {
+                    let elem_ty = self.types.fixed_array_def(fid).elem;
+                    self.unify_ts_type_with_nom(
+                        elem_pat,
+                        NomTy::plain(elem_ty),
+                        tp_set,
+                        bindings,
+                        span,
+                        fn_name,
+                    );
+                    return;
+                }
                 let Some(sym) = self.interner.get(name) else {
                     return;
                 };
@@ -758,6 +774,8 @@ impl Checker {
             unchecked_depends_on_requires: false,
             is_monomorph_clone: true,
             is_synthetic_cb: false,
+            is_comptime_only: false,
+            max_out_specs: Vec::new(),
             source_template_sym: Some(def.sym),
             span: def.decl_span,
         });

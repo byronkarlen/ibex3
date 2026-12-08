@@ -161,6 +161,7 @@ pub fn prepare_wasm_module(
             why: why.to_owned(),
             fix_hint: hint.to_owned(),
             edits: Vec::new(),
+            origin: None,
         });
     };
 
@@ -778,7 +779,8 @@ fn expr_allocates(e: &Expr) -> bool {
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
-        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. } => {
+        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. } => {
             expr_allocates(a) || expr_allocates(b) || expr_allocates(c)
         }
         ExprKind::Call { args, .. }
@@ -894,7 +896,8 @@ fn scan_expr_trans(e: &Expr, t: &mut WasmTranscendentals) {
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
-        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. } => {
+        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::FixedArrayWith { base: a, index: b, value: c, .. } => {
             scan_expr_trans(a, t);
             scan_expr_trans(b, t);
             scan_expr_trans(c, t);

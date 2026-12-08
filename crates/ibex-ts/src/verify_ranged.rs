@@ -334,7 +334,8 @@ fn expr_has_ranged_obligations(
         ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray { base, start, end, .. }
         | ExprKind::BufFormatWrite { buf: base, offset: start, value: end, .. }
-        | ExprKind::ParseF64 { buf: base, start, end, .. } => {
+        | ExprKind::ParseF64 { buf: base, start, end, .. }
+        | ExprKind::FixedArrayWith { base, index: start, value: end, .. } => {
             expr_has_ranged_obligations(module, base, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, start, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, end, summaries, include_runtime_checked)
@@ -357,6 +358,7 @@ fn expr_has_ranged_obligations(
 /// nested `ExprKind::RangedCheck`, `ExprKind::Clamp`, and ranged `StructLit`/`UnionLit` fields.
 pub(crate) fn verify_globals_ranged(
     module: &mut Module,
+    sealed_const_tables: &std::collections::BTreeSet<GlobalId>,
     fn_summaries: &mut [FnSummary],
     diags: &mut DiagBag,
 ) {
@@ -387,6 +389,10 @@ pub(crate) fn verify_globals_ranged(
         result_var: None,
         result_field_vars: Default::default(),
         elem_ranges: Default::default(),
+        global_elem_ranges: crate::verify_t1_vars::compute_sealed_global_elem_ranges(
+            module,
+            sealed_const_tables,
+        ),
         names: vec!["0".to_owned()],
         thresholds: Vec::new(),
     };
@@ -517,6 +523,13 @@ fn verify_global_expr_ranged(
         | ExprKind::Old(arg) => {
             verify_global_expr_ranged(types, gname, arg, state, facts, vmap, fn_summaries, diags);
         }
+        ExprKind::FixedArrayWith {
+            base, index, value, ..
+        } => {
+            verify_global_expr_ranged(types, gname, base, state, facts, vmap, fn_summaries, diags);
+            verify_global_expr_ranged(types, gname, index, state, facts, vmap, fn_summaries, diags);
+            verify_global_expr_ranged(types, gname, value, state, facts, vmap, fn_summaries, diags);
+        }
         ExprKind::FixedArrayLit { elems, .. } => {
             for a in elems.iter_mut() {
                 verify_global_expr_ranged(types, gname, a, state, facts, vmap, fn_summaries, diags);
@@ -580,6 +593,7 @@ fn verify_global_expr_ranged(
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }
@@ -645,7 +659,8 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {
+        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
+        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
             check_ranged_in_contract(v, cond, state);
             check_ranged_in_contract(v, then_expr, state);
             check_ranged_in_contract(v, else_expr, state);
@@ -695,6 +710,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
         | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
     }

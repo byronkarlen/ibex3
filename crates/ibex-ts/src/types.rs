@@ -1086,6 +1086,7 @@ type FixedArray<T, N extends number> = readonly T[] & { readonly length: N };
 declare function fixedArray<T, N extends number>(len: N, fill: T): FixedArray<T, N>;
 declare function fixedArrayOf<T, const A extends readonly [T, ...T[]]>(...elems: A): FixedArray<T, A["length"]>;
 declare function fixedArrayInit<T, N extends number>(len: N, init: (i: i32) => T): FixedArray<T, N>;
+declare function fixedArrayWith<T, N extends number>(arr: FixedArray<T, N>, index: IntIndex, value: T): FixedArray<T, N>;
 
 /** Contiguous array of flat POD Value<T> structs (AoS in native, dense array in JS). */
 interface ValueArray<T> {
@@ -1235,6 +1236,7 @@ type CertProperty =
 /** Executable valid-TS specification & certification intrinsics (checked in --contracts=check, erased in release). */
 declare function certify(...properties: CertProperty[]): void;
 declare function requires(cond: boolean, label?: string): void;
+declare function maxOut(buf: Out<Uint8Array> | InOut<Uint8Array>, minBytes: number): void;
 declare function ensures(cond: boolean, label?: string): void;
 declare function ensures<T>(pred: (result: T) => boolean, label?: string): void;
 declare function invariant(cond: boolean, label?: string): void;
@@ -1359,6 +1361,16 @@ declare function f32Table(values: readonly number[]): Float32Array;
 declare function i32Table(values: readonly number[]): Int32Array;
 declare function u32Table(values: readonly number[]): Uint32Array;
 declare function u8Table(values: readonly number[]): Uint8Array;
+/** Compile-time frozen ROM tables evaluated over a fenced bit-exact pure builder (LLP 0020.019). */
+declare function comptimeU8Table(len: i32, fill: (out: Out<Uint8Array>) => void): Uint8Array;
+declare function comptimeI32Table(len: i32, fill: (out: Out<Int32Array>) => void): Int32Array;
+declare function comptimeU32Table(len: i32, fill: (out: Out<Uint32Array>) => void): Uint32Array;
+declare function comptimeF64Table(len: i32, fill: (out: Out<Float64Array>) => void): Float64Array;
+declare function assertTableRange<T extends Int32Array | Uint32Array | Uint8Array>(
+  table: T,
+  lo: i32,
+  hi: i32,
+): T;
 
 /** Portable fixed-width 128-bit SIMD types and intrinsics (internal-only ABI — LLP 0020.013). */
 declare const __ibxSimdBrand: unique symbol;
