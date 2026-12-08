@@ -58,6 +58,19 @@ impl Checker {
                     span: c.span.start,
                 });
             }
+            Expression::TaggedTemplateExpression(_) => {
+                if let Some(fe) = self.try_lower_tagged_fmt_stmt(expr, None, ctx, out) {
+                    if fe.ty != Ty::Error {
+                        // Statements already emitted into `out`.
+                    }
+                    return;
+                }
+                let e = self.check_expr(expr, None, ctx);
+                out.push(Stmt::ExprStmt {
+                    expr: e,
+                    span: expr.span().start,
+                });
+            }
             other => {
                 let e = self.check_expr(other, None, ctx);
                 out.push(Stmt::ExprStmt {
@@ -163,7 +176,13 @@ impl Checker {
                     );
                     return;
                 };
-                let rhs = self.check_expr(&a.right, Some(lhs_ty), ctx);
+                let rhs = if compound_op.is_none()
+                    && let Some(fe) = self.try_lower_tagged_fmt_stmt(&a.right, Some(lid), ctx, out)
+                {
+                    fe
+                } else {
+                    self.check_expr(&a.right, Some(lhs_ty), ctx)
+                };
                 let lhs_brand = ctx.local_brands.get(&lid).copied();
                 let rhs_brand = self.infer_expr_brand(&rhs, ctx);
                 let value = if let Some(op) = compound_op {
@@ -183,11 +202,13 @@ impl Checker {
                 };
                 self.check_va_assign_ownership(lid, lhs_ty, &value, a.span.start, ctx);
                 ctx.narrowed.remove(&lid);
-                out.push(Stmt::Assign {
-                    local: lid,
-                    value,
-                    span: a.span.start,
-                });
+                if !matches!(value.kind, ExprKind::Local(src) if src == lid) {
+                    out.push(Stmt::Assign {
+                        local: lid,
+                        value,
+                        span: a.span.start,
+                    });
+                }
             }
             AssignmentTarget::ComputedMemberExpression(m) => {
                 let buf = self.check_expr(&m.object, None, ctx);

@@ -254,8 +254,8 @@ fn sync_checked_brand_expr(fe: &Expr, te: &mut Expr) {
             ExprKind::Ternary { cond: ta, then_expr: tb, else_expr: tc },
         )
         | (
-            ExprKind::StrSlice { base: fa, start: fb, end: fc },
-            ExprKind::StrSlice { base: ta, start: tb, end: tc },
+            ExprKind::StrSlice { base: fa, start: fb, end: fc, .. },
+            ExprKind::StrSlice { base: ta, start: tb, end: tc, .. },
         )
         | (
             ExprKind::Subarray { base: fa, start: fb, end: fc, .. },
@@ -528,7 +528,7 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         | ExprKind::RangedCheck { expr: arg, .. }
         | ExprKind::Old(arg) => expr_has_va_havoc(arg),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
@@ -586,7 +586,7 @@ pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
         | ExprKind::RangedCheck { expr: arg, .. }
         | ExprKind::Old(arg) => expr_touches_global_va(arg),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
@@ -683,7 +683,7 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::RangedCheck { expr: arg, .. } => havoc_push_effects(state, arg, vmap),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
@@ -810,7 +810,7 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         | ExprKind::NewValueArray { initial_cap: arg, .. }
         | ExprKind::RangedCheck { expr: arg, .. } => collect_pushed_locals_expr(arg, out),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
@@ -972,7 +972,7 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => reset_runtime_unchecked_expr(arg),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
             reset_runtime_unchecked_expr(cond);
@@ -1107,7 +1107,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::Old(arg) => taint_callees_in_expr(arg, summaries),
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
@@ -1349,10 +1349,11 @@ fn subst_expr_checked_inner(
             then_expr: Box::new(subst_expr_checked_inner(then_expr, map)?),
             else_expr: Box::new(subst_expr_checked_inner(else_expr, map)?),
         },
-        ExprKind::StrSlice { base, start, end } => ExprKind::StrSlice {
+        ExprKind::StrSlice { base, start, end, unchecked } => ExprKind::StrSlice {
             base: Box::new(subst_expr_checked_inner(base, map)?),
             start: Box::new(subst_expr_checked_inner(start, map)?),
             end: Box::new(subst_expr_checked_inner(end, map)?),
+            unchecked: *unchecked,
         },
         ExprKind::Subarray { base, start, end, unchecked } => ExprKind::Subarray {
             base: Box::new(subst_expr_checked_inner(base, map)?),

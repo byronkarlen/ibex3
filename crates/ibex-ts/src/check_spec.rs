@@ -681,7 +681,7 @@ impl Checker {
                 self.validate_spec_expr(then_expr, locals, inside_old, binders);
                 self.validate_spec_expr(else_expr, locals, inside_old, binders);
             }
-            ExprKind::StrSlice { base, start, end }
+            ExprKind::StrSlice { base, start, end, .. }
             | ExprKind::Subarray {
                 base, start, end, ..
             }

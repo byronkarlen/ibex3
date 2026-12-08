@@ -462,15 +462,50 @@ impl LinFactStore {
         });
     }
 
-    /// Sound join at merge points: retain only facts present on both paths.
+    /// Sound join at merge points: normalize each inequality by `gcd(|coeffs|)` and retain
+    /// every linear form present on both paths with the looser (`max`) RHS (`LLP 0020.018 §3.1`).
+    /// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — max-RHS join preserves branching cursor bounds
     pub fn intersect(&self, other: &Self) -> Self {
+        fn norm_map(facts: &[LinIneq]) -> BTreeMap<BTreeMap<usize, i128>, i128> {
+            let mut m: BTreeMap<BTreeMap<usize, i128>, i128> = BTreeMap::new();
+            for f in facts {
+                if f.coeffs.is_empty() {
+                    continue;
+                }
+                let g = f.coeffs.values().fold(0u128, |acc, &c| {
+                    let a = c.unsigned_abs();
+                    if acc == 0 { a } else { gcd_u128(acc, a) }
+                });
+                let (key, rhs) = if g > 1 && g <= i128::MAX as u128 {
+                    let gi = g as i128;
+                    let kc = f.coeffs.iter().map(|(&v, &c)| (v, c / gi)).collect();
+                    (kc, f.rhs.div_euclid(gi))
+                } else {
+                    (f.coeffs.clone(), f.rhs)
+                };
+                m.entry(key)
+                    .and_modify(|cur| {
+                        if rhs < *cur {
+                            *cur = rhs;
+                        }
+                    })
+                    .or_insert(rhs);
+            }
+            m
+        }
+        let m1 = norm_map(&self.facts);
+        let m2 = norm_map(&other.facts);
+        let mut joined = Vec::new();
+        for (coeffs, r1) in m1 {
+            if let Some(&r2) = m2.get(&coeffs) {
+                joined.push(LinIneq {
+                    coeffs,
+                    rhs: r1.max(r2),
+                });
+            }
+        }
         Self {
-            facts: self
-                .facts
-                .iter()
-                .filter(|f| other.facts.contains(f))
-                .cloned()
-                .collect(),
+            facts: joined,
             prod_guards: self
                 .prod_guards
                 .iter()
@@ -818,6 +853,43 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
         }
     }
 
+    // Pass 6: slack elimination using DBM unit bounds (`-x <= -lo` / `x <= hi`) on 1- or 2-hyp sums
+    // (`LLP 0020.018 §3.1`); every returned cert is verified by `verify_farkas_cert`.
+    let (mut unit_lo, mut unit_hi) = (BTreeMap::new(), BTreeMap::new());
+    for (idx, h) in hyps.iter().enumerate() {
+        if h.coeffs.len() == 1
+            && let Some((&v, &c)) = h.coeffs.iter().next()
+        {
+            if c == -1 { unit_lo.entry(v).or_insert(idx); }
+            else if c == 1 { unit_hi.entry(v).or_insert(idx); }
+        }
+    }
+    let try_slack = |base: &[(usize, u64)]| -> Option<FarkasCert> {
+        let mut sum_c: BTreeMap<usize, i128> = BTreeMap::new();
+        for &(hi, mult) in base {
+            for (&v, &c) in &hyps[hi].coeffs { *sum_c.entry(v).or_insert(0) += c * (mult as i128); }
+        }
+        let mut mults = base.to_vec();
+        for v in sum_c.keys().chain(goal.coeffs.keys()).copied().collect::<BTreeSet<_>>() {
+            let diff = goal.coeffs.get(&v).copied().unwrap_or(0) - sum_c.get(&v).copied().unwrap_or(0);
+            if diff == 0 { continue; }
+            let (&idx, m) = if diff < 0 {
+                (unit_lo.get(&v)?, u64::try_from(-diff).ok()?)
+            } else {
+                (unit_hi.get(&v)?, u64::try_from(diff).ok()?)
+            };
+            if m > 65_536 { return None; }
+            mults.push((idx, m));
+        }
+        try_cert(mults)
+    };
+    for (a, &i) in small.iter().enumerate() {
+        if let Some(c) = try_slack(&[(i, 1)]) { return Some(c); }
+        for &j in small.iter().skip(a + 1) {
+            if let Some(c) = try_slack(&[(i, 1), (j, 1)]) { return Some(c); }
+        }
+    }
+
     None
 }
 
@@ -984,14 +1056,17 @@ fn try_prove_2d_index(
     None
 }
 
-/// Prove `0 <= offset && offset + src.length <= buf.length` for dynamic `writeBytes(buf, offset, src)`
-/// via DBM and/or Farkas linear-combination certificates (`LLP 0020.009` M1.5).
-pub(crate) fn prove_farkas_buf_bytes(
+/// Prove `0 <= offset && offset + extra + scale * src.length <= buf.length` for dynamic
+/// `writeBytes` (`scale = 1, extra = 0`) and `writeJsonStr` (`scale = 6, extra = 2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_farkas_buf_scaled(
     store: &LinFactStore,
     dbm: &Dbm,
     buf: &Expr,
     offset: &Expr,
     src: &Expr,
+    scale: i128,
+    extra: i128,
     vmap: &FnVarMap,
 ) -> Option<(String, Option<FarkasCert>)> {
     if dbm.is_bottom() {
@@ -1024,39 +1099,68 @@ pub(crate) fn prove_farkas_buf_bytes(
         return None;
     }
 
-    // Fast DBM path: constant offset `c` + `src.length - buf.length <= -c`.
+    let c_total = form.constant.checked_add(extra)?;
+    // Fast DBM path for constant offset `c`.
     if form.coeffs.is_empty() {
-        if let Some(d) = dbm.diff_upper(src_len_v, len_v)
-            && d.checked_add(form.constant).is_some_and(|s| s <= 0)
+        if scale == 1
+            && let Some(d) = dbm.diff_upper(src_len_v, len_v)
+            && d.checked_add(c_total).is_some_and(|s| s <= 0)
         {
             return Some((
                 format!(
                     "fmt-dbm:0<={} && {}+{}<={}",
-                    form.constant, form.constant, vmap.names[src_len_v], vmap.names[len_v]
+                    form.constant, c_total, vmap.names[src_len_v], vmap.names[len_v]
                 ),
                 None,
             ));
         }
         if let (Some(bl_lo), (_, Some(sl_hi))) = (dbm.bounds(len_v).0, dbm.bounds(src_len_v))
-            && form.constant.checked_add(sl_hi).is_some_and(|s| s <= bl_lo)
+            && let Some(scaled) = scale.checked_mul(sl_hi)
+            && c_total.checked_add(scaled).is_some_and(|s| s <= bl_lo)
         {
             return Some((
-                format!("fmt-const:{}+{sl_hi}<={bl_lo}", form.constant),
+                format!("fmt-const:{c_total}+{scale}*{sl_hi}<={bl_lo}"),
                 None,
             ));
         }
     }
 
-    // General multi-variable Farkas path: `offset + src.length - buf.length <= 0`.
+    // General multi-variable Farkas path: `offset + scale * src.length - buf.length <= -extra`.
     let mut u_coeffs = form.coeffs.clone();
     let e_src = u_coeffs.entry(src_len_v).or_insert(0);
-    *e_src = e_src.checked_add(1)?;
+    *e_src = e_src.checked_add(scale)?;
     let e_len = u_coeffs.entry(len_v).or_insert(0);
     *e_len = e_len.checked_sub(1)?;
-    let hi_goal = LinIneq::from_terms(u_coeffs, form.constant.checked_neg()?);
+    let hi_goal = LinIneq::from_terms(u_coeffs, c_total.checked_neg()?);
     let cert = prove_farkas(store, dbm, &hi_goal)?;
     let desc = cert.format_human(&vmap.names);
     Some((desc, Some(cert)))
+}
+
+/// Prove `0 <= offset && offset + src.length <= buf.length` for dynamic `writeBytes(buf, offset, src)`
+/// via DBM and/or Farkas linear-combination certificates (`LLP 0020.009` M1.5).
+pub(crate) fn prove_farkas_buf_bytes(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    buf: &Expr,
+    offset: &Expr,
+    src: &Expr,
+    vmap: &FnVarMap,
+) -> Option<(String, Option<FarkasCert>)> {
+    prove_farkas_buf_scaled(store, dbm, buf, offset, src, 1, 0, vmap)
+}
+
+/// Prove `0 <= offset && offset + 2 + 6 * src.length <= buf.length` for dynamic `writeJsonStr`.
+/// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — RFC 8259 worst-case Farkas bound
+pub(crate) fn prove_farkas_buf_json_str(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    buf: &Expr,
+    offset: &Expr,
+    src: &Expr,
+    vmap: &FnVarMap,
+) -> Option<(String, Option<FarkasCert>)> {
+    prove_farkas_buf_scaled(store, dbm, buf, offset, src, 6, 2, vmap)
 }
 
 /// Apply precise post-call DBM + `LinFactStore` bounds for `dst = writeBytes/writeI32Dec/writeF64Dec(...)`
@@ -1092,10 +1196,18 @@ pub(crate) fn apply_buf_format_assign(
 
     let bounded_w: Option<(i128, i128)> = match kind {
         BufFormatKind::I32Dec => Some((1, 11)),
+        BufFormatKind::U32Dec => Some((1, 10)),
         BufFormatKind::F64Dec => Some((1, 25)),
         BufFormatKind::Bytes => match &value.kind {
             ExprKind::BytesLit(b) => {
                 let k = b.len() as i128;
+                Some((k, k))
+            }
+            _ => None,
+        },
+        BufFormatKind::JsonStr => match &value.kind {
+            ExprKind::BytesLit(b) => {
+                let k = crate::emit_c_f64::json_escaped_byte_len_const(b) as i128;
                 Some((k, k))
             }
             _ => None,
@@ -1201,13 +1313,21 @@ pub(crate) fn apply_buf_format_assign(
         return;
     }
 
-    // Dynamic `writeBytes(buf, offset, src)` where `src` is a tracked buffer (`dv == offset + src.length`).
+    // Dynamic `writeBytes` (`dv == offset + slv`) or `writeJsonStr` (`offset + 2 <= dv <= offset + 2 + 6*slv`).
     let src_len_v = match value.kind {
         ExprKind::Local(l) => vmap.len_var.get(&BufRef::Local(l)).copied(),
         ExprKind::Global(g) => vmap.len_var.get(&BufRef::Global(g)).copied(),
         _ => None,
     };
     if let Some(slv) = src_len_v {
+        let is_json = matches!(kind, BufFormatKind::JsonStr);
+        let (min_extra, max_scale) = if is_json { (2i128, 6i128) } else { (0i128, 1i128) };
+        let dyn_lo = off_lo.saturating_add(min_extra).min(crate::verify_dbm::I32_MAX_128);
+        let dyn_hi = off_hi
+            .and_then(|oh| pre_state.bounds(slv).1.map(|sh| (oh, sh)))
+            .and_then(|(oh, sh)| max_scale.checked_mul(sh)?.checked_add(min_extra)?.checked_add(oh))
+            .map(|h| h.min(crate::verify_dbm::I32_MAX_128))
+            .unwrap_or(crate::verify_dbm::I32_MAX_128);
         if let Some(ol) = off_lin
             && ol.var == dv
         {
@@ -1218,7 +1338,7 @@ pub(crate) fn apply_buf_format_assign(
                     continue;
                 }
                 if let Some(c) = pre_state.diff_upper(u, dv)
-                    && let Some(lo) = c.checked_sub(ol.off)
+                    && let Some(lo) = c.checked_sub(ol.off).and_then(|x| x.checked_sub(min_extra))
                 {
                     lowers.push((u, lo));
                 }
@@ -1227,33 +1347,46 @@ pub(crate) fn apply_buf_format_assign(
             for (u, lo) in lowers {
                 state.add_diff(u, dv, lo);
             }
-            state.add_range(dv, off_lo, crate::verify_dbm::I32_MAX_128);
-            if let Some(neg_lo) = off_lo.checked_neg() {
-                state.add_diff(slv, dv, neg_lo);
-            } else {
-                state.add_diff(slv, dv, 0);
-            }
-            if let Some(oh) = off_hi {
-                state.add_diff(dv, slv, oh);
+            state.add_range(dv, dyn_lo, dyn_hi);
+            if !is_json {
+                if let Some(neg_lo) = off_lo.checked_neg() {
+                    state.add_diff(slv, dv, neg_lo);
+                } else {
+                    state.add_diff(slv, dv, 0);
+                }
+                if let Some(oh) = off_hi {
+                    state.add_diff(dv, slv, oh);
+                }
             }
             if let Some(blv) = buf_len_v {
                 state.add_diff(dv, blv, 0);
             }
-            // Exact substitution `dv_old = dv_new - ol.off - slv`:
-            // `a * dv_old + rest <= rhs` => `a * dv_new - a * slv + rest <= rhs + a * ol.off`.
+            // Sound substitution:
+            //   Bytes:   dv_old = dv_new - ol.off - slv
+            //   JsonStr: dv_new - ol.off - 2 - 6*slv <= dv_old <= dv_new - ol.off - 2
             let mut next_facts = Vec::with_capacity(facts.facts.len());
             for f in &facts.facts {
                 if let Some(&a) = f.coeffs.get(&dv) {
-                    if let Some(adj) = a.checked_mul(ol.off)
+                    if let Some(d_off) = ol.off.checked_add(min_extra)
+                        && let Some(adj) = a.checked_mul(d_off)
                         && let Some(new_rhs) = f.rhs.checked_add(adj)
                     {
                         let mut c = f.coeffs.clone();
-                        let entry = c.entry(slv).or_insert(0);
-                        if let Some(ns) = entry.checked_sub(a) {
-                            *entry = ns;
-                            let ni = LinIneq::from_terms(c, new_rhs);
-                            if !ni.coeffs.is_empty() {
-                                next_facts.push(ni);
+                        let slv_delta = if !is_json {
+                            a.checked_neg()
+                        } else if a > 0 {
+                            a.checked_mul(-max_scale)
+                        } else {
+                            Some(0)
+                        };
+                        if let Some(sd) = slv_delta {
+                            let entry = c.entry(slv).or_insert(0);
+                            if let Some(ns) = entry.checked_add(sd) {
+                                *entry = ns;
+                                let ni = LinIneq::from_terms(c, new_rhs);
+                                if !ni.coeffs.is_empty() {
+                                    next_facts.push(ni);
+                                }
                             }
                         }
                     }
@@ -1262,23 +1395,43 @@ pub(crate) fn apply_buf_format_assign(
                 }
             }
             facts.facts = next_facts;
+            // Seed linear upper bound from pre-state DBM (`dv <= oh` -> `dv_new - max_scale*slv <= oh + min_extra`)
+            // and DBM differences (`dv <= u + c` -> `dv_new - u - max_scale*slv <= c + ol.off + min_extra`)
+            // so callers whose initial cursor came from DBM (e.g. `let pos = 0;`) carry scaled bounds into Farkas!
+            if let Some(oh) = off_hi
+                && let Some(rhs) = oh.checked_add(min_extra)
+            {
+                facts.add_fact(LinIneq::from_terms([(dv, 1), (slv, -max_scale)], rhs));
+            }
+            for u in 1..n {
+                if u == dv || u == slv {
+                    continue;
+                }
+                if let Some(c) = pre_state.diff_upper(dv, u)
+                    && let Some(rhs) = c.checked_add(ol.off).and_then(|x| x.checked_add(min_extra))
+                {
+                    facts.add_fact(LinIneq::from_terms([(dv, 1), (u, -1), (slv, -max_scale)], rhs));
+                }
+            }
             facts
                 .prod_guards
                 .retain(|g| g.len_var != dv && g.rows_var != dv && g.cols_var != dv);
         } else {
             state.forget(dv);
             facts.kill_var(dv);
-            state.add_range(dv, off_lo, crate::verify_dbm::I32_MAX_128);
-            if let Some(neg_lo) = off_lo.checked_neg() {
-                state.add_diff(slv, dv, neg_lo);
-            } else {
-                state.add_diff(slv, dv, 0);
-            }
-            if let Some(oh) = off_hi {
-                state.add_diff(dv, slv, oh);
+            state.add_range(dv, dyn_lo, dyn_hi);
+            if !is_json {
+                if let Some(neg_lo) = off_lo.checked_neg() {
+                    state.add_diff(slv, dv, neg_lo);
+                } else {
+                    state.add_diff(slv, dv, 0);
+                }
+                if let Some(oh) = off_hi {
+                    state.add_diff(dv, slv, oh);
+                }
             }
             if let Some(ol) = off_lin
-                && let Some(neg) = ol.off.checked_neg()
+                && let Some(neg) = ol.off.checked_add(min_extra).and_then(i128::checked_neg)
             {
                 state.add_diff(ol.var, dv, neg);
             }
@@ -1289,24 +1442,30 @@ pub(crate) fn apply_buf_format_assign(
                 && !of.coeffs.contains_key(&dv)
                 && let Some(neg) = of.checked_scale(-1)
             {
-                let mut hi_c = neg.coeffs;
-                let e_dv = hi_c.entry(dv).or_insert(0);
-                if let Some(ndv) = e_dv.checked_add(1) {
-                    *e_dv = ndv;
-                    let e_slv = hi_c.entry(slv).or_insert(0);
-                    if let Some(nslv) = e_slv.checked_sub(1) {
-                        *e_slv = nslv;
-                        facts.add_fact(LinIneq::from_terms(hi_c, of.constant));
+                if let Some(hi_rhs) = of.constant.checked_add(min_extra) {
+                    let mut hi_c = neg.coeffs;
+                    let e_dv = hi_c.entry(dv).or_insert(0);
+                    if let Some(ndv) = e_dv.checked_add(1) {
+                        *e_dv = ndv;
+                        let e_slv = hi_c.entry(slv).or_insert(0);
+                        if let Some(nslv) = e_slv.checked_sub(max_scale) {
+                            *e_slv = nslv;
+                            facts.add_fact(LinIneq::from_terms(hi_c, hi_rhs));
+                        }
                     }
                 }
-                if let Some(lo_rhs) = of.constant.checked_neg() {
+                if let Some(lo_rhs) = of.constant.checked_neg().and_then(|c| c.checked_sub(min_extra)) {
                     let mut lo_c = of.coeffs;
                     let e_dv = lo_c.entry(dv).or_insert(0);
                     if let Some(ndv) = e_dv.checked_sub(1) {
                         *e_dv = ndv;
-                        let e_slv = lo_c.entry(slv).or_insert(0);
-                        if let Some(nslv) = e_slv.checked_add(1) {
-                            *e_slv = nslv;
+                        if !is_json {
+                            let e_slv = lo_c.entry(slv).or_insert(0);
+                            if let Some(nslv) = e_slv.checked_add(1) {
+                                *e_slv = nslv;
+                                facts.add_fact(LinIneq::from_terms(lo_c, lo_rhs));
+                            }
+                        } else {
                             facts.add_fact(LinIneq::from_terms(lo_c, lo_rhs));
                         }
                     }

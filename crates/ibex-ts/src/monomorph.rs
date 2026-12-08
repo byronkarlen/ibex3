@@ -530,7 +530,7 @@ impl<'a> RewriteCtx<'a> {
                 self.rewrite_expr(lo);
                 self.rewrite_expr(hi);
             }
-            ExprKind::StrSlice { base, start, end }
+            ExprKind::StrSlice { base, start, end, .. }
             | ExprKind::Subarray {
                 base, start, end, ..
             } => {
@@ -740,7 +740,7 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
             remap_expr(lo, map);
             remap_expr(hi, map);
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         } => {

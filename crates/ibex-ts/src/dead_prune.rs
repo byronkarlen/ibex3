@@ -262,7 +262,7 @@ fn collect_refs_expr(e: &Expr, fns: &mut Vec<FnId>, globs: &mut Vec<GlobalId>) {
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. } => collect_refs_expr(arg, fns, globs),
         ExprKind::Subarray { base: a, start: b, end: c, .. }
-        | ExprKind::StrSlice { base: a, start: b, end: c }
+        | ExprKind::StrSlice { base: a, start: b, end: c, .. }
         | ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
@@ -430,7 +430,7 @@ fn remap_expr(e: &mut Expr, fn_map: &[Option<FnId>], g_map: &[Option<GlobalId>])
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. } => remap_expr(arg, fn_map, g_map),
         ExprKind::Subarray { base: a, start: b, end: c, .. }
-        | ExprKind::StrSlice { base: a, start: b, end: c }
+        | ExprKind::StrSlice { base: a, start: b, end: c, .. }
         | ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }

@@ -152,7 +152,7 @@ fn collect_targets_expr(
             collect_targets_expr(arg, func, in_old, capture_vals, bufs, vals);
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. } => {
             collect_targets_expr(cond, func, in_old, capture_vals, bufs, vals);
@@ -1015,6 +1015,7 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             base: cond,
             start: then_expr,
             end: else_expr,
+            ..
         }
         | ExprKind::Subarray {
             base: cond,

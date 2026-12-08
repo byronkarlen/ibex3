@@ -227,7 +227,7 @@ impl<'a> AliasScanCtx<'a> {
                     self.scan_expr(a);
                 }
             }
-            ExprKind::StrSlice { base, start, end }
+            ExprKind::StrSlice { base, start, end, .. }
             | ExprKind::Subarray { base, start, end, .. }
             | ExprKind::Clamp { val: base, lo: start, hi: end, .. }
             | ExprKind::Quantifier { lo: base, hi: start, body: end, .. } => {
@@ -366,7 +366,7 @@ fn collect_spec_calls_expr(e: &Expr, out: &mut Vec<(FnId, u32)>) {
             collect_spec_calls_expr(then_expr, out);
             collect_spec_calls_expr(else_expr, out);
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         } => {

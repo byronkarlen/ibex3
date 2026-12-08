@@ -60,6 +60,15 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
             | "strContainsAsciiFold"
             | "strCompare"
             | "strHash32"
+            | "writeBytes"
+            | "writeI32Dec"
+            | "writeU32Dec"
+            | "writeF64Dec"
+            | "writeJsonStr"
+            | "fmt"
+            | "jsonFmt"
+            | "matchBytes"
+            | "matchBytesRange"
             | "readU16LE"
             | "readI16LE"
             | "readI32LE"
@@ -893,6 +902,7 @@ impl Checker {
                 base: Box::new(obj),
                 start: Box::new(start),
                 end: Box::new(end),
+                unchecked: false,
             },
         )
     }

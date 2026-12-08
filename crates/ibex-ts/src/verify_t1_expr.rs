@@ -407,16 +407,25 @@ impl<'a> FnVerifier<'a> {
                     let (line, col) = self.diags.line_col(span);
                     let static_w: Option<u32> = match kind {
                         BufFormatKind::I32Dec => Some(11),
+                        BufFormatKind::U32Dec => Some(10),
                         BufFormatKind::F64Dec => Some(25),
                         BufFormatKind::Bytes => match &value.kind {
                             ExprKind::BytesLit(b) => u32::try_from(b.len()).ok(),
+                            _ => None,
+                        },
+                        BufFormatKind::JsonStr => match &value.kind {
+                            ExprKind::BytesLit(b) => {
+                                u32::try_from(crate::emit_c_f64::json_escaped_byte_len_const(b)).ok()
+                            }
                             _ => None,
                         },
                     };
                     let label = match kind {
                         BufFormatKind::Bytes => "writeBytes",
                         BufFormatKind::I32Dec => "writeI32Dec",
+                        BufFormatKind::U32Dec => "writeU32Dec",
                         BufFormatKind::F64Dec => "writeF64Dec",
+                        BufFormatKind::JsonStr => "writeJsonStr",
                     };
                     if let Some(w) = static_w {
                         if let Some(reason) = prove_binary_access(state, buf, offset, w, self.vmap) {
@@ -464,9 +473,17 @@ impl<'a> FnVerifier<'a> {
                             );
                             self.emit_buf_residual("format-bounds", label, line, col, buf, offset, w, state);
                         }
-                    } else if let Some((reason, cert)) =
-                        prove_farkas_buf_bytes(&self.facts, state, buf, offset, value, self.vmap)
-                    {
+                    } else if let Some((reason, cert)) = match kind {
+                        BufFormatKind::JsonStr => crate::verify_farkas::prove_farkas_buf_json_str(
+                            &self.facts,
+                            state,
+                            buf,
+                            offset,
+                            value,
+                            self.vmap,
+                        ),
+                        _ => prove_farkas_buf_bytes(&self.facts, state, buf, offset, value, self.vmap),
+                    } {
                         *unchecked = true;
                         let seed = if let Some(c) = cert {
                             let lean = c.to_lean_check_expr();
@@ -649,10 +666,39 @@ impl<'a> FnVerifier<'a> {
                     self.check_expr(a, state);
                 }
             }
-            ExprKind::StrSlice { base, start, end } => {
+            ExprKind::StrSlice {
+                base,
+                start,
+                end,
+                unchecked,
+            } => {
                 self.check_expr(base, state);
                 self.check_expr(start, state);
                 self.check_expr(end, state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(span);
+                    if let Some(reason) = prove_subarray_bounds(state, base, start, end, self.vmap) {
+                        *unchecked = true;
+                        self.push_obligation(
+                            "strslice-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "strSlice",
+                            &reason,
+                        );
+                    } else {
+                        self.push_obligation(
+                            "strslice-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Residual,
+                            "strSlice",
+                            "",
+                        );
+                        self.emit_subarray_residual(base, start, end, line, col, state);
+                    }
+                }
             }
             ExprKind::Subarray {
                 base,

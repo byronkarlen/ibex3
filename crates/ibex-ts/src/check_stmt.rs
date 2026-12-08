@@ -71,6 +71,15 @@ impl Checker {
                                     }
                                     matched_layout = true;
                                 }
+                                if !matched_layout
+                                    && crate::check_v014_match::is_string_keys_type_ann(d.type_annotation.as_deref())
+                                    && let Some(keys) = crate::check_v014_match::try_parse_string_keys_literal(init_ast)
+                                {
+                                    if let Some(scope) = ctx.string_keys.last_mut() {
+                                        scope.insert(sym, keys);
+                                    }
+                                    matched_layout = true;
+                                }
                                 if matched_layout {
                                     continue;
                                 }
@@ -115,7 +124,13 @@ impl Checker {
                                 }
                                 continue;
                             }
-                            let init = self.check_expr(init_ast, declared, ctx);
+                            let init = if let Some(fe) =
+                                self.try_lower_tagged_fmt_stmt(init_ast, None, ctx, out)
+                            {
+                                fe
+                            } else {
+                                self.check_expr(init_ast, declared, ctx)
+                            };
                             let ty = declared.unwrap_or(init.ty);
                             if matches!(ty, Ty::Fn(_)) {
                                 self.diags.error(
@@ -306,7 +321,11 @@ impl Checker {
             }
             Statement::ReturnStatement(ret) => {
                 let value = if let Some(arg) = &ret.argument {
-                    let e = self.check_expr(arg, Some(ctx.ret_ty), ctx);
+                    let e = if let Some(fe) = self.try_lower_tagged_fmt_stmt(arg, None, ctx, out) {
+                        fe
+                    } else {
+                        self.check_expr(arg, Some(ctx.ret_ty), ctx)
+                    };
                     self.check_va_return_ownership(&e, ret.span.start, ctx);
                     self.expect_type(ctx.ret_ty, e.ty, ret.span.start, "`return` value");
                     self.expect_brand(

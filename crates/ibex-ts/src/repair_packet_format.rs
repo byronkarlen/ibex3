@@ -153,7 +153,9 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
             let h = match kind {
                 BufFormatKind::Bytes => "writeBytes",
                 BufFormatKind::I32Dec => "writeI32Dec",
+                BufFormatKind::U32Dec => "writeU32Dec",
                 BufFormatKind::F64Dec => "writeF64Dec",
+                BufFormatKind::JsonStr => "writeJsonStr",
             };
             format!("{h}({}, {}, {})", pretty_ir_expr(buf, ctx, false), pretty_ir_expr(offset, ctx, true), pretty_ir_expr(value, ctx, true))
         }

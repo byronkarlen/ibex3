@@ -409,6 +409,16 @@ impl Checker {
                 }
                 err_expr(span)
             }
+            Expression::TaggedTemplateExpression(tt) => {
+                self.diags.error(
+                    "IBX1142",
+                    tt.span.start,
+                    "Tagged template expression is only allowed as statement-level `fmt(out, pos)\\`...\\`` or `jsonFmt(out, pos)\\`...\\``",
+                    "Curried tagged formatters lower inline to sequential `BufFormatWrite` statements (`LLP 0020.018 §3.2`) and cannot appear nested inside sub-expressions.",
+                    "Move the tagged template into a statement-level `const`/`let`, assignment (`pos = fmt(...)`), `return`, or expression statement.",
+                );
+                err_expr(span)
+            }
             other => {
                 self.diags.error(
                     "IBX1005",

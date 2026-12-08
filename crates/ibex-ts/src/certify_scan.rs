@@ -213,7 +213,7 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
                 scan_expr_alloc_calls(a, alloc, calls);
             }
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }
@@ -604,7 +604,7 @@ pub(crate) fn scan_loop_expr(
                 scan_loop_expr(a, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             }
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }
@@ -670,7 +670,7 @@ pub(crate) fn scan_loop_expr(
             if let Some(bref) = expr_buf_ref(buf) {
                 written_bufs.insert(bref);
             }
-            if matches!(kind, crate::ir::BufFormatKind::Bytes)
+            if matches!(kind, crate::ir::BufFormatKind::Bytes | crate::ir::BufFormatKind::JsonStr)
                 && let Some(bref) = expr_buf_ref(value)
             {
                 read_bufs.insert(bref);
@@ -827,7 +827,7 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
                 mark_unchecked_in_expr(a, iv, hoisted);
             }
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }
@@ -1038,7 +1038,7 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
         | ExprKind::FixedArrayLit { elems: args, .. } => {
             args.iter().any(has_any_checked_indexing_expr)
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }
@@ -1221,7 +1221,7 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
                     || expr_uses(offset, target)
                     || expr_uses(value, target)
             }
-            ExprKind::Subarray { base, start, end, .. } | ExprKind::StrSlice { base, start, end } => {
+            ExprKind::Subarray { base, start, end, .. } | ExprKind::StrSlice { base, start, end, .. } => {
                 is_ref(base, target) || expr_uses(base, target) || expr_uses(start, target) || expr_uses(end, target)
             }
             ExprKind::OpenSlab { bytes, .. } => is_ref(bytes, target) || expr_uses(bytes, target),
@@ -1438,7 +1438,7 @@ pub(crate) fn scan_expr_written_params(
                 scan_expr_written_params(a, params, written, forwards);
             }
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray { base, start, end, .. }
         | ExprKind::Clamp { val: base, lo: start, hi: end, .. }
         | ExprKind::Ternary { cond: base, then_expr: start, else_expr: end }

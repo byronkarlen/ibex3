@@ -326,10 +326,20 @@ fn stmts_have_direct_trap(stmts: &[Stmt], divisors: &BTreeMap<BufRef, Vec<u32>>)
 fn expr_has_direct_trap(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::OpenSlab { .. }
-        | ExprKind::StrSlice { .. }
         | ExprKind::NewValueArray { .. }
         | ExprKind::ValueArrayPush { .. }
         | ExprKind::ValueArrayPop { .. } => true,
+        ExprKind::StrSlice {
+            base,
+            start,
+            end,
+            unchecked,
+        } => {
+            !*unchecked
+                || expr_has_direct_trap(base)
+                || expr_has_direct_trap(start)
+                || expr_has_direct_trap(end)
+        }
         ExprKind::NewTypedArray { len, stack_promoted, .. } => {
             !*stack_promoted || expr_has_direct_trap(len)
         }
@@ -547,11 +557,16 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         | ExprKind::NewValueArray {
             initial_cap: arg, ..
         } => scan_expr_atomic(arg, ctx, written) || *written,
-        ExprKind::StrSlice { base, start, end } => {
+        ExprKind::StrSlice {
+            base,
+            start,
+            end,
+            unchecked,
+        } => {
             scan_expr_atomic(base, ctx, written)
                 || scan_expr_atomic(start, ctx, written)
                 || scan_expr_atomic(end, ctx, written)
-                || *written
+                || (!*unchecked && *written)
         }
         ExprKind::Clamp {
             val,
@@ -1323,7 +1338,7 @@ fn scan_expr_effects(
                 scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
             }
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }

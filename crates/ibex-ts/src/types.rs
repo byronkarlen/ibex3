@@ -1302,10 +1302,43 @@ declare function writeI32Dec(
   offset: IntIndex,
   value: i32,
 ): i32;
+declare function writeU32Dec(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+  value: u32,
+): i32;
 declare function writeF64Dec(
   buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
   offset: IntIndex,
   value: f64,
+): i32;
+declare function writeJsonStr(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+  src: StrSlice | BytesView | Uint8Array,
+): i32;
+
+/** Curried tagged-template UTF-8 & RFC 8259 JSON formatters (LLP 0020.018 §3.2). */
+type FmtArg = i32 | u32 | i53 | f64 | boolean | StrSlice | BytesView | Uint8Array;
+declare function fmt(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+): (strings: TemplateStringsArray, ...values: readonly FmtArg[]) => i32;
+declare function jsonFmt(
+  buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>,
+  offset: IntIndex,
+): (strings: TemplateStringsArray, ...values: readonly FmtArg[]) => i32;
+
+/** Compile-time closed-set UTF-8 byte-string dispatch (LLP 0020.018 §3.3). */
+declare function matchBytes(
+  src: StrSlice | BytesView | Uint8Array | In<Uint8Array> | InOut<Uint8Array>,
+  keys: readonly string[],
+): i32;
+declare function matchBytesRange(
+  buf: StrSlice | BytesView | Uint8Array | In<Uint8Array> | InOut<Uint8Array>,
+  start: IntIndex,
+  end: IntIndex,
+  keys: readonly string[],
 ): i32;
 
 /** Zero-libc shortest-round-trip ASCII decimal float parser (LLP 0020.011). */

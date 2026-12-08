@@ -130,7 +130,7 @@ fn expr_uses_simd(e: &Expr) -> bool {
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. } => expr_uses_simd(arg),
         ExprKind::Subarray { base: a, start: b, end: c, .. }
-        | ExprKind::StrSlice { base: a, start: b, end: c }
+        | ExprKind::StrSlice { base: a, start: b, end: c, .. }
         | ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }
@@ -238,7 +238,7 @@ fn expr_uses_f32x4(e: &Expr) -> bool {
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. } => expr_uses_f32x4(arg),
         ExprKind::Subarray { base: a, start: b, end: c, .. }
-        | ExprKind::StrSlice { base: a, start: b, end: c }
+        | ExprKind::StrSlice { base: a, start: b, end: c, .. }
         | ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
         | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
         | ExprKind::Quantifier { lo: a, hi: b, body: c, .. }

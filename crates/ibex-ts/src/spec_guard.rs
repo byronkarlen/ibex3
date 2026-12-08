@@ -906,7 +906,7 @@ fn canonical_expr_rec(
             ty_lock_sig(elem.ty(), module),
             canonical_expr_rec(initial_cap, func, module, visited)
         ),
-        ExprKind::StrSlice { base, start, end } => format!(
+        ExprKind::StrSlice { base, start, end, .. } => format!(
             "strSlice({},{},{})",
             canonical_expr_rec(base, func, module, visited),
             canonical_expr_rec(start, func, module, visited),

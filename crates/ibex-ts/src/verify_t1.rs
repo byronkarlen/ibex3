@@ -565,6 +565,71 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
+    /// Record exact linear equality `sub.length == end - start` for dynamic `subarray`/`strSlice`
+    /// (`LLP 0020.018 §3.1`), enabling Farkas bounds proofs on sliced tokens and pool spans.
+    /// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — dynamic slice exact length facts
+    fn record_subarray_lin_facts(
+        &mut self,
+        state: &mut Dbm,
+        local: LocalId,
+        rhs: &Expr,
+        pre_state: &Dbm,
+        pre_facts: &LinFactStore,
+    ) {
+        let (ExprKind::Subarray { start, end, .. } | ExprKind::StrSlice { start, end, .. }) =
+            &rhs.kind
+        else {
+            return;
+        };
+        let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(local)) else {
+            return;
+        };
+        let Some(sf) = eval_lin_form(start, pre_facts, pre_state, self.vmap) else {
+            return;
+        };
+        let Some(ef) = eval_lin_form(end, pre_facts, pre_state, self.vmap) else {
+            return;
+        };
+        if sf.coeffs.contains_key(&lv) || ef.coeffs.contains_key(&lv) {
+            return;
+        }
+        let mut diff_c = ef.coeffs.clone();
+        for (&v, &c) in &sf.coeffs {
+            let e = diff_c.entry(v).or_insert(0);
+            let Some(n) = e.checked_sub(c) else {
+                return;
+            };
+            *e = n;
+            if *e == 0 {
+                diff_c.remove(&v);
+            }
+        }
+        let Some(diff_k) = ef.constant.checked_sub(sf.constant) else {
+            return;
+        };
+        if diff_c.len() == 1
+            && let Some((&v, &c)) = diff_c.iter().next()
+            && c == 1
+        {
+            state.assign_var_plus_const(lv, v, diff_k);
+            state.add_range(lv, 0, crate::verify_dbm::I32_MAX_128);
+        }
+        let mut hi_c: BTreeMap<usize, i128> = BTreeMap::new();
+        for (&v, &c) in &diff_c {
+            let Some(nc) = c.checked_neg() else {
+                return;
+            };
+            hi_c.insert(v, nc);
+        }
+        *hi_c.entry(lv).or_insert(0) += 1;
+        self.facts.add_fact(LinIneq::from_terms(hi_c, diff_k));
+        if let Some(neg_k) = diff_k.checked_neg() {
+            let mut lo_c = diff_c;
+            *lo_c.entry(lv).or_insert(0) -= 1;
+            self.facts.add_fact(LinIneq::from_terms(lo_c, neg_k));
+        }
+    }
+
     pub(crate) fn kill_pushed_facts(&mut self, e: &Expr) {
         let mut pushed = BTreeSet::new();
         collect_pushed_locals_expr(e, &mut pushed);
@@ -731,6 +796,7 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, init, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    self.record_subarray_lin_facts(&mut state, *local, init, &pre_state, &pre_facts);
                     // Record exact linear quotient fact `stride * local - buf.length <= 0` for
                     // `idiv(buf.length, stride)` (enables Farkas discharge of `StructView` row bounds).
                     if let ExprKind::IntDiv {
@@ -802,6 +868,7 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, value, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    self.record_subarray_lin_facts(&mut state, *local, value, &pre_state, &pre_facts);
                     if let ExprKind::IntDiv {
                         op: IntDivOp::CheckedIdiv,
                         left,

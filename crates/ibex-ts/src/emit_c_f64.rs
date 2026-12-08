@@ -133,6 +133,174 @@ IBX_INLINE int32_t ibx_write_i32_dec_unchecked(uint8_t *ptr, int64_t off, int32_
     memcpy(ptr + (uint64_t)off, tmp, (size_t)n);
     return (int32_t)((uint64_t)off + (uint64_t)n);
 }
+IBX_INLINE uint32_t ibx_fmt_u32_buf(uint32_t mag, char *out) {
+    char rev[16];
+    uint32_t rlen = 0u;
+    if (mag == 0u) {
+        out[0] = '0';
+        return 1u;
+    }
+    while (mag > 0u) {
+        rev[rlen++] = (char)('0' + (mag % 10u));
+        mag /= 10u;
+    }
+    uint32_t pos = 0u;
+    while (rlen > 0u) {
+        out[pos++] = rev[--rlen];
+    }
+    return pos;
+}
+IBX_INLINE uint32_t ibx_write_u32_dec(
+    uint8_t *ptr, uint32_t len, int64_t off, uint32_t v,
+    int32_t *out_next, const char **ibx_msg
+) {
+    char tmp[16];
+    uint32_t n = ibx_fmt_u32_buf(v, tmp);
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off + (uint64_t)n > (uint64_t)len)) {
+        IBX_RET_TRAP(IBX_TRAP_BOUNDS, "buffer write out of bounds");
+    }
+    memcpy(ptr + (uint64_t)off, tmp, (size_t)n);
+    *out_next = (int32_t)((uint64_t)off + (uint64_t)n);
+    return IBX_OK;
+}
+IBX_INLINE int32_t ibx_write_u32_dec_unchecked(uint8_t *ptr, int64_t off, uint32_t v) {
+    char tmp[16];
+    uint32_t n = ibx_fmt_u32_buf(v, tmp);
+    memcpy(ptr + (uint64_t)off, tmp, (size_t)n);
+    return (int32_t)((uint64_t)off + (uint64_t)n);
+}
+IBX_INLINE uint64_t ibx_json_str_len(const uint8_t *src, uint32_t src_len) {
+    uint64_t need = UINT64_C(2);
+    uint32_t i = 0u;
+    while (i < src_len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80u) {
+            if (b0 == 0x22u || b0 == 0x5cu || b0 == 0x08u || b0 == 0x0cu ||
+                b0 == 0x0au || b0 == 0x0du || b0 == 0x09u) {
+                need += UINT64_C(2);
+            } else if (b0 < 0x20u) {
+                need += UINT64_C(6);
+            } else {
+                need += UINT64_C(1);
+            }
+            i += 1u;
+        } else if (b0 >= 0xc2u && b0 <= 0xdfu) {
+            if (i + 1u < src_len && (src[i + 1u] & 0xc0u) == 0x80u) {
+                need += UINT64_C(2);
+                i += 2u;
+            } else {
+                need += UINT64_C(3);
+                i += 1u;
+            }
+        } else if (b0 >= 0xe0u && b0 <= 0xefu) {
+            uint8_t lo = (b0 == 0xe0u) ? 0xa0u : 0x80u;
+            uint8_t hi = (b0 == 0xedu) ? 0x9fu : 0xbfu;
+            if (i + 2u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi && (src[i + 2u] & 0xc0u) == 0x80u) {
+                need += UINT64_C(3);
+                i += 3u;
+            } else if (i + 1u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi) {
+                need += UINT64_C(3);
+                i += 2u;
+            } else {
+                need += UINT64_C(3);
+                i += 1u;
+            }
+        } else if (b0 >= 0xf0u && b0 <= 0xf4u) {
+            uint8_t lo = (b0 == 0xf0u) ? 0x90u : 0x80u;
+            uint8_t hi = (b0 == 0xf4u) ? 0x8fu : 0xbfu;
+            if (i + 3u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi &&
+                (src[i + 2u] & 0xc0u) == 0x80u && (src[i + 3u] & 0xc0u) == 0x80u) {
+                need += UINT64_C(4);
+                i += 4u;
+            } else if (i + 2u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi && (src[i + 2u] & 0xc0u) == 0x80u) {
+                need += UINT64_C(3);
+                i += 3u;
+            } else if (i + 1u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi) {
+                need += UINT64_C(3);
+                i += 2u;
+            } else {
+                need += UINT64_C(3);
+                i += 1u;
+            }
+        } else {
+            need += UINT64_C(3);
+            i += 1u;
+        }
+    }
+    return need;
+}
+IBX_INLINE int32_t ibx_write_json_str_unchecked(
+    uint8_t *ptr, int64_t off, const uint8_t *src, uint32_t src_len
+) {
+    static const uint8_t hex[16] = {
+        '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+    };
+    uint64_t p = (uint64_t)off;
+    ptr[p++] = 0x22u;
+    uint32_t i = 0u;
+    while (i < src_len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80u) {
+            if (b0 == 0x22u) { ptr[p++] = 0x5cu; ptr[p++] = 0x22u; }
+            else if (b0 == 0x5cu) { ptr[p++] = 0x5cu; ptr[p++] = 0x5cu; }
+            else if (b0 == 0x08u) { ptr[p++] = 0x5cu; ptr[p++] = 'b'; }
+            else if (b0 == 0x0cu) { ptr[p++] = 0x5cu; ptr[p++] = 'f'; }
+            else if (b0 == 0x0au) { ptr[p++] = 0x5cu; ptr[p++] = 'n'; }
+            else if (b0 == 0x0du) { ptr[p++] = 0x5cu; ptr[p++] = 'r'; }
+            else if (b0 == 0x09u) { ptr[p++] = 0x5cu; ptr[p++] = 't'; }
+            else if (b0 < 0x20u) {
+                ptr[p++] = 0x5cu; ptr[p++] = 'u'; ptr[p++] = '0'; ptr[p++] = '0';
+                ptr[p++] = hex[(b0 >> 4) & 0xfu]; ptr[p++] = hex[b0 & 0xfu];
+            } else { ptr[p++] = b0; }
+            i += 1u;
+        } else if (b0 >= 0xc2u && b0 <= 0xdfu) {
+            if (i + 1u < src_len && (src[i + 1u] & 0xc0u) == 0x80u) {
+                ptr[p++] = b0; ptr[p++] = src[i + 1u]; i += 2u;
+            } else {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 1u;
+            }
+        } else if (b0 >= 0xe0u && b0 <= 0xefu) {
+            uint8_t lo = (b0 == 0xe0u) ? 0xa0u : 0x80u;
+            uint8_t hi = (b0 == 0xedu) ? 0x9fu : 0xbfu;
+            if (i + 2u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi && (src[i + 2u] & 0xc0u) == 0x80u) {
+                ptr[p++] = b0; ptr[p++] = src[i + 1u]; ptr[p++] = src[i + 2u]; i += 3u;
+            } else if (i + 1u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi) {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 2u;
+            } else {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 1u;
+            }
+        } else if (b0 >= 0xf0u && b0 <= 0xf4u) {
+            uint8_t lo = (b0 == 0xf0u) ? 0x90u : 0x80u;
+            uint8_t hi = (b0 == 0xf4u) ? 0x8fu : 0xbfu;
+            if (i + 3u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi &&
+                (src[i + 2u] & 0xc0u) == 0x80u && (src[i + 3u] & 0xc0u) == 0x80u) {
+                ptr[p++] = b0; ptr[p++] = src[i + 1u]; ptr[p++] = src[i + 2u]; ptr[p++] = src[i + 3u]; i += 4u;
+            } else if (i + 2u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi && (src[i + 2u] & 0xc0u) == 0x80u) {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 3u;
+            } else if (i + 1u < src_len && src[i + 1u] >= lo && src[i + 1u] <= hi) {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 2u;
+            } else {
+                ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 1u;
+            }
+        } else {
+            ptr[p++] = 0xefu; ptr[p++] = 0xbfu; ptr[p++] = 0xbdu; i += 1u;
+        }
+    }
+    ptr[p++] = 0x22u;
+    return (int32_t)p;
+}
+IBX_INLINE uint32_t ibx_write_json_str(
+    uint8_t *ptr, uint32_t len, int64_t off,
+    const uint8_t *src_ptr, uint32_t src_len,
+    int32_t *out_next, const char **ibx_msg
+) {
+    uint64_t need = ibx_json_str_len(src_ptr, src_len);
+    if (IBX_UNLIKELY(off < 0 || (uint64_t)off > (uint64_t)len || need > (uint64_t)len - (uint64_t)off)) {
+        IBX_RET_TRAP(IBX_TRAP_BOUNDS, "buffer write out of bounds");
+    }
+    *out_next = ibx_write_json_str_unchecked(ptr, off, src_ptr, src_len);
+    return IBX_OK;
+}
 "#;
 
 const IBX_SCHUBFACH_BODY_C: &str = r#"IBX_INLINE uint64_t ibx_sf_rop(uint64_t g1, uint64_t g0, uint64_t cp) {
@@ -301,7 +469,10 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
                 ..
             } => {
                 match kind {
-                    BufFormatKind::Bytes | BufFormatKind::I32Dec => *basic = true,
+                    BufFormatKind::Bytes
+                    | BufFormatKind::I32Dec
+                    | BufFormatKind::U32Dec
+                    | BufFormatKind::JsonStr => *basic = true,
                     BufFormatKind::F64Dec => *f64_fmt = true,
                 }
                 scan_expr(buf, basic, f64_fmt);
@@ -338,7 +509,7 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
             | ExprKind::Old(arg)
             | ExprKind::RangedCheck { expr: arg, .. } => scan_expr(arg, basic, f64_fmt),
             ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
-            | ExprKind::StrSlice { base: a, start: b, end: c }
+            | ExprKind::StrSlice { base: a, start: b, end: c, .. }
             | ExprKind::Subarray { base: a, start: b, end: c, .. }
             | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
             | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
@@ -434,4 +605,197 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
         scan_expr(&g.init, &mut basic, &mut f64_fmt);
     }
     (basic, f64_fmt)
+}
+
+/// Exact RFC 8259 + WHATWG UTF-8 U+FFFD replacement quoted JSON string byte length
+/// for compile-time `BytesLit` arguments (`LLP 0020.018 §3.1`).
+/// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — exact static JsonStr width
+pub(crate) fn json_escaped_byte_len_const(bytes: &[u8]) -> usize {
+    let mut len = 2usize;
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            len += match b0 {
+                b'"' | b'\\' | 0x08 | 0x0C | 0x0A | 0x0D | 0x09 => 2,
+                0x00..=0x1F => 6,
+                _ => 1,
+            };
+            i += 1;
+        } else if (0xC2..=0xDF).contains(&b0) {
+            if i + 1 < n && (bytes[i + 1] & 0xC0) == 0x80 {
+                len += 2;
+                i += 2;
+            } else {
+                len += 3;
+                i += 1;
+            }
+        } else if (0xE0..=0xEF).contains(&b0) {
+            let lo = if b0 == 0xE0 { 0xA0 } else { 0x80 };
+            let hi = if b0 == 0xED { 0x9F } else { 0xBF };
+            if i + 2 < n && (lo..=hi).contains(&bytes[i + 1]) && (bytes[i + 2] & 0xC0) == 0x80 {
+                len += 3;
+                i += 3;
+            } else if i + 1 < n && (lo..=hi).contains(&bytes[i + 1]) {
+                len += 3;
+                i += 2;
+            } else {
+                len += 3;
+                i += 1;
+            }
+        } else if (0xF0..=0xF4).contains(&b0) {
+            let lo = if b0 == 0xF0 { 0x90 } else { 0x80 };
+            let hi = if b0 == 0xF4 { 0x8F } else { 0xBF };
+            if i + 3 < n
+                && (lo..=hi).contains(&bytes[i + 1])
+                && (bytes[i + 2] & 0xC0) == 0x80
+                && (bytes[i + 3] & 0xC0) == 0x80
+            {
+                len += 4;
+                i += 4;
+            } else if i + 2 < n && (lo..=hi).contains(&bytes[i + 1]) && (bytes[i + 2] & 0xC0) == 0x80 {
+                len += 3;
+                i += 3;
+            } else if i + 1 < n && (lo..=hi).contains(&bytes[i + 1]) {
+                len += 3;
+                i += 2;
+            } else {
+                len += 3;
+                i += 1;
+            }
+        } else {
+            len += 3;
+            i += 1;
+        }
+    }
+    len
+}
+
+/// Pure-JS bit-exact RFC 8259 + WHATWG U+FFFD replacement `__ibxWriteJsonStr` helper
+/// (matches `ibx_write_json_str` and `@ibex/prelude` `writeJsonStr` byte-for-byte).
+pub(crate) const IBX_WRITE_JSON_STR_JS: &str = r#"function __ibxWriteJsonStr(b, o, s) {
+  const n = s.length;
+  let need = 2;
+  for (let i = 0; i < n; ) {
+    const b0 = s[i];
+    if (b0 < 0x80) {
+      if (b0 === 0x22 || b0 === 0x5c || b0 === 0x08 || b0 === 0x0c || b0 === 0x0a || b0 === 0x0d || b0 === 0x09) need += 2;
+      else if (b0 < 0x20) need += 6;
+      else need += 1;
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < n && (s[i + 1] & 0xc0) === 0x80) { need += 2; i += 2; } else { need += 3; i += 1; }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80, hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { need += 3; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { need += 3; i += 2; }
+      else { need += 3; i += 1; }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80, hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i + 3 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80 && (s[i + 3] & 0xc0) === 0x80) { need += 4; i += 4; }
+      else if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { need += 3; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { need += 3; i += 2; }
+      else { need += 3; i += 1; }
+    } else { need += 3; i += 1; }
+  }
+  if (!Number.isInteger(o) || o < 0 || o > b.length || need > b.length - o) __ibxTrap("buffer write out of bounds");
+  let p = o;
+  b[p++] = 0x22;
+  for (let i = 0; i < n; ) {
+    const b0 = s[i];
+    if (b0 < 0x80) {
+      if (b0 === 0x22) { b[p++] = 0x5c; b[p++] = 0x22; }
+      else if (b0 === 0x5c) { b[p++] = 0x5c; b[p++] = 0x5c; }
+      else if (b0 === 0x08) { b[p++] = 0x5c; b[p++] = 98; }
+      else if (b0 === 0x0c) { b[p++] = 0x5c; b[p++] = 102; }
+      else if (b0 === 0x0a) { b[p++] = 0x5c; b[p++] = 110; }
+      else if (b0 === 0x0d) { b[p++] = 0x5c; b[p++] = 114; }
+      else if (b0 === 0x09) { b[p++] = 0x5c; b[p++] = 116; }
+      else if (b0 < 0x20) {
+        b[p++] = 0x5c; b[p++] = 117; b[p++] = 48; b[p++] = 48;
+        const hi = (b0 >> 4) & 0xf, lo = b0 & 0xf;
+        b[p++] = hi < 10 ? 48 + hi : 87 + hi;
+        b[p++] = lo < 10 ? 48 + lo : 87 + lo;
+      } else { b[p++] = b0; }
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < n && (s[i + 1] & 0xc0) === 0x80) { b[p++] = b0; b[p++] = s[i + 1]; i += 2; }
+      else { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 1; }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80, hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { b[p++] = b0; b[p++] = s[i + 1]; b[p++] = s[i + 2]; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 2; }
+      else { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 1; }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80, hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i + 3 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80 && (s[i + 3] & 0xc0) === 0x80) { b[p++] = b0; b[p++] = s[i + 1]; b[p++] = s[i + 2]; b[p++] = s[i + 3]; i += 4; }
+      else if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 2; }
+      else { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 1; }
+    } else { b[p++] = 0xef; b[p++] = 0xbf; b[p++] = 0xbd; i += 1; }
+  }
+  b[p++] = 0x22;
+  return p | 0;
+}
+"#;
+
+/// Emit C11 code for `ExprKind::BufFormatWrite` (extracted from `emit_c_expr.rs` to stay under the
+/// 1,500-line file cap).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_c_buf_format_write(
+    out: &mut String,
+    indent: &str,
+    res: &str,
+    st: &str,
+    kind: crate::ir::BufFormatKind,
+    unchk: bool,
+    bv: &str,
+    o64: &str,
+    vv: &str,
+) {
+    use crate::ir::BufFormatKind;
+    use std::fmt::Write as _;
+    match (kind, unchk) {
+        (BufFormatKind::Bytes, true) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = ibx_write_bytes_unchecked(({bv}).ptr, {o64}, ({vv}).ptr, ({vv}).len);");
+        }
+        (BufFormatKind::Bytes, false) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = 0;");
+            let _ = writeln!(out, "{indent}uint32_t {st} = ibx_write_bytes(({bv}).ptr, ({bv}).len, {o64}, ({vv}).ptr, ({vv}).len, &{res}, ibx_msg);");
+            let _ = writeln!(out, "{indent}if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+        (BufFormatKind::I32Dec, true) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = ibx_write_i32_dec_unchecked(({bv}).ptr, {o64}, (int32_t)({vv}));");
+        }
+        (BufFormatKind::I32Dec, false) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = 0;");
+            let _ = writeln!(out, "{indent}uint32_t {st} = ibx_write_i32_dec(({bv}).ptr, ({bv}).len, {o64}, (int32_t)({vv}), &{res}, ibx_msg);");
+            let _ = writeln!(out, "{indent}if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+        (BufFormatKind::U32Dec, true) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = ibx_write_u32_dec_unchecked(({bv}).ptr, {o64}, (uint32_t)({vv}));");
+        }
+        (BufFormatKind::U32Dec, false) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = 0;");
+            let _ = writeln!(out, "{indent}uint32_t {st} = ibx_write_u32_dec(({bv}).ptr, ({bv}).len, {o64}, (uint32_t)({vv}), &{res}, ibx_msg);");
+            let _ = writeln!(out, "{indent}if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+        (BufFormatKind::F64Dec, true) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = ibx_write_f64_dec_unchecked(({bv}).ptr, {o64}, (double)({vv}));");
+        }
+        (BufFormatKind::F64Dec, false) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = 0;");
+            let _ = writeln!(out, "{indent}uint32_t {st} = ibx_write_f64_dec(({bv}).ptr, ({bv}).len, {o64}, (double)({vv}), &{res}, ibx_msg);");
+            let _ = writeln!(out, "{indent}if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+        (BufFormatKind::JsonStr, true) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = ibx_write_json_str_unchecked(({bv}).ptr, {o64}, ({vv}).ptr, ({vv}).len);");
+        }
+        (BufFormatKind::JsonStr, false) => {
+            let _ = writeln!(out, "{indent}int32_t {res} = 0;");
+            let _ = writeln!(out, "{indent}uint32_t {st} = ibx_write_json_str(({bv}).ptr, ({bv}).len, {o64}, ({vv}).ptr, ({vv}).len, &{res}, ibx_msg);");
+            let _ = writeln!(out, "{indent}if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+        }
+    }
 }

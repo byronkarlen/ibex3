@@ -1132,7 +1132,12 @@ impl<'a> FnCEmitter<'a> {
                 let _ = write!(s, ", {}u }})", bytes.len());
                 s
             }
-            ExprKind::StrSlice { base, start, end } => {
+            ExprKind::StrSlice {
+                base,
+                start,
+                end,
+                unchecked,
+            } => {
                 let bv = self.eval_expr_for_lhs(base, &[start, end]);
                 let sv_raw = self.eval_expr_for_lhs(start, &[end]);
                 let sv = self.emit_narrow_spec_i128(start, &sv_raw);
@@ -1141,16 +1146,37 @@ impl<'a> FnCEmitter<'a> {
                 let s64 = i64_offset_str(start.ty, &sv);
                 let e64 = i64_offset_str(end.ty, &ev);
                 let res = self.fresh("slc");
-                let st = self.fresh("st");
-                self.write_indent();
-                let _ = writeln!(self.out, "IbxBytesView {res};");
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "uint32_t {st} = ibx_str_slice((const uint8_t *)({bv}).ptr, ({bv}).len, {s64}, {e64}, &{res}, ibx_msg);"
-                );
-                self.write_indent();
-                let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                if *unchecked && self.allow_unchecked() {
+                    let b_tmp = self.fresh("sb");
+                    let s_tmp = self.fresh("ss");
+                    let e_tmp = self.fresh("se");
+                    let l_tmp = self.fresh("slen");
+                    let arr_ty = c_type(&self.module.types, base.ty, &self.opts.symbol_prefix);
+                    self.write_indent();
+                    let _ = writeln!(self.out, "{arr_ty} {b_tmp} = {bv};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t {s_tmp} = {s64};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "int64_t {e_tmp} = {e64};");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "uint32_t {l_tmp} = (uint32_t)({e_tmp} - {s_tmp});");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "IbxBytesView {res} = {{ {l_tmp} == 0u ? NULL : ((const uint8_t *)({b_tmp}).ptr + (size_t){s_tmp}), {l_tmp} }};"
+                    );
+                } else {
+                    let st = self.fresh("st");
+                    self.write_indent();
+                    let _ = writeln!(self.out, "IbxBytesView {res};");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "uint32_t {st} = ibx_str_slice((const uint8_t *)({bv}).ptr, ({bv}).len, {s64}, {e64}, &{res}, ibx_msg);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                }
                 res
             }
             ExprKind::Subarray {
@@ -1302,66 +1328,20 @@ impl<'a> FnCEmitter<'a> {
                 let vv_raw = self.eval_expr(value);
                 let vv = self.emit_narrow_spec_i128(value, &vv_raw);
                 let res = self.fresh("fmt");
+                let st = self.fresh("st");
                 let unchk = *unchecked && self.allow_unchecked();
-                match (kind, unchk) {
-                    (BufFormatKind::Bytes, true) => {
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "int32_t {res} = ibx_write_bytes_unchecked(({bv}).ptr, {o64}, ({vv}).ptr, ({vv}).len);"
-                        );
-                    }
-                    (BufFormatKind::Bytes, false) => {
-                        let st = self.fresh("st");
-                        self.write_indent();
-                        let _ = writeln!(self.out, "int32_t {res} = 0;");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "uint32_t {st} = ibx_write_bytes(({bv}).ptr, ({bv}).len, {o64}, ({vv}).ptr, ({vv}).len, &{res}, ibx_msg);"
-                        );
-                        self.write_indent();
-                        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                    }
-                    (BufFormatKind::I32Dec, true) => {
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "int32_t {res} = ibx_write_i32_dec_unchecked(({bv}).ptr, {o64}, (int32_t)({vv}));"
-                        );
-                    }
-                    (BufFormatKind::I32Dec, false) => {
-                        let st = self.fresh("st");
-                        self.write_indent();
-                        let _ = writeln!(self.out, "int32_t {res} = 0;");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "uint32_t {st} = ibx_write_i32_dec(({bv}).ptr, ({bv}).len, {o64}, (int32_t)({vv}), &{res}, ibx_msg);"
-                        );
-                        self.write_indent();
-                        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                    }
-                    (BufFormatKind::F64Dec, true) => {
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "int32_t {res} = ibx_write_f64_dec_unchecked(({bv}).ptr, {o64}, (double)({vv}));"
-                        );
-                    }
-                    (BufFormatKind::F64Dec, false) => {
-                        let st = self.fresh("st");
-                        self.write_indent();
-                        let _ = writeln!(self.out, "int32_t {res} = 0;");
-                        self.write_indent();
-                        let _ = writeln!(
-                            self.out,
-                            "uint32_t {st} = ibx_write_f64_dec(({bv}).ptr, ({bv}).len, {o64}, (double)({vv}), &{res}, ibx_msg);"
-                        );
-                        self.write_indent();
-                        let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
-                    }
-                }
+                let indent = "    ".repeat(self.indent);
+                crate::emit_c_f64::emit_c_buf_format_write(
+                    self.out,
+                    &indent,
+                    &res,
+                    &st,
+                    *kind,
+                    unchk,
+                    &bv,
+                    &o64,
+                    &vv,
+                );
                 res
             }
             ExprKind::ParseF64 {

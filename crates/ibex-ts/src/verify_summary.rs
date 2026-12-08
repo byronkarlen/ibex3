@@ -223,7 +223,7 @@ pub(crate) fn collect_direct_callees_expr(e: &Expr, out: &mut BTreeSet<usize>) {
             collect_direct_callees_expr(then_expr, out);
             collect_direct_callees_expr(else_expr, out);
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         }

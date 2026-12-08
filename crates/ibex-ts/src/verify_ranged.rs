@@ -331,7 +331,7 @@ fn expr_has_ranged_obligations(
                 || expr_has_ranged_obligations(module, then_expr, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, else_expr, summaries, include_runtime_checked)
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray { base, start, end, .. }
         | ExprKind::BufFormatWrite { buf: base, offset: start, value: end, .. }
         | ExprKind::ParseF64 { buf: base, start, end, .. } => {
@@ -523,7 +523,7 @@ fn verify_global_expr_ranged(
             }
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
@@ -642,7 +642,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
             }
         }
         ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr }
+        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. } => {

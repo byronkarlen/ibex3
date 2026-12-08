@@ -101,7 +101,7 @@ fn check_out_expr(
                 check_out_expr(module, buf, out_params, roots, diags, func);
             }
             check_out_expr(module, offset, out_params, roots, diags, func);
-            if matches!(kind, crate::ir::BufFormatKind::Bytes)
+            if matches!(kind, crate::ir::BufFormatKind::Bytes | crate::ir::BufFormatKind::JsonStr)
                 && let Some(p) = expr_out_param_root(value, out_params, roots)
             {
                 emit_out_read_error(diags, func, p, value.span, "read bytes from");
@@ -114,7 +114,7 @@ fn check_out_expr(
             }
             check_out_expr(module, arg, out_params, roots, diags, func);
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::ParseF64 {
             buf: base,
             start,

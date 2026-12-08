@@ -122,6 +122,7 @@ pub(crate) struct FnCtx {
     pub slab_layouts: Vec<HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>>,
     pub struct_views: Vec<HashMap<SymId, crate::check_struct_view::StructViewBinding>>,
     pub struct_view_layouts: Vec<HashMap<SymId, Vec<crate::check_struct_view::StructViewLayoutEntry>>>,
+    pub string_keys: Vec<HashMap<SymId, Vec<Vec<u8>>>>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub local_brands: HashMap<LocalId, SymId>,
@@ -145,6 +146,7 @@ impl FnCtx {
             slab_layouts: vec![HashMap::default()],
             struct_views: vec![HashMap::default()],
             struct_view_layouts: vec![HashMap::default()],
+            string_keys: vec![HashMap::default()],
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             local_brands: HashMap::default(),
@@ -166,6 +168,7 @@ impl FnCtx {
         self.slab_layouts.push(HashMap::default());
         self.struct_views.push(HashMap::default());
         self.struct_view_layouts.push(HashMap::default());
+        self.string_keys.push(HashMap::default());
     }
 
     pub fn pop_scope(&mut self) {
@@ -174,6 +177,7 @@ impl FnCtx {
         self.slab_layouts.pop();
         self.struct_views.pop();
         self.struct_view_layouts.pop();
+        self.string_keys.pop();
     }
 
     pub fn lookup_struct_view(&self, sym: SymId) -> Option<&crate::check_struct_view::StructViewBinding> {
@@ -201,6 +205,15 @@ impl FnCtx {
         for scope in self.slab_layouts.iter().rev() {
             if let Some(entries) = scope.get(&sym) {
                 return Some(entries);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_string_keys(&self, sym: SymId) -> Option<&[Vec<u8>]> {
+        for scope in self.string_keys.iter().rev() {
+            if let Some(keys) = scope.get(&sym) {
+                return Some(keys);
             }
         }
         None
@@ -301,6 +314,8 @@ pub(crate) struct Checker {
     pub const_namespaces: HashMap<SymId, crate::check_v011::ConstNamespace>,
     pub global_slab_layouts: HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>,
     pub global_struct_view_layouts: HashMap<SymId, Vec<crate::check_struct_view::StructViewLayoutEntry>>,
+    pub global_string_keys: HashMap<SymId, Vec<Vec<u8>>>,
+    pub match_bytes_cache: HashMap<String, FnId>,
     /// Generic POD type alias parameter name tables (`LLP 0020.009 M1.1`).
     pub generic_type_param_names: HashMap<SymId, Vec<SymId>>,
     /// Lowered generic POD type alias templates.
@@ -369,6 +384,8 @@ impl Checker {
             const_namespaces: HashMap::default(),
             global_slab_layouts: HashMap::default(),
             global_struct_view_layouts: HashMap::default(),
+            global_string_keys: HashMap::default(),
+            match_bytes_cache: HashMap::default(),
             generic_type_param_names: HashMap::default(),
             generic_type_defs: HashMap::default(),
             generic_type_cache: HashMap::default(),
@@ -1105,6 +1122,13 @@ impl Checker {
                     && let Some(entries) = crate::check_struct_view::try_parse_struct_view_layout_literal(init_ast)
                 {
                     self.global_struct_view_layouts.insert(sym, entries);
+                    matched_layout = true;
+                }
+                if !matched_layout
+                    && crate::check_v014_match::is_string_keys_type_ann(d.type_annotation.as_deref())
+                    && let Some(keys) = crate::check_v014_match::try_parse_string_keys_literal(init_ast)
+                {
+                    self.global_string_keys.insert(sym, keys);
                     matched_layout = true;
                 }
                 if matched_layout {

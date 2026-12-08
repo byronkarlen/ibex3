@@ -114,11 +114,18 @@ impl Checker {
     ) -> Option<Expr> {
         let span = c.span.start;
 
-        // 0. Stateless buffer-formatting builtins: `writeBytes`, `writeI32Dec`, `writeF64Dec` (`LLP 0020.009 M1.5`).
+        // 0-. Closed-set UTF-8 byte-string dispatch (`matchBytes`, `matchBytesRange` — `LLP 0020.018 §3.3`).
+        if let Some(e) = self.try_check_match_bytes_call(cname, c, ctx) {
+            return Some(e);
+        }
+
+        // 0. Stateless buffer-formatting builtins (`LLP 0020.009 M1.5`, `LLP 0020.018 §3.1`).
         if let Some(fmt_kind) = match cname {
             "writeBytes" => Some(BufFormatKind::Bytes),
             "writeI32Dec" => Some(BufFormatKind::I32Dec),
+            "writeU32Dec" => Some(BufFormatKind::U32Dec),
             "writeF64Dec" => Some(BufFormatKind::F64Dec),
+            "writeJsonStr" => Some(BufFormatKind::JsonStr),
             _ => None,
         } {
             if c.arguments.len() != 3 {
@@ -178,17 +185,17 @@ impl Checker {
                 );
             }
             let value = match fmt_kind {
-                BufFormatKind::Bytes => {
+                BufFormatKind::Bytes | BufFormatKind::JsonStr => {
                     let v = self.check_arg_v02(&c.arguments[2], Some(Ty::StrSlice), ctx);
                     if !v.ty.is_byte_source() && v.ty != Ty::Error {
                         self.diags.error(
                             "IBX1003",
                             v.span,
                             format!(
-                                "`writeBytes` source must be `StrSlice`, `BytesView`, or `Uint8Array`, found `{}`",
+                                "`{cname}` source must be `StrSlice`, `BytesView`, or `Uint8Array`, found `{}`",
                                 v.ty.display(&self.types)
                             ),
-                            "`writeBytes` copies raw UTF-8 bytes directly with zero allocation.",
+                            "`writeBytes` and `writeJsonStr` read UTF-8 bytes directly with zero allocation.",
                             "Pass `bytes(\"...\")`, a `StrSlice`, `BytesView`, or `Uint8Array`.",
                         );
                     }
@@ -197,6 +204,11 @@ impl Checker {
                 BufFormatKind::I32Dec => {
                     let v = self.check_arg_v02(&c.arguments[2], Some(Ty::I32), ctx);
                     self.expect_type(Ty::I32, v.ty, v.span, cname);
+                    v
+                }
+                BufFormatKind::U32Dec => {
+                    let v = self.check_arg_v02(&c.arguments[2], Some(Ty::U32), ctx);
+                    self.expect_type(Ty::U32, v.ty, v.span, cname);
                     v
                 }
                 BufFormatKind::F64Dec => {
@@ -349,6 +361,7 @@ impl Checker {
                     base: Box::new(base),
                     start: Box::new(start),
                     end: Box::new(end),
+                    unchecked: false,
                 },
             });
         }
@@ -394,6 +407,7 @@ impl Checker {
                         base: Box::new(base),
                         start: Box::new(start),
                         end: Box::new(end),
+                        unchecked: false,
                     },
                 }),
                 Ty::Error => Some(err_expr(span)),

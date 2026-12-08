@@ -232,7 +232,7 @@ pub(crate) fn expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
                 || expr_uses_non_param_local(then_expr, func)
                 || expr_uses_non_param_local(else_expr, func)
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         } => {

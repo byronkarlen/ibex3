@@ -10,6 +10,7 @@ import {
     type Out,
     type f64,
     type i32,
+    type u32,
 } from "@ibex/prelude";
 
 export function binarySearchI32(xs: In<Int32Array>, target: i32): i32 {
@@ -160,4 +161,81 @@ export function insertionSortI32(xs: InOut<Int32Array>): void {
         }
         xs[j] = key;
     }
+}
+
+/** Write matching row indices into `outIndices` for `Int32Array` values satisfying `pred` (LLP 0020.018 §3.4). */
+export function filterIndicesI32(
+    xs: In<Int32Array>,
+    outIndices: Out<Int32Array>,
+    pred: (v: i32) => boolean,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(xs.length <= outIndices.length);
+    let w: i32 = 0;
+    for (let i: i32 = 0; i < xs.length; i++) {
+        invariant(0 <= w && w <= i);
+        if (pred(xs[i])) {
+            outIndices[w] = i;
+            w = w + 1;
+        }
+    }
+    return w;
+}
+
+/** Write matching row indices into `outIndices` for `Uint32Array` values satisfying `pred`. */
+export function filterIndicesU32(
+    xs: In<Uint32Array>,
+    outIndices: Out<Int32Array>,
+    pred: (v: u32) => boolean,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(xs.length <= outIndices.length);
+    let w: i32 = 0;
+    for (let i: i32 = 0; i < xs.length; i++) {
+        invariant(0 <= w && w <= i);
+        if (pred(xs[i])) {
+            outIndices[w] = i;
+            w = w + 1;
+        }
+    }
+    return w;
+}
+
+/** Write matching row indices into `outIndices` for `Float64Array` values satisfying `pred`. */
+export function filterIndicesF64(
+    xs: In<Float64Array>,
+    outIndices: Out<Int32Array>,
+    pred: (v: f64) => boolean,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(xs.length <= outIndices.length);
+    let w: i32 = 0;
+    for (let i: i32 = 0; i < xs.length; i++) {
+        invariant(0 <= w && w <= i);
+        if (pred(xs[i])) {
+            outIndices[w] = i;
+            w = w + 1;
+        }
+    }
+    return w;
+}
+
+/** In-place deduplication of sorted `xs[0..n)`. Returns new unique prefix length `0..n`. */
+export function dedupSortedI32(xs: InOut<Int32Array>, n: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    if (n <= 0 || n > xs.length) {
+        return 0;
+    }
+    let w: i32 = 1;
+    let prev: i32 = xs[0];
+    for (let i: i32 = 1; i < n; i++) {
+        invariant(1 <= w && w <= i);
+        const cur: i32 = xs[i];
+        if (cur !== prev) {
+            xs[w] = cur;
+            w = w + 1;
+            prev = cur;
+        }
+    }
+    return w;
 }

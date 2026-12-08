@@ -714,7 +714,7 @@ fn eval_finite_expr(
             let _ = eval_finite_expr(arg, env, violations, false);
             FloatInterval::TOP
         }
-        ExprKind::StrSlice { base: a, start: b, end: c }
+        ExprKind::StrSlice { base: a, start: b, end: c, .. }
         | ExprKind::Subarray { base: a, start: b, end: c, .. }
         | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
         | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }

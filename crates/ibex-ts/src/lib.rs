@@ -30,6 +30,8 @@ mod check_types;
 mod check_v010;
 mod check_v011;
 mod check_v011_gen;
+mod check_v014_fmt;
+mod check_v014_match;
 mod check_v02;
 pub mod dead_prune;
 pub mod diag;
@@ -343,3 +345,5 @@ mod v013_profiles_tests;
 mod v013_struct_view_tests;
 #[cfg(test)]
 mod pass12_tests;
+#[cfg(test)]
+mod v014_tests;

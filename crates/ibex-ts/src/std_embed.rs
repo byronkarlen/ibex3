@@ -8,6 +8,8 @@ pub(crate) const STD_BITSET: &str = include_str!("../../../std/ibex-ts/bitset.ib
 pub(crate) const STD_TEXT: &str = include_str!("../../../std/ibex-ts/text.ibx.ts");
 pub(crate) const STD_HASH: &str = include_str!("../../../std/ibex-ts/hash.ibx.ts");
 pub(crate) const STD_JSON: &str = include_str!("../../../std/ibex-ts/json.ibx.ts");
+pub(crate) const STD_POOL: &str = include_str!("../../../std/ibex-ts/pool.ibx.ts");
+pub(crate) const STD_MAP: &str = include_str!("../../../std/ibex-ts/map.ibx.ts");
 
 /// Map an `@ibex/std/<name>` import specifier to its canonical static key.
 pub(crate) fn resolve_std_key(spec: &str) -> Option<&'static str> {
@@ -18,6 +20,8 @@ pub(crate) fn resolve_std_key(spec: &str) -> Option<&'static str> {
         "@ibex/std/text" => Some("@ibex/std/text"),
         "@ibex/std/hash" => Some("@ibex/std/hash"),
         "@ibex/std/json" => Some("@ibex/std/json"),
+        "@ibex/std/pool" => Some("@ibex/std/pool"),
+        "@ibex/std/map" => Some("@ibex/std/map"),
         _ => None,
     }
 }
@@ -31,6 +35,8 @@ pub(crate) fn resolve_embedded_std_source(spec: &str) -> Option<&'static str> {
         "@ibex/std/text" => Some(STD_TEXT),
         "@ibex/std/hash" => Some(STD_HASH),
         "@ibex/std/json" => Some(STD_JSON),
+        "@ibex/std/pool" => Some(STD_POOL),
+        "@ibex/std/map" => Some(STD_MAP),
         _ => None,
     }
 }

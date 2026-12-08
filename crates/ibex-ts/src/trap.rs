@@ -291,6 +291,7 @@ fn collect_callees_expr(e: &crate::ir::Expr, out: &mut Vec<usize>) {
             base: cond,
             start: then_expr,
             end: else_expr,
+            ..
         }
         | ExprKind::Subarray {
             base: cond,

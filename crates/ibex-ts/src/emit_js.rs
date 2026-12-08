@@ -940,7 +940,7 @@ impl<'a> JsEmitter<'a> {
                 self.byte_lits.push(bytes.clone());
                 let _ = write!(self.out, "__ibxB{idx}");
             }
-            ExprKind::StrSlice { base, start, end } => {
+            ExprKind::StrSlice { base, start, end, .. } => {
                 self.used.str_slice = true;
                 self.out.push_str("__ibxStrSlice(");
                 self.emit_expr(base);
@@ -1016,10 +1016,20 @@ impl<'a> JsEmitter<'a> {
                         self.used.fmt_write_i32_dec = true;
                         "__ibxWriteI32Dec"
                     }
+                    BufFormatKind::U32Dec => {
+                        self.used.trap = true;
+                        self.used.fmt_write_u32_dec = true;
+                        "__ibxWriteU32Dec"
+                    }
                     BufFormatKind::F64Dec => {
                         self.used.trap = true;
                         self.used.fmt_write_f64_dec = true;
                         "__ibxWriteF64Dec"
+                    }
+                    BufFormatKind::JsonStr => {
+                        self.used.trap = true;
+                        self.used.fmt_write_json_str = true;
+                        "__ibxWriteJsonStr"
                     }
                 };
                 let _ = write!(self.out, "{helper}(");

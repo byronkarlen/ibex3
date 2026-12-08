@@ -261,6 +261,7 @@ impl Checker {
                         kind: ExprKind::LitI32(0),
                     }),
                     end: Box::new(len_e),
+                    unchecked: false,
                 },
             };
         }

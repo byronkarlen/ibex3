@@ -702,12 +702,134 @@ export function writeI32Dec(buf, off, v) {
   for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
   return (off + n) | 0;
 }
+export function writeU32Dec(buf, off, v) {
+  const s = String(v >>> 0);
+  const n = s.length;
+  if (!Number.isInteger(off) || off < 0 || off + n > buf.length) _trap("buffer write out of bounds");
+  for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
+  return (off + n) | 0;
+}
 export function writeF64Dec(buf, off, v) {
   const s = String(v);
   const n = s.length;
   if (!Number.isInteger(off) || off < 0 || off + n > buf.length) _trap("buffer write out of bounds");
   for (let i = 0; i < n; i++) buf[off + i] = s.charCodeAt(i);
   return (off + n) | 0;
+}
+export function writeJsonStr(buf, off, s) {
+  const n = s.length;
+  let need = 2;
+  for (let i = 0; i < n; ) {
+    const b0 = s[i];
+    if (b0 < 0x80) {
+      if (b0 === 0x22 || b0 === 0x5c || b0 === 0x08 || b0 === 0x0c || b0 === 0x0a || b0 === 0x0d || b0 === 0x09) need += 2;
+      else if (b0 < 0x20) need += 6;
+      else need += 1;
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < n && (s[i + 1] & 0xc0) === 0x80) { need += 2; i += 2; } else { need += 3; i += 1; }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80, hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { need += 3; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { need += 3; i += 2; }
+      else { need += 3; i += 1; }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80, hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i + 3 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80 && (s[i + 3] & 0xc0) === 0x80) { need += 4; i += 4; }
+      else if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { need += 3; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { need += 3; i += 2; }
+      else { need += 3; i += 1; }
+    } else { need += 3; i += 1; }
+  }
+  if (!Number.isInteger(off) || off < 0 || off > buf.length || need > buf.length - off) _trap("buffer write out of bounds");
+  let p = off;
+  buf[p++] = 0x22;
+  for (let i = 0; i < n; ) {
+    const b0 = s[i];
+    if (b0 < 0x80) {
+      if (b0 === 0x22) { buf[p++] = 0x5c; buf[p++] = 0x22; }
+      else if (b0 === 0x5c) { buf[p++] = 0x5c; buf[p++] = 0x5c; }
+      else if (b0 === 0x08) { buf[p++] = 0x5c; buf[p++] = 98; }
+      else if (b0 === 0x0c) { buf[p++] = 0x5c; buf[p++] = 102; }
+      else if (b0 === 0x0a) { buf[p++] = 0x5c; buf[p++] = 110; }
+      else if (b0 === 0x0d) { buf[p++] = 0x5c; buf[p++] = 114; }
+      else if (b0 === 0x09) { buf[p++] = 0x5c; buf[p++] = 116; }
+      else if (b0 < 0x20) {
+        buf[p++] = 0x5c; buf[p++] = 117; buf[p++] = 48; buf[p++] = 48;
+        const hi = (b0 >> 4) & 0xf, lo = b0 & 0xf;
+        buf[p++] = hi < 10 ? 48 + hi : 87 + hi;
+        buf[p++] = lo < 10 ? 48 + lo : 87 + lo;
+      } else { buf[p++] = b0; }
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < n && (s[i + 1] & 0xc0) === 0x80) { buf[p++] = b0; buf[p++] = s[i + 1]; i += 2; }
+      else { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 1; }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80, hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { buf[p++] = b0; buf[p++] = s[i + 1]; buf[p++] = s[i + 2]; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 2; }
+      else { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 1; }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80, hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i + 3 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80 && (s[i + 3] & 0xc0) === 0x80) { buf[p++] = b0; buf[p++] = s[i + 1]; buf[p++] = s[i + 2]; buf[p++] = s[i + 3]; i += 4; }
+      else if (i + 2 < n && s[i + 1] >= lo && s[i + 1] <= hi && (s[i + 2] & 0xc0) === 0x80) { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 3; }
+      else if (i + 1 < n && s[i + 1] >= lo && s[i + 1] <= hi) { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 2; }
+      else { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 1; }
+    } else { buf[p++] = 0xef; buf[p++] = 0xbf; buf[p++] = 0xbd; i += 1; }
+  }
+  buf[p++] = 0x22;
+  return p | 0;
+}
+export function fmt(buf, off) {
+  return (strings, ...vals) => {
+    let p = off;
+    for (let i = 0; i < strings.length; i++) {
+      const lit = bytes(strings[i]);
+      if (lit.length > 0) p = writeBytes(buf, p, lit);
+      if (i < vals.length) {
+        const v = vals[i];
+        if (typeof v === "boolean") p = writeBytes(buf, p, bytes(v ? "true" : "false"));
+        else if (typeof v === "number") p = writeF64Dec(buf, p, v);
+        else if (v instanceof Uint8Array) p = writeBytes(buf, p, v);
+        else _trap("fmt unsupported interpolation value");
+      }
+    }
+    return p | 0;
+  };
+}
+export function jsonFmt(buf, off) {
+  return (strings, ...vals) => {
+    let p = off;
+    for (let i = 0; i < strings.length; i++) {
+      const lit = bytes(strings[i]);
+      if (lit.length > 0) p = writeBytes(buf, p, lit);
+      if (i < vals.length) {
+        const v = vals[i];
+        if (typeof v === "boolean") p = writeBytes(buf, p, bytes(v ? "true" : "false"));
+        else if (typeof v === "number") {
+          p = Number.isFinite(v) ? writeF64Dec(buf, p, v) : writeBytes(buf, p, bytes("null"));
+        } else if (v instanceof Uint8Array) p = writeJsonStr(buf, p, v);
+        else _trap("jsonFmt unsupported interpolation value");
+      }
+    }
+    return p | 0;
+  };
+}
+export function matchBytes(src, keys) {
+  for (let i = 0; i < keys.length; i++) {
+    const k = bytes(keys[i]);
+    if (src.length !== k.length) continue;
+    let eq = true;
+    for (let j = 0; j < k.length; j++) {
+      if (src[j] !== k[j]) { eq = false; break; }
+    }
+    if (eq) return i | 0;
+  }
+  return -1;
+}
+export function matchBytesRange(buf, start, end, keys) {
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > buf.length) return -1;
+  return matchBytes(buf.subarray(start, end), keys);
 }
 export function parseF64(buf, start, end) {
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > buf.length) {

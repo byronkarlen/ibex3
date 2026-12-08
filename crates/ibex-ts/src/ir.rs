@@ -489,19 +489,23 @@ impl MathOp {
     }
 }
 
-/// Stateless buffer-formatting builtin kind (`LLP 0020.009 M1.5`).
+/// Stateless buffer-formatting builtin kind (`LLP 0020.009 M1.5`, `LLP 0020.018 §3.1`).
+/// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — U32Dec & JsonStr atomic writers
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BufFormatKind {
     Bytes,
     I32Dec,
+    U32Dec,
     F64Dec,
+    JsonStr,
 }
 
 impl BufFormatKind {
     pub const fn max_bytes(self) -> Option<u32> {
         match self {
-            Self::Bytes => None,
+            Self::Bytes | Self::JsonStr => None,
             Self::I32Dec => Some(11),
+            Self::U32Dec => Some(10),
             Self::F64Dec => Some(25),
         }
     }
@@ -763,10 +767,12 @@ pub enum ExprKind {
     /// Compile-time UTF-8 byte literal (`bytes("...")`).
     BytesLit(Vec<u8>),
     /// Zero-copy bounds-checked byte subslice `strSlice(base, start, end)`.
+    /// @ref LLP 0020.018#31-verifier--bufformatwrite-core-extensions — DBM-discharged unchecked flag
     StrSlice {
         base: Box<Expr>,
         start: Box<Expr>,
         end: Box<Expr>,
+        unchecked: bool,
     },
     /// Zero-copy bounds-checked TypedArray subview `buf.subarray(start, end)` / `subview(buf, start, end)`.
     Subarray {

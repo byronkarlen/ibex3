@@ -67,7 +67,9 @@ pub(crate) struct UsedHelpers {
     pub bin_read_f32_be: bool,
     pub fmt_write_bytes: bool,
     pub fmt_write_i32_dec: bool,
+    pub fmt_write_u32_dec: bool,
     pub fmt_write_f64_dec: bool,
+    pub fmt_write_json_str: bool,
     pub parse_f64: bool,
     pub simd: bool,
     pub bin_read_f64_be: bool,
@@ -401,8 +403,14 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.fmt_write_i32_dec {
         out.push_str("function __ibxWriteI32Dec(b, o, v) { const s = String(v | 0); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
     }
+    if u.fmt_write_u32_dec {
+        out.push_str("function __ibxWriteU32Dec(b, o, v) { const s = String(v >>> 0); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
+    }
     if u.fmt_write_f64_dec {
         out.push_str("function __ibxWriteF64Dec(b, o, v) { const s = String(v); const n = s.length; if (o < 0 || o + n > b.length) __ibxTrap(\"buffer write out of bounds\"); for (let i = 0; i < n; i++) b[o + i] = s.charCodeAt(i); return (o + n) | 0; }\n");
+    }
+    if u.fmt_write_json_str {
+        out.push_str(crate::emit_c_f64::IBX_WRITE_JSON_STR_JS);
     }
     if u.parse_f64 {
         out.push_str(crate::emit_c_parse_f64::IBX_PARSE_F64_JS);
@@ -788,7 +796,7 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
                 || js_expr_uses_non_param_local(then_expr, func)
                 || js_expr_uses_non_param_local(else_expr, func)
         }
-        ExprKind::StrSlice { base, start, end }
+        ExprKind::StrSlice { base, start, end, .. }
         | ExprKind::Subarray {
             base, start, end, ..
         } => {
