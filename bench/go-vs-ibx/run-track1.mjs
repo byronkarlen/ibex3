@@ -130,6 +130,33 @@ function main() {
         };
       }
 
+      // Optional trusted-key `.ibx.ts` variant (e.g. `k5` using `bsMapI32Fast*`, apples-to-apples vs `go-tuned`)
+      const ibxFastSrc = join(T1_DIR, k.id, 'ibx-fast/kernel.ibx.ts');
+      if (existsSync(ibxFastSrc)) {
+        const d = join(kWork, 'ibx-fast');
+        mkdirSync(d, { recursive: true });
+        const cPath = join(d, 'kernel.c');
+        const hPath = join(d, 'kernel.h');
+        const drvPath = join(d, 'driver.c');
+        const binPath = join(d, 'bench.bin');
+        writeFileSync(drvPath, drv.c);
+        const tIbx = timed(IBEX3C, ['--ibx', '--no-main', '--verify', '--contracts=boundary', '--emit-c', cPath, '--emit-h', hPath, ibxFastSrc]);
+        const tClang = timed('clang', ['-std=gnu11', '-O3', '-ffp-contract=off', '-fno-fast-math', '-I', d, drvPath, cPath, '-lm', '-o', binPath]);
+        const warm = runMeasured(binPath);
+        const cold = runMeasured(binPath, ['--warmup', '0', '--runs', '1']);
+        if (!checksumsCompatible(expectedChk, warm.checksum)) {
+          throw new Error(`${k.id} ibx-fast checksum mismatch: ${warm.checksum} vs ${expectedChk}`);
+        }
+        res.arms['ibx-fast'] = {
+          ...warm,
+          cold_wall_ms: Number(cold.wall_ms.toFixed(2)),
+          binary_bytes: statSync(binPath).size,
+          ibx_verify_emit_ms: Number(tIbx.ms.toFixed(1)),
+          clang_o3_ms: Number(tClang.ms.toFixed(1)),
+          compile_total_ms: Number((tIbx.ms + tClang.ms).toFixed(1)),
+        };
+      }
+
       // 2. Go arms (primary authored `go`, plus optional `go-tuned` and `go-stdlib`)
       const goArms = [{ name: 'go', src: join(T1_DIR, k.id, 'go/kernel.go') }];
       if (k.hasTuned && existsSync(join(T1_DIR, k.id, 'go-tuned/kernel.go'))) {
@@ -191,6 +218,11 @@ function main() {
       if (res.arms['go-tuned']) {
         const gt = res.arms['go-tuned'];
         console.log(`  go-tuned           | ${gt.mean_ms.toFixed(2)}ms (p99=${gt.p99_us.toFixed(0)}us) | vs ibx: ${(gt.mean_ms / ibx.mean_ms).toFixed(2)}x`);
+      }
+      if (res.arms['ibx-fast']) {
+        const ifast = res.arms['ibx-fast'];
+        const gt = res.arms['go-tuned'];
+        console.log(`  ibx-fast           | ${ifast.mean_ms.toFixed(2)}ms (p99=${ifast.p99_us.toFixed(0)}us, build=${ifast.compile_total_ms.toFixed(0)}ms)${gt ? ` | vs go-tuned: ${(gt.mean_ms / ifast.mean_ms).toFixed(2)}x` : ''}`);
       }
     }
 

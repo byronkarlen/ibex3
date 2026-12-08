@@ -706,7 +706,8 @@ fn stmts_allocate(stmts: &[Stmt]) -> bool {
             }
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 if expr_allocates(buf) || expr_allocates(index) || expr_allocates(value) {
                     return true;
                 }
@@ -809,7 +810,8 @@ fn scan_stmts_trans(stmts: &[Stmt], t: &mut WasmTranscendentals) {
             Stmt::Return { value: Some(e), .. } => scan_expr_trans(e, t),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 scan_expr_trans(buf, t);
                 scan_expr_trans(index, t);
                 scan_expr_trans(value, t);

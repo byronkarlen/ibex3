@@ -317,6 +317,143 @@ export function bsMapI32Delete(
     return true;
 }
 
+/** Fast non-cryptographic 32-bit key mixer (Murmur3 fmix32) for trusted/internal keys only.
+ * WARNING: Not HashDoS-resistant — use `bsMapI32*` (HalfSipHash-1-3) for untrusted keys. */
+function fastHashI32(key: i32, seed: u32): u32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u32 = ((key >>> 0) ^ seed) >>> 0;
+    h = (Math.imul(((h ^ (h >>> u32(16))) | 0), -2048144789) >>> 0);
+    h = (Math.imul(((h ^ (h >>> u32(13))) | 0), -1028477387) >>> 0);
+    return (h ^ (h >>> u32(16))) >>> 0;
+}
+
+/** Find `key` in a backward-shift `i32 -> i32` map using fast non-cryptographic hashing.
+ * WARNING: Trusted/internal keys only (not HashDoS-resistant; use `bsMapI32Find` for untrusted keys). */
+export function bsMapI32FastFind(
+    keys: In<Int32Array>,
+    states: In<Uint8Array>,
+    key: i32,
+    seed: u32,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(keys.length === states.length && keys.length > 0);
+    const cap: i32 = keys.length;
+    const h: u32 = fastHashI32(key, seed);
+    let slot: i32 = mapInitialSlot(h, cap);
+    for (let probe: i32 = 0; probe < cap; probe++) {
+        invariant(0 <= slot && slot < cap);
+        if (states[slot] === 0) {
+            return -1;
+        }
+        if (keys[slot] === key) {
+            return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
+        }
+    }
+    return -1;
+}
+
+/** Insert or update `(key, val)` in a backward-shift `i32 -> i32` map using fast non-cryptographic hashing.
+ * WARNING: Trusted/internal keys only (not HashDoS-resistant; use `bsMapI32Insert` for untrusted keys). */
+export function bsMapI32FastInsert(
+    keys: InOut<Int32Array>,
+    vals: InOut<Int32Array>,
+    states: InOut<Uint8Array>,
+    key: i32,
+    val: i32,
+    seed: u32,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(keys.length === vals.length && keys.length === states.length && keys.length > 0);
+    const cap: i32 = keys.length;
+    const h: u32 = fastHashI32(key, seed);
+    let slot: i32 = mapInitialSlot(h, cap);
+    for (let probe: i32 = 0; probe < cap; probe++) {
+        invariant(0 <= slot && slot < cap);
+        if (states[slot] === 0) {
+            keys[slot] = key;
+            vals[slot] = val;
+            states[slot] = 1;
+            return slot;
+        }
+        if (keys[slot] === key) {
+            vals[slot] = val;
+            return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
+        }
+    }
+    return -1;
+}
+
+/** Delete `key` via backward-shift deletion using fast non-cryptographic hashing. Returns `true` if deleted.
+ * WARNING: Trusted/internal keys only (not HashDoS-resistant; use `bsMapI32Delete` for untrusted keys). */
+export function bsMapI32FastDelete(
+    keys: InOut<Int32Array>,
+    vals: InOut<Int32Array>,
+    states: InOut<Uint8Array>,
+    key: i32,
+    seed: u32,
+): boolean {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(keys.length === vals.length && keys.length === states.length && keys.length > 0);
+    const cap: i32 = keys.length;
+    const h: u32 = fastHashI32(key, seed);
+    let delSlot: i32 = -1;
+    let slot: i32 = mapInitialSlot(h, cap);
+    for (let probe: i32 = 0; probe < cap; probe++) {
+        invariant(0 <= slot && slot < cap);
+        if (states[slot] === 0) {
+            return false;
+        }
+        if (keys[slot] === key) {
+            delSlot = slot;
+            break;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
+        }
+    }
+    if (delSlot < 0 || delSlot >= cap) {
+        return false;
+    }
+    states[delSlot] = 0;
+    let hole: i32 = delSlot;
+    let cur: i32 = delSlot >= cap - 1 ? 0 : delSlot + 1;
+    for (let step: i32 = 1; step < cap; step++) {
+        invariant(0 <= hole && hole < cap && 0 <= cur && cur < cap);
+        if (states[cur] === 0) {
+            break;
+        }
+        const curH: u32 = fastHashI32(keys[cur], seed);
+        const home: i32 = mapInitialSlot(curH, cap);
+        const dHole: i32 = hole >= home ? hole - home : ((cap - home) + hole) | 0;
+        const dCur: i32 = cur >= home ? cur - home : ((cap - home) + cur) | 0;
+        if (dHole < dCur) {
+            keys[hole] = keys[cur];
+            vals[hole] = vals[cur];
+            states[hole] = 1;
+            states[cur] = 0;
+            hole = cur;
+        }
+        if (cur >= cap - 1) {
+            cur = 0;
+        } else {
+            cur = cur + 1;
+        }
+    }
+    return true;
+}
+
 function poolSlotEqRange(
     pool: In<Uint8Array>,
     off: i32,

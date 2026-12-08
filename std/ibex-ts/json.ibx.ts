@@ -4,7 +4,9 @@ import {
     certify,
     decreases,
     invariant,
+    likely,
     requires,
+    unlikely,
     type In,
     type InOut,
     type Value,
@@ -61,7 +63,7 @@ export function jsonSkipWs(buf: In<Uint8Array>, pos: i32, end: i32): i32 {
 export function jsonScanString(buf: In<Uint8Array>, pos: i32, end: i32): JsonToken {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
     requires(0 <= pos && pos <= end && end <= buf.length);
-    if (pos >= end || buf[pos] !== 34) {
+    if (unlikely(pos >= end || buf[pos] !== 34)) {
         return { kind: JsonTokenKind.Error, start: pos, end: pos, next: pos };
     }
     let p: i32 = pos + 1;
@@ -69,13 +71,17 @@ export function jsonScanString(buf: In<Uint8Array>, pos: i32, end: i32): JsonTok
         invariant(pos < p && p <= end);
         decreases(end - p);
         const c: i32 = buf[p];
+        if (likely(c > 34 && c !== 92)) {
+            p = p + 1;
+            continue;
+        }
         if (c === 34) {
             return { kind: JsonTokenKind.String, start: pos + 1, end: p, next: p + 1 };
         }
-        if (c < 0x20) {
+        if (unlikely(c < 0x20)) {
             return { kind: JsonTokenKind.Error, start: pos, end: p, next: pos };
         }
-        if (c === 92) {
+        if (unlikely(c === 92)) {
             if (end - p < 2) {
                 return { kind: JsonTokenKind.Error, start: pos, end: end, next: pos };
             }
@@ -92,14 +98,16 @@ export function jsonScanString(buf: In<Uint8Array>, pos: i32, end: i32): JsonTok
             ) {
                 p = p + 2;
             } else if (esc === 117) {
-                if (end - p < 6) {
+                if (unlikely(end - p < 6)) {
                     return { kind: JsonTokenKind.Error, start: pos, end: p, next: pos };
                 }
                 if (
-                    !isHexDigit(buf[p + 2]) ||
-                    !isHexDigit(buf[p + 3]) ||
-                    !isHexDigit(buf[p + 4]) ||
-                    !isHexDigit(buf[p + 5])
+                    unlikely(
+                        !isHexDigit(buf[p + 2]) ||
+                        !isHexDigit(buf[p + 3]) ||
+                        !isHexDigit(buf[p + 4]) ||
+                        !isHexDigit(buf[p + 5]),
+                    )
                 ) {
                     return { kind: JsonTokenKind.Error, start: pos, end: p, next: pos };
                 }
@@ -207,22 +215,20 @@ export function jsonScanKeyword(buf: In<Uint8Array>, pos: i32, end: i32): JsonTo
 export function jsonNextToken(buf: In<Uint8Array>, pos: i32, end: i32): JsonToken {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
     requires(0 <= pos && pos <= end && end <= buf.length);
-    const p: i32 = jsonSkipWs(buf, pos, end);
-    if (p < pos || p >= end) {
+    if (unlikely(pos >= end)) {
         return { kind: JsonTokenKind.Eof, start: end, end: end, next: end };
     }
-    const c: i32 = buf[p];
-    if (c === 123) {
-        return { kind: JsonTokenKind.LBrace, start: p, end: p + 1, next: p + 1 };
+    let p: i32 = pos;
+    let c: i32 = buf[p];
+    if (unlikely(c <= 32)) {
+        p = jsonSkipWs(buf, p, end);
+        if (p < pos || p >= end) {
+            return { kind: JsonTokenKind.Eof, start: end, end: end, next: end };
+        }
+        c = buf[p];
     }
-    if (c === 125) {
-        return { kind: JsonTokenKind.RBrace, start: p, end: p + 1, next: p + 1 };
-    }
-    if (c === 91) {
-        return { kind: JsonTokenKind.LBracket, start: p, end: p + 1, next: p + 1 };
-    }
-    if (c === 93) {
-        return { kind: JsonTokenKind.RBracket, start: p, end: p + 1, next: p + 1 };
+    if (c === 34) {
+        return jsonScanString(buf, p, end);
     }
     if (c === 58) {
         return { kind: JsonTokenKind.Colon, start: p, end: p + 1, next: p + 1 };
@@ -230,11 +236,20 @@ export function jsonNextToken(buf: In<Uint8Array>, pos: i32, end: i32): JsonToke
     if (c === 44) {
         return { kind: JsonTokenKind.Comma, start: p, end: p + 1, next: p + 1 };
     }
-    if (c === 34) {
-        return jsonScanString(buf, p, end);
+    if (c === 123) {
+        return { kind: JsonTokenKind.LBrace, start: p, end: p + 1, next: p + 1 };
     }
-    if (c === 45 || (c >= 48 && c <= 57)) {
+    if (c === 125) {
+        return { kind: JsonTokenKind.RBrace, start: p, end: p + 1, next: p + 1 };
+    }
+    if ((c >= 48 && c <= 57) || c === 45) {
         return jsonScanNumber(buf, p, end);
+    }
+    if (c === 91) {
+        return { kind: JsonTokenKind.LBracket, start: p, end: p + 1, next: p + 1 };
+    }
+    if (c === 93) {
+        return { kind: JsonTokenKind.RBracket, start: p, end: p + 1, next: p + 1 };
     }
     if (c === 116 || c === 102 || c === 110) {
         return jsonScanKeyword(buf, p, end);

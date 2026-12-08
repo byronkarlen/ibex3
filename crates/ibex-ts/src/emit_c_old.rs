@@ -762,7 +762,8 @@ pub(crate) fn stmts_may_trap_or_break(
             | Stmt::Return { .. }
             | Stmt::Fail { .. }
             | Stmt::Print { .. }
-            | Stmt::BinaryWrite { .. } => {
+            | Stmt::BinaryWrite { .. }
+            | Stmt::Sha256CompressBlock { .. } => {
                 return true;
             }
             Stmt::SimdStore {
@@ -1003,7 +1004,8 @@ fn collect_va_temps_stmts(stmts: &[Stmt], out: &mut Vec<(usize, Ty)>) {
                 collect_va_temps_expr(value, false, out);
             }
             Stmt::BinaryWrite { offset, value, .. }
-            | Stmt::SimdStore { index: offset, value, .. } => {
+            | Stmt::SimdStore { index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { src: value, offset, .. } => {
                 collect_va_temps_expr(offset, false, out);
                 collect_va_temps_expr(value, false, out);
             }

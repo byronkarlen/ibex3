@@ -53,10 +53,10 @@ node bench/go-vs-ibx/run-track2.mjs
 | Kernel | Before `.ibx.ts` | **After `.ibx.ts` (default)** | Delta | Frontier Go (same run) | vs Frontier Go | Build (Before -> After) |
 |---|---:|---:|---:|---:|---:|---:|
 | `k1-json-scan-fmt` | 5.93 ms | **3.79 ms** (p99 3.85 ms) | **-36.1%** | 3.32 ms | 0.88x (**10.84x** vs `encoding/json`) | 369 -> 366 ms |
-| `k2-frame-sha256` | 11.40 ms | **9.74 ms** (p99 9.94 ms) | **-14.5%** | 2.63 ms *(hw SHA-256)* | 0.27x | 221 -> 318 ms |
+| `k2-frame-sha256` | 11.40 ms | **2.48 ms** (p99 3.03 ms) | **-78.2% (4.60x)** | 3.02 ms *(hw SHA-256)* | **1.21x faster** *(ARMv8 `sha256CompressBlock`)* | 221 -> 234 ms |
 | `k3-physics-aos` | 9.50 ms | **9.34 ms** (p99 9.38 ms) | **-1.7%** | 5.39 ms | 0.58x *(matches pure C 9.41 ms)* | **1,683 -> 124 ms** |
 | `k4-dfa-router` | 6.01 ms | **5.03 ms** (p99 5.16 ms) | **-16.3%** | 5.22 ms | **1.04x faster** (**8.86x** vs `regexp`) | 132 -> 139 ms |
-| `k5-pool-map-churn` | 7.61 ms | **5.98 ms** (**p99 134 us**) | **-21.4%** | 9.55 ms (p99 303 us) | **1.60x faster** *(HalfSipHash-1-3)* | 206 -> 228 ms |
+| `k5-pool-map-churn` | 7.61 ms | **5.98 ms** (`5.35 ms` `ibx-fast`, **p99 130 us**) | **-21.4% / -29.7%** | 7.83–9.55 ms | **1.46–1.60x faster** *(HalfSipHash-1-3 default; `bsMapI32Fast*` opt-in)* | 206 -> 219–228 ms |
 | `k6-stencil-dsp` | 7.06 ms | **6.92 ms** (p99 7.07 ms) | **-2.0%** | 7.81 ms | **1.13x faster** | 168 -> 179 ms |
 
 ### Track 2 — Complete Mixed-Stack Applications (`--contracts=boundary`)

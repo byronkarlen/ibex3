@@ -481,7 +481,8 @@ fn local_root_escapes(
                 }
                 Stmt::IndexAssign { buf, index, value, .. }
                 | Stmt::BinaryWrite { buf, offset: index, value, .. }
-                | Stmt::SimdStore { buf, index, value, .. } => {
+                | Stmt::SimdStore { buf, index, value, .. }
+                | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                     if walk_expr(buf, func, types, global_roots, roots, mutated, ret_summaries, carries)
                         || walk_expr(index, func, types, global_roots, roots, mutated, ret_summaries, carries)
                         || walk_expr(value, func, types, global_roots, roots, mutated, ret_summaries, carries)

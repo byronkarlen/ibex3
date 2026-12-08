@@ -767,6 +767,7 @@ impl<'a> FnVerifier<'a> {
             | Stmt::IndexAssign { span, .. }
             | Stmt::BinaryWrite { span, .. }
             | Stmt::SimdStore { span, .. }
+            | Stmt::Sha256CompressBlock { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
             | Stmt::SwitchUnion { span, .. }
@@ -1050,6 +1051,41 @@ impl<'a> FnVerifier<'a> {
                             "",
                         );
                         self.emit_buf_residual("simd-bounds", "simd store", line, col, buf, index, w, &state);
+                    }
+                }
+                FlowOut::normal(state)
+            }
+            Stmt::Sha256CompressBlock { state: st_buf, src, offset, unchecked, span } => {
+                self.record_line_facts(*span, &state);
+                self.check_expr(st_buf, &mut state);
+                self.check_expr(src, &mut state);
+                self.check_expr(offset, &mut state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(*span);
+                    let zero = Expr::unbranded(Ty::I32, *span, ExprKind::LitI32(0));
+                    let st_ok = prove_binary_access(&state, st_buf, &zero, 8, self.vmap).is_some()
+                        || prove_farkas_or_2d_index(&self.facts, &state, st_buf, &zero, 8, self.vmap).is_some();
+                    let blk_reason = prove_binary_access(&state, src, offset, 64, self.vmap).or_else(|| {
+                        prove_farkas_or_2d_index(&self.facts, &state, src, offset, 64, self.vmap).map(|(r, c)| {
+                            if let Some(cert) = c {
+                                let lean = cert.to_lean_check_expr();
+                                self.farkas_certs.push(cert);
+                                lean
+                            } else {
+                                r
+                            }
+                        })
+                    });
+                    if st_ok && let Some(reason) = blk_reason {
+                        *unchecked = true;
+                        self.push_obligation("sha256-bounds", line, col, ObligationStatus::Proved, "sha256CompressBlock", &reason);
+                    } else {
+                        self.push_obligation("sha256-bounds", line, col, ObligationStatus::Residual, "sha256CompressBlock", "");
+                        if !st_ok {
+                            self.emit_buf_residual("sha256-bounds", "sha256CompressBlock state", line, col, st_buf, &zero, 8, &state);
+                        } else {
+                            self.emit_buf_residual("sha256-bounds", "sha256CompressBlock block", line, col, src, offset, 64, &state);
+                        }
                     }
                 }
                 FlowOut::normal(state)

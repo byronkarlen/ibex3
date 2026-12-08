@@ -601,13 +601,10 @@ fn canonical_stmt_rec(
             );
         }
         Stmt::SimdStore { kind, buf, index, value, .. } => {
-            let _ = write!(
-                out,
-                "simd_st_{kind:?}({},{},{})",
-                canonical_expr_rec(buf, func, module, visited),
-                canonical_expr_rec(index, func, module, visited),
-                canonical_expr_rec(value, func, module, visited)
-            );
+            let _ = write!(out, "simd_st_{kind:?}({},{},{})", canonical_expr_rec(buf, func, module, visited), canonical_expr_rec(index, func, module, visited), canonical_expr_rec(value, func, module, visited));
+        }
+        Stmt::Sha256CompressBlock { state, src, offset, .. } => {
+            let _ = write!(out, "sha256_blk({},{},{})", canonical_expr_rec(state, func, module, visited), canonical_expr_rec(src, func, module, visited), canonical_expr_rec(offset, func, module, visited));
         }
         Stmt::If { cond, then_body, else_body, .. } => {
             let _ = write!(out, "if({}){{", canonical_expr_rec(cond, func, module, visited));

@@ -72,6 +72,7 @@ pub(crate) struct UsedHelpers {
     pub fmt_write_json_str: bool,
     pub parse_f64: bool,
     pub simd: bool,
+    pub sha256: bool,
     pub bin_read_f64_be: bool,
     pub bin_write_u16_be: bool,
     pub bin_write_i16_be: bool,
@@ -425,6 +426,9 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     }
     if u.simd {
         out.push_str(crate::emit_c_simd::IBX_SIMD_JS);
+    }
+    if u.sha256 {
+        out.push_str(crate::emit_c_sha256::IBX_SHA256_JS);
     }
     emit_js_i64_helpers(&u.i64, out);
     for (idx, bytes) in byte_lits.iter().enumerate() {

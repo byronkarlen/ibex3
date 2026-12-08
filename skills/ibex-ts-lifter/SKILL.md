@@ -59,8 +59,8 @@ Bare `+`, `-`, `*` on integers are **exact-or-trap** (overflow fails `no-trap`).
   - `hash`: `fnv1a32`, `murmur3Mix32`, `flatMapI32*`, `hashMix*`, `stateHash*`
   - `json`: `JsonTokenKind`, `JsonToken`, `jsonNextToken`, `jsonSkipWs`, `jsonEscapedByteLen`, `writeJsonString`
   - `pool`: `ByteSpan`, `poolPushBytes`/`Slice`, `slotPoolInit`, `slotAlloc`, `slotFree`, `slotIsLive`
-  - `map`: `halfSipHash13*`, `bsMapI32Find`/`Insert`/`Delete`, `poolMapFind*`/`Insert`/`Delete`
-  - `crypto`: zero-alloc `sha256`/`sha256Range`, `hmacSha256`, `ctBytesEqRange`, `hexEncode`/`Decode`, `base64*`
+  - `map`: `halfSipHash13*`, `bsMapI32Find`/`Insert`/`Delete`, `bsMapI32FastFind`/`Insert`/`Delete` (trusted keys), `poolMapFind*`/`Insert`/`Delete`
+  - `crypto`: zero-alloc hardware-accelerated `sha256`/`sha256Range`, `hmacSha256`, `ctBytesEqRange`, `hexEncode`/`Decode`, `base64*`
   - `dfa`: `dfaRunRange`, `dfaMatch`, `dfaInitDead`, `dfaSetByte`/`Range`/`Bytes` (pairs with sealed `comptimeI32Table`)
 
 ## 5. Certification, DBM Idioms & Proof-Guided Repair Loop

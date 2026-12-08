@@ -223,7 +223,8 @@ fn stmts_have_direct_trap(stmts: &[Stmt], divisors: &BTreeMap<BufRef, Vec<u32>>)
                 }
             }
             Stmt::BinaryWrite { buf, offset, value, unchecked, .. }
-            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, unchecked, .. } => {
                 if !*unchecked
                     || expr_has_direct_trap(buf)
                     || expr_has_direct_trap(offset)
@@ -846,7 +847,8 @@ fn scan_atomic_stmts(
                 }
             }
             Stmt::BinaryWrite { buf, offset, value, unchecked, span, .. }
-            | Stmt::SimdStore { buf, index: offset, value, unchecked, span, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, span, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, unchecked, span, .. } => {
                 if scan_expr_atomic(buf, ctx, &mut written_so_far)
                     || scan_expr_atomic(offset, ctx, &mut written_so_far)
                     || scan_expr_atomic(value, ctx, &mut written_so_far)
@@ -1100,7 +1102,8 @@ fn stmts_write_param(stmts: &[Stmt], ctx: &AtomicCtx<'_>) -> bool {
                 }
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 if is_param_buf(buf, ctx.func, ctx.fn_roots)
                     || expr_writes_buf(buf, ctx)
                     || expr_writes_buf(offset, ctx)
@@ -1215,7 +1218,8 @@ pub(crate) fn scan_fn_direct_effects(
                 scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 if matches!(buf.kind, ExprKind::Global(_)) {
                     *has_impure_io_or_global = true;
                 }

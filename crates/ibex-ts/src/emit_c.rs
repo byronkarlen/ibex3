@@ -84,6 +84,9 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if crate::emit_c_simd::module_uses_simd(module) {
         out.push_str(crate::emit_c_simd::IBX_SIMD_H);
     }
+    if crate::emit_c_sha256::module_uses_sha256(module) {
+        out.push_str(crate::emit_c_sha256::IBX_SHA256_H);
+    }
     if uses_print_f64 {
         out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }
@@ -712,15 +715,11 @@ impl<'a> FnCEmitter<'a> {
                 let eff_unchecked = *unchecked && self.allow_unchecked();
                 self.emit_index_assign(buf, index, value, eff_unchecked);
             }
-            Stmt::SimdStore {
-                kind,
-                buf,
-                index,
-                value,
-                unchecked,
-                ..
-            } => {
+            Stmt::SimdStore { kind, buf, index, value, unchecked, .. } => {
                 self.emit_simd_store(*kind, buf, index, value, *unchecked);
+            }
+            Stmt::Sha256CompressBlock { state, src, offset, unchecked, .. } => {
+                self.emit_sha256_compress(state, src, offset, *unchecked);
             }
             Stmt::BinaryWrite {
                 kind,
@@ -790,15 +789,14 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
                 }
             }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                let c_val = self.eval_expr(cond);
+            Stmt::If { cond, then_body, else_body, .. } => {
+                let if_cond = match &cond.kind {
+                    ExprKind::Un { op: UnOp::Likely, arg } => format!("IBX_LIKELY(({}))", self.eval_expr(arg)),
+                    ExprKind::Un { op: UnOp::Unlikely, arg } => format!("IBX_UNLIKELY(({}))", self.eval_expr(arg)),
+                    _ => format!("({}) != 0", self.eval_expr(cond)),
+                };
                 self.write_indent();
-                let _ = writeln!(self.out, "if (({c_val}) != 0) {{");
+                let _ = writeln!(self.out, "if ({if_cond}) {{");
                 self.indent += 1;
                 self.emit_stmts(then_body);
                 self.indent -= 1;

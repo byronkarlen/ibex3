@@ -630,7 +630,7 @@ pub(crate) fn body_has_opaque_branch(stmts: &[Stmt]) -> bool {
             ExprKind::Bin { op: BinOp::And | BinOp::Or, left, right } => {
                 is_dbm_exact_cond(left) && is_dbm_exact_cond(right)
             }
-            ExprKind::Un { op: UnOp::Not, arg } => is_dbm_exact_cond(arg),
+            ExprKind::Un { op: UnOp::Not | UnOp::Likely | UnOp::Unlikely, arg } => is_dbm_exact_cond(arg),
             ExprKind::Bin {
                 op: BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
                 left,

@@ -51,6 +51,8 @@ pub(crate) fn pretty_ir_expr(e: &Expr, ctx: &PrettyCtx<'_>, unbrand_scalars: boo
             UnOp::Neg => format!("(-{})", pretty_ir_expr(arg, ctx, true)),
             UnOp::Not => format!("(!{})", pretty_ir_expr(arg, ctx, false)),
             UnOp::BitNot => format!("(~{})", pretty_ir_expr(arg, ctx, true)),
+            UnOp::Likely => format!("likely({})", pretty_ir_expr(arg, ctx, false)),
+            UnOp::Unlikely => format!("unlikely({})", pretty_ir_expr(arg, ctx, false)),
         },
         ExprKind::I53Bin { op, left, right, .. } => {
             let l = pretty_ir_expr(left, ctx, true);

@@ -92,6 +92,9 @@ fn stmts_uses_parse_f64(stmts: &[Stmt]) -> bool {
             }
             | Stmt::SimdStore {
                 buf, index, value, ..
+            }
+            | Stmt::Sha256CompressBlock {
+                state: buf, src: index, offset: value, ..
             } => {
                 if expr_uses_parse_f64(buf)
                     || expr_uses_parse_f64(index)

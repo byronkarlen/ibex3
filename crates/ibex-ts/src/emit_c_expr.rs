@@ -285,6 +285,8 @@ impl<'a> FnCEmitter<'a> {
                     }
                     UnOp::Not => format!("(!({a}))"),
                     UnOp::BitNot => format!("ibx_u32_to_i32(~(uint32_t)({a}))"),
+                    UnOp::Likely => format!("(IBX_LIKELY(({a})) ? 1u : 0u)"),
+                    UnOp::Unlikely => format!("(IBX_UNLIKELY(({a})) ? 1u : 0u)"),
                 }
             }
             ExprKind::Bin { op, left, right } => self.eval_bin(*op, left, right),

@@ -1,8 +1,5 @@
-// @ibex/std/crypto — Pure certified zero-allocation SHA-256, HMAC-SHA256, branchless compare,
-// Hex, and Base64/Base64url codecs (LLP 0020.019 §3.4).
-//
-// SHA-256 and HMAC-SHA256 use a 16-word rolling scalar message schedule (`w0..w15: u32`) with
-// ZERO `Uint32Array` scratch allocation and ZERO `BigInt`s across ALL 7 arms (C11, Wasm, JS, `.ibc`, Node).
+// @ibex/std/crypto — Certified zero-allocation SHA-256, HMAC-SHA256, branchless compare,
+// Hex, and Base64/Base64url codecs (LLP 0020.019 §3.4; hardware block compression via `sha256CompressBlock`).
 
 import {
     certify,
@@ -11,284 +8,25 @@ import {
     i32Table,
     invariant,
     requires,
+    sha256CompressBlock,
     u32,
-    u32Table,
     u8Table,
     type In,
+    type InOut,
     type Out,
-    type Value,
 } from "@ibex/prelude";
 
-const SHA256_K = u32Table([
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-]);
-
-type ShaState = Value<{
-    readonly h0: u32;
-    readonly h1: u32;
-    readonly h2: u32;
-    readonly h3: u32;
-    readonly h4: u32;
-    readonly h5: u32;
-    readonly h6: u32;
-    readonly h7: u32;
-}>;
-
-function rotr32(x: u32, n: u32): u32 {
+function shaInitState(st: InOut<Uint32Array>): void {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    requires(n >= u32(1) && n <= u32(31));
-    return (((x >>> n) | (x << ((u32(32) - n) >>> 0))) >>> 0);
-}
-
-function addU32(a: u32, b: u32): u32 {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    return (a + b) >>> 0;
-}
-
-function shaS0(x: u32): u32 {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    return u32((rotr32(x, u32(7)) ^ rotr32(x, u32(18)) ^ (x >>> u32(3))) >>> 0);
-}
-
-function shaS1(x: u32): u32 {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    return u32((rotr32(x, u32(17)) ^ rotr32(x, u32(19)) ^ (x >>> u32(10))) >>> 0);
-}
-
-function shaRoundStep(s: ShaState, w: u32, k: u32): ShaState {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    const bigS1: u32 = u32((rotr32(s.h4, u32(6)) ^ rotr32(s.h4, u32(11)) ^ rotr32(s.h4, u32(25))) >>> 0);
-    const ch: u32 = u32(((s.h4 & s.h5) ^ ((~s.h4 >>> 0) & s.h6)) >>> 0);
-    const t1: u32 = addU32(addU32(addU32(addU32(s.h7, bigS1), ch), k), w);
-    const bigS0: u32 = u32((rotr32(s.h0, u32(2)) ^ rotr32(s.h0, u32(13)) ^ rotr32(s.h0, u32(22))) >>> 0);
-    const maj: u32 = u32(((s.h0 & s.h1) ^ (s.h0 & s.h2) ^ (s.h1 & s.h2)) >>> 0);
-    const t2: u32 = addU32(bigS0, maj);
-    return {
-        h0: addU32(t1, t2),
-        h1: s.h0,
-        h2: s.h1,
-        h3: s.h2,
-        h4: addU32(s.h3, t1),
-        h5: s.h4,
-        h6: s.h5,
-        h7: s.h6,
-    };
-}
-
-function shaCompress16(
-    st: ShaState,
-    in0: u32, in1: u32, in2: u32, in3: u32,
-    in4: u32, in5: u32, in6: u32, in7: u32,
-    in8: u32, in9: u32, in10: u32, in11: u32,
-    in12: u32, in13: u32, in14: u32, in15: u32,
-): ShaState {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    let w0: u32 = in0; let w1: u32 = in1; let w2: u32 = in2; let w3: u32 = in3;
-    let w4: u32 = in4; let w5: u32 = in5; let w6: u32 = in6; let w7: u32 = in7;
-    let w8: u32 = in8; let w9: u32 = in9; let w10: u32 = in10; let w11: u32 = in11;
-    let w12: u32 = in12; let w13: u32 = in13; let w14: u32 = in14; let w15: u32 = in15;
-    let cur: ShaState = st;
-
-    for (let q: i32 = 0; q < 4; q++) {
-        if (q > 0) {
-            w0 = addU32(addU32(w0, shaS0(w1)), addU32(w9, shaS1(w14)));
-            w1 = addU32(addU32(w1, shaS0(w2)), addU32(w10, shaS1(w15)));
-            w2 = addU32(addU32(w2, shaS0(w3)), addU32(w11, shaS1(w0)));
-            w3 = addU32(addU32(w3, shaS0(w4)), addU32(w12, shaS1(w1)));
-            w4 = addU32(addU32(w4, shaS0(w5)), addU32(w13, shaS1(w2)));
-            w5 = addU32(addU32(w5, shaS0(w6)), addU32(w14, shaS1(w3)));
-            w6 = addU32(addU32(w6, shaS0(w7)), addU32(w15, shaS1(w4)));
-            w7 = addU32(addU32(w7, shaS0(w8)), addU32(w0, shaS1(w5)));
-            w8 = addU32(addU32(w8, shaS0(w9)), addU32(w1, shaS1(w6)));
-            w9 = addU32(addU32(w9, shaS0(w10)), addU32(w2, shaS1(w7)));
-            w10 = addU32(addU32(w10, shaS0(w11)), addU32(w3, shaS1(w8)));
-            w11 = addU32(addU32(w11, shaS0(w12)), addU32(w4, shaS1(w9)));
-            w12 = addU32(addU32(w12, shaS0(w13)), addU32(w5, shaS1(w10)));
-            w13 = addU32(addU32(w13, shaS0(w14)), addU32(w6, shaS1(w11)));
-            w14 = addU32(addU32(w14, shaS0(w15)), addU32(w7, shaS1(w12)));
-            w15 = addU32(addU32(w15, shaS0(w0)), addU32(w8, shaS1(w13)));
-        }
-        const kb: i32 = q * 16;
-        cur = shaRoundStep(cur, w0, SHA256_K[kb]);
-        cur = shaRoundStep(cur, w1, SHA256_K[kb + 1]);
-        cur = shaRoundStep(cur, w2, SHA256_K[kb + 2]);
-        cur = shaRoundStep(cur, w3, SHA256_K[kb + 3]);
-        cur = shaRoundStep(cur, w4, SHA256_K[kb + 4]);
-        cur = shaRoundStep(cur, w5, SHA256_K[kb + 5]);
-        cur = shaRoundStep(cur, w6, SHA256_K[kb + 6]);
-        cur = shaRoundStep(cur, w7, SHA256_K[kb + 7]);
-        cur = shaRoundStep(cur, w8, SHA256_K[kb + 8]);
-        cur = shaRoundStep(cur, w9, SHA256_K[kb + 9]);
-        cur = shaRoundStep(cur, w10, SHA256_K[kb + 10]);
-        cur = shaRoundStep(cur, w11, SHA256_K[kb + 11]);
-        cur = shaRoundStep(cur, w12, SHA256_K[kb + 12]);
-        cur = shaRoundStep(cur, w13, SHA256_K[kb + 13]);
-        cur = shaRoundStep(cur, w14, SHA256_K[kb + 14]);
-        cur = shaRoundStep(cur, w15, SHA256_K[kb + 15]);
-    }
-    return {
-        h0: addU32(st.h0, cur.h0),
-        h1: addU32(st.h1, cur.h1),
-        h2: addU32(st.h2, cur.h2),
-        h3: addU32(st.h3, cur.h3),
-        h4: addU32(st.h4, cur.h4),
-        h5: addU32(st.h5, cur.h5),
-        h6: addU32(st.h6, cur.h6),
-        h7: addU32(st.h7, cur.h7),
-    };
-}
-
-function shaInit(): ShaState {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    return {
-        h0: u32(0x6a09e667),
-        h1: u32(0xbb67ae85),
-        h2: u32(0x3c6ef372),
-        h3: u32(0xa54ff53a),
-        h4: u32(0x510e527f),
-        h5: u32(0x9b05688c),
-        h6: u32(0x1f83d9ab),
-        h7: u32(0x5be0cd19),
-    };
-}
-
-function readWordBePadded(
-    src: In<Uint8Array>,
-    base: i32,
-    end: i32,
-    wordIdx: i32,
-    putPad: boolean,
-): u32 {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    let acc: u32 = u32(0);
-    for (let j: i32 = 0; j < 4; j++) {
-        const pos: i32 = (base + wordIdx * 4 + j) | 0;
-        let b: u32 = u32(0);
-        if (pos >= 0 && pos < end && pos < src.length) {
-            b = u32(src[pos]);
-        } else if (putPad && pos === end) {
-            b = u32(0x80);
-        }
-        acc = u32(((acc << u32(8)) | b) >>> 0);
-    }
-    return acc;
-}
-
-/** Direct bounds-eliminated big-endian `u32` word load for full 64-byte SHA-256 blocks (`LLP 0020.025 §4.2`). */
-function readWordBeFast(src: In<Uint8Array>, off: i32): u32 {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    requires(0 <= off && off <= src.length - 4);
-    return u32(
-        ((u32(src[off]) << u32(24)) |
-            (u32(src[off + 1]) << u32(16)) |
-            (u32(src[off + 2]) << u32(8)) |
-            u32(src[off + 3])) >>>
-            0,
-    );
-}
-
-function shaFinalizeRange(
-    initState: ShaState,
-    prefixBytes: i32,
-    src: In<Uint8Array>,
-    start: i32,
-    end: i32,
-): ShaState {
-    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
-    let st: ShaState = initState;
-    if (start < 0 || start > end || end > src.length) {
-        return st;
-    }
-    let p: i32 = start;
-    // Process all full 64-byte blocks inside `src[start..end]` with direct unchecked word loads.
-    const limit: i32 = end - 64;
-    while (p <= limit) {
-        invariant(start <= p && p <= end);
-        decreases(end - p);
-        st = shaCompress16(
-            st,
-            readWordBeFast(src, p),
-            readWordBeFast(src, p + 4),
-            readWordBeFast(src, p + 8),
-            readWordBeFast(src, p + 12),
-            readWordBeFast(src, p + 16),
-            readWordBeFast(src, p + 20),
-            readWordBeFast(src, p + 24),
-            readWordBeFast(src, p + 28),
-            readWordBeFast(src, p + 32),
-            readWordBeFast(src, p + 36),
-            readWordBeFast(src, p + 40),
-            readWordBeFast(src, p + 44),
-            readWordBeFast(src, p + 48),
-            readWordBeFast(src, p + 52),
-            readWordBeFast(src, p + 56),
-            readWordBeFast(src, p + 60),
-        );
-        p = p + 64;
-    }
-
-    const rem: i32 = (end - p) | 0;
-    const msgLen: u32 = u32(((end - start) | 0) >>> 0);
-    const totalBytes: u32 = addU32(msgLen, u32(prefixBytes >>> 0));
-    const bitHi: u32 = u32(totalBytes >>> u32(29));
-    const bitLo: u32 = u32((totalBytes << u32(3)) >>> 0);
-
-    if (rem < 56) {
-        st = shaCompress16(
-            st,
-            readWordBePadded(src, p, end, 0, true),
-            readWordBePadded(src, p, end, 1, true),
-            readWordBePadded(src, p, end, 2, true),
-            readWordBePadded(src, p, end, 3, true),
-            readWordBePadded(src, p, end, 4, true),
-            readWordBePadded(src, p, end, 5, true),
-            readWordBePadded(src, p, end, 6, true),
-            readWordBePadded(src, p, end, 7, true),
-            readWordBePadded(src, p, end, 8, true),
-            readWordBePadded(src, p, end, 9, true),
-            readWordBePadded(src, p, end, 10, true),
-            readWordBePadded(src, p, end, 11, true),
-            readWordBePadded(src, p, end, 12, true),
-            readWordBePadded(src, p, end, 13, true),
-            bitHi,
-            bitLo,
-        );
-    } else {
-        st = shaCompress16(
-            st,
-            readWordBePadded(src, p, end, 0, true),
-            readWordBePadded(src, p, end, 1, true),
-            readWordBePadded(src, p, end, 2, true),
-            readWordBePadded(src, p, end, 3, true),
-            readWordBePadded(src, p, end, 4, true),
-            readWordBePadded(src, p, end, 5, true),
-            readWordBePadded(src, p, end, 6, true),
-            readWordBePadded(src, p, end, 7, true),
-            readWordBePadded(src, p, end, 8, true),
-            readWordBePadded(src, p, end, 9, true),
-            readWordBePadded(src, p, end, 10, true),
-            readWordBePadded(src, p, end, 11, true),
-            readWordBePadded(src, p, end, 12, true),
-            readWordBePadded(src, p, end, 13, true),
-            readWordBePadded(src, p, end, 14, true),
-            readWordBePadded(src, p, end, 15, true),
-        );
-        st = shaCompress16(
-            st,
-            u32(0), u32(0), u32(0), u32(0),
-            u32(0), u32(0), u32(0), u32(0),
-            u32(0), u32(0), u32(0), u32(0),
-            u32(0), u32(0), bitHi, bitLo,
-        );
-    }
-    return st;
+    requires(st.length >= 8);
+    st[0] = u32(0x6a09e667);
+    st[1] = u32(0xbb67ae85);
+    st[2] = u32(0x3c6ef372);
+    st[3] = u32(0xa54ff53a);
+    st[4] = u32(0x510e527f);
+    st[5] = u32(0x9b05688c);
+    st[6] = u32(0x1f83d9ab);
+    st[7] = u32(0x5be0cd19);
 }
 
 function writeWordBe(out: Out<Uint8Array>, off: i32, w: u32): void {
@@ -302,20 +40,71 @@ function writeWordBe(out: Out<Uint8Array>, off: i32, w: u32): void {
     out[off + 3] = i32(w & u32(0xff));
 }
 
-function writeShaState(out: Out<Uint8Array>, outOff: i32, st: ShaState): i32 {
+function writeShaState(out: Out<Uint8Array>, outOff: i32, st: In<Uint32Array>): i32 {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(st.length >= 8);
     if (outOff < 0 || outOff > out.length - 32) {
         return -1;
     }
-    writeWordBe(out, outOff, st.h0);
-    writeWordBe(out, outOff + 4, st.h1);
-    writeWordBe(out, outOff + 8, st.h2);
-    writeWordBe(out, outOff + 12, st.h3);
-    writeWordBe(out, outOff + 16, st.h4);
-    writeWordBe(out, outOff + 20, st.h5);
-    writeWordBe(out, outOff + 24, st.h6);
-    writeWordBe(out, outOff + 28, st.h7);
+    writeWordBe(out, outOff, st[0]);
+    writeWordBe(out, outOff + 4, st[1]);
+    writeWordBe(out, outOff + 8, st[2]);
+    writeWordBe(out, outOff + 12, st[3]);
+    writeWordBe(out, outOff + 16, st[4]);
+    writeWordBe(out, outOff + 20, st[5]);
+    writeWordBe(out, outOff + 24, st[6]);
+    writeWordBe(out, outOff + 28, st[7]);
     return (outOff + 32) | 0;
+}
+
+function shaFinalizeRange(
+    st: InOut<Uint32Array>,
+    prefixBytes: i32,
+    src: In<Uint8Array>,
+    start: i32,
+    end: i32,
+): void {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(st.length >= 8);
+    const blk = new Uint8Array(64);
+    if (start < 0 || start > end || end > src.length) {
+        return;
+    }
+    let p: i32 = start;
+    const limit: i32 = end - 64;
+    while (p <= limit) {
+        invariant(start <= p && p <= end);
+        decreases(end - p);
+        sha256CompressBlock(st, src, p);
+        p = p + 64;
+    }
+
+    const rem: i32 = (end - p) | 0;
+    if (rem < 0 || rem >= 64) {
+        return;
+    }
+    for (let i: i32 = 0; i < rem; i++) {
+        const idx: i32 = (p + i) | 0;
+        if (idx >= 0 && idx < src.length) {
+            blk[i] = src[idx];
+        }
+    }
+    blk[rem] = 0x80;
+
+    const msgLen: u32 = u32(((end - start) | 0) >>> 0);
+    const totalBytes: u32 = (msgLen + u32(prefixBytes >>> 0)) >>> 0;
+    const bitHi: u32 = u32(totalBytes >>> u32(29));
+    const bitLo: u32 = u32((totalBytes << u32(3)) >>> 0);
+
+    if (rem >= 56) {
+        sha256CompressBlock(st, blk, 0);
+        for (let i: i32 = 0; i < 56; i++) {
+            blk[i] = 0;
+        }
+    }
+    writeWordBe(blk, 56, bitHi);
+    writeWordBe(blk, 60, bitLo);
+    sha256CompressBlock(st, blk, 0);
 }
 
 /** Compute FIPS 180-4 SHA-256 over `src[start..end]` into `out[outOff..outOff+32]`.
@@ -328,10 +117,12 @@ export function sha256Range(
     outOff: i32,
 ): i32 {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    const st = new Uint32Array(8);
     if (start < 0 || start > end || end > src.length || outOff < 0 || outOff > out.length - 32) {
         return -1;
     }
-    const st: ShaState = shaFinalizeRange(shaInit(), 0, src, start, end);
+    shaInitState(st);
+    shaFinalizeRange(st, 0, src, start, end);
     return writeShaState(out, outOff, st);
 }
 
@@ -342,7 +133,7 @@ export function sha256(src: In<Uint8Array>, out: Out<Uint8Array>, outOff: i32): 
 }
 
 /** Compute RFC 2104 / RFC 4231 HMAC-SHA256 over `key[keyStart..keyEnd]` and `msg[msgStart..msgEnd]`
- * into `out[outOff..outOff+32]` with ZERO buffer allocation across all 7 arms. */
+ * into `out[outOff..outOff+32]` with ZERO heap allocation across all 7 arms. */
 export function hmacSha256(
     key: In<Uint8Array>,
     keyStart: i32,
@@ -354,6 +145,10 @@ export function hmacSha256(
     outOff: i32,
 ): i32 {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    const keyBuf = new Uint8Array(64);
+    const pad = new Uint8Array(64);
+    const st = new Uint32Array(8);
+    const outerBlk = new Uint8Array(64);
     if (
         keyStart < 0 || keyStart > keyEnd || keyEnd > key.length
         || msgStart < 0 || msgStart > msgEnd || msgEnd > msg.length
@@ -361,61 +156,39 @@ export function hmacSha256(
     ) {
         return -1;
     }
-    let k0: u32 = u32(0); let k1: u32 = u32(0); let k2: u32 = u32(0); let k3: u32 = u32(0);
-    let k4: u32 = u32(0); let k5: u32 = u32(0); let k6: u32 = u32(0); let k7: u32 = u32(0);
-    let k8: u32 = u32(0); let k9: u32 = u32(0); let k10: u32 = u32(0); let k11: u32 = u32(0);
-    let k12: u32 = u32(0); let k13: u32 = u32(0); let k14: u32 = u32(0); let k15: u32 = u32(0);
-
-    if (keyEnd - keyStart > 64) {
-        const kh: ShaState = shaFinalizeRange(shaInit(), 0, key, keyStart, keyEnd);
-        k0 = kh.h0; k1 = kh.h1; k2 = kh.h2; k3 = kh.h3;
-        k4 = kh.h4; k5 = kh.h5; k6 = kh.h6; k7 = kh.h7;
-    } else {
-        k0 = readWordBePadded(key, keyStart, keyEnd, 0, false);
-        k1 = readWordBePadded(key, keyStart, keyEnd, 1, false);
-        k2 = readWordBePadded(key, keyStart, keyEnd, 2, false);
-        k3 = readWordBePadded(key, keyStart, keyEnd, 3, false);
-        k4 = readWordBePadded(key, keyStart, keyEnd, 4, false);
-        k5 = readWordBePadded(key, keyStart, keyEnd, 5, false);
-        k6 = readWordBePadded(key, keyStart, keyEnd, 6, false);
-        k7 = readWordBePadded(key, keyStart, keyEnd, 7, false);
-        k8 = readWordBePadded(key, keyStart, keyEnd, 8, false);
-        k9 = readWordBePadded(key, keyStart, keyEnd, 9, false);
-        k10 = readWordBePadded(key, keyStart, keyEnd, 10, false);
-        k11 = readWordBePadded(key, keyStart, keyEnd, 11, false);
-        k12 = readWordBePadded(key, keyStart, keyEnd, 12, false);
-        k13 = readWordBePadded(key, keyStart, keyEnd, 13, false);
-        k14 = readWordBePadded(key, keyStart, keyEnd, 14, false);
-        k15 = readWordBePadded(key, keyStart, keyEnd, 15, false);
+    const keyLen: i32 = (keyEnd - keyStart) | 0;
+    if (keyLen > 64) {
+        shaInitState(st);
+        shaFinalizeRange(st, 0, key, keyStart, keyEnd);
+        writeShaState(keyBuf, 0, st);
+    } else if (keyLen > 0) {
+        for (let i: i32 = 0; i < keyLen; i++) {
+            const ki: i32 = (keyStart + i) | 0;
+            if (ki >= 0 && ki < key.length) {
+                keyBuf[i] = key[ki];
+            }
+        }
     }
 
-    const ipad: u32 = u32(0x36363636);
-    const opad: u32 = u32(0x5c5c5c5c);
-    const innerInit: ShaState = shaCompress16(
-        shaInit(),
-        u32((k0 ^ ipad) >>> 0), u32((k1 ^ ipad) >>> 0), u32((k2 ^ ipad) >>> 0), u32((k3 ^ ipad) >>> 0),
-        u32((k4 ^ ipad) >>> 0), u32((k5 ^ ipad) >>> 0), u32((k6 ^ ipad) >>> 0), u32((k7 ^ ipad) >>> 0),
-        u32((k8 ^ ipad) >>> 0), u32((k9 ^ ipad) >>> 0), u32((k10 ^ ipad) >>> 0), u32((k11 ^ ipad) >>> 0),
-        u32((k12 ^ ipad) >>> 0), u32((k13 ^ ipad) >>> 0), u32((k14 ^ ipad) >>> 0), u32((k15 ^ ipad) >>> 0),
-    );
-    const inner: ShaState = shaFinalizeRange(innerInit, 64, msg, msgStart, msgEnd);
-
-    const outerInit: ShaState = shaCompress16(
-        shaInit(),
-        u32((k0 ^ opad) >>> 0), u32((k1 ^ opad) >>> 0), u32((k2 ^ opad) >>> 0), u32((k3 ^ opad) >>> 0),
-        u32((k4 ^ opad) >>> 0), u32((k5 ^ opad) >>> 0), u32((k6 ^ opad) >>> 0), u32((k7 ^ opad) >>> 0),
-        u32((k8 ^ opad) >>> 0), u32((k9 ^ opad) >>> 0), u32((k10 ^ opad) >>> 0), u32((k11 ^ opad) >>> 0),
-        u32((k12 ^ opad) >>> 0), u32((k13 ^ opad) >>> 0), u32((k14 ^ opad) >>> 0), u32((k15 ^ opad) >>> 0),
-    );
+    for (let i: i32 = 0; i < 64; i++) {
+        pad[i] = keyBuf[i] ^ 0x36;
+    }
+    shaInitState(st);
+    sha256CompressBlock(st, pad, 0);
+    shaFinalizeRange(st, 64, msg, msgStart, msgEnd);
+    writeShaState(outerBlk, 0, st);
+    outerBlk[32] = 0x80;
     // Outer message is 64-byte opad block + 32-byte inner hash = 96 bytes = 768 bits.
-    const outer: ShaState = shaCompress16(
-        outerInit,
-        inner.h0, inner.h1, inner.h2, inner.h3,
-        inner.h4, inner.h5, inner.h6, inner.h7,
-        u32(0x80000000), u32(0), u32(0), u32(0),
-        u32(0), u32(0), u32(0), u32(768),
-    );
-    return writeShaState(out, outOff, outer);
+    writeWordBe(outerBlk, 56, u32(0));
+    writeWordBe(outerBlk, 60, u32(768));
+
+    for (let i: i32 = 0; i < 64; i++) {
+        pad[i] = keyBuf[i] ^ 0x5c;
+    }
+    shaInitState(st);
+    sha256CompressBlock(st, pad, 0);
+    sha256CompressBlock(st, outerBlk, 0);
+    return writeShaState(out, outOff, st);
 }
 
 /** Branchless full-length byte comparison (`a[aStart..aStart+len]` vs `b[bStart..bStart+len]`).

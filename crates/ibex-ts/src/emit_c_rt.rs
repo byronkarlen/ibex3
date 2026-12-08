@@ -250,12 +250,14 @@ _Static_assert((int32_t)(-2147483647 - 1) < 0, "ibex-ts requires two's-complemen
 #define IBX_NOINLINE __attribute__((noinline))
 #define IBX_FN static __attribute__((unused))
 #define IBX_CONST static const __attribute__((unused))
+#define IBX_LIKELY(x) __builtin_expect(!!(x), 1)
 #define IBX_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define IBX_INLINE static inline
 #define IBX_NOINLINE
 #define IBX_FN static
 #define IBX_CONST static const
+#define IBX_LIKELY(x) (x)
 #define IBX_UNLIKELY(x) (x)
 #endif
 

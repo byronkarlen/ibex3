@@ -478,7 +478,8 @@ fn stmts_use_buf_non_contract(stmts: &[Stmt], target: LocalId) -> bool {
             }
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 if expr_uses_buf(buf, target)
                     || expr_uses_buf(index, target)
                     || expr_uses_buf(value, target)
@@ -555,7 +556,8 @@ pub(crate) fn record_buf_uses_stmts(
             | Stmt::ExprStmt { expr: init, .. } => record_buf_uses_expr(init, out),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 record_buf_uses_expr(buf, out);
                 record_buf_uses_expr(index, out);
                 record_buf_uses_expr(value, out);

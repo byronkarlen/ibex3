@@ -168,7 +168,8 @@ fn collect_callees_stmts(stmts: &[crate::ir::Stmt], out: &mut Vec<usize>) {
                 collect_callees_expr(value, out);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 collect_callees_expr(buf, out);
                 collect_callees_expr(offset, out);
                 collect_callees_expr(value, out);

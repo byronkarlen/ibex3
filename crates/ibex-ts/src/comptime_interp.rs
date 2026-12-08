@@ -422,7 +422,10 @@ impl<'a> EvalEnv<'a> {
                 span: *span,
                 msg: format!("explicit fail: {}", msg.as_deref().unwrap_or("fail")),
             }),
-            Stmt::Print { span, .. } | Stmt::BinaryWrite { span, .. } | Stmt::SimdStore { span, .. } => {
+            Stmt::Print { span, .. }
+            | Stmt::BinaryWrite { span, .. }
+            | Stmt::SimdStore { span, .. }
+            | Stmt::Sha256CompressBlock { span, .. } => {
                 Err(EvalErr { span: *span, msg: "unsupported comptime statement".into() })
             }
         }
@@ -451,6 +454,7 @@ impl<'a> EvalEnv<'a> {
                 let v = self.eval_expr(arg, locals)?;
                 match op {
                     UnOp::Not => Ok(Val::Bool(!v.as_bool(e.span)?)),
+                    UnOp::Likely | UnOp::Unlikely => Ok(Val::Bool(v.as_bool(e.span)?)),
                     UnOp::BitNot => Ok(Val::I32(!(v.as_i64_wrap() as i32))),
                     UnOp::Neg => match e.ty {
                         Ty::F64 => Ok(Val::F64(canon_f64(-v.as_f64()))),

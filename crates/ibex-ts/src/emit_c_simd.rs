@@ -73,7 +73,8 @@ fn stmts_use_simd(stmts: &[Stmt]) -> bool {
         | Stmt::Contract { cond: e, .. } => expr_uses_simd(e),
         Stmt::Return { value: Some(e), .. } => expr_uses_simd(e),
         Stmt::IndexAssign { buf, index, value, .. }
-        | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+        | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
             expr_uses_simd(buf) || expr_uses_simd(index) || expr_uses_simd(value)
         }
         Stmt::Print { args, .. } => args.iter().any(expr_uses_simd),
@@ -163,7 +164,8 @@ fn stmts_use_f32x4(stmts: &[Stmt]) -> bool {
         | Stmt::Contract { cond: e, .. } => expr_uses_f32x4(e),
         Stmt::Return { value: Some(e), .. } => expr_uses_f32x4(e),
         Stmt::IndexAssign { buf, index, value, .. }
-        | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+        | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
             expr_uses_f32x4(buf) || expr_uses_f32x4(index) || expr_uses_f32x4(value)
         }
         Stmt::Print { args, .. } => args.iter().any(expr_uses_f32x4),

@@ -101,6 +101,18 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(value);
                 self.out.push_str(");\n");
             }
+            Stmt::Sha256CompressBlock { state, src, offset, .. } => {
+                self.used.trap = true;
+                self.used.sha256 = true;
+                self.write_indent();
+                self.out.push_str("__ibxSha256CompressBlock(");
+                self.emit_expr(state);
+                self.out.push_str(", ");
+                self.emit_expr(src);
+                self.out.push_str(", ");
+                self.emit_expr(offset);
+                self.out.push_str(");\n");
+            }
             Stmt::BinaryWrite {
                 kind,
                 buf,

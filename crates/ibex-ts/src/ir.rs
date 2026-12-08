@@ -321,6 +321,8 @@ pub enum UnOp {
     Neg,
     Not,
     BitNot,
+    Likely,
+    Unlikely,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1052,6 +1054,14 @@ pub enum Stmt {
         buf: Expr,
         index: Expr,
         value: Expr,
+        unchecked: bool,
+        span: u32,
+    },
+    /// Hardware-accelerated FIPS 180-4 SHA-256 64-byte block compression (`sha256CompressBlock`).
+    Sha256CompressBlock {
+        state: Expr,
+        src: Expr,
+        offset: Expr,
         unchecked: bool,
         span: u32,
     },

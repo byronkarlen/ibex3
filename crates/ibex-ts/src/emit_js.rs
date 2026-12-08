@@ -387,6 +387,7 @@ impl<'a> JsEmitter<'a> {
                     self.emit_expr_num(arg);
                     self.out.push(')');
                 }
+                UnOp::Likely | UnOp::Unlikely => self.emit_expr(arg),
             },
             ExprKind::Bin { op, left, right } => self.emit_bin(*op, left, right),
             ExprKind::I53Bin {

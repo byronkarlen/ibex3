@@ -142,7 +142,8 @@ fn count_discharged_in_stmts(stmts: &[Stmt]) -> usize {
                 n += count_discharged_in_expr(init);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-        | Stmt::SimdStore { buf, index: offset, value, .. } => {
+        | Stmt::SimdStore { buf, index: offset, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 n += count_discharged_in_expr(buf)
                     + count_discharged_in_expr(offset)
                     + count_discharged_in_expr(value);

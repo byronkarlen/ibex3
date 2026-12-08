@@ -234,6 +234,17 @@ fn check_out_stmts(
                 check_out_expr(module, index, out_params, roots, diags, func);
                 check_out_expr(module, value, out_params, roots, diags, func);
             }
+            Stmt::Sha256CompressBlock { state, src, offset, .. } => {
+                if let Some(p) = expr_out_param_root(state, out_params, roots) {
+                    emit_out_read_error(diags, func, p, state.span, "read-modify-write");
+                }
+                if let Some(p) = expr_out_param_root(src, out_params, roots) {
+                    emit_out_read_error(diags, func, p, src.span, "read from");
+                }
+                check_out_expr(module, state, out_params, roots, diags, func);
+                check_out_expr(module, src, out_params, roots, diags, func);
+                check_out_expr(module, offset, out_params, roots, diags, func);
+            }
             Stmt::If { cond, then_body, else_body, .. } => {
                 check_out_expr(module, cond, out_params, roots, diags, func);
                 check_out_stmts(module, then_body, out_params, roots, diags, func);

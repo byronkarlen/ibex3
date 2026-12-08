@@ -78,6 +78,7 @@ pub(crate) fn refine_cond(state: &Dbm, cond: &Expr, want_true: bool, vmap: &FnVa
             }
         }
         ExprKind::Un { op: UnOp::Not, arg } => refine_cond(state, arg, !want_true, vmap),
+        ExprKind::Un { op: UnOp::Likely | UnOp::Unlikely, arg } => refine_cond(state, arg, want_true, vmap),
         ExprKind::Bin {
             op: BinOp::And,
             left,

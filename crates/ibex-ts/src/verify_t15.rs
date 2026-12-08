@@ -460,6 +460,7 @@ pub(crate) fn verify_fn_finite_f64(func: &Function, assume_requires: bool) -> Ve
 fn refine_float_cond(cond: &Expr, want_true: bool, env: &mut BTreeMap<LocalId, FloatInterval>) {
     match &cond.kind {
         ExprKind::Un { op: UnOp::Not, arg } => refine_float_cond(arg, !want_true, env),
+        ExprKind::Un { op: UnOp::Likely | UnOp::Unlikely, arg } => refine_float_cond(arg, want_true, env),
         ExprKind::Bin { op: BinOp::And, left, right } if want_true => {
             refine_float_cond(left, true, env);
             refine_float_cond(right, true, env);
@@ -832,7 +833,8 @@ fn check_finite_stmts(
                 cur = Some(env);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 let _ = eval_finite_expr(buf, &env, violations, false);
                 let _ = eval_finite_expr(offset, &env, violations, false);
                 let _ = eval_finite_expr(value, &env, violations, false);

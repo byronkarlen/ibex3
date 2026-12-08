@@ -524,3 +524,269 @@ export function bumpFirst(buf: InOut<Int32Array>): i32 {
         "Wasm emit under Check must still reject old(buf) snapshots"
     );
 }
+
+#[test]
+fn sha256_hw_vs_scalar_oracle_and_soundness_rejections() {
+    let dir = tmp_v019_dir("sha256_hw");
+
+    // 1. Differential test: ARMv8 hardware SHA-256 vs `-DIBX_SHA256_SCALAR=1` pure C11 oracle
+    //    across 0, 55, 56, 63, 64, 65, 256, 1024 byte inputs + HMAC-SHA256 + fueled timeout!
+    let src = r#"
+import { certify, requires, type In, type Out, type i32 } from "@ibex/prelude";
+import { sha256Range, hmacSha256 } from "@ibex/std/crypto";
+
+export function hashOne(src: In<Uint8Array>, len: i32, out: Out<Uint8Array>): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(len >= 0 && len <= src.length && out.length >= 64);
+    const n1: i32 = sha256Range(src, 0, len, out, 0);
+    if (n1 < 0) return -1;
+    const n2: i32 = hmacSha256(src, 0, len > 20 ? 20 : len, src, 0, len, out, 32);
+    return n2;
+}
+"#;
+    let entry = dir.join("sha_hw.ibx.ts");
+    std::fs::write(&entry, src).expect("write sha_hw.ibx.ts");
+    let cm = crate::check_and_certify_path(&entry, false).unwrap_or_else(|e| {
+        panic!("sha_hw certify failed:\n{}", format_diagnostics_human(&e));
+    });
+    let c_lib = emit_c(
+        &cm.module,
+        &CEmitOptions {
+            emit_main: false,
+            contracts: ContractMode::Boundary,
+            ..Default::default()
+        },
+    );
+    assert!(c_lib.contains("IBX_SHA256_H"), "C11 must emit on-demand IBX_SHA256_H");
+    let fin_fn = extract_c_fn(&c_lib, "shaFinalizeRange(");
+    assert!(
+        !fin_fn.contains("IBX_TRAP_BOUNDS"),
+        "Boundary shaFinalizeRange must have zero bounds traps:\n{fin_fn}"
+    );
+    assert!(
+        !fin_fn.contains("ibx_budget"),
+        "Unfueled shaFinalizeRange must have zero ibx_budget checks:\n{fin_fn}"
+    );
+
+    let mut drv = c_lib;
+    drv.push_str(
+        r#"
+#include <stdio.h>
+int main(void) {
+    static uint8_t buf[1024];
+    for (int i = 0; i < 1024; i++) buf[i] = (uint8_t)((i * 73 + 19) & 0xff);
+    static const int lens[] = { 0, 1, 55, 56, 63, 64, 65, 128, 256, 1024 };
+    uint8_t out[64];
+    for (int k = 0; k < 10; k++) {
+        int32_t res = 0;
+        const char *msg = NULL;
+        uint32_t st = ibx_hashOne(buf, 1024u, lens[k], out, 64u, &res, &msg);
+        if (st != IBX_OK || res != 64) { printf("ERR %u %d\n", st, res); return 1; }
+        for (int b = 0; b < 64; b++) printf("%02x", out[b]);
+        printf("\n");
+    }
+    IbxBudget low = { 10u, 0u, NULL, NULL };
+    int32_t fres = 0;
+    const char *fmsg = NULL;
+    uint32_t fst = ibx_fueled_hashOne(buf, 1024u, 256, out, 64u, &low, &fres, &fmsg);
+    printf("FUEL=%u\n", fst);
+    return 0;
+}
+"#,
+    );
+    let c_path = dir.join("sha_drv.c");
+    std::fs::write(&c_path, &drv).expect("write sha_drv.c");
+    let bin_hw = dir.join("sha_hw_bin");
+    let bin_sc = dir.join("sha_sc_bin");
+
+    for (bin, extra) in [(&bin_hw, None), (&bin_sc, Some("-DIBX_SHA256_SCALAR=1"))] {
+        let mut cmd = Command::new("clang");
+        cmd.args([
+            "-std=c11",
+            "-pedantic-errors",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-ffp-contract=off",
+            "-fno-fast-math",
+        ]);
+        if let Some(flag) = extra {
+            cmd.arg(flag);
+        }
+        let cc = cmd.arg(&c_path).arg("-o").arg(bin).arg("-lm").output().expect("clang sha");
+        assert!(
+            cc.status.success(),
+            "clang sha ({extra:?}) failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+    }
+    let out_hw = Command::new(&bin_hw).output().expect("run hw");
+    let out_sc = Command::new(&bin_sc).output().expect("run scalar");
+    assert!(out_hw.status.success() && out_sc.status.success());
+    let s_hw = String::from_utf8_lossy(&out_hw.stdout);
+    let s_sc = String::from_utf8_lossy(&out_sc.stdout);
+    assert_eq!(s_hw, s_sc, "ARMv8 hardware SHA-256 must match ISO C11 scalar oracle bit-for-bit");
+    assert!(s_hw.contains("FUEL=9"), "fueled sha256CompressBlock must trap IBX_TRAP_TIMEOUT (9):\n{s_hw}");
+
+    // 2. Soundness rejections: In<Uint32Array> state -> IBX1040; Out<Uint32Array> state -> IBX1044;
+    //    Out<Uint8Array> src -> IBX1044; unproved bounds -> IBX2002.
+    let e_ro = check_and_certify(
+        "sha_ro.ibx.ts",
+        r#"
+import { sha256CompressBlock, type In } from "@ibex/prelude";
+export function bad(st: In<Uint32Array>, src: In<Uint8Array>): void { sha256CompressBlock(st, src, 0); }
+"#,
+        false,
+    )
+    .unwrap_err();
+    assert!(e_ro.iter().any(|d| d.code == "IBX1040"), "expected IBX1040: {e_ro:?}");
+
+    let e_out_st = check_and_certify(
+        "sha_out_st.ibx.ts",
+        r#"
+import { sha256CompressBlock, type In, type Out } from "@ibex/prelude";
+export function bad(st: Out<Uint32Array>, src: In<Uint8Array>): void { sha256CompressBlock(st, src, 0); }
+"#,
+        false,
+    )
+    .unwrap_err();
+    assert!(e_out_st.iter().any(|d| d.code == "IBX1044"), "expected IBX1044 on Out state: {e_out_st:?}");
+
+    let e_out_src = check_and_certify(
+        "sha_out_src.ibx.ts",
+        r#"
+import { sha256CompressBlock, type InOut, type Out } from "@ibex/prelude";
+export function bad(st: InOut<Uint32Array>, src: Out<Uint8Array>): void { sha256CompressBlock(st, src, 0); }
+"#,
+        false,
+    )
+    .unwrap_err();
+    assert!(e_out_src.iter().any(|d| d.code == "IBX1044"), "expected IBX1044 on Out src: {e_out_src:?}");
+
+    let e_oob = check_and_certify(
+        "sha_oob.ibx.ts",
+        r#"
+import { certify, sha256CompressBlock, type In, type InOut, type i32 } from "@ibex/prelude";
+export function bad(st: InOut<Uint32Array>, src: In<Uint8Array>, off: i32): void {
+    certify("bounds-eliminated");
+    sha256CompressBlock(st, src, off);
+}
+"#,
+        false,
+    )
+    .unwrap_err();
+    assert!(e_oob.iter().any(|d| d.code == "IBX2002"), "expected IBX2002 on unproved bounds: {e_oob:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn branch_hints_dbm_transparency_and_bs_map_fast_parity() {
+    let dir = tmp_v019_dir("hints_map");
+
+    // 1. `likely`/`unlikely` are transparent to DBM branch refinement and emit `IBX_LIKELY`/`IBX_UNLIKELY`.
+    let hint_src = r#"
+import { certify, likely, unlikely, type In, type i32 } from "@ibex/prelude";
+
+export function safeLoad(buf: In<Int32Array>, i: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    if (unlikely(i < 0 || i >= buf.length)) {
+        return -1;
+    }
+    if (likely(i >= 0 && i < buf.length)) {
+        return buf[i];
+    }
+    return 0;
+}
+"#;
+    let cm_h = check_and_certify("hints.ibx.ts", hint_src, false).unwrap_or_else(|e| {
+        panic!("hints certify failed:\n{}", format_diagnostics_human(&e));
+    });
+    let c_h = emit_c(&cm_h.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let fn_h = extract_c_fn(&c_h, "ibx_impl_nf_0_safeLoad(");
+    assert!(fn_h.contains("if (IBX_UNLIKELY("), "missing direct IBX_UNLIKELY:\n{fn_h}");
+    assert!(fn_h.contains("if (IBX_LIKELY("), "missing direct IBX_LIKELY:\n{fn_h}");
+    assert!(!fn_h.contains("IBX_TRAP_BOUNDS"), "DBM must refine through likely/unlikely:\n{fn_h}");
+
+    // 2. `bsMapI32Fast*` churn parity (C11 -O3 vs Compiled JS) + zero interior checks + zero umod!
+    let map_src = r#"
+import { certify, requires, type InOut, type i32, type u32 } from "@ibex/prelude";
+import { bsMapI32FastFind, bsMapI32FastInsert, bsMapI32FastDelete } from "@ibex/std/map";
+
+export function churnFast(keys: InOut<Int32Array>, vals: InOut<Int32Array>, states: InOut<Uint8Array>): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(keys.length === vals.length && keys.length === states.length && keys.length === 256);
+    const seed: u32 = (0x9e3779b9 >>> 0);
+    let acc: i32 = 0;
+    for (let i: i32 = 0; i < 160; i++) {
+        const k: i32 = ((i * 37) + 11) | 0;
+        const s: i32 = bsMapI32FastInsert(keys, vals, states, k, (i * 100) | 0, seed);
+        acc = (acc + s) | 0;
+    }
+    for (let i: i32 = 0; i < 160; i += 2) {
+        const k: i32 = ((i * 37) + 11) | 0;
+        if (bsMapI32FastDelete(keys, vals, states, k, seed)) {
+            acc = (acc + 7) | 0;
+        }
+    }
+    for (let i: i32 = 0; i < 160; i++) {
+        const k: i32 = ((i * 37) + 11) | 0;
+        const idx: i32 = bsMapI32FastFind(keys, states, k, seed);
+        if (idx >= 0 && idx < vals.length) {
+            acc = ((Math.imul(acc, 31) + vals[idx]) | 0);
+        } else {
+            acc = ((Math.imul(acc, 31) - 1) | 0);
+        }
+    }
+    return acc;
+}
+"#;
+    let map_path = dir.join("fast_map.ibx.ts");
+    std::fs::write(&map_path, map_src).expect("write fast_map.ibx.ts");
+    let cm_m = crate::check_and_certify_path(&map_path, false).unwrap_or_else(|e| {
+        panic!("fast_map certify failed:\n{}", format_diagnostics_human(&e));
+    });
+    let c_m = emit_c(&cm_m.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let find_fn = extract_c_fn(&c_m, "bsMapI32FastFind(");
+    assert!(!find_fn.contains("IBX_TRAP_BOUNDS") && !find_fn.contains("ibx_budget") && !find_fn.contains("ibx_umod"),
+        "bsMapI32FastFind must be check-free and umod-free:\n{find_fn}");
+
+    let mut drv = c_m;
+    drv.push_str(
+        r#"
+#include <stdio.h>
+int main(void) {
+    int32_t keys[256] = {0}, vals[256] = {0};
+    uint8_t states[256] = {0};
+    int32_t res = 0;
+    const char *msg = NULL;
+    uint32_t st = ibx_churnFast(keys, 256u, vals, 256u, states, 256u, &res, &msg);
+    printf("%u|%d\n", st, res);
+    return 0;
+}
+"#,
+    );
+    let bin = dir.join("fast_map_bin");
+    compile_c_to_binary(&drv, &bin, &CEmitOptions::default()).expect("compile fast_map");
+    let c_out = String::from_utf8_lossy(&Command::new(&bin).output().expect("run fast_map").stdout)
+        .trim()
+        .to_owned();
+
+    let js_m = emit_js(&cm_m.module, &JsEmitOptions { esm_exports: true, ..Default::default() });
+    std::fs::write(dir.join("fast_map.mjs"), &js_m).expect("write fast_map.mjs");
+    std::fs::write(
+        dir.join("run_js.mjs"),
+        "import { churnFast } from './fast_map.mjs';\nconsole.log('0|' + churnFast(new Int32Array(256), new Int32Array(256), new Uint8Array(256)));\n",
+    )
+    .expect("write run_js.mjs");
+    let js_out = String::from_utf8_lossy(
+        &Command::new("node").arg(dir.join("run_js.mjs")).output().expect("run node").stdout,
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(c_out, js_out, "bsMapI32Fast* C11 vs JS output mismatch!");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

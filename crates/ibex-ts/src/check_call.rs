@@ -535,6 +535,38 @@ impl Checker {
             return fa;
         }
 
+        // Branch-prediction hints (`likely(cond)` / `unlikely(cond)`).
+        if matches!(cname, "likely" | "unlikely") {
+            if c.arguments.len() != 1 {
+                self.diags.error(
+                    "IBX1010",
+                    span,
+                    format!("`{cname}(cond)` expects 1 argument"),
+                    "Branch-prediction hints take a single boolean condition.",
+                    format!("Call `{cname}(cond)`."),
+                );
+                return err_expr(span);
+            }
+            let arg = self.check_arg_v02(&c.arguments[0], Some(Ty::Bool), ctx);
+            self.expect_type(Ty::Bool, arg.ty, arg.span, cname);
+            let op = if cname == "likely" {
+                UnOp::Likely
+            } else {
+                UnOp::Unlikely
+            };
+            return Expr::unbranded(Ty::Bool, span, ExprKind::Un { op, arg: Box::new(arg) });
+        }
+        if cname == "sha256CompressBlock" {
+            self.diags.error(
+                "IBX1005",
+                span,
+                "`sha256CompressBlock(...)` returns `void` and must be used as a statement".to_owned(),
+                "In-place SHA-256 block compression cannot be nested inside an expression.",
+                "Write `sha256CompressBlock(state, src, offset);` as its own statement.",
+            );
+            return err_expr(span);
+        }
+
         // v0.12 portable fixed-width SIMD (`f32x4`, `i32x4`, `u8x16`).
         if let Some(sv) = self.try_check_simd_call(cname, c, ctx) {
             return sv;

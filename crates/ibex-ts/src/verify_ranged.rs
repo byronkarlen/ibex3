@@ -220,7 +220,8 @@ fn stmts_have_ranged_obligations(
                 || expr_has_ranged_obligations(module, value, summaries, include_runtime_checked)
         }
         Stmt::BinaryWrite { buf, offset, value, .. }
-        | Stmt::SimdStore { buf, index: offset, value, .. } => {
+        | Stmt::SimdStore { buf, index: offset, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
             expr_has_ranged_obligations(module, buf, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, offset, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, value, summaries, include_runtime_checked)

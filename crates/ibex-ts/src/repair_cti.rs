@@ -316,6 +316,7 @@ pub(crate) fn eval_expr_at_vertex(e: &Expr, vals: &[i128], vmap: &FnVarMap) -> O
                     }
                 }
                 UnOp::Not => Some(i128::from(a == 0)),
+                UnOp::Likely | UnOp::Unlikely => Some(i128::from(a != 0)),
             }
         }
         ExprKind::Cast { to, arg, mode } => {
@@ -457,6 +458,9 @@ pub(crate) fn eval_cond_at_vertex(e: &Expr, vals: &[i128], vmap: &FnVarMap) -> O
     match &e.kind {
         ExprKind::LitBool(b) => Some(*b),
         ExprKind::Un { op: UnOp::Not, arg } => eval_cond_at_vertex(arg, vals, vmap).map(|b| !b),
+        ExprKind::Un { op: UnOp::Likely | UnOp::Unlikely, arg } => {
+            eval_cond_at_vertex(arg, vals, vmap)
+        }
         ExprKind::Bin { op, left, right } => match op {
             BinOp::And => {
                 let l = eval_cond_at_vertex(left, vals, vmap)?;

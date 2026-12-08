@@ -109,6 +109,9 @@ pub(crate) fn is_reserved_intrinsic_name(name: &str) -> bool {
             | "result"
             | "forall"
             | "exists"
+            | "likely"
+            | "unlikely"
+            | "sha256CompressBlock"
     )
 }
 

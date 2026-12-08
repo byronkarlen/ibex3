@@ -328,7 +328,8 @@ impl<'a> RewriteCtx<'a> {
                     self.rewrite_expr(value);
                 }
                 Stmt::BinaryWrite { buf, offset, value, .. }
-                | Stmt::SimdStore { buf, index: offset, value, .. } => {
+                | Stmt::SimdStore { buf, index: offset, value, .. }
+                | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                     self.rewrite_expr(buf);
                     self.rewrite_expr(offset);
                     self.rewrite_expr(value);
@@ -600,7 +601,8 @@ fn remap_stmts(stmts: &mut [Stmt], map: &[Option<FnId>]) {
                 remap_expr(value, map);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 remap_expr(buf, map);
                 remap_expr(offset, map);
                 remap_expr(value, map);

@@ -80,7 +80,8 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                 scan_expr_alloc_calls(value, alloc, calls);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 scan_expr_alloc_calls(buf, alloc, calls);
                 scan_expr_alloc_calls(offset, alloc, calls);
                 scan_expr_alloc_calls(value, alloc, calls);
@@ -371,6 +372,12 @@ pub(crate) fn scan_loop_body(
                 }
                 scan_loop_expr(index, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
                 scan_loop_expr(value, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            }
+            Stmt::Sha256CompressBlock { state, src, offset, .. } => {
+                if let Some(b) = expr_buf_ref(state) { written_bufs.insert(b); read_bufs.insert(b); }
+                if let Some(b) = expr_buf_ref(src) { read_bufs.insert(b); }
+                *non_iv_indexed = true;
+                scan_loop_expr(offset, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
             }
             Stmt::BinaryWrite {
                 buf, offset, value, ..
@@ -724,7 +731,8 @@ pub(crate) fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: 
                 mark_unchecked_in_expr(value, iv, hoisted);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 mark_unchecked_in_expr(buf, iv, hoisted);
                 mark_unchecked_in_expr(offset, iv, hoisted);
                 mark_unchecked_in_expr(value, iv, hoisted);
@@ -918,7 +926,8 @@ pub(crate) fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
                 }
             }
             Stmt::BinaryWrite { buf, offset, value, unchecked, .. }
-            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, unchecked, .. } => {
                 if !*unchecked
                     || has_any_checked_indexing_expr(buf)
                     || has_any_checked_indexing_expr(offset)
@@ -1133,7 +1142,8 @@ pub(crate) fn scan_stmts_written_params(
                 scan_expr_written_params(value, params, written, forwards);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 if let ExprKind::Local(l) = buf.kind
                     && let Some(idx) = params.iter().position(|&p| p == l)
                 {
@@ -1314,7 +1324,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
     for s in stmts {
         let hit = match s {
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target) || expr_uses(value, target)
             }
             Stmt::IndexAssign { buf, index, value, unchecked, .. } => {

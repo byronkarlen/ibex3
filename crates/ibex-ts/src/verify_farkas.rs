@@ -543,6 +543,9 @@ impl LinFactStore {
         }
         match &cond.kind {
             ExprKind::Un { op: UnOp::Not, arg } => self.refine_cond(arg, !want_true, dbm, vmap),
+            ExprKind::Un { op: UnOp::Likely | UnOp::Unlikely, arg } => {
+                self.refine_cond(arg, want_true, dbm, vmap)
+            }
             ExprKind::Bin {
                 op: BinOp::And,
                 left,

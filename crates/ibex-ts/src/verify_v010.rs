@@ -164,6 +164,10 @@ pub(crate) fn sync_checked_brand_discharge(from: &[Stmt], to: &mut [Stmt]) {
             | (
                 Stmt::SimdStore { buf: fb, index: fi, value: fv, .. },
                 Stmt::SimdStore { buf: tb, index: ti, value: tv, .. },
+            )
+            | (
+                Stmt::Sha256CompressBlock { state: fb, src: fi, offset: fv, .. },
+                Stmt::Sha256CompressBlock { state: tb, src: ti, offset: tv, .. },
             ) => {
                 sync_checked_brand_expr(fb, tb);
                 sync_checked_brand_expr(fi, ti);
@@ -664,7 +668,8 @@ pub(crate) fn stmts_touch_global_va(stmts: &[Stmt]) -> bool {
         Stmt::Return { value: Some(v), .. } => expr_touches_global_va(v),
         Stmt::IndexAssign { buf, index, value, .. }
         | Stmt::BinaryWrite { buf, offset: index, value, .. }
-        | Stmt::SimdStore { buf, index, value, .. } => {
+        | Stmt::SimdStore { buf, index, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
             expr_touches_global_va(buf)
                 || expr_touches_global_va(index)
                 || expr_touches_global_va(value)
@@ -739,7 +744,8 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
             Stmt::ExprStmt { expr, .. } => collect_pushed_locals_expr(expr, out),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 collect_pushed_locals_expr(buf, out);
                 collect_pushed_locals_expr(index, out);
                 collect_pushed_locals_expr(value, out);
@@ -821,7 +827,8 @@ pub(crate) fn reset_runtime_unchecked_stmts(stmts: &mut [Stmt]) {
             Stmt::Return { value: Some(v), .. } => reset_runtime_unchecked_expr(v),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-        | Stmt::SimdStore { buf, index, value, .. } => {
+        | Stmt::SimdStore { buf, index, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 reset_runtime_unchecked_expr(buf);
                 reset_runtime_unchecked_expr(index);
                 reset_runtime_unchecked_expr(value);
@@ -1001,7 +1008,8 @@ pub(crate) fn taint_callees_in_stmts(stmts: &[Stmt], summaries: &mut [FnSummary]
             Stmt::Return { value: Some(v), .. } => taint_callees_in_expr(v, summaries),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-        | Stmt::SimdStore { buf, index, value, .. } => {
+        | Stmt::SimdStore { buf, index, value, .. }
+        | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 taint_callees_in_expr(buf, summaries);
                 taint_callees_in_expr(index, summaries);
                 taint_callees_in_expr(value, summaries);

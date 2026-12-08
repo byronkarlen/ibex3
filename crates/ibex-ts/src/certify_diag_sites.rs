@@ -132,6 +132,24 @@ fn collect_bounds_stmts(
                 collect_bounds_expr(module, meta, index, out, seen);
                 collect_bounds_expr(module, meta, value, out, seen);
             }
+            Stmt::Sha256CompressBlock { state, src, offset, unchecked, span } => {
+                if !*unchecked {
+                    let s = meta.expr(module, state);
+                    let b = meta.expr(module, src);
+                    let o = meta.expr(module, offset);
+                    push_unique_site(out, seen, SiteFinding {
+                        span: *span,
+                        category: "bounds",
+                        detail: format!("SHA-256 compress `{b}` at `{o}` into `{s}`"),
+                        why: format!("Could not prove `{s}.length >= 8 && 0 <= {o} && {o} <= {b}.length - 64`."),
+                        fix: format!("Guard `{s}.length >= 8 && {o} >= 0 && {b}.length >= 64 && {o} <= {b}.length - 64`."),
+                        goal: format!("8 <= {s}.length && 0 <= {o} && 64 <= {b}.length && {o} <= {b}.length - 64"),
+                    });
+                }
+                collect_bounds_expr(module, meta, state, out, seen);
+                collect_bounds_expr(module, meta, src, out, seen);
+                collect_bounds_expr(module, meta, offset, out, seen);
+            }
             Stmt::If { cond, then_body, else_body, .. } => {
                 collect_bounds_expr(module, meta, cond, out, seen);
                 collect_bounds_stmts(module, meta, then_body, out, seen);
@@ -525,6 +543,24 @@ fn collect_trap_stmts(
                 collect_trap_expr(module, meta, buf, out, seen);
                 collect_trap_expr(module, meta, index, out, seen);
                 collect_trap_expr(module, meta, value, out, seen);
+            }
+            Stmt::Sha256CompressBlock { state, src, offset, unchecked, span } => {
+                if !*unchecked {
+                    let s = meta.expr(module, state);
+                    let b = meta.expr(module, src);
+                    let o = meta.expr(module, offset);
+                    push_unique_site(out, seen, SiteFinding {
+                        span: *span,
+                        category: "bounds",
+                        detail: format!("unchecked SHA-256 compress `{b}` at `{o}` into `{s}`"),
+                        why: format!("Could not prove `{s}.length >= 8 && 0 <= {o} && {o} <= {b}.length - 64`."),
+                        fix: format!("Ensure `{s}.length >= 8 && 0 <= {o} && {o} <= {b}.length - 64`."),
+                        goal: format!("8 <= {s}.length && 0 <= {o} && 64 <= {b}.length && {o} <= {b}.length - 64"),
+                    });
+                }
+                collect_trap_expr(module, meta, state, out, seen);
+                collect_trap_expr(module, meta, src, out, seen);
+                collect_trap_expr(module, meta, offset, out, seen);
             }
             Stmt::Let { init, .. }
             | Stmt::Assign { value: init, .. }

@@ -55,6 +55,7 @@ mod emit_c_header;
 mod emit_c_old;
 mod emit_c_ops;
 mod emit_c_parse_f64;
+mod emit_c_sha256;
 mod emit_c_simd;
 pub mod emit_c_rt;
 mod emit_gen_sm;

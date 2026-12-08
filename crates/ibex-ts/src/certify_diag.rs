@@ -116,7 +116,8 @@ fn find_call_span_stmts(stmts: &[Stmt], target: FnId) -> Option<u32> {
             }
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 if let Some(sp) = find_call_span_expr(buf, target)
                     .or_else(|| find_call_span_expr(index, target))
                     .or_else(|| find_call_span_expr(value, target))
@@ -549,7 +550,8 @@ fn collect_alloc_stmts(
             | Stmt::Fail { code: e, .. } => collect_alloc_expr(e, true, is_recursive, out),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 collect_alloc_expr(buf, true, is_recursive, out);
                 collect_alloc_expr(index, true, is_recursive, out);
                 collect_alloc_expr(value, true, is_recursive, out);
@@ -796,7 +798,8 @@ fn find_first_math_transcendental(stmts: &[Stmt]) -> Option<(u32, &'static str)>
             | Stmt::Return { value: Some(e), .. } => in_expr(e),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 in_expr(buf).or_else(|| in_expr(index)).or_else(|| in_expr(value))
             }
             Stmt::If { cond, then_body, else_body, .. } => in_expr(cond)

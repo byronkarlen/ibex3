@@ -609,7 +609,8 @@ fn extract_requires_seeds(
                 | Stmt::Contract { cond: init, .. } => walk_cmp_expr(module, init, acc),
                 Stmt::IndexAssign { index, value, .. }
                 | Stmt::BinaryWrite { offset: index, value, .. }
-                | Stmt::SimdStore { index, value, .. } => {
+                | Stmt::SimdStore { index, value, .. }
+                | Stmt::Sha256CompressBlock { src: value, offset: index, .. } => {
                     walk_cmp_expr(module, index, acc);
                     walk_cmp_expr(module, value, acc);
                 }

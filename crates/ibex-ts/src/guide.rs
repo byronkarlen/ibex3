@@ -362,6 +362,7 @@ const GUIDE_PRELUDE: &str = r#"# Ibex TS `@ibex/prelude` Compact Reference (`--g
 ## Runtime Values & Intrinsics (import WITHOUT `type`)
 - **Casts & wrapping:** `i32(x)`, `u32(x)`, `i53(x)`, `i64(x)`, `u64(x)`, `f64(x)`, `i32Wrap(x)`, `u32Wrap(x)`, `i64Wrap(x)`, `u64Wrap(x)`, `i64AddWrap`/`SubWrap`/`MulWrap`, `u64AddWrap`/`SubWrap`/`MulWrap`, `u64Not`, `u64Rotl`/`Rotr`, `f64ToBits`/`f64FromBits`, `f32ToBits`/`f32FromBits`
 - **Integer div/mod & clamp:** `idiv`, `imod`, `udiv`, `umod`, `idiv53`, `imod53`, `clamp(x, lo, hi)`
+- **Branch hints & crypto primitive:** `likely(cond)`, `unlikely(cond)` (transparent to DBM; `__builtin_expect` in C11), `sha256CompressBlock(state, src, off)` (hardware ARMv8 SHA-256 / scalar fallback)
 - **Brands & refinements:** `brand<B>(x)`, `checkedBrand<B>(x, lo, hi)`, `unbrand(x)`
 - **Bytes & strings:** `bytes("lit")`, `asBytes(u8)`, `strSlice(buf, start, end)`, `matchBytes(src, KEYS)`, `matchBytesRange(buf, start, end, KEYS)`, `parseF64(buf, start, end)`
 - **Formatting:** `fmt(out, pos)\`...\``, `jsonFmt(out, pos)\`...\``, `writeBytes(out, off, src)`, `writeI32Dec(out, off, v)`, `writeU32Dec(out, off, v)`, `writeF64Dec(out, off, v)`, `writeJsonStr(out, off, src)`

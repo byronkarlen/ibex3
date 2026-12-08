@@ -35,7 +35,8 @@ impl<'a> AliasScanCtx<'a> {
                     self.scan_expr(value);
                 }
                 Stmt::BinaryWrite { buf, offset, value, span, .. }
-                | Stmt::SimdStore { buf, index: offset, value, span, .. } => {
+                | Stmt::SimdStore { buf, index: offset, value, span, .. }
+                | Stmt::Sha256CompressBlock { state: buf, src: value, offset, span, .. } => {
                     self.check_write(buf, *span);
                     self.scan_expr(buf);
                     self.scan_expr(offset);

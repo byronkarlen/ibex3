@@ -207,7 +207,8 @@ fn collect_stmts_fn_refs(stmts: &[Stmt], out: &mut Vec<FnId>) {
             Stmt::Assign { value, .. } => collect_expr_fn_refs(value, out),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 collect_expr_fn_refs(buf, out);
                 collect_expr_fn_refs(index, out);
                 collect_expr_fn_refs(value, out);
@@ -432,6 +433,9 @@ fn validate_comptime_stmts(
             }
             Stmt::SimdStore { span, .. } => {
                 reject_comptime(*span, "SIMD vector stores", diags);
+            }
+            Stmt::Sha256CompressBlock { span, .. } => {
+                reject_comptime(*span, "`sha256CompressBlock`", diags);
             }
         }
     }

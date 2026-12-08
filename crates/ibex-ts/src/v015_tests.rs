@@ -261,9 +261,9 @@ fn v015_std_crypto_and_dfa_certify_and_nist_rfc_7arm_parity() {
                 !js.contains("new Uint32Array(64)"),
                 "`@ibex/std/crypto` must use rolling 16-word scalar SHA-256 with zero JS scratch array:\n{js}"
             );
-            // Pillar 1B: Large `HEX_DEC`/`B64_*_DEC`/`SHA256_K` tables MUST use compact base64 encoding!
+            // Pillar 1B: Large `HEX_DEC`/`B64_*_DEC` tables MUST use compact base64 encoding!
             assert!(
-                js.contains("__ibxB64U32(") && js.contains("__ibxB64I32("),
+                js.contains("__ibxB64I32("),
                 "Large ConstTables (> 64B) must use compact base64 encoding in JS:\n{js}"
             );
         }

@@ -95,7 +95,8 @@ pub(crate) fn collect_direct_callees_stmts(stmts: &[Stmt], out: &mut BTreeSet<us
                 collect_direct_callees_expr(value, out);
             }
             Stmt::BinaryWrite { buf, offset, value, .. }
-            | Stmt::SimdStore { buf, index: offset, value, .. } => {
+            | Stmt::SimdStore { buf, index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: value, offset, .. } => {
                 collect_direct_callees_expr(buf, out);
                 collect_direct_callees_expr(offset, out);
                 collect_direct_callees_expr(value, out);
@@ -338,6 +339,7 @@ fn taint_contract_and_indirect_callees_stmts(stmts: &[Stmt], summaries: &mut [Fn
             | Stmt::IndexAssign { .. }
             | Stmt::BinaryWrite { .. }
             | Stmt::SimdStore { .. }
+            | Stmt::Sha256CompressBlock { .. }
             | Stmt::Return { .. }
             | Stmt::Break { .. }
             | Stmt::Continue { .. }
@@ -451,7 +453,8 @@ fn taint_fn_refs_stmts(stmts: &[Stmt], summaries: &mut [FnSummary]) {
             Stmt::Return { value: Some(v), .. } => taint_fn_refs_expr(v, summaries),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 taint_fn_refs_expr(buf, summaries);
                 taint_fn_refs_expr(index, summaries);
                 taint_fn_refs_expr(value, summaries);
@@ -1171,7 +1174,8 @@ fn collect_small_lits_stmts(stmts: &[Stmt], out: &mut BTreeSet<i128>) {
                 collect_small_lits_expr(value, out);
             }
             Stmt::BinaryWrite { offset, value, .. }
-            | Stmt::SimdStore { index: offset, value, .. } => {
+            | Stmt::SimdStore { index: offset, value, .. }
+            | Stmt::Sha256CompressBlock { src: value, offset, .. } => {
                 collect_small_lits_expr(offset, out);
                 collect_small_lits_expr(value, out);
             }

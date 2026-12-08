@@ -174,7 +174,8 @@ fn collect_refs_stmts(stmts: &[Stmt], fns: &mut Vec<FnId>, globs: &mut Vec<Globa
             Stmt::Return { value: Some(e), .. } => collect_refs_expr(e, fns, globs),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 collect_refs_expr(buf, fns, globs);
                 collect_refs_expr(index, fns, globs);
                 collect_refs_expr(value, fns, globs);
@@ -300,7 +301,8 @@ fn remap_stmts(stmts: &mut [Stmt], fn_map: &[Option<FnId>], g_map: &[Option<Glob
             Stmt::Return { value: Some(e), .. } => remap_expr(e, fn_map, g_map),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-            | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. }
+            | Stmt::Sha256CompressBlock { state: buf, src: index, offset: value, .. } => {
                 remap_expr(buf, fn_map, g_map);
                 remap_expr(index, fn_map, g_map);
                 remap_expr(value, fn_map, g_map);

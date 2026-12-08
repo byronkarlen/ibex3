@@ -1441,4 +1441,9 @@ declare function u8x16Eq(a: u8x16, b: u8x16): u8x16;
 declare function u8x16Lt(a: u8x16, b: u8x16): u8x16;
 declare function u8x16Select(mask: u8x16, a: u8x16, b: u8x16): u8x16;
 declare function u8x16Bitmask(v: u8x16): u32;
+/** Branch-prediction hints (identity in JS/Wasm; `__builtin_expect` in C11; transparent to DBM). */
+declare function likely(cond: boolean): boolean;
+declare function unlikely(cond: boolean): boolean;
+/** Compress one 64-byte big-endian block `src[offset..offset+64)` into FIPS 180-4 SHA-256 `state[0..8)`. */
+declare function sha256CompressBlock(state: Uint32Array | InOut<Uint32Array>, src: Uint8Array | In<Uint8Array> | InOut<Uint8Array> | BytesView | StrSlice, offset: IntIndex): void;
 "#;
