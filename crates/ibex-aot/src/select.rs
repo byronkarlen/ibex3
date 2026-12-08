@@ -935,6 +935,7 @@ pub fn plan_selective_aot(
     let source_file = view.debug_source_file();
 
     let mut fn_names = Vec::with_capacity(nf);
+    let mut fn_code_lens = Vec::with_capacity(nf);
     let mut weights = vec![0u64; nf];
     let mut candidate_mask = vec![false; nf];
     let mut matched_explicit = BTreeSet::new();
@@ -982,6 +983,7 @@ pub fn plan_selective_aot(
             weights[id] = loop_bonus + (meta.code_len as u64).max(1);
             candidate_mask[id] = eligible;
         }
+        fn_code_lens.push(meta.code_len as u64);
         fn_names.push(name);
     }
 
@@ -995,10 +997,49 @@ pub fn plan_selective_aot(
         })
         .unwrap_or_default();
 
+    let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
+    // Pre-cap oversized candidate sets (e.g. 500-frame `.cpuprofile`s under a 128 KiB cap)
+    // before the initial measurement compile using a conservative 4 B/bytecode-byte lower bound.
+    if let Some(cap) = budget_bytes {
+        let mut cands: Vec<usize> = (0..nf).filter(|&i| candidate_mask[i]).collect();
+        if cands.len() > 48 {
+            cands.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+            let max_cands = ((cap / 2048) as usize).clamp(48, 256);
+            let min_target = cap.saturating_mul(2);
+            let mut trimmed = vec![false; nf];
+            let mut accum_min = 0u64;
+            for (kept, &id) in cands.iter().enumerate() {
+                if kept >= max_cands || (kept >= 32 && accum_min >= min_target) {
+                    break;
+                }
+                trimmed[id] = true;
+                let est_min = fn_code_lens[id].saturating_mul(4).max(64);
+                if est_min <= cap {
+                    accum_min = accum_min.saturating_add(est_min);
+                }
+            }
+            candidate_mask = trimmed;
+        }
+    }
+
     let mut cand_emit = base_emit.clone();
     cand_emit.compile_mask = Some(candidate_mask.clone());
 
-    let measured_cand = measure_aot_object_text(ibc_bytes, compile_opts, &cand_emit)?;
+    let cand_count = candidate_mask.iter().filter(|&&b| b).count();
+    let measured_cand = if budget_bytes.is_some()
+        && cand_count > 24
+        && std::thread::available_parallelism().map_or(1, |n| n.get()) > 1
+    {
+        crate::measure_candidate_fn_sizes_parallel(
+            ibc_bytes,
+            compile_opts,
+            &cand_emit,
+            &candidate_mask,
+            &fn_code_lens,
+        )?
+    } else {
+        measure_aot_object_text(ibc_bytes, compile_opts, &cand_emit)?
+    };
     for (id, &is_cand) in candidate_mask.iter().enumerate() {
         if is_cand {
             let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
@@ -1011,7 +1052,6 @@ pub fn plan_selective_aot(
         }
     }
 
-    let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
     let mut final_mask = candidate_mask;
     let mut final_measured = measured_cand.clone();
 
@@ -1064,9 +1104,25 @@ pub fn plan_selective_aot(
                     continue;
                 }
             }
-            if let Some(dropped) = chosen_order.pop() {
+            let overshoot = m.total_text_bytes.saturating_sub(cap);
+            let max_drop = chosen_order.len().div_ceil(2);
+            let mut freed = 0u64;
+            let mut dropped_count = 0usize;
+            while freed < overshoot && dropped_count < max_drop {
+                let Some(dropped) = chosen_order.pop() else {
+                    break;
+                };
                 packed[dropped] = false;
-            } else {
+                dropped_count += 1;
+                freed = freed.saturating_add(
+                    m.fn_sizes
+                        .get(&(dropped as u32))
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1),
+                );
+            }
+            if dropped_count == 0 {
                 return Err(format!(
                     "AOT __TEXT budget exceeded: minimal AOT object requires {} bytes ({:.2} KiB), exceeding --aot-text-budget-kb {} ({} bytes)",
                     m.total_text_bytes,

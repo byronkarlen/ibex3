@@ -608,3 +608,77 @@ arr[0](100);
         "expected <anonymous> function at line0={line0} to be selected"
     );
 }
+
+#[test]
+fn plan_selective_aot_precaps_large_cpuprofile_and_respects_budget() {
+    let mut src = String::from("\"use strict\";\nlet acc = 0;\n");
+    for i in 0..80 {
+        src.push_str(&format!(
+            "function f{i}(x) {{ let s = x; for (let k = 0; k < 4; k++) s += (k * {i}) ^ 7; return s; }}\n"
+        ));
+    }
+    for i in 0..80 {
+        src.push_str(&format!("acc += f{i}({i});\n"));
+    }
+    let ibc = compile_js(&src);
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mut nodes = vec![
+        r#"{"id":1,"callFrame":{"functionName":"(root)","scriptId":"0","url":"","lineNumber":-1,"columnNumber":-1},"hitCount":0,"children":[2]}"#.to_owned(),
+    ];
+    let mut samples = Vec::new();
+    let mut deltas = Vec::new();
+    let mut next_id = 2u32;
+    for fid in 0..view.header.num_functions {
+        if fid == view.header.entry_func {
+            continue;
+        }
+        let meta = view.function_meta(fid).unwrap();
+        let name = view.string_to_rust(meta.name_str).unwrap_or_default();
+        if !name.starts_with('f') {
+            continue;
+        }
+        let idx: u64 = name[1..].parse().unwrap_or(0);
+        let line0 = view
+            .lookup_line(fid, 0)
+            .map_or(-1i64, |(l, _)| l as i64 - 1);
+        // Make f0..f4 dramatically hotter than f5..f79.
+        let weight = if idx < 5 { 10_000 - idx * 100 } else { 10 };
+        nodes.push(format!(
+            r#"{{"id":{next_id},"callFrame":{{"functionName":"{name}","scriptId":"1","url":"","lineNumber":{line0},"columnNumber":0}},"hitCount":1}}"#
+        ));
+        samples.push(next_id.to_string());
+        deltas.push(if deltas.is_empty() {
+            "0".to_owned()
+        } else {
+            weight.to_string()
+        });
+        next_id += 1;
+    }
+    let cpuprofile = format!(
+        r#"{{"nodes":[{}],"startTime":0,"endTime":100000,"samples":[{}],"timeDeltas":[{}]}}"#,
+        nodes.join(","),
+        samples.join(","),
+        deltas.join(",")
+    );
+    let manifest = parse_selection_manifest(&cpuprofile).unwrap();
+    let cap_kb = 48u64;
+    let report = plan_selective_aot(
+        &ibc,
+        Some(&manifest),
+        Some(cap_kb),
+        &CompileAotOptions::default(),
+        &EmitOptions::default(),
+    )
+    .expect("plan_selective_aot on 80-fn cpuprofile failed");
+    assert!(
+        report.total_text_bytes <= cap_kb * 1024,
+        "exceeded budget: {} > {}",
+        report.total_text_bytes,
+        cap_kb * 1024
+    );
+    // Hottest function f0 must be selected.
+    assert!(
+        report.entries.iter().any(|e| e.name == "f0" && e.compiled),
+        "expected hottest function f0 to be compiled"
+    );
+}

@@ -1093,6 +1093,61 @@ pub fn link_c_with_runtime(
     Ok(())
 }
 
+/// Measure per-function `.text` symbol sizes for `candidate_mask` in parallel across CPU cores
+/// by partitioning candidates (balanced by bytecode size) into independent shard `.o` compiles.
+/// Returns `total_text_bytes = u64::MAX` so callers always verify the final packed set in a single `.o`.
+pub(crate) fn measure_candidate_fn_sizes_parallel(
+    ibc_bytes: &[u8],
+    compile_opts: &CompileAotOptions,
+    base_emit: &EmitOptions,
+    candidate_mask: &[bool],
+    fn_code_lens: &[u64],
+) -> Result<select::MeasuredObjectText, String> {
+    let mut active: Vec<usize> = candidate_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| b.then_some(i))
+        .collect();
+    // Sort largest-first and deal snake-style across shards to balance Clang compile time.
+    active.sort_by(|&a, &b| fn_code_lens[b].cmp(&fn_code_lens[a]).then_with(|| a.cmp(&b)));
+    let max_threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 6);
+    let n_shards = (active.len() / 8).clamp(2, max_threads);
+    let nf = candidate_mask.len();
+    let mut shard_masks = vec![vec![false; nf]; n_shards];
+    for (idx, &fn_id) in active.iter().enumerate() {
+        let round = idx / n_shards;
+        let rem = idx % n_shards;
+        let shard = if round.is_multiple_of(2) { rem } else { n_shards - 1 - rem };
+        shard_masks[shard][fn_id] = true;
+    }
+    let results: Vec<std::sync::Mutex<Option<Result<select::MeasuredObjectText, String>>>> =
+        (0..n_shards).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for (si, mask) in shard_masks.into_iter().enumerate() {
+            let slot = &results[si];
+            scope.spawn(move || {
+                let mut emit = base_emit.clone();
+                emit.emit_main = false;
+                emit.compile_mask = Some(mask);
+                let res = select::measure_aot_object_text(ibc_bytes, compile_opts, &emit);
+                *slot.lock().unwrap() = Some(res);
+            });
+        }
+    });
+    let mut merged = select::MeasuredObjectText {
+        fn_sizes: std::collections::BTreeMap::new(),
+        other_text_bytes: 0,
+        total_text_bytes: u64::MAX,
+    };
+    for slot in results {
+        let m = slot.into_inner().unwrap().unwrap()?;
+        merged.fn_sizes.extend(m.fn_sizes);
+    }
+    Ok(merged)
+}
+
 /// Plan selective AOT (with optional manifest + absolute `__TEXT` KiB cap), compile the
 /// final standalone binary, and return the exact measured [`AotTextReport`].
 ///

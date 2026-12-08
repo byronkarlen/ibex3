@@ -49,7 +49,9 @@ Generalized `try_fast_split_latin1` to accelerate both `FastMatcher` and exact-e
   - `503` (`SetGeneratorProto`, `argc == 1`) -> `ibex_try_set_generator_proto_fast`
   - `572` (`AwaitPromiseThen`, `argc == 3`) -> `ibex_try_await_promise_pending_fast`
   - `250` (`Reflect.get`) and `574` (`Object.assign` spread) added to the `ibex_try_call_builtin_extra` arm.
-- **`<anonymous>` `.cpuprofile` matching (`crates/ibex-aot/src/select.rs`):** Fixed `is_anonymous_raw_name` to recognize `raw_name == "<anonymous>"` alongside `"<arrow>"` and empty names so anonymous functions in `.cpuprofile` manifests match by line number.
+- **`<anonymous>` `.cpuprofile` matching & fast large-profile planning (`crates/ibex-aot/src/select.rs`, `crates/ibex-aot/src/lib.rs`):**
+  - Fixed `is_anonymous_raw_name` to recognize `raw_name == "<anonymous>"` alongside `"<arrow>"` and empty names so anonymous functions in `.cpuprofile` manifests match by line number.
+  - Added weight-ordered candidate pre-capping (when `cand_count > 48` under a `__TEXT` budget), parallel snake-balanced sharded per-function size measurement (`measure_candidate_fn_sizes_parallel` when `cand_count > 24`), and bounded overshoot shedding (`ceil(len/2)` per step) while preserving exact single-object final budget verification—cutting `--aot-select <cpuprofile> --aot-text-budget-kb 128` compile time on `react-dom-ssr` (519-frame profile) from ~150 s to `21.9 s` (`edge-api-hono`: `21.3 s`, `prettier-format-js`: `40.0 s`).
 
 ---
 
