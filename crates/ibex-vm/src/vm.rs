@@ -259,6 +259,8 @@ pub struct Vm {
     pub(crate) kernel_aux_charged_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
+    /// Host-configurable floor for proactive `bound_callbacks` major-GC compaction.
+    pub(crate) callback_gc_threshold: usize,
     pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
     /// True if any module IC recorded a nursery holder or dynamic synthetic-proto shape since reset.
     pub(crate) ephemeral_pic_dirty: bool,
@@ -531,6 +533,7 @@ impl Vm {
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
             last_major_live_callbacks: 0,
+            callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
             ephemeral_pic_dirty: false,
             subsystems,
@@ -897,7 +900,10 @@ impl Vm {
         }
         // Proactively compact dead `BoundCallback` entries (e.g., settled Promise resolvers in
         // long-running async servers) before minor GC scans turn O(N^2) or aux growth trips OOM.
-        let cb_threshold = self.last_major_live_callbacks.saturating_mul(2).max(4096);
+        let cb_threshold = self
+            .last_major_live_callbacks
+            .saturating_mul(2)
+            .max(self.callback_gc_threshold);
         if self.roots.bound_callbacks.len() >= cb_threshold {
             let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
             if self.heap.collect_major(&mut self.roots).is_err() {
@@ -1130,6 +1136,47 @@ impl Vm {
     #[cfg(feature = "intl")]
     pub fn intl_cache_len(&self) -> (usize, usize) {
         self.intl_state.cache_len()
+    }
+
+    /// Tune the proactive `bound_callbacks` major-GC compaction threshold (clamped to `>= 1024`).
+    #[inline]
+    pub fn set_callback_gc_threshold(&mut self, threshold: usize) {
+        self.callback_gc_threshold = threshold.max(1024);
+    }
+
+    /// Host-triggered minor (nursery) GC between turns. Refuses execution while a JS frame is active.
+    pub fn collect_minor(&mut self) -> Result<(), VmError> {
+        if self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
+            return Err(VmError::Internal(
+                "cannot run explicit collect_minor while JS execution is active".into(),
+            ));
+        }
+        self.sync_heap_from_state();
+        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+        self.heap
+            .collect_minor(&mut self.roots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        self.after_gc_caches(prev_minor, prev_major);
+        self.sync_state_from_heap();
+        Ok(())
+    }
+
+    /// Host-triggered compacting major GC between turns (without clearing `WeakRef`s).
+    /// Refuses execution while a JS frame is active.
+    pub fn collect_major(&mut self) -> Result<(), VmError> {
+        if self.is_module_paused_or_active() || self.state.pad0 != crate::fuel::TURN_IDLE {
+            return Err(VmError::Internal(
+                "cannot run explicit collect_major while JS execution is active".into(),
+            ));
+        }
+        self.sync_heap_from_state();
+        let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+        self.heap
+            .collect_major(&mut self.roots)
+            .map_err(|_| VmError::OutOfMemory)?;
+        self.after_gc_caches(prev_minor, prev_major);
+        self.sync_state_from_heap();
+        Ok(())
     }
 
     /// Explicit deterministic between-turn `WeakRef` clearing checkpoint:

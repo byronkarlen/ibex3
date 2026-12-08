@@ -49,6 +49,9 @@ pub struct VmConfig {
     ///
     /// @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — optional 44 GiB hardware-guarded VA cage
     pub hardened_va_cage: bool,
+    /// Minimum `bound_callbacks` count before `alloc_gc` proactively triggers major GC compaction
+    /// (default `16_384`; raise for high-throughput async hosts that run explicit off-path GC).
+    pub callback_gc_threshold: usize,
 }
 
 impl Default for VmConfig {
@@ -63,6 +66,7 @@ impl Default for VmConfig {
             host_env: HostEnv::default(),
             external_natives: Vec::new(),
             hardened_va_cage: false,
+            callback_gc_threshold: 16_384,
         }
     }
 }

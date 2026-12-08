@@ -239,6 +239,7 @@ fn proactive_major_gc_reclaims_bound_callbacks_in_long_lived_async_realm() {
         .expect("compile");
     let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
         max_heap_bytes: 8 * 1024 * 1024,
+        callback_gc_threshold: 4096,
         ..Default::default()
     })
     .expect("Vm::new");
@@ -257,6 +258,10 @@ fn proactive_major_gc_reclaims_bound_callbacks_in_long_lived_async_realm() {
         vm.heap_stats().major_gc_count >= 1,
         "expected proactive major GC to run, got 0"
     );
+    let majors_before = vm.heap_stats().major_gc_count;
+    vm.collect_minor().expect("explicit collect_minor");
+    vm.collect_major().expect("explicit collect_major");
+    assert_eq!(vm.heap_stats().major_gc_count, majors_before + 1);
 }
 
 #[test]

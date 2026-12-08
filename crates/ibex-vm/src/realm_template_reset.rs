@@ -508,6 +508,7 @@ impl Vm {
                 console_state,
                 kernel_aux_charged_bytes,
                 last_major_live_callbacks,
+                callback_gc_threshold: _callback_gc_threshold_preserved,
                 bound_fn_fast: _bound_fn_fast_invalidated,
                 ephemeral_pic_dirty,
                 subsystems: _subsystems_preserved,
