@@ -257,6 +257,8 @@ pub struct Vm {
     pub console_state: crate::console::ConsoleState,
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
+    /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
+    pub(crate) last_major_live_callbacks: usize,
     pub(crate) bound_fn_fast: crate::callbacks::BoundFnFastTable,
     /// True if any module IC recorded a nursery holder or dynamic synthetic-proto shape since reset.
     pub(crate) ephemeral_pic_dirty: bool,
@@ -528,6 +530,7 @@ impl Vm {
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
+            last_major_live_callbacks: 0,
             bound_fn_fast: crate::callbacks::BoundFnFastTable::default(),
             ephemeral_pic_dirty: false,
             subsystems,
@@ -827,6 +830,10 @@ impl Vm {
             self.shapes.bump_proto_epoch();
             self.has_nursery_pic_holders.set(false);
             self.state.nursery_epoch_refs = 0;
+            self.last_major_live_callbacks = self.roots.bound_callbacks.len();
+            // Immediately release compacted `bound_callbacks` / `promise_settled` / `combinator_remaining`
+            // aux bytes back to `Heap` so long-lived realms stay strictly inside `max_heap_bytes`.
+            let _ = self.sync_kernel_aux_bytes();
         } else if self.heap.minor_gcs != prev_minor {
             if self.has_nursery_pic_holders.get() || self.state.nursery_epoch_refs != 0 {
                 self.shapes.bump_proto_epoch();
@@ -884,7 +891,39 @@ impl Vm {
     /// GC-safe allocation synchronized with `VmState`.
     pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        self.sync_atom_aux_bytes()?;
+        if !self.heap.is_poisoned() {
+            // Proactively compact dead `BoundCallback` entries (e.g., settled Promise resolvers in
+            // long-running async servers) before minor GC scans turn O(N^2) or aux growth trips OOM.
+            let cb_threshold = self.last_major_live_callbacks.saturating_mul(2).max(4096);
+            if self.roots.bound_callbacks.len() >= cb_threshold {
+                let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+                if self.heap.collect_major(&mut self.roots).is_err() {
+                    self.state.nursery_ptr = self.heap.nursery_ptr;
+                    if self.heap.is_poisoned() {
+                        self.state.nursery_end = self.heap.nursery_ptr;
+                    }
+                    return Err(OutOfMemory);
+                }
+                self.after_gc_caches(prev_minor, prev_major);
+            }
+        }
+        if self.sync_atom_aux_bytes().is_err() {
+            if !self.heap.is_poisoned() {
+                self.state.status = crate::abi::DISPATCH_OK;
+                let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+                if self.heap.collect_major(&mut self.roots).is_err() {
+                    self.state.nursery_ptr = self.heap.nursery_ptr;
+                    if self.heap.is_poisoned() {
+                        self.state.nursery_end = self.heap.nursery_ptr;
+                    }
+                    return Err(OutOfMemory);
+                }
+                self.after_gc_caches(prev_minor, prev_major);
+                self.sync_atom_aux_bytes()?;
+            } else {
+                return Err(OutOfMemory);
+            }
+        }
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = self
             .heap
@@ -1104,6 +1143,8 @@ impl Vm {
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
         self.shapes.bump_proto_epoch();
+        self.last_major_live_callbacks = self.roots.bound_callbacks.len();
+        let _ = self.sync_kernel_aux_bytes();
         self.sync_state_from_heap();
         Ok(cleared)
     }

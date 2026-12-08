@@ -243,12 +243,12 @@ impl MajorCallbackGc {
             *settled = core::mem::take(&mut self.old_settled);
             *counters = core::mem::take(&mut self.old_counters);
         }
-        self.old_callbacks.clear();
-        self.cb_remap.clear();
-        self.old_settled.clear();
-        self.settled_remap.clear();
-        self.old_counters.clear();
-        self.counter_remap.clear();
+        self.old_callbacks = Vec::new();
+        self.cb_remap = Vec::new();
+        self.old_settled = Vec::new();
+        self.settled_remap = Vec::new();
+        self.old_counters = Vec::new();
+        self.counter_remap = Vec::new();
     }
 }
 
@@ -337,9 +337,11 @@ impl crate::vm::Vm {
             || (!self.roots.bound_callbacks.is_empty() && self.bound_fn_fast.gc_epoch != gc_epoch)
         {
             self.bound_fn_fast.entries.clear();
-            self.bound_fn_fast
-                .entries
-                .reserve(self.roots.bound_callbacks.len());
+            let need = self.roots.bound_callbacks.len();
+            if self.bound_fn_fast.entries.capacity() > need.saturating_mul(4).max(1024) {
+                self.bound_fn_fast.entries.shrink_to(need.max(256));
+            }
+            self.bound_fn_fast.entries.reserve(need);
             for cb in &self.roots.bound_callbacks {
                 self.bound_fn_fast
                     .entries

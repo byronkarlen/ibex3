@@ -214,3 +214,47 @@ fn gc_stress_descriptor_slow_by_val_and_exception_rooting() {
         r#"{"dObj":42,"dArr":20,"dRe":0,"reErr":"true:re-boom","getKeyErr":"true:get-boom","putKeyErr":"true:put-boom","compRes":99,"accVal":101,"seen":101,"roThrew":true,"roVal":5}"#
     );
 }
+
+#[test]
+fn proactive_major_gc_reclaims_bound_callbacks_in_long_lived_async_realm() {
+    // Regression: a long-lived async realm creating tens of thousands of short-lived Promises
+    // and Promise.all combinators inside a tight 8 MiB max_heap_bytes must compact dead
+    // BoundCallback entries and release kernel_aux_charged_bytes instead of turning minor GC
+    // O(N^2) or latching OOM before major GC runs.
+    let src = r#"
+        async function work(i) {
+            const p = new Promise((resolve) => resolve({ idx: i, tag: "req-" + i }));
+            const arr = await Promise.all([p, Promise.resolve(i + 1), Promise.resolve(i + 2)]);
+            return arr[0].idx + arr[1] + arr[2];
+        }
+        let sum = 0;
+        (async () => {
+            for (let i = 0; i < 6000; i++) {
+                sum += await work(i);
+            }
+            globalThis.__done = sum;
+        })();
+    "#;
+    let ibc = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::default())
+        .expect("compile");
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+        max_heap_bytes: 8 * 1024 * 1024,
+        ..Default::default()
+    })
+    .expect("Vm::new");
+    vm.run_module(ibc).expect("run_module must not OOM");
+    vm.drain_microtasks().expect("drain_microtasks must not OOM");
+
+    let expected: i64 = (0..6000i64).map(|i| i + (i + 1) + (i + 2)).sum();
+    let got = vm.get_global("__done").as_f64().expect("__done number") as i64;
+    assert_eq!(got, expected);
+    assert!(
+        vm.roots.bound_callbacks.len() < 8192,
+        "bound_callbacks should be compacted by major GC, got {}",
+        vm.roots.bound_callbacks.len()
+    );
+    assert!(
+        vm.heap_stats().major_gc_count >= 1,
+        "expected proactive major GC to run, got 0"
+    );
+}
