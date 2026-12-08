@@ -513,7 +513,7 @@ function __ibxCheckDisjoint(a, b) {
 function __ibxMakeTrap(code, msg) {
   const text = msg || ("ibex-ts trap (" + code + ")");
   switch (code) {
-    case 1: case 2: case 4: case 5: case 6: case 7: case 11:
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 11: case 12:
       return new RangeError(text);
     default:
       return new Error(text);

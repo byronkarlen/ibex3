@@ -429,6 +429,11 @@ impl Checker {
             );
         }
 
+        // Recognize zero-copy `StructView<Row>` members (`view.length`, `view.byteLength`, `view.stride`, `view[i].field`).
+        if let Some(sv_expr) = self.try_check_struct_view_member(m, ctx) {
+            return sv_expr;
+        }
+
         // Recognize zero-copy `slab[i].field`!
         if let Expression::ComputedMemberExpression(cm) = &m.object
             && let Expression::Identifier(sid_id) = &cm.object
@@ -631,6 +636,9 @@ impl Checker {
     }
 
     pub(crate) fn check_computed_member(&mut self, m: &ComputedMemberExpression<'_>, ctx: &mut FnCtx) -> Expr {
+        if let Some(err) = self.try_reject_bare_struct_view_index(m, ctx) {
+            return err;
+        }
         let span = m.span.start;
         let buf = self.check_expr(&m.object, None, ctx);
         let elem_ty = match buf.ty {

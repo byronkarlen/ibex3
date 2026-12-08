@@ -52,14 +52,40 @@ impl Checker {
                         BindingPattern::BindingIdentifier(id) => {
                             let name = id.name.to_string();
                             let sym = self.interner.intern(&name);
-                            // Compile-time `const LAYOUT = [...] as const` slab layout descriptor (LLP 0020.007 §2.5).
-                            if is_const
-                                && crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
-                                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
-                            {
-                                if let Some(scope) = ctx.slab_layouts.last_mut() {
-                                    scope.insert(sym, entries);
+                            // Compile-time `const LAYOUT = [...] as const` slab / StructView layout descriptor.
+                            if is_const {
+                                let mut matched_layout = false;
+                                if crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
+                                    && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+                                {
+                                    if let Some(scope) = ctx.slab_layouts.last_mut() {
+                                        scope.insert(sym, entries);
+                                    }
+                                    matched_layout = true;
                                 }
+                                if crate::check_struct_view::is_struct_view_layout_type_ann(d.type_annotation.as_deref())
+                                    && let Some(entries) = crate::check_struct_view::try_parse_struct_view_layout_literal(init_ast)
+                                {
+                                    if let Some(scope) = ctx.struct_view_layouts.last_mut() {
+                                        scope.insert(sym, entries);
+                                    }
+                                    matched_layout = true;
+                                }
+                                if matched_layout {
+                                    continue;
+                                }
+                            }
+                            // Zero-copy mutable `StructView<Row>`: `const view = openStructView<Row>(buf, LAYOUT)` (`LLP 0020.015 §2`).
+                            if self.try_match_open_struct_view(
+                                sym,
+                                &name,
+                                is_const,
+                                d.type_annotation.as_deref(),
+                                init_ast,
+                                d.span.start,
+                                ctx,
+                                out,
+                            ) {
                                 continue;
                             }
                             let declared = d

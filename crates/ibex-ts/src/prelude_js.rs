@@ -843,4 +843,111 @@ export function u8x16Eq(a, b) { const r = new Uint8Array(16); for (let k = 0; k 
 export function u8x16Lt(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] < b[k] ? 255 : 0; return r; }
 export function u8x16Select(m, a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = ((m[k] & a[k]) | ((~m[k]) & b[k])) & 255; return r; }
 export function u8x16Bitmask(v) { let m = 0; for (let k = 0; k < 16; k++) m |= ((v[k] >>> 7) & 1) << k; return m >>> 0; }
+
+function _svKindSpec(kind) {
+  switch (kind) {
+    case "bool": case "i8": case "u8": return [1, 1];
+    case "i16": case "u16": return [2, 2];
+    case "i32": case "u32": case "f32": return [4, 4];
+    case "i64": case "u64": case "f64": return [8, 8];
+    default: _trap("openStructView: unsupported field kind " + kind);
+  }
+}
+function _buildStructView(buf, layout, packed) {
+  if (!(buf instanceof Uint8Array)) _trap("openStructView: expected Uint8Array");
+  if (!Array.isArray(layout) || layout.length === 0) _trap("openStructView: non-empty layout required");
+  let off = 0, maxAlign = 1;
+  const fields = [];
+  const covered = [];
+  for (const ent of layout) {
+    const [name, kind] = ent;
+    const [w, nat] = _svKindSpec(kind);
+    const al = packed ? 1 : nat;
+    off = (off + al - 1) & ~(al - 1);
+    if (al > maxAlign) maxAlign = al;
+    covered.push([off, off + w]);
+    fields.push({ name, kind, off });
+    off += w;
+  }
+  const stride = packed ? off : ((off + maxAlign - 1) & ~(maxAlign - 1));
+  if (stride <= 0 || (buf.byteLength % stride) !== 0) {
+    _trap("StructView byteLength must be a multiple of row stride");
+  }
+  const padOffsets = [];
+  for (let b = 0; b < stride; b++) {
+    let hit = false;
+    for (const [lo, hi] of covered) { if (b >= lo && b < hi) { hit = true; break; } }
+    if (!hit) padOffsets.push(b);
+  }
+  const length = (buf.byteLength / stride) | 0;
+  const byName = Object.create(null);
+  for (const f of fields) byName[f.name] = f;
+  function readF(base, f) {
+    const o = base + f.off;
+    switch (f.kind) {
+      case "bool": return buf[o] !== 0;
+      case "i8": return (buf[o] << 24) >> 24;
+      case "u8": return buf[o] >>> 0;
+      case "i16": return readI16LE(buf, o);
+      case "u16": return readU16LE(buf, o) >>> 0;
+      case "i32": return readI32LE(buf, o);
+      case "u32": return readU32LE(buf, o);
+      case "f32": return readF32LE(buf, o);
+      case "i64": return readI64LE(buf, o);
+      case "u64": return readU64LE(buf, o);
+      case "f64": return readF64LE(buf, o);
+    }
+  }
+  function writeF(base, f, v) {
+    const o = base + f.off;
+    switch (f.kind) {
+      case "bool": buf[o] = v ? 1 : 0; return;
+      case "i8": case "u8": buf[o] = v & 255; return;
+      case "i16": writeI16LE(buf, o, v); return;
+      case "u16": writeU16LE(buf, o, v | 0); return;
+      case "i32": writeI32LE(buf, o, v); return;
+      case "u32": writeU32LE(buf, o, v); return;
+      case "f32": writeF32LE(buf, o, v); return;
+      case "i64": writeI64LE(buf, o, v); return;
+      case "u64": writeU64LE(buf, o, v); return;
+      case "f64": writeF64LE(buf, o, v); return;
+    }
+  }
+  function chkRow(i) {
+    if (!Number.isInteger(i) || i < 0 || i >= length) _trap("index out of bounds");
+    return i * stride;
+  }
+  const target = {
+    length,
+    byteLength: buf.byteLength,
+    stride,
+    get(i) {
+      const base = chkRow(i);
+      const row = {};
+      for (const f of fields) row[f.name] = readF(base, f);
+      return row;
+    },
+    set(i, row) {
+      const base = chkRow(i);
+      for (const po of padOffsets) buf[base + po] = 0;
+      for (const f of fields) writeF(base, f, row[f.name]);
+    },
+  };
+  return new Proxy(target, {
+    get(t, prop) {
+      if (typeof prop === "string" && prop in t) return t[prop];
+      const idx = typeof prop === "string" && /^\d+$/.test(prop) ? Number(prop) : Number(prop);
+      if (typeof prop === "string" && /^-?\d+$/.test(prop)) {
+        const base = chkRow(idx);
+        return new Proxy({}, {
+          get(_, fk) { const f = byName[fk]; if (!f) return undefined; return readF(base, f); },
+          set(_, fk, val) { const f = byName[fk]; if (!f) _trap("unknown StructView field"); writeF(base, f, val); return true; },
+        });
+      }
+      return t[prop];
+    },
+  });
+}
+export function openStructView(buf, layout) { return _buildStructView(buf, layout, false); }
+export function openPackedStructView(buf, layout) { return _buildStructView(buf, layout, true); }
 "#;

@@ -353,6 +353,16 @@ impl Checker {
                     "Ranged" => self.resolve_ranged_type(r),
                     "Brand" => self.resolve_brand_type(r),
                     "FixedArray" => self.resolve_fixed_array_type(r),
+                    "StructView" => {
+                        self.diags.error(
+                            "IBX1087",
+                            r.span.start,
+                            "`StructView<Row>` cannot be used as a parameter, field, or return type",
+                            "Keeping function and export boundaries as `In<Uint8Array>` / `InOut<Uint8Array>` / `Out<Uint8Array>` guarantees identical calling conventions across all 7 arms and FFI targets (`LLP 0020.015 §2.1`).",
+                            "Pass `InOut<Uint8Array>` (or `In`/`Out`) and open `const view = openStructView<Row>(buf, LAYOUT)` inside the function.",
+                        );
+                        Ty::Error
+                    }
                     "ParseF64Result" => Ty::Struct(self.ensure_parse_f64_result_struct()),
                     "ValueArray" | "SlabView" => {
                         let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) else {

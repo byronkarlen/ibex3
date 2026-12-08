@@ -18,7 +18,10 @@ impl Checker {
     ) -> Expr {
         let span = c.span.start;
 
-        // Method calls: `Math.<op>(...)`, `arr.push(v)`, `slab.rowRev(i)`
+        // Method calls: `Math.<op>(...)`, `view.get(i)`, `arr.push(v)`, `slab.rowRev(i)`
+        if let Some(sv_get) = self.try_check_struct_view_get_call(c, ctx) {
+            return sv_get;
+        }
         if let Expression::StaticMemberExpression(m) = &c.callee {
             if let Expression::Identifier(obj_id) = &m.object {
                 if obj_id.name == "Math" {
@@ -426,6 +429,17 @@ impl Checker {
                     args: vec![a, b],
                 },
             };
+        }
+
+        if cname == "openStructView" || cname == "openPackedStructView" {
+            self.diags.error(
+                "IBX1087",
+                span,
+                format!("`{cname}<Row>(buf, LAYOUT)` must be bound directly to a `const` local variable"),
+                "Binding `StructView<Row>` to a `const` local keeps direct aliasing provenance onto the backing `Uint8Array` (`LLP 0020.015 §2.3`).",
+                format!("Write `const view = {cname}<Row>(buf, LAYOUT);` and pass the underlying `Uint8Array` across functions."),
+            );
+            return err_expr(span);
         }
 
         // `openSlab<Row>(buf)`

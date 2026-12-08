@@ -165,13 +165,25 @@ impl Checker {
                             }
                         };
                     }
-                    if self.lookup_slab_layout(sym, ctx).is_some() {
+                    if ctx.lookup_struct_view(sym).is_some() {
+                        self.diags.error(
+                            "IBX1087",
+                            span,
+                            format!("`StructView` binding `{name}` cannot be passed or returned as a standalone value"),
+                            "Pass the backing `In<Uint8Array>` / `InOut<Uint8Array>` / `Out<Uint8Array>` across functions and open a zero-cost `StructView` inside the callee (`LLP 0020.015 §2.1`).",
+                            format!("Use `{name}.length`, `{name}[i].field`, `{name}.get(i)`, or `{name}.set(i, row)`."),
+                        );
+                        return err_expr(span);
+                    }
+                    if self.lookup_slab_layout(sym, ctx).is_some()
+                        || self.lookup_struct_view_layout(sym, ctx).is_some()
+                    {
                         self.diags.error(
                             "IBX1005",
                             span,
-                            format!("Compile-time slab layout `{name}` cannot be used as a runtime value"),
-                            "Named `const` `SlabFieldSpec[]` layouts exist only for `@ibex/prelude` validation and are erased in native codegen.",
-                            format!("Pass `{name}` only as the second argument of `openSlab<Row>(buf, {name})`."),
+                            format!("Compile-time layout `{name}` cannot be used as a runtime value"),
+                            "Named `const` layout descriptors exist only for compile-time validation and `@ibex/prelude` Stock-Node parity.",
+                            format!("Pass `{name}` only as the second argument of `openSlab` or `openStructView`."),
                         );
                         return err_expr(span);
                     }

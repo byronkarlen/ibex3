@@ -336,11 +336,13 @@ pub(crate) fn eval_lin_form(
         } => {
             let (ll, lh) = eval_interval(left, state, vmap)?;
             let (rl, rh) = eval_interval(right, state, vmap)?;
-            if ll == lh && (-64..=64).contains(&ll) {
-                return eval_lin_form(right, store, state, vmap).map(|rf| rf.scale(ll));
+            if ll == lh && (-65_536..=65_536).contains(&ll) {
+                return eval_lin_form(right, store, state, vmap)
+                    .and_then(|rf| rf.checked_scale(ll));
             }
-            if rl == rh && (-64..=64).contains(&rl) {
-                return eval_lin_form(left, store, state, vmap).map(|lf| lf.scale(rl));
+            if rl == rh && (-65_536..=65_536).contains(&rl) {
+                return eval_lin_form(left, store, state, vmap)
+                    .and_then(|lf| lf.checked_scale(rl));
             }
             None
         }
@@ -762,6 +764,32 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
                         continue;
                     }
                     if let Some(cert) = try_cert(vec![(i, ma), (j, mb)]) {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 5: exact 2-hypothesis Fourier-Motzkin variable-cancelling multipliers (covers any
+    // `StructView` stride `1..=65_536`: `stride * (i - len <= -1) + (stride * len - byteLen <= 0)`).
+    for a in 0..small.len() {
+        let i = small[a];
+        for &j in small.iter().skip(a + 1) {
+            for (&v, &ca) in &hyps[i].coeffs {
+                let Some(&cb) = hyps[j].coeffs.get(&v) else {
+                    continue;
+                };
+                if (ca > 0 && cb < 0) || (ca < 0 && cb > 0) {
+                    let ua = ca.unsigned_abs();
+                    let ub = cb.unsigned_abs();
+                    let g = gcd_u128(ua, ub);
+                    let ma = ub / g;
+                    let mb = ua / g;
+                    if ma <= 65_536
+                        && mb <= 65_536
+                        && let Some(cert) = try_cert(vec![(i, ma as u64), (j, mb as u64)])
+                    {
                         return Some(cert);
                     }
                 }
@@ -1244,4 +1272,13 @@ pub(crate) fn apply_buf_format_assign(
     if let Some(blv) = buf_len_v {
         state.add_diff(dv, blv, 0);
     }
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
 }

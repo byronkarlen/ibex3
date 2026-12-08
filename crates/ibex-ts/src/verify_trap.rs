@@ -177,10 +177,11 @@ pub(crate) fn compute_fn_may_trap(
         let has_unproved_export_alias = unproved_export_alias_spans
             .get(i)
             .is_some_and(|s| !s.is_empty());
+        let divisors = crate::check_struct_view::collect_buf_divisor_facts(&f.body);
         may_trap[i] = recursive_fns.get(i).copied().unwrap_or(false)
             || has_unproved_contract
             || has_unproved_export_alias
-            || stmts_have_direct_trap(&f.body);
+            || stmts_have_direct_trap(&f.body, &divisors);
     }
     let mut deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nf];
     for (i, f) in module.functions.iter().enumerate() {
@@ -203,7 +204,7 @@ pub(crate) fn compute_fn_may_trap(
     may_trap
 }
 
-fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
+fn stmts_have_direct_trap(stmts: &[Stmt], divisors: &BTreeMap<BufRef, Vec<u32>>) -> bool {
     for s in stmts {
         match s {
             Stmt::IndexAssign {
@@ -244,15 +245,18 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                 else_body,
                 ..
             } => {
+                if crate::check_struct_view::is_proved_sv_stride_guard(cond, then_body, else_body, divisors) {
+                    continue;
+                }
                 if expr_has_direct_trap(cond)
-                    || stmts_have_direct_trap(then_body)
-                    || stmts_have_direct_trap(else_body)
+                    || stmts_have_direct_trap(then_body, divisors)
+                    || stmts_have_direct_trap(else_body, divisors)
                 {
                     return true;
                 }
             }
             Stmt::While { cond, body, .. } => {
-                if expr_has_direct_trap(cond) || stmts_have_direct_trap(body) {
+                if expr_has_direct_trap(cond) || stmts_have_direct_trap(body, divisors) {
                     return true;
                 }
             }
@@ -272,7 +276,7 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                 if unproved_hoisted
                     || expr_has_direct_trap(&cf.init)
                     || expr_has_direct_trap(&cf.limit)
-                    || stmts_have_direct_trap(&cf.body)
+                    || stmts_have_direct_trap(&cf.body, divisors)
                 {
                     return true;
                 }
@@ -280,8 +284,8 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
-                if arms.iter().any(|a| stmts_have_direct_trap(&a.body))
-                    || stmts_have_direct_trap(default_body)
+                if arms.iter().any(|a| stmts_have_direct_trap(&a.body, divisors))
+                    || stmts_have_direct_trap(default_body, divisors)
                 {
                     return true;
                 }
@@ -293,8 +297,8 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                 ..
             } => {
                 if expr_has_direct_trap(scrutinee)
-                    || arms.iter().any(|(_, b)| stmts_have_direct_trap(b))
-                    || stmts_have_direct_trap(default_body)
+                    || arms.iter().any(|(_, b)| stmts_have_direct_trap(b, divisors))
+                    || stmts_have_direct_trap(default_body, divisors)
                 {
                     return true;
                 }
@@ -835,6 +839,10 @@ fn scan_atomic_stmts(
                 span,
                 ..
             } => {
+                let divs = crate::check_struct_view::collect_buf_divisor_facts(&ctx.func.body);
+                if crate::check_struct_view::is_proved_sv_stride_guard(cond, then_body, else_body, &divs) {
+                    continue;
+                }
                 if scan_expr_atomic(cond, ctx, &mut written_so_far) {
                     violations.push((*span, "trapping branch condition after output mutation"));
                 }

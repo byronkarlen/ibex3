@@ -25,6 +25,7 @@ mod check_simd;
 mod check_spec;
 mod check_stmt;
 mod check_stmt_for;
+mod check_struct_view;
 mod check_types;
 mod check_v010;
 mod check_v011;
@@ -304,3 +305,5 @@ mod v012_wasm_tests;
 mod v012_std_tests;
 #[cfg(test)]
 mod v013_profiles_tests;
+#[cfg(test)]
+mod v013_struct_view_tests;

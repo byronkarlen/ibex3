@@ -1179,6 +1179,36 @@ declare function openSlab<Row>(
   buf: Uint8Array | Bytes,
   layout?: readonly SlabFieldSpec[],
 ): SlabView<Row>;
+type StructViewFieldKind =
+  | "bool"
+  | "i8"
+  | "u8"
+  | "i16"
+  | "u16"
+  | "i32"
+  | "u32"
+  | "f32"
+  | "i64"
+  | "u64"
+  | "f64";
+type StructViewLayoutEntry = readonly [string, StructViewFieldKind];
+type MutableRow<T> = { -readonly [K in keyof T]: T[K] };
+interface StructView<Row> {
+  readonly length: i32;
+  readonly byteLength: i32;
+  readonly stride: i32;
+  readonly [index: number]: MutableRow<Row>;
+  get(index: IntIndex): Row;
+  set(index: IntIndex, value: Row): void;
+}
+declare function openStructView<Row>(
+  buf: Uint8Array | In<Uint8Array> | InOut<Uint8Array> | Out<Uint8Array> | Bytes,
+  layout: readonly StructViewLayoutEntry[],
+): StructView<Row>;
+declare function openPackedStructView<Row>(
+  buf: Uint8Array | In<Uint8Array> | InOut<Uint8Array> | Out<Uint8Array> | Bytes,
+  layout: readonly StructViewLayoutEntry[],
+): StructView<Row>;
 declare function subview<T extends Float64Array | Float32Array | BigInt64Array | BigUint64Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number | bigint>>(buf: T, start: IntIndex, end: IntIndex): T;
 
 type CertProperty =
@@ -1194,7 +1224,13 @@ type CertProperty =
   | "pure"
   | "bit-exact"
   | "trap-atomic"
-  | "finite";
+  | "finite"
+  | "no-io"
+  | "recursion-free"
+  | "max-stack"
+  | `max-stack(${number})`
+  | "realtime-audio"
+  | "rollback-deterministic";
 
 /** Executable valid-TS specification & certification intrinsics (checked in --contracts=check, erased in release). */
 declare function certify(...properties: CertProperty[]): void;

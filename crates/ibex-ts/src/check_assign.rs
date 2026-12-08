@@ -49,6 +49,9 @@ impl Checker {
                 if self.try_check_va_set_stmt(expr, ctx, out) {
                     return;
                 }
+                if self.try_check_struct_view_set_stmt(c, ctx, out) {
+                    return;
+                }
                 let e = self.check_call_expr(c, None, ctx);
                 out.push(Stmt::ExprStmt {
                     expr: e,
@@ -284,6 +287,9 @@ impl Checker {
                 });
             }
             AssignmentTarget::StaticMemberExpression(m) => {
+                if self.try_check_struct_view_assign_stmt(m, compound_op, &a.right, a.span.start, ctx, out) {
+                    return;
+                }
                 self.diags.error(
                     "IBX1008",
                     m.span.start,
@@ -310,6 +316,9 @@ impl Checker {
         ctx: &mut FnCtx,
         out: &mut Vec<Stmt>,
     ) {
+        if self.try_check_struct_view_update_stmt(u, ctx, out) {
+            return;
+        }
         let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
             self.diags.error(
                 "IBX1005",

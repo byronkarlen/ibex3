@@ -116,6 +116,8 @@ pub(crate) struct FnCtx {
     pub scopes: Vec<HashMap<SymId, LocalId>>,
     pub slab_cursors: Vec<HashMap<SymId, SlabRowCursor>>,
     pub slab_layouts: Vec<HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>>,
+    pub struct_views: Vec<HashMap<SymId, crate::check_struct_view::StructViewBinding>>,
+    pub struct_view_layouts: Vec<HashMap<SymId, Vec<crate::check_struct_view::StructViewLayoutEntry>>>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub local_brands: HashMap<LocalId, SymId>,
@@ -137,6 +139,8 @@ impl FnCtx {
             scopes: vec![HashMap::default()],
             slab_cursors: vec![HashMap::default()],
             slab_layouts: vec![HashMap::default()],
+            struct_views: vec![HashMap::default()],
+            struct_view_layouts: vec![HashMap::default()],
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             local_brands: HashMap::default(),
@@ -156,12 +160,37 @@ impl FnCtx {
         self.scopes.push(HashMap::default());
         self.slab_cursors.push(HashMap::default());
         self.slab_layouts.push(HashMap::default());
+        self.struct_views.push(HashMap::default());
+        self.struct_view_layouts.push(HashMap::default());
     }
 
     pub fn pop_scope(&mut self) {
         self.scopes.pop();
         self.slab_cursors.pop();
         self.slab_layouts.pop();
+        self.struct_views.pop();
+        self.struct_view_layouts.pop();
+    }
+
+    pub fn lookup_struct_view(&self, sym: SymId) -> Option<&crate::check_struct_view::StructViewBinding> {
+        for scope in self.struct_views.iter().rev() {
+            if let Some(sv) = scope.get(&sym) {
+                return Some(sv);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_struct_view_layout(
+        &self,
+        sym: SymId,
+    ) -> Option<&[crate::check_struct_view::StructViewLayoutEntry]> {
+        for scope in self.struct_view_layouts.iter().rev() {
+            if let Some(entries) = scope.get(&sym) {
+                return Some(entries);
+            }
+        }
+        None
     }
 
     pub fn lookup_slab_layout(&self, sym: SymId) -> Option<&[crate::check_v010::SlabLayoutEntry]> {
@@ -267,6 +296,7 @@ pub(crate) struct Checker {
     /// Erasable `as const` constant namespaces (`const Token = { Ident: 0, ... } as const`).
     pub const_namespaces: HashMap<SymId, crate::check_v011::ConstNamespace>,
     pub global_slab_layouts: HashMap<SymId, Vec<crate::check_v010::SlabLayoutEntry>>,
+    pub global_struct_view_layouts: HashMap<SymId, Vec<crate::check_struct_view::StructViewLayoutEntry>>,
     /// Generic POD type alias parameter name tables (`LLP 0020.009 M1.1`).
     pub generic_type_param_names: HashMap<SymId, Vec<SymId>>,
     /// Lowered generic POD type alias templates.
@@ -333,6 +363,7 @@ impl Checker {
             const_scalars: HashMap::default(),
             const_namespaces: HashMap::default(),
             global_slab_layouts: HashMap::default(),
+            global_struct_view_layouts: HashMap::default(),
             generic_type_param_names: HashMap::default(),
             generic_type_defs: HashMap::default(),
             generic_type_cache: HashMap::default(),
@@ -1057,12 +1088,23 @@ impl Checker {
                 // Erasable `as const` constant namespace — folded statically with zero runtime object!
                 continue;
             }
-            if vdecl.kind == VariableDeclarationKind::Const
-                && crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
-                && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
-            {
-                self.global_slab_layouts.insert(sym, entries);
-                continue;
+            if vdecl.kind == VariableDeclarationKind::Const {
+                let mut matched_layout = false;
+                if crate::check_v010::is_slab_layout_type_ann(d.type_annotation.as_deref())
+                    && let Some(entries) = crate::check_v010::try_parse_slab_layout_literal(init_ast)
+                {
+                    self.global_slab_layouts.insert(sym, entries);
+                    matched_layout = true;
+                }
+                if crate::check_struct_view::is_struct_view_layout_type_ann(d.type_annotation.as_deref())
+                    && let Some(entries) = crate::check_struct_view::try_parse_struct_view_layout_literal(init_ast)
+                {
+                    self.global_struct_view_layouts.insert(sym, entries);
+                    matched_layout = true;
+                }
+                if matched_layout {
+                    continue;
+                }
             }
             let declared_ty = d
                 .type_annotation

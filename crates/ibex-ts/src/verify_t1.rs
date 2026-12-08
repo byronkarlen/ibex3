@@ -731,6 +731,29 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, init, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    // Record exact linear quotient fact `stride * local - buf.length <= 0` for
+                    // `idiv(buf.length, stride)` (enables Farkas discharge of `StructView` row bounds).
+                    if let ExprKind::IntDiv {
+                        op: IntDivOp::CheckedIdiv,
+                        left,
+                        right,
+                        ..
+                    } = &init.kind
+                        && let ExprKind::LengthGet { buf } = &left.kind
+                        && let ExprKind::LitI32(stride) = right.kind
+                        && stride >= 1
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && let Some(bref) = match buf.kind {
+                            ExprKind::Local(l) => Some(BufRef::Local(l)),
+                            ExprKind::Global(g) => Some(BufRef::Global(g)),
+                            _ => None,
+                        }
+                        && let Some(&lv) = self.vmap.len_var.get(&bref)
+                    {
+                        let s128 = stride as i128;
+                        state.add_range(dv, 0, crate::verify_dbm::I32_MAX_128 / s128);
+                        self.facts.add_fact(LinIneq::from_terms([(dv, s128), (lv, -1)], 0));
+                    }
                 }
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
                     && !matches!(init.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
@@ -779,6 +802,27 @@ impl<'a> FnVerifier<'a> {
                         apply_assign(&mut state, *local, value, self.vmap);
                     }
                     self.update_facts_assign(*local, rhs_lin);
+                    if let ExprKind::IntDiv {
+                        op: IntDivOp::CheckedIdiv,
+                        left,
+                        right,
+                        ..
+                    } = &value.kind
+                        && let ExprKind::LengthGet { buf } = &left.kind
+                        && let ExprKind::LitI32(stride) = right.kind
+                        && stride >= 1
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && let Some(bref) = match buf.kind {
+                            ExprKind::Local(l) => Some(BufRef::Local(l)),
+                            ExprKind::Global(g) => Some(BufRef::Global(g)),
+                            _ => None,
+                        }
+                        && let Some(&lv) = self.vmap.len_var.get(&bref)
+                    {
+                        let s128 = stride as i128;
+                        state.add_range(dv, 0, crate::verify_dbm::I32_MAX_128 / s128);
+                        self.facts.add_fact(LinIneq::from_terms([(dv, s128), (lv, -1)], 0));
+                    }
                 }
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
                     && !matches!(value.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)

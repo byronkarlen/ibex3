@@ -853,8 +853,15 @@ impl<'a> FnCEmitter<'a> {
                         _ => ' ',
                     })
                     .collect();
+                let trap_macro = if msg.as_deref()
+                    == Some(crate::check_struct_view::STRUCT_VIEW_STRIDE_TRAP_MSG)
+                {
+                    "IBX_TRAP_SLAB"
+                } else {
+                    "IBX_TRAP_USER"
+                };
                 self.write_indent();
-                let _ = writeln!(self.out, "(void)({cv}); IBX_RET_TRAP(IBX_TRAP_USER, \"{safe_msg}\");");
+                let _ = writeln!(self.out, "(void)({cv}); IBX_RET_TRAP({trap_macro}, \"{safe_msg}\");");
             }
             Stmt::Break { .. } => {
                 self.write_indent();
