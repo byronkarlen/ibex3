@@ -533,13 +533,42 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 type_bounds(e.ty)
             }
         }
-        ExprKind::IndexGet { buf, .. } => match buf.ty {
-            Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::StrSlice => Some((0, 255)),
-            Ty::TypedArray(TaKind::I8) => Some((-128, 127)),
-            Ty::TypedArray(TaKind::U16) => Some((0, 65535)),
-            Ty::TypedArray(TaKind::I16) => Some((-32768, 32767)),
-            _ => type_bounds(e.ty),
-        },
+        ExprKind::IndexGet { buf, .. } => {
+            let base = match buf.ty {
+                Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::StrSlice => Some((0, 255)),
+                Ty::TypedArray(TaKind::I8) => Some((-128, 127)),
+                Ty::TypedArray(TaKind::U16) => Some((0, 65535)),
+                Ty::TypedArray(TaKind::I16) => Some((-32768, 32767)),
+                _ => type_bounds(e.ty),
+            }?;
+            if let ExprKind::Local(idx_l) = buf.kind
+                && let Some(fact) = vmap.elem_ranges.get(&idx_l)
+            {
+                let (mut lo, mut hi) = base;
+                for l in &fact.lowers {
+                    if l.var == 0 {
+                        lo = lo.max(l.off);
+                    } else if let (Some(v_lo), _) = state.bounds(l.var)
+                        && let Some(b) = v_lo.checked_add(l.off)
+                    {
+                        lo = lo.max(b);
+                    }
+                }
+                for u in &fact.uppers {
+                    if u.var == 0 {
+                        hi = hi.min(u.off);
+                    } else if let (_, Some(v_hi)) = state.bounds(u.var)
+                        && let Some(b) = v_hi.checked_add(u.off)
+                    {
+                        hi = hi.min(b);
+                    }
+                }
+                if lo <= hi {
+                    return Some((lo, hi));
+                }
+            }
+            Some(base)
+        }
         ExprKind::Math { op, args } if e.ty.is_int() => match op {
             MathOp::Min if args.len() == 2 => {
                 let (al, ah) = eval_interval(&args[0], state, vmap)?;
@@ -969,6 +998,31 @@ pub(crate) fn apply_assign(state: &mut Dbm, dst: LocalId, rhs: &Expr, vmap: &FnV
         {
             state.add_diff(dv, bl.var, bl.off - 1);
         }
+        return;
+    }
+
+    // Entry-checked `forall` element-range relational bounds on `dst = idx[i]` (`LLP 0020.017`):
+    // inject `lo.var + lo.off <= dst <= hi.var + hi.off` directly into DBM!
+    if let ExprKind::IndexGet { buf, .. } = &crate::verify_forall::strip_lossless_int_cast(rhs).kind
+        && let ExprKind::Local(idx_l) = buf.kind
+        && let Some(fact) = vmap.elem_ranges.get(&idx_l)
+    {
+        let base_iv = eval_interval(rhs, state, vmap);
+        state.forget(dv);
+        if let Some((lo, hi)) = base_iv {
+            state.add_range(dv, lo, hi);
+        }
+        for lo in &fact.lowers {
+            if lo.var != dv {
+                state.add_diff(lo.var, dv, -lo.off);
+            }
+        }
+        for hi in &fact.uppers {
+            if hi.var != dv {
+                state.add_diff(dv, hi.var, hi.off);
+            }
+        }
+        state.close_canonical();
         return;
     }
 

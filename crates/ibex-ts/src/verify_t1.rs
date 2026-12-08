@@ -155,6 +155,9 @@ pub(crate) struct FnVarMap {
     pub(crate) result_var: Option<usize>,
     /// Per-field scalar `result().<field>` DBM variables for struct-returning functions (`LLP 0020.009 M1.2`).
     pub(crate) result_field_vars: BTreeMap<usize, usize>,
+    /// Entry-checked `forall` element-range facts on immutable `In` integer buffers (`LLP 0020.017`).
+    /// Never populated during `verify_ranged_without_requires` (`run_no_requires_ranged_closure`).
+    pub(crate) elem_ranges: BTreeMap<LocalId, crate::verify_forall::ElemRangeFact>,
     pub(crate) names: Vec<String>,
     pub(crate) thresholds: Vec<i128>,
 }
@@ -167,7 +170,11 @@ impl FnVarMap {
 
 /// Run Tier 1 relational verification across the whole module, discharging proven bounds/overflow/div
 /// checks directly on `TypedIR` and collecting obligation records + checked loop witnesses.
-pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Summary {
+pub fn verify_module_t1(
+    module: &mut Module,
+    wrote_global: &[bool],
+    diags: &mut DiagBag,
+) -> VerifyT1Summary {
     let nf = module.functions.len();
     let mut fn_summaries: Vec<FnSummary> = module
         .functions
@@ -261,12 +268,19 @@ pub fn verify_module_t1(module: &mut Module, diags: &mut DiagBag) -> VerifyT1Sum
     let order = topo_order_functions(module);
     for fi in order {
         let diag_before = diags.len();
-        let Some(vmap) = FnVarMap::build(module, &module.functions[fi]) else {
+        let Some(mut vmap) = FnVarMap::build(module, &module.functions[fi]) else {
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
             crate::verify_v010::taint_callees_in_stmts(&module.functions[fi].body, &mut fn_summaries);
             fail_closed_ranged_on_vmap_overflow(module, &module.functions[fi], &mut fn_summaries, fi, diags);
             continue;
         };
+        let fn_wrote_global = wrote_global.get(fi).copied().unwrap_or(true);
+        crate::verify_forall::harvest_entry_forall_facts(
+            module,
+            &module.functions[fi],
+            fn_wrote_global,
+            &mut vmap,
+        );
         let fn_name = module.functions[fi].name.clone();
         let fn_ret_ty = module.functions[fi].ret_ty;
         let fn_ret_range = module.functions[fi].ret_range;

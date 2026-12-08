@@ -1056,6 +1056,7 @@ fn prove_diff_measure_decreases(
         local_struct_id: vmap.local_struct_id.clone(),
         result_var: vmap.result_var,
         result_field_vars: vmap.result_field_vars.clone(),
+        elem_ranges: vmap.elem_ranges.clone(),
         names: ext_names,
         thresholds: vmap.thresholds.clone(),
     };

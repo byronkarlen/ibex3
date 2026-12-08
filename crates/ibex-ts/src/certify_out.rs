@@ -160,6 +160,7 @@ fn check_out_expr(
         }
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
+        | ExprKind::Old(arg)
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
@@ -169,6 +170,11 @@ fn check_out_expr(
         | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. } => {
             check_out_expr(module, arg, out_params, roots, diags, func);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            check_out_expr(module, lo, out_params, roots, diags, func);
+            check_out_expr(module, hi, out_params, roots, diags, func);
+            check_out_expr(module, body, out_params, roots, diags, func);
         }
         ExprKind::Subarray { base, start, end, .. }
         | ExprKind::Clamp { val: base, lo: start, hi: end, .. } => {

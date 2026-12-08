@@ -166,6 +166,7 @@ impl FnVarMap {
             local_struct_id,
             result_var,
             result_field_vars,
+            elem_ranges: BTreeMap::new(),
             names,
             thresholds,
         })

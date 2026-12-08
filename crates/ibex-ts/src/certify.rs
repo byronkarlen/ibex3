@@ -510,7 +510,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
 
     // Step 3: Run pure-Rust Tier 1 relational verifier (DBM + independent loop witness checker)
     // to discharge general bounds checks, `i53` overflow, checked div/mod, and contracts!
-    let t1 = verify_module_t1(module, &mut diags);
+    let t1 = verify_module_t1(module, &alias_effects.wrote_global, &mut diags);
 
     // Step 4: Refresh own `bounds_eliminated`, then propagate `bounds_eliminated`,
     // `disjoint_buffers`, `total` (unproved `while` + recursion), and `tier` TRANSITIVELY

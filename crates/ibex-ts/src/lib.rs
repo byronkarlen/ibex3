@@ -66,6 +66,7 @@ pub mod trap;
 pub mod types;
 pub mod verify_dbm;
 pub mod verify_farkas;
+mod verify_forall;
 mod verify_ranged;
 pub mod verify_summary;
 pub mod verify_t1;
@@ -270,3 +271,5 @@ mod v011_tests;
 mod v012_i64_tests;
 #[cfg(test)]
 mod v012_fixed_tests;
+#[cfg(test)]
+mod v012_forall_tests;

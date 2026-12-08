@@ -42,6 +42,25 @@ pub(crate) fn prove_buf_index(state: &Dbm, buf: &Expr, index: &Expr, vmap: &FnVa
     {
         return Some(format!("0 <= {idx_hi} < {len_lo}"));
     }
+    // Entry-checked `forall` element-range proof for direct indirect indexing `arr[idx[i]]` (`LLP 0020.017`).
+    if let ExprKind::IndexGet { buf: idx_buf, .. } =
+        &crate::verify_forall::strip_lossless_int_cast(index).kind
+        && let ExprKind::Local(idx_l) = idx_buf.kind
+        && let Some(fact) = vmap.elem_ranges.get(&idx_l)
+    {
+        for hi in &fact.uppers {
+            let ok = (hi.var == len_v && hi.off <= -1)
+                || state
+                    .diff_upper(hi.var, len_v)
+                    .is_some_and(|d| d.checked_add(hi.off).is_some_and(|s| s <= -1));
+            if ok {
+                return Some(format!(
+                    "forall elem_range: 0 <= {}[...] < {}",
+                    vmap.names[vmap.len_var[&BufRef::Local(idx_l)]], vmap.names[len_v]
+                ));
+            }
+        }
+    }
     None
 }
 

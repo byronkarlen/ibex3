@@ -383,6 +383,7 @@ pub(crate) fn verify_globals_ranged(
         local_struct_id: Default::default(),
         result_var: None,
         result_field_vars: Default::default(),
+        elem_ranges: Default::default(),
         names: vec!["0".to_owned()],
         thresholds: Vec::new(),
     };
