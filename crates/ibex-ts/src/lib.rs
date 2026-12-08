@@ -57,6 +57,7 @@ pub mod emit_seam;
 pub mod emit_swift;
 pub mod emit_wasm;
 pub mod emit_wasm_js;
+pub mod emit_worklet;
 pub mod falsify;
 pub mod ir;
 pub mod module_link;
@@ -98,7 +99,7 @@ pub use emit_bundle::{
     emit_bundle_with_package,
 };
 pub use emit_c::{CEmitOptions, emit_c};
-pub use emit_c_rt::{compile_c_to_binary, emit_h, emit_h_named};
+pub use emit_c_rt::{compile_c_module_to_binary, compile_c_to_binary, emit_h, emit_h_named};
 pub use emit_js::{JsEmitOptions, emit_js};
 pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
@@ -109,6 +110,7 @@ pub use emit_wasm::{
     emit_wasm_c, prepare_wasm_module, scan_wasm_transcendentals,
 };
 pub use emit_wasm_js::{emit_wasm_dts, emit_wasm_mjs};
+pub use emit_worklet::emit_audio_worklet_js;
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
 pub use repair_packet::{
     LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_file_line,
@@ -300,3 +302,5 @@ mod v012_link_tests;
 mod v012_wasm_tests;
 #[cfg(test)]
 mod v012_std_tests;
+#[cfg(test)]
+mod v013_profiles_tests;

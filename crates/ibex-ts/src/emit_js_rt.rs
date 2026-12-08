@@ -34,6 +34,7 @@ pub(crate) struct UsedHelpers {
     pub narrow_i32: bool,
     pub narrow_u32: bool,
     pub f64_total_cmp: bool,
+    pub canon_f64: bool,
     pub open_slab: bool,
     pub slab_str: bool,
     pub slab_idx: bool,
@@ -154,6 +155,9 @@ impl UsedHelpers {
 pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut String) {
     if u.needs_trap() {
         out.push_str("function __ibxTrap(m) { throw new RangeError(\"ibex-ts trap: \" + m); }\n");
+    }
+    if u.canon_f64 {
+        out.push_str("const __ibxQNaN64 = new Float64Array(new Uint32Array([0, 0x7ff80000]).buffer)[0];\nfunction __ibxCanonF64(x) { return x !== x ? __ibxQNaN64 : x; }\n");
     }
     if u.check_disjoint {
         out.push_str(

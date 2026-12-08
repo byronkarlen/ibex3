@@ -396,6 +396,7 @@ pub(crate) struct ModuleAliasEffects {
     pub guaranteed_disjoint: Vec<Vec<(LocalId, LocalId)>>,
     pub non_bit_exact: Vec<bool>,
     pub impure: Vec<bool>,
+    pub has_io: Vec<bool>,
     pub wrote_global: Vec<bool>,
     pub fn_roots: Vec<BTreeMap<LocalId, BufRoot>>,
     pub global_roots: Vec<Option<BufRoot>>,
@@ -419,6 +420,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
     let mut fn_written_targets: Vec<Vec<WrittenTarget>> = Vec::with_capacity(nf);
     let mut non_bit_exact = vec![false; nf];
     let mut intrinsic_impure = vec![false; nf];
+    let mut has_io = vec![false; nf];
     let mut wrote_global = vec![false; nf];
     let mut written_mglobals: Vec<BTreeSet<GlobalId>> = vec![BTreeSet::new(); nf];
     let mut spec_calls: Vec<Vec<(FnId, u32)>> = vec![Vec::new(); nf];
@@ -470,7 +472,13 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                 );
             }
         }
-        crate::verify_trap::scan_fn_direct_effects(module, &f.body, &mut non_bit_exact[i], &mut intrinsic_impure[i]);
+        crate::verify_trap::scan_fn_direct_effects(
+            module,
+            &f.body,
+            &mut non_bit_exact[i],
+            &mut intrinsic_impure[i],
+            &mut has_io[i],
+        );
         collect_spec_calls_stmts(&f.body, &mut spec_calls[i]);
         crate::certify_scan::check_out_param_reads(module, f, &root_sets, diags);
     }
@@ -524,6 +532,10 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                 }
                 if intrinsic_impure[ci] && !intrinsic_impure[i] {
                     intrinsic_impure[i] = true;
+                    changed = true;
+                }
+                if has_io[ci] && !has_io[i] {
+                    has_io[i] = true;
                     changed = true;
                 }
                 if wrote_global[ci] && !wrote_global[i] {
@@ -822,6 +834,7 @@ pub(crate) fn analyze_module_aliasing_and_effects(
         guaranteed_disjoint,
         non_bit_exact,
         impure,
+        has_io,
         wrote_global,
         fn_roots,
         global_roots,

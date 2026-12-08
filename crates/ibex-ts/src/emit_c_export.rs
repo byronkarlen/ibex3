@@ -232,7 +232,39 @@ impl<'a> FnCEmitter<'a> {
         impl_args.push("&ibx_err".to_owned());
 
         let impl_sym = c_impl_symbol(f);
-        let _ = writeln!(self.out, "    ibx_st = {impl_sym}({});", impl_args.join(", "));
+        if f.req.bit_exact {
+            // Invoke `IBX_NOINLINE` `ibx_impl_*` via a `volatile` function pointer inside the
+            // FP save/restore window so `-O3` cannot inline or hoist/sink FP ops across the pin.
+            let mut param_tys: Vec<String> = Vec::with_capacity(f.params.len() + 4);
+            for &pid in &f.params {
+                let p = &f.locals[pid.0 as usize];
+                let mut t = crate::emit_c::c_type(&self.module.types, p.ty, &self.opts.symbol_prefix);
+                if matches!(p.ty, Ty::ValueArray(_)) {
+                    t.push_str(" *");
+                }
+                param_tys.push(t);
+            }
+            if self.is_fn_recursive(f.id) {
+                param_tys.push("uint32_t".to_owned());
+            }
+            param_tys.push("IbxBudget *".to_owned());
+            if has_ret {
+                let mut rt = crate::emit_c::c_type(&self.module.types, f.ret_ty, &self.opts.symbol_prefix);
+                rt.push_str(" *");
+                param_tys.push(rt);
+            }
+            param_tys.push("const char **".to_owned());
+            let _ = writeln!(
+                self.out,
+                "    uint32_t (*volatile ibx_fp_call)({}) = {impl_sym};",
+                param_tys.join(", ")
+            );
+            self.out.push_str("    IbxFpEnv ibx_fp_env = ibx_fp_pin_enter();\n");
+            let _ = writeln!(self.out, "    ibx_st = ibx_fp_call({});", impl_args.join(", "));
+            self.out.push_str("    ibx_fp_pin_exit(ibx_fp_env);\n");
+        } else {
+            let _ = writeln!(self.out, "    ibx_st = {impl_sym}({});", impl_args.join(", "));
+        }
         self.out.push_str("    if (ibx_st != IBX_OK) {\n");
         self.out.push_str("        if (out_trap_msg) { *out_trap_msg = ibx_err; }\n");
         self.out.push_str("        return ibx_st;\n");

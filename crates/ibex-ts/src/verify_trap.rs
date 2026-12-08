@@ -1130,11 +1130,13 @@ pub(crate) fn scan_fn_direct_effects(
     stmts: &[Stmt],
     has_non_bit_exact: &mut bool,
     has_impure_io_or_global: &mut bool,
+    has_io: &mut bool,
 ) {
     for s in stmts {
         match s {
             Stmt::Print { args, .. } => {
                 *has_impure_io_or_global = true;
+                *has_io = true;
                 for a in args {
                     scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
                 }
@@ -1170,25 +1172,25 @@ pub(crate) fn scan_fn_direct_effects(
                 ..
             } => {
                 scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, then_body, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, else_body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, then_body, has_non_bit_exact, has_impure_io_or_global, has_io);
+                scan_fn_direct_effects(module, else_body, has_non_bit_exact, has_impure_io_or_global, has_io);
             }
             Stmt::While { cond, body, .. } => {
                 scan_expr_effects(module, cond, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, body, has_non_bit_exact, has_impure_io_or_global, has_io);
             }
             Stmt::ForCounted(cf) => {
                 scan_expr_effects(module, &cf.init, has_non_bit_exact, has_impure_io_or_global);
                 scan_expr_effects(module, &cf.limit, has_non_bit_exact, has_impure_io_or_global);
-                scan_fn_direct_effects(module, &cf.body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, &cf.body, has_non_bit_exact, has_impure_io_or_global, has_io);
             }
             Stmt::SwitchUnion {
                 arms, default_body, ..
             } => {
                 for a in arms {
-                    scan_fn_direct_effects(module, &a.body, has_non_bit_exact, has_impure_io_or_global);
+                    scan_fn_direct_effects(module, &a.body, has_non_bit_exact, has_impure_io_or_global, has_io);
                 }
-                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global, has_io);
             }
             Stmt::SwitchInt {
                 scrutinee,
@@ -1198,9 +1200,9 @@ pub(crate) fn scan_fn_direct_effects(
             } => {
                 scan_expr_effects(module, scrutinee, has_non_bit_exact, has_impure_io_or_global);
                 for (_, b) in arms {
-                    scan_fn_direct_effects(module, b, has_non_bit_exact, has_impure_io_or_global);
+                    scan_fn_direct_effects(module, b, has_non_bit_exact, has_impure_io_or_global, has_io);
                 }
-                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global);
+                scan_fn_direct_effects(module, default_body, has_non_bit_exact, has_impure_io_or_global, has_io);
             }
             Stmt::Return { value: Some(v), .. } | Stmt::Fail { code: v, .. } => {
                 scan_expr_effects(module, v, has_non_bit_exact, has_impure_io_or_global);

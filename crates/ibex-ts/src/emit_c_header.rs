@@ -169,6 +169,63 @@ pub fn compile_c_to_binary(c_source: &str, out_bin: &Path, opts: &CEmitOptions) 
     Ok(())
 }
 
+/// Compile emitted strict ISO C11 source to a native executable AND enforce post-codegen
+/// `max-stack` / `max-stack(N)` bounds via Clang `-fstack-usage` (`IBX2021`, `LLP 0020.015 §3.2`).
+pub fn compile_c_module_to_binary(
+    module: &Module,
+    c_source: &str,
+    out_bin: &Path,
+    opts: &CEmitOptions,
+) -> Result<(), String> {
+    let needs_stack_check = module
+        .functions
+        .iter()
+        .any(|f| f.exported && f.req.max_stack_bytes.is_some());
+    if !needs_stack_check {
+        return compile_c_to_binary(c_source, out_bin, opts);
+    }
+    let tmp_c = out_bin.with_extension("ibx_su_tmp.c");
+    let su_path = out_bin.with_extension("su");
+    let _ = std::fs::remove_file(&su_path);
+    std::fs::write(&tmp_c, c_source).map_err(|e| format!("write temp C for stack-usage: {e}"))?;
+
+    let mut cmd = Command::new("clang");
+    cmd.arg("-std=c11");
+    if opts.fast_build {
+        cmd.arg("-O1");
+    } else {
+        cmd.arg("-O3");
+    }
+    cmd.arg("-ffp-contract=off")
+        .arg("-fno-fast-math")
+        .arg("-fstack-usage");
+    if opts.ubsan {
+        cmd.arg("-fsanitize=undefined,address")
+            .arg("-fno-sanitize-recover=all")
+            .arg("-g");
+    } else if !opts.fast_build {
+        cmd.arg("-DNDEBUG");
+    }
+    cmd.arg(&tmp_c).arg("-o").arg(out_bin).arg("-lm");
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke clang: {e}"))?;
+    let _ = std::fs::remove_file(&tmp_c);
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&su_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("clang failed:\n{stderr}"));
+    }
+    let alt_su = out_bin.with_extension("ibx_su_tmp.su");
+    let su_text = std::fs::read_to_string(&su_path)
+        .or_else(|_| std::fs::read_to_string(&alt_su))
+        .map_err(|e| format!("IBX2021: failed to read clang -fstack-usage output: {e}"))?;
+    let _ = std::fs::remove_file(&su_path);
+    let _ = std::fs::remove_file(&alt_su);
+    crate::stack_promote::verify_compiled_stack_usage(module, &su_text, &opts.symbol_prefix)?;
+    Ok(())
+}
+
 pub(crate) fn emit_standalone_main(
     module: &Module,
     opts: &CEmitOptions,

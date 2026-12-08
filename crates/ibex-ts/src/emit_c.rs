@@ -56,6 +56,9 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
         || (opts.contracts == ContractMode::Check
             && crate::emit_c_old::module_uses_old_buf_snaps(module));
     let mut out = String::with_capacity(module.functions.len() * 1024 + 8192);
+    if module.functions.iter().any(|f| f.exported && f.req.bit_exact) {
+        out.push_str("#define IBX_NEEDS_FP_PIN 1\n");
+    }
     out.push_str(IBX_KERNEL_H);
     if uses_alloc {
         out.push_str(IBX_KERNEL_ALLOC_H);
@@ -237,7 +240,12 @@ pub(crate) fn emit_impl_signature(
     out: &mut String,
 ) {
     let sym = c_impl_symbol(f);
-    let _ = write!(out, "IBX_FN uint32_t {sym}(");
+    let noinline = if f.exported && f.req.bit_exact {
+        "IBX_NOINLINE "
+    } else {
+        ""
+    };
+    let _ = write!(out, "IBX_FN {noinline}uint32_t {sym}(");
     let mut first = true;
     for &pid in &f.params {
         if !first {
@@ -642,25 +650,58 @@ impl<'a> FnCEmitter<'a> {
                 buf,
                 offset,
                 value,
+                unchecked,
                 ..
             } => {
-                let helper = kind.c_write_helper();
                 let b_val = self.eval_expr_for_lhs(buf, &[offset, value]);
                 let o_val = self.eval_expr_for_lhs(offset, &[value]);
                 let v_val = self.eval_expr(value);
-                let o_cast = if offset.ty == Ty::U32 {
-                    format!("(int64_t)(uint32_t)({o_val})")
+                if *unchecked && self.allow_unchecked() && kind.is_le() {
+                    let off_expr = format!("(size_t)(uint32_t)({o_val})");
+                    self.write_indent();
+                    match kind {
+                        BinaryKind::U16 => {
+                            let _ = writeln!(self.out, "{{ uint16_t _bv = (uint16_t)(uint32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 2u); }}");
+                        }
+                        BinaryKind::I16 => {
+                            let _ = writeln!(self.out, "{{ int16_t _bv = (int16_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 2u); }}");
+                        }
+                        BinaryKind::I32 => {
+                            let _ = writeln!(self.out, "{{ int32_t _bv = (int32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                        }
+                        BinaryKind::U32 => {
+                            let _ = writeln!(self.out, "{{ uint32_t _bv = (uint32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                        }
+                        BinaryKind::F32 => {
+                            let _ = writeln!(self.out, "{{ float _bv = ibx_canon_f32((float)({v_val})); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                        }
+                        BinaryKind::F64 => {
+                            let _ = writeln!(self.out, "{{ double _bv = ibx_canon_f64((double)({v_val})); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                        }
+                        BinaryKind::I64 => {
+                            let _ = writeln!(self.out, "{{ int64_t _bv = (int64_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                        }
+                        BinaryKind::U64 => {
+                            let _ = writeln!(self.out, "{{ uint64_t _bv = (uint64_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                        }
+                        _ => unreachable!(),
+                    }
                 } else {
-                    format!("(int64_t)({o_val})")
-                };
-                let st = self.fresh("st");
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "uint32_t {st} = {helper}(({b_val}).ptr, ({b_val}).len, {o_cast}, {v_val}, ibx_msg);"
-                );
-                self.write_indent();
-                let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                    let helper = kind.c_write_helper();
+                    let o_cast = if offset.ty == Ty::U32 {
+                        format!("(int64_t)(uint32_t)({o_val})")
+                    } else {
+                        format!("(int64_t)({o_val})")
+                    };
+                    let st = self.fresh("st");
+                    self.write_indent();
+                    let _ = writeln!(
+                        self.out,
+                        "uint32_t {st} = {helper}(({b_val}).ptr, ({b_val}).len, {o_cast}, {v_val}, ibx_msg);"
+                    );
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (IBX_UNLIKELY({st} != IBX_OK)) return {st};");
+                }
             }
             Stmt::If {
                 cond,
@@ -1321,6 +1362,8 @@ impl<'a> FnCEmitter<'a> {
     fn eval_typed_store_rhs(&mut self, buf_ty: Ty, value: &Expr) -> String {
         let v = self.eval_expr(value);
         match buf_ty {
+            Ty::TypedArray(TaKind::F64) if self.func.req.bit_exact => format!("ibx_canon_f64({v})"),
+            Ty::TypedArray(TaKind::F32) if self.func.req.bit_exact => format!("ibx_canon_f32((float)({v}))"),
             Ty::TypedArray(TaKind::F32) => format!("(float)({v})"),
             Ty::TypedArray(TaKind::I16) => format!("(int16_t)({v})"),
             Ty::TypedArray(TaKind::U16) => format!("(uint16_t)(uint32_t)({v})"),

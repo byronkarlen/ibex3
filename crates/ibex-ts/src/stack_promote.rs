@@ -178,6 +178,153 @@ fn const_positive_u32(e: &Expr) -> Option<u32> {
     }
 }
 
+/// Verify compiled per-function stack usage from Clang `-fstack-usage` (`.su`) output across the
+/// `recursion-free` transitive call DAG for every exported function declaring `max-stack` /
+/// `max-stack(N)` (`IBX2021`, `LLP 0020.015 §3.2`).
+///
+/// Rejects any `dynamic` / non-`static` compiled frame and includes export wrappers, POD shims,
+/// transitive `ibx_impl_*` callees, and any un-inlined `ibx_*` runtime helper frames present in `.su`.
+pub fn verify_compiled_stack_usage(
+    module: &Module,
+    su_text: &str,
+    symbol_prefix: &str,
+) -> Result<Vec<(String, u32)>, String> {
+    let needs_check = module
+        .functions
+        .iter()
+        .any(|f| f.exported && f.req.max_stack_bytes.is_some());
+    if !needs_check {
+        return Ok(Vec::new());
+    }
+
+    let mut su_map: std::collections::HashMap<String, (u32, bool)> = std::collections::HashMap::new();
+    for line in su_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let Some(loc_fn) = parts.next() else { continue };
+        let Some(bytes_s) = parts.next() else { continue };
+        let Some(qual) = parts.next() else { continue };
+        let fn_sym = loc_fn.rsplit(':').next().unwrap_or("").trim();
+        let Ok(bytes) = bytes_s.trim().parse::<u32>() else { continue };
+        let is_dynamic = qual.trim() != "static";
+        su_map
+            .entry(fn_sym.to_owned())
+            .and_modify(|(b, dyn_f)| {
+                *b = (*b).max(bytes);
+                *dyn_f |= is_dynamic;
+            })
+            .or_insert((bytes, is_dynamic));
+    }
+
+    let nf = module.functions.len();
+    let recursive_fns = compute_recursive_fns(module);
+    let mut direct_calls: Vec<Vec<FnId>> = vec![Vec::new(); nf];
+    for (i, f) in module.functions.iter().enumerate() {
+        let mut dummy_alloc = false;
+        scan_stmts_alloc_calls(&f.body, &mut dummy_alloc, &mut direct_calls[i]);
+    }
+
+    let mut known_mod_syms: BTreeSet<String> = BTreeSet::new();
+    let mut impl_frames: Vec<u32> = vec![0u32; nf];
+    let mut impl_dynamic: Vec<bool> = vec![false; nf];
+    for (i, f) in module.functions.iter().enumerate() {
+        let impl_sym = crate::emit_c::c_impl_symbol(f);
+        if let Some(&(b, d)) = su_map.get(&impl_sym) {
+            impl_frames[i] = b;
+            impl_dynamic[i] = d;
+        }
+        known_mod_syms.insert(impl_sym);
+        if f.exported {
+            known_mod_syms.insert(crate::emit_c::c_fn_symbol(f, symbol_prefix));
+            known_mod_syms.insert(crate::emit_c::c_fueled_fn_symbol(f, symbol_prefix));
+            known_mod_syms.insert(crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, false));
+            known_mod_syms.insert(crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, true));
+        }
+    }
+
+    // Conservatively include any un-inlined runtime helper frames emitted under `ibx_*`.
+    let mut helper_extra: u32 = 0;
+    let mut helper_dynamic = false;
+    for (sym, &(b, d)) in &su_map {
+        if sym.starts_with("ibx_") && !known_mod_syms.contains(sym) {
+            helper_extra = helper_extra.saturating_add(b);
+            helper_dynamic |= d;
+        }
+    }
+
+    let dag_impl = compute_dag_max_stack(&impl_frames, &direct_calls, &recursive_fns);
+    let mut trans_dyn = impl_dynamic;
+    let mut trans_rec = recursive_fns;
+    loop {
+        let mut changed = false;
+        for i in 0..nf {
+            for &c in &direct_calls[i] {
+                let ci = c.0 as usize;
+                if trans_dyn[ci] && !trans_dyn[i] {
+                    trans_dyn[i] = true;
+                    changed = true;
+                }
+                if trans_rec[ci] && !trans_rec[i] {
+                    trans_rec[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut report = Vec::new();
+    for (i, f) in module.functions.iter().enumerate() {
+        if !f.exported {
+            continue;
+        }
+        let Some(limit) = f.req.max_stack_bytes else {
+            continue;
+        };
+        if trans_rec[i] {
+            return Err(format!(
+                "IBX2020: Exported function `{}` is recursive and cannot certify `max-stack({limit})`",
+                f.name
+            ));
+        }
+        let mut wrap_bytes = 0u32;
+        let mut wrap_dyn = false;
+        for wsym in [
+            crate::emit_c::c_fn_symbol(f, symbol_prefix),
+            crate::emit_c::c_fueled_fn_symbol(f, symbol_prefix),
+            crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, false),
+            crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, true),
+        ] {
+            if let Some(&(b, d)) = su_map.get(&wsym) {
+                wrap_bytes = wrap_bytes.max(b);
+                wrap_dyn |= d;
+            }
+        }
+        if wrap_dyn || trans_dyn[i] || helper_dynamic {
+            return Err(format!(
+                "IBX2021: Exported function `{}` has a dynamic compiled stack frame (rejected under `max-stack({limit})`)",
+                f.name
+            ));
+        }
+        let total = wrap_bytes
+            .saturating_add(dag_impl[i])
+            .saturating_add(helper_extra);
+        if total > limit {
+            return Err(format!(
+                "IBX2021: Exported function `{}` compiled stack usage ({total} bytes via -fstack-usage) exceeds `max-stack({limit})`",
+                f.name
+            ));
+        }
+        report.push((f.name.clone(), total));
+    }
+    Ok(report)
+}
+
 fn compute_dag_max_stack(
     frame_bytes: &[u32],
     direct_calls: &[Vec<FnId>],

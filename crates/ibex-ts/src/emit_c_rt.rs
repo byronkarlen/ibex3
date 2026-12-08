@@ -14,7 +14,7 @@ use crate::ir::Function;
 use crate::types::{TaKind, Ty, TypeArena};
 
 pub(crate) use crate::emit_c_f64::IBX_PRINT_F64_H;
-pub use crate::emit_c_header::{compile_c_to_binary, emit_h, emit_h_named};
+pub use crate::emit_c_header::{compile_c_module_to_binary, compile_c_to_binary, emit_h, emit_h_named};
 pub(crate) use crate::emit_c_header::emit_standalone_main;
 
 /// Strict ISO C11 (`-std=c11 -pedantic-errors`) zero-GC kernel runtime with explicit `uint32_t`
@@ -244,11 +244,13 @@ _Static_assert((int32_t)(-2147483647 - 1) < 0, "ibex-ts requires two's-complemen
 
 #if defined(__GNUC__) || defined(__clang__)
 #define IBX_INLINE static inline __attribute__((unused))
+#define IBX_NOINLINE __attribute__((noinline))
 #define IBX_FN static __attribute__((unused))
 #define IBX_CONST static const __attribute__((unused))
 #define IBX_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #else
 #define IBX_INLINE static inline
+#define IBX_NOINLINE
 #define IBX_FN static
 #define IBX_CONST static const
 #define IBX_UNLIKELY(x) (x)
@@ -290,6 +292,69 @@ IBX_INLINE uint32_t ibx_budget_charge(IbxBudget *b, uint64_t units, const char *
     b->fuel -= units;
     return IBX_OK;
 }
+
+/* Canonical quiet-NaN helpers for `bit-exact` float stores (`LLP 0020.015 §3.1`). */
+IBX_INLINE double ibx_canon_f64(double x) {
+    if (IBX_UNLIKELY(x != x)) {
+        uint64_t qnan = UINT64_C(0x7ff8000000000000);
+        double d;
+        memcpy(&d, &qnan, 8u);
+        return d;
+    }
+    return x;
+}
+IBX_INLINE float ibx_canon_f32(float x) {
+    if (IBX_UNLIKELY(x != x)) {
+        uint32_t qnan = 0x7fc00000u;
+        float f;
+        memcpy(&f, &qnan, 4u);
+        return f;
+    }
+    return x;
+}
+
+/* Hardware FP control-register pinning for `bit-exact` C11 exports (`LLP 0020.015 §3.1`).
+   Enforces full IEEE-754 non-stop RN mode (FTZ/DAZ/AHP/FZ16 cleared, all FP exceptions masked),
+   restores caller state on exit, and fails closed on unverified C11 architectures. */
+#ifdef IBX_NEEDS_FP_PIN
+#if defined(__aarch64__) && !defined(__wasm32__)
+typedef struct { uint64_t saved; } IbxFpEnv;
+IBX_INLINE IbxFpEnv ibx_fp_pin_enter(void) {
+    uint64_t r = 0u;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(r) : : "memory");
+    uint64_t pinned = r & ~UINT64_C(0x07C89F00);
+    if (IBX_UNLIKELY(pinned != r)) { __asm__ __volatile__("msr fpcr, %0" : : "r"(pinned) : "memory"); }
+    return (IbxFpEnv){ r };
+}
+IBX_INLINE void ibx_fp_pin_exit(IbxFpEnv env) {
+    uint64_t cur = 0u;
+    __asm__ __volatile__("mrs %0, fpcr" : "=r"(cur) : : "memory");
+    if (IBX_UNLIKELY(cur != env.saved)) { __asm__ __volatile__("msr fpcr, %0" : : "r"(env.saved) : "memory"); }
+}
+#elif defined(__x86_64__) && !defined(__wasm32__)
+typedef struct { uint32_t saved; } IbxFpEnv;
+IBX_INLINE IbxFpEnv ibx_fp_pin_enter(void) {
+    uint32_t r = 0u;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(r) : : "memory");
+    if (IBX_UNLIKELY((r & 0xFFC0u) != 0x1F80u)) {
+        uint32_t pinned = (r & ~0xFFC0u) | 0x1F80u;
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(pinned) : "memory");
+    }
+    return (IbxFpEnv){ r };
+}
+IBX_INLINE void ibx_fp_pin_exit(IbxFpEnv env) {
+    uint32_t cur = 0u;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(cur) : : "memory");
+    if (IBX_UNLIKELY(cur != env.saved)) { __asm__ __volatile__("ldmxcsr %0" : : "m"(env.saved) : "memory"); }
+}
+#elif defined(__wasm32__)
+typedef struct { uint32_t saved; } IbxFpEnv;
+IBX_INLINE IbxFpEnv ibx_fp_pin_enter(void) { return (IbxFpEnv){ 0u }; }
+IBX_INLINE void ibx_fp_pin_exit(IbxFpEnv env) { (void)env; }
+#else
+#error "ibex-ts bit-exact C11 FP pinning requires x86-64, ARM64, or wasm32"
+#endif
+#endif
 
 /* Strictly conforming ISO C11 two's-complement helpers (zero §§6.3.1.3p3 / 6.5.7p5 impl-def behavior; Z3-verified). */
 IBX_INLINE int32_t ibx_u32_to_i32(uint32_t u) {

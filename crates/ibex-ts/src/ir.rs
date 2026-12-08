@@ -29,6 +29,12 @@ pub struct CertReq {
     pub bit_exact: bool,
     pub trap_atomic: bool,
     pub finite: bool,
+    pub recursion_free: bool,
+    /// Optional transitive call-DAG compiled stack cap in bytes (`max-stack` / `max-stack(N)`,
+    /// verified post-codegen via `clang -fstack-usage` on C11 and `.wasm`, `LLP 0020.015`).
+    pub max_stack_bytes: Option<u32>,
+    /// Forbid transitive ambient I/O (`console.log` / `print`, `IBX2022`, `LLP 0020.015`).
+    pub no_io: bool,
 }
 
 impl CertReq {
@@ -45,6 +51,9 @@ impl CertReq {
             || self.bit_exact
             || self.trap_atomic
             || self.finite
+            || self.recursion_free
+            || self.max_stack_bytes.is_some()
+            || self.no_io
     }
 
     pub fn merge_from(&mut self, other: Self) {
@@ -60,6 +69,14 @@ impl CertReq {
         self.bit_exact |= other.bit_exact;
         self.trap_atomic |= other.trap_atomic;
         self.finite |= other.finite;
+        self.recursion_free |= other.recursion_free;
+        self.max_stack_bytes = match (self.max_stack_bytes, other.max_stack_bytes) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.no_io |= other.no_io;
     }
 }
 
@@ -311,6 +328,20 @@ pub enum BinaryKind {
 }
 
 impl BinaryKind {
+    pub const fn is_le(self) -> bool {
+        matches!(
+            self,
+            Self::U16
+                | Self::I16
+                | Self::I32
+                | Self::U32
+                | Self::I64
+                | Self::U64
+                | Self::F32
+                | Self::F64
+        )
+    }
+
     pub const fn byte_width(self) -> u32 {
         match self {
             Self::U16 | Self::I16 | Self::U16BE | Self::I16BE => 2,

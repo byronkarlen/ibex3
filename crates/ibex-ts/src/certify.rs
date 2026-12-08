@@ -585,6 +585,24 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 "Add `decreases(hi - lo)` (or rewrite as a bounded counted `for` loop).",
             );
         }
+        if func.req.no_io && alias_effects.has_io[i] {
+            diags.error(
+                "IBX2022",
+                func.span,
+                format!("Function `{}` failed `no-io` certification", func.name),
+                "`no-io` (including `realtime-audio` and `rollback-deterministic`) forbids `console.log`/`print` in transitive callees (`LLP 0020.015 §3.1`).",
+                "Remove logging/printing from certified kernels.",
+            );
+        }
+        if func.req.recursion_free && trans_rec[i] {
+            diags.error(
+                "IBX2020",
+                func.span,
+                format!("Function `{}` failed `recursion-free` certification", func.name),
+                "`recursion-free` (and `realtime-audio` / `max-stack`) forbids direct or transitive recursion to guarantee bounded call depth (`LLP 0020.015 §3.2`).",
+                "Rewrite recursive helpers iteratively using bounded loops.",
+            );
+        }
     }
 
     // Step 5: Verify `@ibx:require(trap-atomic)` (compositional: zero trap sites reachable after

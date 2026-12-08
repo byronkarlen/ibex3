@@ -815,7 +815,45 @@ pub(crate) fn apply_cert_token(req: &mut CertReq, tok: &str) -> bool {
         "bit-exact" => req.bit_exact = true,
         "trap-atomic" => req.trap_atomic = true,
         "finite" => req.finite = true,
-        _ => return false,
+        "recursion-free" => req.recursion_free = true,
+        "no-io" => req.no_io = true,
+        "max-stack" => {
+            req.recursion_free = true;
+            let cap = crate::stack_promote::CALL_DAG_STACK_MAX_BYTES;
+            req.max_stack_bytes = Some(req.max_stack_bytes.map_or(cap, |p| p.min(cap)));
+        }
+        "realtime-audio" => {
+            req.no_alloc = true;
+            req.no_trap = true;
+            req.bounds_eliminated = true;
+            req.total = true;
+            req.no_mutable_global = true;
+            req.no_io = true;
+            req.recursion_free = true;
+            let cap = crate::stack_promote::CALL_DAG_STACK_MAX_BYTES;
+            req.max_stack_bytes = Some(req.max_stack_bytes.map_or(cap, |p| p.min(cap)));
+        }
+        "rollback-deterministic" => {
+            req.no_alloc = true;
+            req.no_trap = true;
+            req.bit_exact = true;
+            req.no_mutable_global = true;
+            req.no_io = true;
+            req.total = true;
+        }
+        _ => {
+            if let Some(inner) = tok
+                .strip_prefix("max-stack(")
+                .and_then(|s| s.strip_suffix(')'))
+                && let Ok(cap) = inner.trim().parse::<u32>()
+                && cap > 0
+            {
+                req.recursion_free = true;
+                req.max_stack_bytes = Some(req.max_stack_bytes.map_or(cap, |p| p.min(cap)));
+                return true;
+            }
+            return false;
+        }
     }
     true
 }

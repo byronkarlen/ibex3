@@ -14,7 +14,8 @@ use ibex_ts::{
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
     check_theorem_lock, compile_c_to_binary, compile_to_ibc, compile_wasm_module,
     emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
-    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
+    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, emit_audio_worklet_js,
+    falsify_module,
     format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
     format_facts_at_file_line_json, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
     self_audit_module,
@@ -139,6 +140,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut emit_jni_c_path: Option<PathBuf> = None;
     let mut emit_proguard_path: Option<PathBuf> = None;
     let mut emit_dts_path: Option<PathBuf> = None;
+    let mut emit_worklet_path: Option<PathBuf> = None;
     let mut bundle_dir: Option<PathBuf> = None;
     let mut module_name: Option<String> = None;
     let mut symbol_prefix: Option<String> = None;
@@ -353,6 +355,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     return fail_early(2, "--emit-proguard requires a path".into());
                 };
                 emit_proguard_path = Some(PathBuf::from(v));
+            }
+            "--emit-worklet" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail_early(2, "--emit-worklet requires a path".into());
+                };
+                emit_worklet_path = Some(PathBuf::from(v));
             }
             "--module-name" => {
                 i += 1;
@@ -1030,6 +1039,28 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         && let Err(code) = write_emit(dts_path, emit_dts(&checked.module))
     {
         return code;
+    }
+    if let Some(ref wl_path) = emit_worklet_path {
+        let glue_spec = output
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|f| format!("./{}.mjs", f.to_string_lossy()))
+            .unwrap_or_else(|| format!("./{stem}.wasm.mjs"));
+        match emit_audio_worklet_js(&checked.module, &glue_spec, &stem, None, &eff_prefix) {
+            Ok(src) => {
+                if let Err(code) = write_emit(wl_path, src) {
+                    return code;
+                }
+            }
+            Err(e) => {
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx: {e}");
+                }
+                return ExitCode::from(1);
+            }
+        }
     }
 
     if let Some(ref dir) = bundle_dir

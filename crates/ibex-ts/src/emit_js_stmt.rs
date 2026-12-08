@@ -36,6 +36,14 @@ impl<'a> JsEmitter<'a> {
                 unchecked,
                 ..
             } => {
+                let canon_float = self.func.req.bit_exact
+                    && matches!(
+                        buf.ty,
+                        Ty::TypedArray(crate::types::TaKind::F64 | crate::types::TaKind::F32)
+                    );
+                if canon_float {
+                    self.used.canon_f64 = true;
+                }
                 if !(*unchecked && self.allow_unchecked()) {
                     self.used.trap = true;
                     self.write_indent();
@@ -46,7 +54,13 @@ impl<'a> JsEmitter<'a> {
                     self.out.push_str(".length)) __ibxTrap(\"index out of bounds\"); ");
                     self.emit_expr(buf);
                     self.out.push_str("[__i] = ");
-                    self.emit_expr(value);
+                    if canon_float {
+                        self.out.push_str("__ibxCanonF64(");
+                        self.emit_expr(value);
+                        self.out.push(')');
+                    } else {
+                        self.emit_expr(value);
+                    }
                     self.out.push_str("; }\n");
                 } else {
                     self.write_indent();
@@ -54,7 +68,13 @@ impl<'a> JsEmitter<'a> {
                     self.out.push('[');
                     self.emit_expr(index);
                     self.out.push_str("] = ");
-                    self.emit_expr(value);
+                    if canon_float {
+                        self.out.push_str("__ibxCanonF64(");
+                        self.emit_expr(value);
+                        self.out.push(')');
+                    } else {
+                        self.emit_expr(value);
+                    }
                     self.out.push_str(";\n");
                 }
             }

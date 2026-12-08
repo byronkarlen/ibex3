@@ -338,6 +338,14 @@ pub fn compile_wasm_module(
     let seq = WASM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_c = std::env::temp_dir().join(format!("ibx_wasm_{}_{}.c", std::process::id(), seq));
     std::fs::write(&tmp_c, &c_src).map_err(|e| format!("write temp wasm C: {e}"))?;
+    let needs_stack_check = pruned
+        .functions
+        .iter()
+        .any(|f| f.exported && f.req.max_stack_bytes.is_some());
+    let su_path = out_wasm.with_extension("su");
+    if needs_stack_check {
+        let _ = std::fs::remove_file(&su_path);
+    }
 
     let mut cmd = Command::new(&tc.clang_path);
     cmd.args([
@@ -350,6 +358,9 @@ pub fn compile_wasm_module(
         "-fno-math-errno",
         "-mbulk-memory",
     ]);
+    if needs_stack_check {
+        cmd.arg("-fstack-usage");
+    }
     if uses_simd128 {
         cmd.arg("-msimd128");
     }
@@ -366,10 +377,25 @@ pub fn compile_wasm_module(
         .map_err(|e| format!("failed to invoke `{}`: {e}", tc.clang_path.display()))?;
     let _ = std::fs::remove_file(&tmp_c);
     if !output.status.success() {
+        let _ = std::fs::remove_file(&su_path);
         return Err(format!(
             "wasm32 clang link failed:\n{}",
             String::from_utf8_lossy(&output.stderr)
         ));
+    }
+    if needs_stack_check {
+        let alt_su = tmp_c.with_extension("su");
+        let su_text = std::fs::read_to_string(&su_path)
+            .or_else(|_| std::fs::read_to_string(&alt_su))
+            .map_err(|e| format!("IBX2021: failed to read wasm32 clang -fstack-usage output: {e}"))?;
+        let _ = std::fs::remove_file(&su_path);
+        let _ = std::fs::remove_file(&alt_su);
+        if let Err(err) =
+            crate::stack_promote::verify_compiled_stack_usage(&pruned, &su_text, &opts.symbol_prefix)
+        {
+            let _ = std::fs::remove_file(out_wasm);
+            return Err(err);
+        }
     }
 
     let mjs_path = sibling_with_suffix(out_wasm, ".mjs");

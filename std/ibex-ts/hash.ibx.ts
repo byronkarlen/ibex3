@@ -2,12 +2,17 @@
 
 import {
     certify,
+    f32ToBits,
+    f64ToBits,
     i32,
     requires,
     u32,
+    u64,
+    u64MulWrap,
     umod,
     type In,
     type InOut,
+    type f64,
 } from "@ibex/prelude";
 
 export function fnv1a32(buf: In<Uint8Array>, start: i32, end: i32): u32 {
@@ -95,4 +100,87 @@ export function flatMapI32Insert(
         return tomb;
     }
     return -1;
+}
+
+// Composable canonical-NaN 64-bit FNV-1a scalar mixers for field-by-field `StructView` hashing
+// without touching padding bytes (`LLP 0020.015 §3.1`).
+export function hashMixU64(h: u64, bits: u64): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ bits, 0x100000001b3n);
+}
+
+export function hashMixF64(h: u64, v: f64): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ f64ToBits(v), 0x100000001b3n);
+}
+
+export function hashMixF32(h: u64, v: f64): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ u64(f32ToBits(v)), 0x100000001b3n);
+}
+
+export function hashMixI32(h: u64, v: i32): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ u64(v >>> 0), 0x100000001b3n);
+}
+
+export function hashMixU32(h: u64, v: u32): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ u64(v), 0x100000001b3n);
+}
+
+export function hashMixBool(h: u64, v: boolean): u64 {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    return u64MulWrap(h ^ (v ? 1n : 0n), 0x100000001b3n);
+}
+
+// Canonical-NaN 64-bit FNV-1a state hashers for deterministic rollback replay (LLP 0020.015 §3.1).
+export function stateHashF64(buf: In<Float64Array>, seed: u64): u64 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u64 = seed ^ 0xcbf29ce484222325n;
+    for (let i: i32 = 0; i < buf.length; i++) {
+        const bits: u64 = f64ToBits(buf[i]);
+        h = u64MulWrap(h ^ bits, 0x100000001b3n);
+    }
+    return h;
+}
+
+export function stateHashF32(buf: In<Float32Array>, seed: u64): u64 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u64 = seed ^ 0xcbf29ce484222325n;
+    for (let i: i32 = 0; i < buf.length; i++) {
+        const bits: u64 = u64(f32ToBits(buf[i]));
+        h = u64MulWrap(h ^ bits, 0x100000001b3n);
+    }
+    return h;
+}
+
+export function stateHashI32(buf: In<Int32Array>, seed: u64): u64 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u64 = seed ^ 0xcbf29ce484222325n;
+    for (let i: i32 = 0; i < buf.length; i++) {
+        const bits: u64 = u64(buf[i] >>> 0);
+        h = u64MulWrap(h ^ bits, 0x100000001b3n);
+    }
+    return h;
+}
+
+export function stateHashU32(buf: In<Uint32Array>, seed: u64): u64 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u64 = seed ^ 0xcbf29ce484222325n;
+    for (let i: i32 = 0; i < buf.length; i++) {
+        const bits: u64 = u64(buf[i]);
+        h = u64MulWrap(h ^ bits, 0x100000001b3n);
+    }
+    return h;
+}
+
+export function stateHashU8(buf: In<Uint8Array>, seed: u64): u64 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    let h: u64 = seed ^ 0xcbf29ce484222325n;
+    for (let i: i32 = 0; i < buf.length; i++) {
+        const bits: u64 = u64(buf[i]);
+        h = u64MulWrap(h ^ bits, 0x100000001b3n);
+    }
+    return h;
 }

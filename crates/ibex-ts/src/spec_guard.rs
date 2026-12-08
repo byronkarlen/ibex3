@@ -515,6 +515,9 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
         (r.trap_atomic, "trap-atomic"),
         (r.finite, "finite"),
         (r.no_trap, "no-trap"),
+        (r.recursion_free, "recursion-free"),
+        (r.max_stack_bytes.is_some(), "max-stack"),
+        (r.no_io, "no-io"),
     ] {
         if flag {
             v.push(name.to_owned());
