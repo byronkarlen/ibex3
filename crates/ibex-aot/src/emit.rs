@@ -1117,8 +1117,8 @@ fn emit_inst(
         }
         DecodedOp::IterNext { dst, iter, next, target } => {
             let _ = writeln!(out, "    {{ uint64_t _iv = ETAG_UNDEFINED; uint32_t _id;");
-            let _ = writeln!(out, "      int _fr = ibex_try_iter_next_raw(vm, cage, r{iter}, r{next}, &_iv);");
-            let _ = writeln!(out, "      if (__builtin_expect(_fr != 0, 1)) {{ _id = (_fr == 2) ? 1u : 0u; r{dst} = _iv; }}");
+            let _ = writeln!(out, "      int _itr = ibex_try_iter_next_raw(vm, cage, r{iter}, r{next}, &_iv);");
+            let _ = writeln!(out, "      if (__builtin_expect(_itr != 0, 1)) {{ _id = (_itr == 2) ? 1u : 0u; r{dst} = _iv; }}");
             let _ = write!(out, "      else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_id = ibex_slow_iter_next(vm, r{iter}, r{next}, &_iv);"), &format!("r{dst} = _iv;"));
             let _ = write!(out, " }} if (_id) {{ ");

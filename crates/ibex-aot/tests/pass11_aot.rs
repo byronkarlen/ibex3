@@ -168,3 +168,50 @@ fn pass11_aot_o2_and_ubsan_parity() {
         assert_eq!(got, expected, "aot ubsan={ubsan} parity mismatch");
     }
 }
+
+#[test]
+fn aot_high_reg_count_for_of_does_not_shadow_fr() {
+    // Regression: functions with >48 registers use `uint64_t * const _fr = fp->regs;` and
+    // `#define rK (_fr[K])`. `DecodedOp::IterNext` must not declare a local `int _fr`.
+    let mut locals = String::new();
+    let mut sum_expr = String::from("0");
+    for i in 0..56 {
+        locals.push_str(&format!("let v{i} = arr[0] + {i};\n"));
+        sum_expr.push_str(&format!(" + v{i}"));
+    }
+    let src = format!(
+        r#"
+        function bigForOf(arr) {{
+            {locals}
+            let total = 0;
+            for (const x of arr) {{
+                total += x;
+            }}
+            return total + ({sum_expr});
+        }}
+        print(bigForOf([2, 3, 5, 7]));
+        "#
+    );
+    let ibc = compile_source(&src, &CompileOptions::default()).expect("compile");
+    let expected = run_interpreted(&ibc);
+
+    let rt_lib = ensure_aot_rt_lib();
+    let dir = TempDir::new("forof-high-reg");
+    let bin = dir.path().join("big_for_of");
+    compile_aot_binary(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(rt_lib),
+            ..Default::default()
+        },
+    )
+    .expect("compile_aot_binary");
+    let out = Command::new(&bin).output().expect("run aot");
+    assert!(
+        out.status.success(),
+        "big_for_of failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+}
