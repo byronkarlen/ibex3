@@ -813,12 +813,12 @@ impl LinkState {
     }
 }
 
-fn resolve_std_key(_spec: &str) -> Option<&'static str> {
-    None
+fn resolve_std_key(spec: &str) -> Option<&'static str> {
+    crate::std_embed::resolve_std_key(spec)
 }
 
-fn resolve_embedded_std_source(_spec: &str) -> Option<&'static str> {
-    None
+fn resolve_embedded_std_source(spec: &str) -> Option<&'static str> {
+    crate::std_embed::resolve_embedded_std_source(spec)
 }
 
 fn resolve_relative_ibx(from: &ModuleKey, spec: &str) -> Option<PathBuf> {

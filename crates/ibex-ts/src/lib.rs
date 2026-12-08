@@ -69,6 +69,7 @@ pub mod self_audit;
 pub mod spec_guard;
 mod spec_guard_mut;
 mod stack_promote;
+mod std_embed;
 pub mod trap;
 pub mod types;
 pub mod verify_dbm;
@@ -297,3 +298,5 @@ mod v012_simd_tests;
 mod v012_link_tests;
 #[cfg(test)]
 mod v012_wasm_tests;
+#[cfg(test)]
+mod v012_std_tests;

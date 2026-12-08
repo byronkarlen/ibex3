@@ -1,0 +1,32 @@
+{
+  "name": "@ibex/std",
+  "version": "0.12.0",
+  "type": "module",
+  "description": "Zero-TCB verified Ibex TS standard library (pure .ibx.ts sources)",
+  "exports": {
+    "./result": {
+      "types": "./result.ibx.ts",
+      "default": "./result.ibx.ts"
+    },
+    "./algo": {
+      "types": "./algo.ibx.ts",
+      "default": "./algo.ibx.ts"
+    },
+    "./bitset": {
+      "types": "./bitset.ibx.ts",
+      "default": "./bitset.ibx.ts"
+    },
+    "./text": {
+      "types": "./text.ibx.ts",
+      "default": "./text.ibx.ts"
+    },
+    "./hash": {
+      "types": "./hash.ibx.ts",
+      "default": "./hash.ibx.ts"
+    },
+    "./json": {
+      "types": "./json.ibx.ts",
+      "default": "./json.ibx.ts"
+    }
+  }
+}
