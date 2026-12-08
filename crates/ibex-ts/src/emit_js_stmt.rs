@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::emit_js::{JsEmitter, JsSlabHoist, js_local_name};
+use crate::emit_js_export::{emit_hoisted_dv_write, simple_for_bound_str};
 use crate::ir::*;
 use crate::types::Ty;
 
@@ -118,8 +119,18 @@ impl<'a> JsEmitter<'a> {
                 buf,
                 offset,
                 value,
+                unchecked,
                 ..
             } => {
+                if *unchecked
+                    && self.allow_unchecked()
+                    && let ExprKind::Local(l) = buf.kind
+                    && self.hoisted_dvs.contains(&l)
+                {
+                    let dv = format!("__dv_{}", js_local_name(self.func, l));
+                    emit_hoisted_dv_write(self, *kind, &dv, offset, value);
+                    return;
+                }
                 let helper = match kind {
                     BinaryKind::U16 => {
                         self.used.bin_write_u16 = true;
@@ -241,8 +252,6 @@ impl<'a> JsEmitter<'a> {
             }
             Stmt::ForCounted(cf) => {
                 let iv = js_local_name(self.func, cf.iv);
-                let init_v = format!("__init_{}", cf.iv.0);
-                let lim = format!("__lim_{}", cf.iv.0);
                 let cmp = if cf.step > 0 {
                     if cf.inclusive { "<=" } else { "<" }
                 } else if cf.inclusive {
@@ -250,14 +259,31 @@ impl<'a> JsEmitter<'a> {
                 } else {
                     ">"
                 };
-                self.write_indent();
-                let _ = write!(self.out, "const {init_v} = ");
-                self.emit_expr(&cf.init);
-                self.out.push_str(";\n");
-                self.write_indent();
-                let _ = write!(self.out, "const {lim} = ");
-                self.emit_expr(&cf.limit);
-                self.out.push_str(";\n");
+                // @ref LLP 0020.026#3-settled-design-option-a — omit redundant __init_N / __lim_N for simple bounds
+                let init_v = if let Some(s) =
+                    simple_for_bound_str(self.func, &cf.init, cf.iv, self.assigned_locals)
+                {
+                    s
+                } else {
+                    let tmp = format!("__init_{}", cf.iv.0);
+                    self.write_indent();
+                    let _ = write!(self.out, "const {tmp} = ");
+                    self.emit_expr(&cf.init);
+                    self.out.push_str(";\n");
+                    tmp
+                };
+                let lim = if let Some(s) =
+                    simple_for_bound_str(self.func, &cf.limit, cf.iv, self.assigned_locals)
+                {
+                    s
+                } else {
+                    let tmp = format!("__lim_{}", cf.iv.0);
+                    self.write_indent();
+                    let _ = write!(self.out, "const {tmp} = ");
+                    self.emit_expr(&cf.limit);
+                    self.out.push_str(";\n");
+                    tmp
+                };
                 let saved_slabs = self.slab_views.len();
                 for (bidx, &bref) in cf.cert.hoisted_bufs.iter().enumerate() {
                     let max_off = cf.cert.hoisted_max_off.get(bidx).copied().unwrap_or(0);

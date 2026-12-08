@@ -6,11 +6,11 @@
 use crate::bigint::{BigIntVal, alloc_bigint, read_bigint};
 use crate::builtins::BuiltinId;
 use crate::collections::{SYM_TO_STRING_TAG, symbol_to_prop_key};
-use crate::descriptor::builtin_define_property;
 use crate::object::{
     alloc_native_fn, alloc_object_with_proto, get_prop_by_atom, put_own_prop_unchecked, to_int32,
 };
 use crate::string::value_to_bool;
+use crate::subsystems::define_getter;
 use crate::vm::Vm;
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, OutOfMemory};
 use ibex_value::{HeapPtr32, Value};
@@ -159,49 +159,6 @@ fn to_bigint_64(vm: &mut Vm, v: Value) -> Result<u64, Value> {
     let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
     let mag = lo | (hi << 32);
     Ok(if bi.neg { mag.wrapping_neg() } else { mag })
-}
-
-/// @ref LLP 0015#42-honest-crust-kernel-tcb--sound-short-borrow-locala-api-piloted-first — RootScope + Local<'a> in dataview
-pub(crate) fn define_getter(
-    vm: &mut Vm,
-    proto: HeapPtr32,
-    name: &str,
-    getter_id: BuiltinId,
-) -> Result<(), OutOfMemory> {
-    let mut scope = vm.root_scope();
-    let h_proto = scope.root(Value::from_object(proto));
-    let fn_name = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        match scope.vm_ref().symbols.description(sym) {
-            Some(d) => format!("get [{d}]"),
-            None => "get ".to_string(),
-        }
-    } else {
-        format!("get {name}")
-    };
-    let getter = alloc_native_fn(scope.vm(), getter_id as u32, &fn_name, 0)?;
-    let h_get = scope.root(Value::from_object(getter));
-    let op = scope.vm_ref().roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(scope.vm(), op, 4)?;
-    let h_desc = scope.root(Value::from_object(desc));
-    let a_get = scope.vm().roots.atoms.intern("get");
-    let a_enum = scope.vm().roots.atoms.intern("enumerable");
-    let a_conf = scope.vm().roots.atoms.intern("configurable");
-    let d_live = scope.get_ptr(h_desc);
-    let g_live = scope.get_local(h_get).value();
-    put_own_prop_unchecked(scope.vm(), d_live, a_get, g_live)?;
-    let d_live = scope.get_ptr(h_desc);
-    put_own_prop_unchecked(scope.vm(), d_live, a_enum, Value::FALSE)?;
-    let d_live = scope.get_ptr(h_desc);
-    put_own_prop_unchecked(scope.vm(), d_live, a_conf, Value::TRUE)?;
-    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        Value::from_symbol(sym)
-    } else {
-        Value::from_string(scope.vm().alloc_ascii(name.as_bytes())?)
-    };
-    let p_live = scope.get_local(h_proto).value();
-    let d_live = scope.get_local(h_desc).value();
-    let _ = builtin_define_property(scope.vm(), p_live, key_v, d_live);
-    Ok(())
 }
 
 fn def_method(vm: &mut Vm, target: HeapPtr32, name: &str, id: BuiltinId) -> Result<(), OutOfMemory> {

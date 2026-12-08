@@ -5,8 +5,8 @@
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — lazy per-function verify_function
 
 use crate::abi::{
-    ByValEntry, CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW,
-    DISPATCH_VERIFY_ERR, Pic4, StateBox, VmState,
+    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
+    Pic4, StateBox, VmState,
 };
 use crate::builtins::BuiltinId;
 pub use crate::callbacks::{BoundCallback, IterKind, MajorCallbackGc};
@@ -168,17 +168,8 @@ pub struct Vm {
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
     pub state: StateBox,
-    pub by_val_get: Box<[ByValEntry; 4096]>,
-    pub by_val_put: Box<[ByValEntry; 4096]>,
-    pub mega_get: Box<[crate::abi::MegaGetEntry; 4096]>,
-    pub mega_put: Box<[crate::abi::MegaGetEntry; 1024]>,
-    pub regexp_ctor_cache: Box<[crate::abi::RegExpCtorEntry; 256]>,
-    pub for_in_cache: Box<[crate::abi::ForInCacheEntry; 64]>,
-    pub assign_cache: Box<[crate::abi::ObjectAssignEntry; 64]>,
-    pub rest_cache: Box<[crate::abi::ObjectRestEntry; 64]>,
-    pub gen_proto_cache: Box<[crate::abi::GenProtoEntry; 64]>,
-    pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
-    pub instanceof_cache: Box<[crate::abi::InstanceOfEntry; crate::abi::INSTANCEOF_CACHE_LEN]>,
+    /// Demand-zeroed ~263.8 KiB lookup-cache slab (`LLP 0021.005`).
+    pub caches: Box<crate::abi::VmCaches>,
     pub(crate) caches_dirty: u16,
     /// True if any persistent `Pic4` holds a nursery prototype pointer or any `CollectionCell`
     /// hash table hashes a nursery object key since the last epoch bump.
@@ -283,26 +274,20 @@ impl Vm {
     ) -> Result<Self, VmError> {
         let heap = Heap::new_with_hardened_va(cfg.max_heap_bytes, cfg.hardened_va_cage)
             .map_err(|e| VmError::Internal(e.to_owned()))?;
-        let mut reg_stack = vec![Value(0); DEFAULT_REG_STACK_LEN].into_boxed_slice();
+        // @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed reg_stack, frames & VmCaches slab
+        // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
+        let mut reg_stack: Box<[Value]> =
+            unsafe { Box::<[Value]>::new_zeroed_slice(DEFAULT_REG_STACK_LEN).assume_init() };
         let max_frames = cfg.max_frames.clamp(8, DEFAULT_MAX_FRAMES);
-        let mut frames = vec![CallFrame::zeroed(); max_frames].into_boxed_slice();
+        let mut frames: Box<[CallFrame]> =
+            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
-        let mut by_val_get = Box::new([ByValEntry::default(); 4096]);
-        let mut by_val_put = Box::new([ByValEntry::default(); 4096]);
-        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 4096]);
-        let mut mega_put = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
-        let mut regexp_ctor_cache = Box::new([crate::abi::RegExpCtorEntry::default(); 256]);
-        let mut for_in_cache = Box::new([crate::abi::ForInCacheEntry::default(); 64]);
-        let mut assign_cache = Box::new([crate::abi::ObjectAssignEntry::default(); 64]);
-        let mut rest_cache = Box::new([crate::abi::ObjectRestEntry::default(); 64]);
-        let mut gen_proto_cache = Box::new([crate::abi::GenProtoEntry::default(); 64]);
-        let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
-        let instanceof_cache = Box::new([crate::abi::InstanceOfEntry::default(); crate::abi::INSTANCEOF_CACHE_LEN]);
+        let mut caches = crate::abi::VmCaches::new_zeroed();
         let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); 64]);
         let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { 64 } else { 0 };
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
@@ -349,8 +334,8 @@ impl Vm {
             mod_strings: core::ptr::null(),
             num_mod_strings: 0,
             pad1: 0,
-            by_val_get: by_val_get.as_mut_ptr(),
-            by_val_put: by_val_put.as_mut_ptr(),
+            by_val_get: caches.by_val_get.as_mut_ptr(),
+            by_val_put: caches.by_val_put.as_mut_ptr(),
             arr_tmpls: core::ptr::null_mut(),
             num_arr_tmpls: 0,
             aot_depth: 0,
@@ -360,7 +345,7 @@ impl Vm {
             set_proto: HeapPtr32::NULL,
             regexp_proto: HeapPtr32::NULL,
             dataview_shape_id: 0,
-            mega_get: mega_get.as_mut_ptr(),
+            mega_get: caches.mega_get.as_mut_ptr(),
             ctor_proto_shapes: [0; 4],
             ctor_proto_slots: [0; 4],
             regexp_fast: core::ptr::null(),
@@ -371,7 +356,7 @@ impl Vm {
             obj_to_str: [HeapPtr32::NULL; 8],
             iter_result_shape: 0,
             promise_proto: HeapPtr32::NULL,
-            priv_brand_cache: priv_brand_cache.as_mut_ptr(),
+            priv_brand_cache: caches.priv_brand_cache.as_mut_ptr(),
             iter_protos: [HeapPtr32::NULL; 3],
             array_buffer_proto: HeapPtr32::NULL,
             weakmap_proto: HeapPtr32::NULL,
@@ -387,21 +372,22 @@ impl Vm {
             cap_fast_entries: core::ptr::null(),
             num_cap_fast: 0,
             cage_size: u32::try_from(heap.cage_len()).unwrap_or(u32::MAX),
-            mega_put: mega_put.as_mut_ptr(),
-            regexp_ctor_cache: regexp_ctor_cache.as_mut_ptr(),
+            mega_put: caches.mega_put.as_mut_ptr(),
+            regexp_ctor_cache: caches.regexp_ctor_cache.as_mut_ptr(),
             regexp_replace_valid_epoch: 0,
             promise_clean_epoch: 0,
             proxy_get_shapes: [0; 4], proxy_get_slots: [0; 4],
-            for_in_cache: for_in_cache.as_mut_ptr(), for_in_clean_epoch: 0,
+            for_in_cache: caches.for_in_cache.as_mut_ptr(), for_in_clean_epoch: 0,
             args_cache_epoch: 0, args_iter_sv: 0, args_callee_sv: 0,
             args_shapes: [0; 9], set_proto_shape: 0,
             str_append_base: core::ptr::null_mut(), str_append_ext_id: u32::MAX, str_append_ept_handle: 0,
             str_append_used: 0, str_append_cap: 0,
-            assign_cache: assign_cache.as_mut_ptr(),
+            assign_cache: caches.assign_cache.as_mut_ptr(),
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
             bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0, join_active: 0, nursery_epoch_refs: 0,
             c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
-            proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: rest_cache.as_mut_ptr(), gen_proto_cache: gen_proto_cache.as_mut_ptr(), instanceof_cache: instanceof_cache.as_ptr(),
+            proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: caches.rest_cache.as_mut_ptr(), gen_proto_cache: caches.gen_proto_cache.as_mut_ptr(), instanceof_cache: caches.instanceof_cache.as_ptr(),
+            map_proto_shape: 0, map_set_slot: 0,
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -449,12 +435,8 @@ impl Vm {
             regexps: RegExpCache::default(),
             symbols: SymbolTable::default(),
             state,
-            by_val_get,
-            by_val_put,
-            mega_get,
-            mega_put,
-            regexp_ctor_cache,
-            for_in_cache, assign_cache, rest_cache, gen_proto_cache, priv_brand_cache, instanceof_cache, caches_dirty: 0,
+            caches,
+            caches_dirty: 0,
             has_nursery_pic_holders: core::cell::Cell::new(false),
             obj_to_str_atoms: [0; 8],
             modules: Vec::new(),

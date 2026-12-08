@@ -844,7 +844,7 @@ pub(crate) fn builtin_private_brand_get(vm: &mut Vm, args: &[Value]) -> Result<V
                 let ts = t_hdr.extra;
                 let h = ((bs.wrapping_mul(2654435761)) ^ (ts.wrapping_mul(40503))) & 63;
                 vm.caches_dirty |= 8;
-                vm.priv_brand_cache[h as usize] = crate::abi::PrivBrandEntry {
+                vm.caches.priv_brand_cache[h as usize] = crate::abi::PrivBrandEntry {
                     brand_shape: bs,
                     target_shape: ts,
                     slot: desc.slot,
@@ -1242,6 +1242,7 @@ pub(crate) fn fast_get_by_val_i16(
         }
         return Some(res.raw());
     }
+    crate::pic_cache::refresh_array_push_clean_epoch(vm);
     let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
     if !props.is_null() {
         let psh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell)).header.extra };
@@ -1265,16 +1266,16 @@ fn record_by_val_put_raw(vm: &mut Vm, sh: u32, key_raw: u32, slot_kind: u32, new
     let base = ((sh.wrapping_mul(2654435761) ^ (((key_raw >> 3) ^ key_raw).wrapping_mul(40503))) & 4094) as usize;
     let entry = crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id };
     vm.caches_dirty |= 2;
-    let e0 = vm.by_val_put[base];
+    let e0 = vm.caches.by_val_put[base];
     if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
-        vm.by_val_put[base] = entry;
-    } else if vm.by_val_put[base + 1].shape_id == 0
-        || (vm.by_val_put[base + 1].shape_id == sh && vm.by_val_put[base + 1].key_str == key_raw)
+        vm.caches.by_val_put[base] = entry;
+    } else if vm.caches.by_val_put[base + 1].shape_id == 0
+        || (vm.caches.by_val_put[base + 1].shape_id == sh && vm.caches.by_val_put[base + 1].key_str == key_raw)
     {
-        vm.by_val_put[base + 1] = entry;
+        vm.caches.by_val_put[base + 1] = entry;
     } else {
-        vm.by_val_put[base + 1] = e0;
-        vm.by_val_put[base] = entry;
+        vm.caches.by_val_put[base + 1] = e0;
+        vm.caches.by_val_put[base] = entry;
     }
 }
 

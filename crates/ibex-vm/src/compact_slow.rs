@@ -7,7 +7,7 @@
 use crate::abi::{DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, VmState};
 use crate::builtins::BuiltinId;
 use crate::collections::collections_builtins::is_intrinsic_native;
-use crate::object::{alloc_array, alloc_object_with_proto, array_push, get_prop_result};
+use crate::object::{alloc_array, array_push, get_prop_result};
 use crate::slow::{set_throw, settle_slow_call, vm_from_state};
 use crate::string::value_to_bool;
 use crate::symbol::SYM_ITERATOR;
@@ -153,79 +153,56 @@ pub fn builtin_iter_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
 
 /// `DefineOwn obj, key, val, flags`: define an own property descriptor immune to `globalThis.Object`
 /// and `Object.prototype` setter tampering.
+///
+/// @ref LLP 0007.026#3-settled-design — zero-descriptor DefineOwn & CreateDataProperty fast path
 pub fn define_own(vm: &mut Vm, obj: Value, key: Value, val: Value, flags: u8) -> Result<(), Value> {
     use ibex_bc::spec::{
         DEFINE_ENUMERABLE, DEFINE_HAS_WRITABLE, DEFINE_KIND_GET, DEFINE_KIND_MASK,
-        DEFINE_KIND_SET, DEFINE_NON_CONFIGURABLE, DEFINE_WRITABLE,
+        DEFINE_KIND_SET, DEFINE_KIND_VALUE, DEFINE_NON_CONFIGURABLE, DEFINE_WRITABLE,
     };
-    let saved = vm.push_root(obj);
-    vm.push_root(key);
-    vm.push_root(val);
-    let proto = vm.roots.intrinsics.object_proto;
-    let Ok(desc) = alloc_object_with_proto(vm, proto, 4) else {
-        vm.pop_roots(saved);
-        return Err(vm.make_range_error("Out of memory"));
+    const FLAGS_CREATE_DATA_PROP: u8 =
+        DEFINE_KIND_VALUE | DEFINE_ENUMERABLE | DEFINE_HAS_WRITABLE | DEFINE_WRITABLE;
+    if !obj.is_object() {
+        return Err(vm.make_type_error("Object.defineProperty called on non-object"));
+    }
+    let mut scope = vm.root_scope();
+    let h_obj = scope.root(obj);
+    let h_key = scope.root(key);
+    let h_val = scope.root(val);
+    let key_live = scope.get(h_key);
+    let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key_live)?;
+    let o_live = scope.get(h_obj);
+    let k_live = scope.get(h_key);
+    let v_live = scope.get(h_val);
+    if flags == FLAGS_CREATE_DATA_PROP {
+        return crate::builtins::create_data_property_by_atom(
+            scope.vm(),
+            o_live,
+            Some(k_live),
+            atom,
+            v_live,
+        )
+        .map(|_| ());
+    }
+    let kind = flags & DEFINE_KIND_MASK;
+    let has_writable = (flags & DEFINE_HAS_WRITABLE) != 0;
+    let is_val = kind != DEFINE_KIND_GET && kind != DEFINE_KIND_SET;
+    let pd = crate::descriptor::ParsedDesc {
+        has_value: is_val,
+        value: if is_val { v_live } else { Value::UNDEFINED },
+        has_writable,
+        writable: has_writable && (flags & DEFINE_WRITABLE) != 0,
+        has_enumerable: true,
+        enumerable: (flags & DEFINE_ENUMERABLE) != 0,
+        has_configurable: true,
+        configurable: (flags & DEFINE_NON_CONFIGURABLE) == 0,
+        has_get: kind == DEFINE_KIND_GET,
+        get: if kind == DEFINE_KIND_GET { v_live } else { Value::UNDEFINED },
+        has_set: kind == DEFINE_KIND_SET,
+        set: if kind == DEFINE_KIND_SET { v_live } else { Value::UNDEFINED },
     };
-    let d = vm.push_root(Value::from_object(desc));
-    let field = match flags & DEFINE_KIND_MASK {
-        DEFINE_KIND_GET => vm.wk.get,
-        DEFINE_KIND_SET => vm.wk.set,
-        _ => vm.wk.value,
-    };
-    let enumerable = Value::from_bool((flags & DEFINE_ENUMERABLE) != 0);
-    let configurable = Value::from_bool((flags & DEFINE_NON_CONFIGURABLE) == 0);
-    let val_live = vm.root_at(saved + 2);
-    if let Err(e) = crate::descriptor::add_own_prop_with_attrs(
-        vm,
-        d,
-        field,
-        crate::shape::PROP_DEFAULT,
-        val_live,
-    ) {
-        vm.pop_roots(saved);
-        return Err(e);
-    }
-    if let Err(e) = crate::descriptor::add_own_prop_with_attrs(
-        vm,
-        d,
-        vm.wk.enumerable,
-        crate::shape::PROP_DEFAULT,
-        enumerable,
-    ) {
-        vm.pop_roots(saved);
-        return Err(e);
-    }
-    if let Err(e) = crate::descriptor::add_own_prop_with_attrs(
-        vm,
-        d,
-        vm.wk.configurable,
-        crate::shape::PROP_DEFAULT,
-        configurable,
-    ) {
-        vm.pop_roots(saved);
-        return Err(e);
-    }
-    if (flags & DEFINE_HAS_WRITABLE) != 0 {
-        let writable = Value::from_bool((flags & DEFINE_WRITABLE) != 0);
-        if let Err(e) = crate::descriptor::add_own_prop_with_attrs(
-            vm,
-            d,
-            vm.wk.writable,
-            crate::shape::PROP_DEFAULT,
-            writable,
-        ) {
-            vm.pop_roots(saved);
-            return Err(e);
-        }
-    }
-    let res = crate::descriptor::builtin_define_property(
-        vm,
-        vm.root_at(saved),
-        vm.root_at(saved + 1),
-        vm.root_at(d),
-    );
-    vm.pop_roots(saved);
-    res.map(|_| ())
+    crate::descriptor::define_property_parsed(scope.vm(), o_live, k_live, atom, pd, None)
+        .map(|_| ())
 }
 
 /// `ThrowError kind, sid`: construct the intrinsic error and leave it as pending exception.
@@ -312,6 +289,7 @@ pub unsafe extern "C" fn ibex_slow_define_own(
     flags: u32,
 ) {
     let vm = unsafe { vm_from_state(state) };
+    vm.slow_stats.define_own += 1;
     let res = define_own(vm, Value(obj_raw), Value(key_raw), Value(val_raw), flags as u8)
         .map(|()| Value::UNDEFINED);
     settle_slow_call(vm, res);

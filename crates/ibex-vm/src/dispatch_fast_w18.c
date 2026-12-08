@@ -569,6 +569,170 @@ int ibex_try_new_set_from_array_fast(
     return 1;
 }
 
+/* @ref LLP 0007.027#3-settled-design — C 1-arg new Map(denseArrayOfPairs) for <= 64 1-byte string / numeric keys */
+int ibex_try_new_map_from_array_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t arg0,
+    uint64_t *out_res
+) {
+    if (__builtin_expect(vm->gc_stress != 0u
+        || vm->fast_array_valid_epoch != vm->proto_epoch
+        || (arg0 & PTAG_MASK) != PTAG_OBJECT
+        || vm->map_proto == 0u
+        || vm->map_proto_shape == 0u, 0)) return 0;
+    /* Live verification that Map.prototype.set is unmodified intrinsic MapSet(212). */
+    const uint8_t *mp_obj = cage + vm->map_proto;
+    uint64_t mp_hdr; memcpy(&mp_hdr, mp_obj, 8);
+    if (__builtin_expect((uint32_t)(mp_hdr >> 32) != vm->map_proto_shape
+        || vm->map_set_slot >= ((uint32_t)mp_hdr >> 16), 0)) return 0;
+    uint32_t set_sv; memcpy(&set_sv, mp_obj + 16 + (size_t)vm->map_set_slot * 4u, 4);
+    if (__builtin_expect((set_sv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
+    uint64_t set_hdr; memcpy(&set_hdr, cage + (set_sv & ~7u), 8);
+    if (__builtin_expect(((uint32_t)set_hdr & 0xffu) != CELL_NATIVE_FN
+        || (uint32_t)(set_hdr >> 32) != 212u, 0)) return 0;
+    const uint8_t *arr = cage + (uint32_t)arg0;
+    uint64_t ahdr; memcpy(&ahdr, arr, 8);
+    uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
+    if ((ameta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || alen > 64u) return 0;
+    uint32_t aproto, st_off, aprops;
+    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
+    if (aproto != vm->array_proto || aprops != 0u) return 0;
+    uint16_t ek = (uint16_t)(ameta >> 16);
+    uint32_t out_key[64], out_val[64], out_hash[64], out_cnt = 0u;
+    int16_t stab[128];
+    for (uint32_t i = 0u; i < 128u; i++) stab[i] = -1;
+    if (alen > 0u) {
+        if ((ek != 1u && ek != 2u) || st_off == 0u) return 0;
+        const uint8_t *st = cage + st_off;
+        uint32_t slen; memcpy(&slen, st + 8, 4);
+        if (alen > slen) return 0;
+        for (uint32_t i = 0u; i < alen; i++) {
+            uint32_t psv; memcpy(&psv, st + 16 + (size_t)i * 4u, 4);
+            if ((psv & STAG_MASK) != STAG_OBJECT) return 0;
+            const uint8_t *pair = cage + (psv & ~7u);
+            uint64_t phdr; memcpy(&phdr, pair, 8);
+            uint32_t pmeta = (uint32_t)phdr, plen = (uint32_t)(phdr >> 32);
+            if ((pmeta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY || plen < 2u) return 0;
+            uint32_t pproto, pst_off, pprops;
+            memcpy(&pproto, pair + 8, 4); memcpy(&pst_off, pair + 12, 4); memcpy(&pprops, pair + 16, 4);
+            if (pproto != vm->array_proto || pprops != 0u || pst_off == 0u) return 0;
+            uint16_t pek = (uint16_t)(pmeta >> 16);
+            if (pek > 2u) return 0;
+            const uint8_t *pst = cage + pst_off;
+            uint32_t pst_len; memcpy(&pst_len, pst + 8, 4);
+            if (pst_len < 2u) return 0;
+            uint64_t kv;
+            uint32_t ksv, vsv;
+            if (pek == 0u) {
+                double dk, dv;
+                memcpy(&dk, pst + 16, 8); memcpy(&dv, pst + 24, 8);
+                kv = (dk == 0.0) ? 0ull : f64_to_u64(dk);
+                uint64_t vv = f64_to_u64(dv);
+                if (!pack_sv_noalloc(kv, &ksv) || !pack_sv_noalloc(vv, &vsv)) return 0;
+            } else {
+                uint32_t sv0, sv1;
+                memcpy(&sv0, pst + 16, 4); memcpy(&sv1, pst + 20, 4);
+                if (sv0 == SV_EMPTY || sv1 == SV_EMPTY) return 0;
+                kv = unpack_sv(cage, sv0);
+                ksv = sv0;
+                vsv = sv1;
+                if (kv < FIRST_TAG_BITS && u64_to_f64(kv) == 0.0) {
+                    kv = 0ull;
+                    ksv = STAG_SMI;
+                }
+            }
+            uint32_t h;
+            if (!coll_hash_sv_1b_or_num(vm, cage, ksv, &h)) return 0;
+            uint32_t pos = h & 127u;
+            int dup = 0;
+            uint32_t dup_idx = 0u;
+            while (stab[pos] >= 0) {
+                uint32_t oi = (uint32_t)stab[pos];
+                if (out_hash[oi] == h) {
+                    if (kv < FIRST_TAG_BITS) {
+                        uint64_t ov = unpack_sv(cage, out_key[oi]);
+                        if (ov < FIRST_TAG_BITS) {
+                            double d1 = u64_to_f64(kv), d2 = u64_to_f64(ov);
+                            if ((d1 != d1 && d2 != d2) || d1 == d2) { dup = 1; dup_idx = oi; break; }
+                        }
+                    } else {
+                        uint64_t ov = unpack_sv(cage, out_key[oi]);
+                        if ((ov & PTAG_MASK) == PTAG_STRING) {
+                            uint32_t o1 = (uint32_t)kv, o2 = (uint32_t)ov;
+                            if (o1 == o2) { dup = 1; dup_idx = oi; break; }
+                            const uint8_t *p1, *p2; uint32_t l1, l2, b1, b2, m1, m2;
+                            memcpy(&m1, cage + o1, 4); memcpy(&m2, cage + o2, 4);
+                            if (str_raw_view(vm, cage, cage + o1, m1, &p1, &l1, &b1)
+                                && str_raw_view(vm, cage, cage + o2, m2, &p2, &l2, &b2)
+                                && l1 == l2 && (l1 == 0u || memcmp(p1, p2, l1) == 0)) {
+                                dup = 1; dup_idx = oi; break;
+                            }
+                        }
+                    }
+                }
+                pos = (pos + 1u) & 127u;
+            }
+            if (dup) {
+                out_val[dup_idx] = vsv;
+            } else {
+                stab[pos] = (int16_t)out_cnt;
+                out_key[out_cnt] = ksv;
+                out_val[out_cnt] = vsv;
+                out_hash[out_cnt] = h;
+                out_cnt++;
+            }
+        }
+    }
+    uint32_t elen = out_cnt * 2u;
+    uint32_t ecap = 8u;
+    while (ecap < elen) ecap <<= 1;
+    uint32_t hcap = 0u;
+    if (out_cnt >= 4u) {
+        hcap = 8u;
+        while (out_cnt * 4u >= hcap * 3u) hcap <<= 1;
+    }
+    uint32_t ent_sz = (16u + ecap * 4u + 7u) & ~7u;
+    uint32_t ht_sz = (hcap > 0u) ? ((16u + hcap * 4u + 7u) & ~7u) : 0u;
+    uint32_t tot_sz = ent_sz + ht_sz + 32u;
+    if (vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < tot_sz) return 0;
+    uint32_t ent_off = vm->nursery_ptr;
+    uint32_t ht_off = (hcap > 0u) ? (ent_off + ent_sz) : 0u;
+    uint32_t col_off = ent_off + ent_sz + ht_sz;
+    vm->nursery_ptr = col_off + 32u;
+    uint8_t *ent = cage + ent_off;
+    uint64_t ew0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)ecap << 32);
+    uint32_t zero = 0u;
+    memcpy(ent, &ew0, 8); memcpy(ent + 8, &elen, 4); memcpy(ent + 12, &zero, 4);
+    uint32_t *esl = (uint32_t *)(ent + 16);
+    for (uint32_t i = 0u; i < out_cnt; i++) {
+        esl[i * 2u] = out_key[i];
+        esl[i * 2u + 1u] = out_val[i];
+    }
+    for (uint32_t i = elen; i < ecap; i++) esl[i] = SV_EMPTY;
+    if (hcap > 0u) {
+        uint8_t *ht = cage + ht_off;
+        uint64_t hw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)hcap << 32);
+        memcpy(ht, &hw0, 8); memcpy(ht + 8, &hcap, 4); memcpy(ht + 12, &out_cnt, 4);
+        uint32_t *bk = (uint32_t *)(ht + 16);
+        for (uint32_t i = 0u; i < hcap; i++) bk[i] = SV_EMPTY;
+        uint32_t mask = hcap - 1u;
+        for (uint32_t i = 0u; i < out_cnt; i++) {
+            uint32_t p = out_hash[i] & mask;
+            while (bk[p] != SV_EMPTY) p = (p + 1u) & mask;
+            bk[p] = ((i * 2u) << 3) | STAG_SMI;
+        }
+    }
+    uint8_t *col = cage + col_off;
+    uint64_t cw0 = (uint64_t)CELL_MAP | ((uint64_t)out_cnt << 32);
+    uint64_t cw1 = (uint64_t)vm->map_proto | ((uint64_t)ent_off << 32);
+    uint64_t cw2 = 0ull, cw3 = (uint64_t)ht_off;
+    memcpy(col, &cw0, 8); memcpy(col + 8, &cw1, 8);
+    memcpy(col + 16, &cw2, 8); memcpy(col + 24, &cw3, 8);
+    *out_res = PTAG_OBJECT | (uint64_t)col_off;
+    return 1;
+}
+
 /* Shared C fast path for TypedArray.prototype.fill(0[, start]) on fixed-length numeric TypedArrays. */
 int ibex_try_ta_fill_zero_fast(
     const VmState *vm,

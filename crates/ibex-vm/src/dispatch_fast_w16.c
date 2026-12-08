@@ -638,40 +638,6 @@ static int ibex_try_reflect_apply_fast(
     return ibex_try_call_native_fast(vm, cage, nbid, slow_args[1], tmp, alen, out_res);
 }
 
-/* @ref LLP 0007.019#22-c-closure-forwarding-for-reflectapply--functionapply--c-new-map--new-set-dispatchc-dispatch_callincc-dispatch_fast_w16c — C nursery fast path for 0-arg new Map() / new Set() */
-int ibex_try_new_coll_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t bid,
-    uint64_t *out_res
-) {
-    if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
-    uint32_t ck = (bid == 210u) ? CELL_MAP : CELL_SET;
-    uint32_t proto = (bid == 210u) ? vm->map_proto : vm->set_proto;
-    if (__builtin_expect(proto == 0u, 0)) return 0;
-    /* 48B SmallValueArrayCell (cap=8) + 32B CollectionCell = 80B */
-    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr
-                         || vm->nursery_end - vm->nursery_ptr < 80u, 0)) return 0;
-    uint32_t ent_off = vm->nursery_ptr;
-    uint32_t col_off = ent_off + 48u;
-    vm->nursery_ptr = col_off + 32u;
-    uint8_t *ent = cage + ent_off;
-    uint64_t eh0 = (uint64_t)CELL_SV_ARRAY | (8ull << 32);
-    uint64_t eh1 = 0ull;
-    uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
-    memcpy(ent, &eh0, 8); memcpy(ent + 8, &eh1, 8);
-    memcpy(ent + 16, &emp2, 8); memcpy(ent + 24, &emp2, 8);
-    memcpy(ent + 32, &emp2, 8); memcpy(ent + 40, &emp2, 8);
-    uint8_t *col = cage + col_off;
-    uint64_t cw0 = (uint64_t)ck;
-    uint64_t cw1 = (uint64_t)proto | ((uint64_t)ent_off << 32);
-    uint64_t z = 0ull;
-    memcpy(col, &cw0, 8); memcpy(col + 8, &cw1, 8);
-    memcpy(col + 16, &z, 8); memcpy(col + 24, &z, 8);
-    *out_res = PTAG_OBJECT | (uint64_t)col_off;
-    return 1;
-}
-
 /* @ref LLP 0007.019#25-high-frequency-c-builtins--op_add-str--i32-dispatch_fast_w16c-dispatch_nativec-dispatch_arithincc — C OP_ADD str + i32 / i32 + str nursery concat */
 int ibex_try_add_str_i32_fast(
     VmState *vm,

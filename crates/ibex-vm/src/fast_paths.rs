@@ -31,7 +31,7 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
         let h = (((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023)
             as usize;
         vm.caches_dirty |= 16;
-        vm.mega_put[h] = MegaGetEntry {
+        vm.caches.mega_put[h] = MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
             aux_u32: e.aux_u32,
@@ -61,16 +61,16 @@ pub(crate) fn record_by_val_put_raw(
         slot_kind,
         new_shape_id,
     };
-    let e0 = vm.by_val_put[base];
+    let e0 = vm.caches.by_val_put[base];
     if e0.shape_id == 0 || (e0.shape_id == sh && e0.key_str == key_raw) {
-        vm.by_val_put[base] = entry;
+        vm.caches.by_val_put[base] = entry;
     } else {
-        let e1 = vm.by_val_put[base + 1];
+        let e1 = vm.caches.by_val_put[base + 1];
         if e1.shape_id == 0 || (e1.shape_id == sh && e1.key_str == key_raw) {
-            vm.by_val_put[base + 1] = entry;
+            vm.caches.by_val_put[base + 1] = entry;
         } else {
-            vm.by_val_put[base + 1] = e0;
-            vm.by_val_put[base] = entry;
+            vm.caches.by_val_put[base + 1] = e0;
+            vm.caches.by_val_put[base] = entry;
         }
     }
 }

@@ -690,6 +690,9 @@ pub struct VmState {
     pub gen_proto_cache: *mut GenProtoEntry,
     /// 16-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
     pub instanceof_cache: *const InstanceOfEntry,
+    /// Cached `Map.prototype` shape ID + inline slot for live `Map.prototype.set` check (`LLP 0007.027`).
+    pub map_proto_shape: u32,
+    pub map_set_slot: u32,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -736,7 +739,37 @@ impl Drop for StateBox {
     }
 }
 
+/// Contiguous all-zero-initializable VM lookup cache slab (`~263.5 KiB >= 256 KiB`),
+/// allocated via a single `Box::new_zeroed()` so OS allocators (including macOS libmalloc's
+/// 128 KiB large-allocation threshold) return demand-zeroed VM pages with zero cold-boot RSS.
+///
+/// @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed VmCaches slab
+#[repr(C)]
+pub struct VmCaches {
+    pub by_val_get: [ByValEntry; 4096],
+    pub by_val_put: [ByValEntry; 4096],
+    pub mega_get: [MegaGetEntry; 4096],
+    pub mega_put: [MegaGetEntry; 1024],
+    pub regexp_ctor_cache: [RegExpCtorEntry; 256],
+    pub for_in_cache: [ForInCacheEntry; 64],
+    pub assign_cache: [ObjectAssignEntry; 64],
+    pub rest_cache: [ObjectRestEntry; 64],
+    pub gen_proto_cache: [GenProtoEntry; 64],
+    pub priv_brand_cache: [PrivBrandEntry; 64],
+    pub instanceof_cache: [InstanceOfEntry; INSTANCEOF_CACHE_LEN],
+}
+
+impl VmCaches {
+    #[inline]
+    pub fn new_zeroed() -> Box<Self> {
+        // SAFETY: Every field of `VmCaches` is a `#[repr(C)]` POD array of integer structs
+        // whose valid empty/unused sentinel (`shape_id == 0` / `pat_str == 0`) is all-zeroes.
+        unsafe { Box::<Self>::new_zeroed().assume_init() }
+    }
+}
+
 const _: () = {
+    assert!(core::mem::size_of::<VmCaches>() >= 256 * 1024);
     assert!(core::mem::size_of::<PicEntry>() == 16);
     assert!(core::mem::size_of::<Pic4>() == 64);
     assert!(core::mem::size_of::<ByValEntry>() == 16);

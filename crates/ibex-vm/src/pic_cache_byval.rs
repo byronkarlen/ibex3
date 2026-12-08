@@ -192,7 +192,7 @@ pub(crate) fn record_by_val_get(
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 1;
     insert_by_val_2way(
-        &mut vm.by_val_get,
+        &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
     );
@@ -212,7 +212,7 @@ pub(crate) fn record_by_val_get_raw(
         & 4094) as usize;
     vm.caches_dirty |= 1;
     insert_by_val_2way(
-        &mut vm.by_val_get,
+        &mut vm.caches.by_val_get,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_raw, slot_kind, new_shape_id },
     );
@@ -230,7 +230,7 @@ pub(crate) fn record_by_val_put(
     let base = by_val_str_slot(vm, sh, key_ptr) & 4094;
     vm.caches_dirty |= 2;
     insert_by_val_2way(
-        &mut vm.by_val_put,
+        &mut vm.caches.by_val_put,
         base,
         crate::abi::ByValEntry { shape_id: sh, key_str: key_ptr.raw(), slot_kind, new_shape_id },
     );
@@ -282,6 +282,10 @@ pub(crate) fn record_by_val_get_from_pic(
             record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_PROTO_OVERFLOW << 24) | rsl, e.aux_u32);
         }
     } else if k == crate::abi::PIC_ABSENT {
+        // @ref LLP 0007.027#3-settled-design — skip polluting by_val_get with empty Object.create(null) misses
+        if sh != 0 && sh == vm.state.null_proto_shape_id {
+            return;
+        }
         record_by_val_get(vm, sh, key_ptr, crate::abi::PIC_ABSENT << 24, 0);
     }
 }

@@ -157,6 +157,28 @@ pub(crate) fn warm_set_add_slot(vm: &mut Vm, a_add: u32) {
     }
 }
 
+/// Cache `Map.prototype` shape + inline `set` slot for C `new Map(denseArray)` live verification.
+///
+/// @ref LLP 0007.027#3-settled-design — Map.prototype.set live slot cache
+#[inline]
+pub(crate) fn warm_map_set_slot(vm: &mut Vm, a_set: u32) {
+    let mp = vm.roots.intrinsics.map_proto;
+    if mp.is_null() {
+        return;
+    }
+    let hdr = unsafe { *(vm.heap.ptr_to_raw(mp) as *const CellHeader) };
+    let sh = hdr.extra;
+    if sh != 0
+        && !vm.shapes.is_dict(sh)
+        && let Some(d) = vm.shapes.lookup(sh, a_set)
+        && (d.attrs & crate::shape::PROP_ACCESSOR) == 0
+        && d.slot < hdr.aux() as u32
+    {
+        vm.state.map_proto_shape = sh;
+        vm.state.map_set_slot = d.slot;
+    }
+}
+
 /// Record `PIC_ABSENT` in `by_val_get` for an own-absent key on a dictionary `ObjectCell`.
 ///
 /// Extensible dicts only cache pure-ASCII non-rope keys `<= 64` bytes so `invalidate_dict_by_val_absent`
@@ -209,11 +231,11 @@ pub(crate) fn invalidate_dict_by_val_absent(vm: &mut Vm, shape_id: u32, atom: u3
     if bytes.len() <= 64 && bytes.is_ascii() {
         let kh = crate::string::fnv1a_bytes(bytes);
         let base = (((shape_id.wrapping_mul(2654435761)) ^ (kh.wrapping_mul(40503))) & 4094) as usize;
-        if vm.by_val_get[base].shape_id == shape_id {
-            vm.by_val_get[base] = crate::abi::ByValEntry::default();
+        if vm.caches.by_val_get[base].shape_id == shape_id {
+            vm.caches.by_val_get[base] = crate::abi::ByValEntry::default();
         }
-        if vm.by_val_get[base + 1].shape_id == shape_id {
-            vm.by_val_get[base + 1] = crate::abi::ByValEntry::default();
+        if vm.caches.by_val_get[base + 1].shape_id == shape_id {
+            vm.caches.by_val_get[base + 1] = crate::abi::ByValEntry::default();
         }
     }
 }
@@ -246,7 +268,7 @@ pub(crate) fn record_object_rest_cache(
         ^ (excl[0].wrapping_mul(40503))
         ^ ((n_excl as u32).wrapping_mul(2246822519)))
         & 63) as usize;
-    vm.rest_cache[idx] = crate::abi::ObjectRestEntry {
+    vm.caches.rest_cache[idx] = crate::abi::ObjectRestEntry {
         src_shape,
         out_shape,
         excl,
@@ -315,7 +337,7 @@ pub(crate) fn record_gen_proto_cache(
         return;
     }
     let idx = ((props_shape.wrapping_mul(2654435761)) ^ (old_iter_shape.wrapping_mul(40503))) as usize & 63;
-    vm.gen_proto_cache[idx] = crate::abi::GenProtoEntry {
+    vm.caches.gen_proto_cache[idx] = crate::abi::GenProtoEntry {
         props_shape,
         old_iter_shape,
         proto_slot: desc.slot,
@@ -360,7 +382,7 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     let is_n = |off: u32| off >= ns && off < ne;
     let dirty = vm.caches_dirty;
     if (dirty & 1) != 0 {
-        for e in vm.by_val_get.iter_mut() {
+        for e in vm.caches.by_val_get.iter_mut() {
             if e.shape_id == 0 {
                 continue;
             }
@@ -374,14 +396,14 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
         }
     }
     if (dirty & 2) != 0 {
-        for e in vm.by_val_put.iter_mut() {
+        for e in vm.caches.by_val_put.iter_mut() {
             if e.shape_id != 0 && e.key_str < 0x8000_0000 && is_n(e.key_str) {
                 *e = crate::abi::ByValEntry::default();
             }
         }
     }
     if (dirty & 4) != 0 {
-        for e in vm.mega_get.iter_mut() {
+        for e in vm.caches.mega_get.iter_mut() {
             if e.shape_id == 0 {
                 continue;
             }
@@ -400,21 +422,21 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
         }
     }
     if (dirty & 16) != 0 {
-        for e in vm.mega_put.iter_mut() {
+        for e in vm.caches.mega_put.iter_mut() {
             if e.shape_id != 0 && (e.kind_epoch & 0xff) == PIC_PROTO_SETTER && is_n(e.aux_u32) {
                 *e = crate::abi::MegaGetEntry::default();
             }
         }
     }
     if (dirty & 32) != 0 {
-        for e in vm.regexp_ctor_cache.iter_mut() {
+        for e in vm.caches.regexp_ctor_cache.iter_mut() {
             if e.pat_str != 0 && (is_n(e.pat_str) || is_n(e.flags_str) || is_n(e.src_str)) {
                 *e = crate::abi::RegExpCtorEntry::default();
             }
         }
     }
     if (dirty & 128) != 0 {
-        for e in vm.for_in_cache.iter_mut() {
+        for e in vm.caches.for_in_cache.iter_mut() {
             if e.shape_id != 0 {
                 let n = (e.count as usize).min(16);
                 if e.keys[..n].iter().any(|&k| is_n(k)) {
@@ -424,7 +446,7 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
         }
     }
     if (dirty & 512) != 0 {
-        for e in vm.rest_cache.iter_mut() {
+        for e in vm.caches.rest_cache.iter_mut() {
             if e.src_shape != 0 {
                 let n = (e.excl_cnt as usize).min(3);
                 if e.excl[..n].iter().any(|&k| is_n(k)) {
@@ -434,7 +456,7 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
         }
     }
     if (dirty & 1024) != 0 {
-        for e in vm.gen_proto_cache.iter_mut() {
+        for e in vm.caches.gen_proto_cache.iter_mut() {
             if e.props_shape != 0 && is_n(e.target_proto) {
                 *e = crate::abi::GenProtoEntry::default();
             }
@@ -511,7 +533,7 @@ pub(crate) fn record_instanceof_cache(
         return;
     }
     let idx = (psh.wrapping_mul(2654435761) as usize) & (crate::abi::INSTANCEOF_CACHE_LEN - 1);
-    vm.instanceof_cache[idx] = crate::abi::InstanceOfEntry {
+    vm.caches.instanceof_cache[idx] = crate::abi::InstanceOfEntry {
         rhs_props_shape: psh,
         proto_epoch: vm.shapes.proto_epoch,
         proto_slot: pdesc.slot as u16,

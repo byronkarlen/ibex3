@@ -926,3 +926,57 @@ int ibex_rt_instanceof_fast(
     }
     return 0;
 }
+
+/* @ref LLP 0007.026#3-settled-design — shared C CreateDataProperty fast path (OP_DEFINE_OWN flags==0x1c, builtin 571, AOT) */
+int ibex_try_create_data_prop_fast(
+    VmState *vm,
+    uint8_t *cage,
+    uint64_t obj_v,
+    uint64_t key_v,
+    uint64_t val_v
+) {
+    if (__builtin_expect((obj_v & PTAG_MASK) != PTAG_OBJECT
+        || (key_v & PTAG_MASK) != PTAG_STRING, 0)) return 0;
+    uint32_t obj_off = (uint32_t)obj_v;
+    uint8_t *obj = cage + obj_off;
+    uint64_t ohdr; memcpy(&ohdr, obj, 8);
+    uint32_t meta = (uint32_t)ohdr;
+    if (__builtin_expect((meta & (0xffu | FLAG_FROZEN)) != CELL_OBJECT, 0)) return 0;
+    uint32_t sh = (uint32_t)(ohdr >> 32), kptr = (uint32_t)key_v;
+    const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
+    if (__builtin_expect(be == NULL, 0)) return 0;
+    uint32_t sk = be->slot_kind, bkind = sk >> 24, slot = sk & 0x007fffffu, sv;
+    uint32_t icap = meta >> 16;
+    if (bkind == PIC_ADD_INLINE && slot < icap
+        && try_pack_sv_fast(vm, cage, val_v, &sv)) {
+        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+        memcpy(obj + 4, &be->new_shape_id, 4);
+        check_write_barrier(vm, cage, obj_off, sv);
+        return 1;
+    }
+    if (bkind == PIC_ADD_OVERFLOW
+        && ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, slot, be->new_shape_id, val_v)) {
+        return 1;
+    }
+    if (bkind == PIC_OWN_INLINE && (sk & 0x00800000u) != 0u
+        && (meta & FLAG_OBJ_NON_CONFIG) == 0u) {
+        if (slot < icap && try_pack_sv_fast(vm, cage, val_v, &sv)) {
+            memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
+            check_write_barrier(vm, cage, obj_off, sv);
+            return 1;
+        }
+        if (slot >= icap) {
+            uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
+            if (ov_off != 0u) {
+                uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
+                uint32_t ov_idx = slot - icap;
+                if (ov_idx < ov_len && try_pack_sv_fast(vm, cage, val_v, &sv)) {
+                    memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
+                    check_write_barrier(vm, cage, ov_off, sv);
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}

@@ -403,6 +403,7 @@ impl Vm {
         self.state.regexp_replace_valid_epoch = 0;
         self.state.promise_clean_epoch = 0;
         self.state.set_proto_shape = 0;
+        self.state.map_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
     }

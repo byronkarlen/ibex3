@@ -320,6 +320,8 @@ pub fn put_own_prop_unchecked(
 }
 
 /// Unchecked own-property define/set with explicit property attributes.
+///
+/// @ref LLP 0021.005#3-settled-design-option-4a — propagate HAS_ACCESSOR / HAS_NON_CONFIG / FLAG_OBJ_NON_CONFIG on all paths
 pub fn put_own_prop_with_attrs(
     vm: &mut Vm,
     target: HeapPtr32,
@@ -335,6 +337,9 @@ pub fn put_own_prop_with_attrs(
             let mut scope = vm.root_scope();
             let h_val = scope.root(val);
             let p = ensure_aux_props(scope.vm(), target)?;
+            if p.is_null() {
+                return Ok(());
+            }
             let v_live = scope.get(h_val);
             return put_own_prop_with_attrs(scope.vm(), p, atom, v_live, attrs);
         }
@@ -342,13 +347,31 @@ pub fn put_own_prop_with_attrs(
     };
     let shape_id = unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *const ObjectCell)).header.extra };
     let is_proto = vm.shapes.is_proto(shape_id);
+    let mut extra_flags = 0u16;
+    if (attrs & crate::shape::PROP_ACCESSOR) != 0 {
+        extra_flags |= crate::shape::SHAPE_FLAG_HAS_ACCESSOR;
+    }
+    if (attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
+        extra_flags |= crate::shape::SHAPE_FLAG_HAS_NON_CONFIG;
+    }
     if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
         let was_dict = vm.shapes.is_dict(shape_id);
+        let mut scope = vm.root_scope();
+        let h_obj = scope.root(Value::from_object(obj_ptr));
         if desc.attrs != attrs {
-            let new_shape = vm.shapes.derive_with_updated_attr(shape_id, atom, attrs, 0);
-            unsafe { (*(vm.heap.ptr_to_raw(obj_ptr) as *mut ObjectCell)).header.extra = new_shape; }
+            let new_shape = scope.vm().shapes.derive_with_updated_attr(shape_id, atom, attrs, extra_flags);
+            let obj_live = scope.get_ptr(h_obj);
+            unsafe {
+                let cell = scope.vm_ref().heap.ptr_to_raw(obj_live) as *mut ObjectCell;
+                (*cell).header.extra = new_shape;
+                if (attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
+                    (*cell).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
+                }
+            }
         }
-        write_own_slot(vm, obj_ptr, desc.slot, val)?;
+        let obj_live = scope.get_ptr(h_obj);
+        write_own_slot(scope.vm(), obj_live, desc.slot, val)?;
+        let vm = scope.vm();
         if is_proto && desc.attrs != attrs { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         else if was_dict && desc.attrs != attrs { vm.sync_epoch_and_caches(); }
         return Ok(());
@@ -356,10 +379,22 @@ pub fn put_own_prop_with_attrs(
     if vm.shapes.is_dict(shape_id) {
         let slot = vm.shapes.get(shape_id).prop_count;
         let next_count = slot.checked_add(1).ok_or(OutOfMemory)?;
-        write_own_slot(vm, obj_ptr, slot, val)?;
-        let sh = vm.shapes.get_mut(shape_id);
-        sh.prop_count = next_count;
-        if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
+        let mut scope = vm.root_scope();
+        let h_obj = scope.root(Value::from_object(obj_ptr));
+        write_own_slot(scope.vm(), obj_ptr, slot, val)?;
+        let obj_live = scope.get_ptr(h_obj);
+        let vm = scope.vm();
+        {
+            let sh = vm.shapes.get_mut(shape_id);
+            sh.prop_count = next_count;
+            sh.flags |= extra_flags;
+            if let Some(ref mut map) = sh.prop_map { map.insert(atom, crate::shape::PropDesc { slot, attrs }); }
+        }
+        if (attrs & crate::shape::PROP_CONFIGURABLE) == 0 {
+            unsafe {
+                (*(vm.heap.ptr_to_raw(obj_live) as *mut ObjectCell)).header.meta |= ibex_heap::FLAG_OBJ_NON_CONFIG;
+            }
+        }
         crate::fast_paths_w18::invalidate_dict_by_val_absent(vm, shape_id, atom);
         if is_proto { vm.shapes.bump_proto_epoch(); vm.sync_epoch_and_caches(); }
         return Ok(());
@@ -381,7 +416,7 @@ pub fn put_own_prop_with_attrs(
         Ok(())
     } else {
         let keys = vm.shapes.own_keys_in_order(shape_id);
-        let flags = vm.shapes.get(shape_id).flags;
+        let flags = vm.shapes.get(shape_id).flags | extra_flags;
         let dict_id = vm.shapes.new_dict_shape(flags);
         let mut next_slot = 0u32;
         {

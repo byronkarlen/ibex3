@@ -271,6 +271,12 @@ pub fn map_set(
     val: Value,
     is_weak: bool,
 ) -> Result<(), OutOfMemory> {
+    // ES2024 §24.1.3.9 step 5: normalize -0 to +0 for Map keys.
+    let key = if key.as_f64().is_some_and(|n| n == 0.0) {
+        Value::from_f64(0.0)
+    } else {
+        key
+    };
     let mut scope = vm.root_scope();
     let h_col = scope.root(Value::from_object(col_ptr));
     let h_key = scope.root(key);
@@ -460,6 +466,12 @@ pub fn set_add(
     key: Value,
     is_weak: bool,
 ) -> Result<(), OutOfMemory> {
+    // ES2024 §24.2.3.1 step 5: normalize -0 to +0 for Set values.
+    let key = if key.as_f64().is_some_and(|n| n == 0.0) {
+        Value::from_f64(0.0)
+    } else {
+        key
+    };
     if set_has(vm, col_ptr, key) {
         return Ok(());
     }

@@ -205,7 +205,8 @@ pub(crate) fn fast_object_assign_object(
                             .map_err(|_| vm.make_range_error("Out of memory"))?
                     };
                     unsafe {
-                        let raw = vm.heap.ptr_to_raw(ov);
+                        // @ref LLP 0007.027#3-settled-design — init fresh cell header via cage_base before ptr_to_raw
+                        let raw = vm.heap.cage_base().add(ov.raw() as usize);
                         let c = raw as *mut SmallValueArrayCell;
                         (*c).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, need_ov);
                         (*c).len = (prop_count - tgt_icap) as u32;

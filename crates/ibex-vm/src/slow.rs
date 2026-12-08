@@ -359,7 +359,13 @@ pub unsafe extern "C" fn ibex_slow_new_object_proto(
         HeapPtr32::NULL
     };
     match alloc_object_with_proto(vm, proto, (inline_cap as u16).max(4)) {
-        Ok(ptr) => Value::from_object(ptr).raw(),
+        Ok(ptr) => {
+            if proto.is_null() && vm.state.null_proto_shape_id == 0 {
+                vm.state.null_proto_shape_id =
+                    unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).header.extra };
+            }
+            Value::from_object(ptr).raw()
+        }
         Err(_) => {
             vm.state.status = DISPATCH_OOM;
             Value::UNDEFINED.raw()
@@ -737,6 +743,7 @@ pub unsafe extern "C" fn ibex_slow_get_by_val(
                 }
             }
             Some(CellKind::Array) => {
+                crate::pic_cache::refresh_array_push_clean_epoch(vm);
                 if (hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) == 0
                     && let Some(idx) = value_to_array_index(vm, key)
                     && array_has(vm, ptr, idx)

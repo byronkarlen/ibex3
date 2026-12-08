@@ -1,7 +1,7 @@
 //! LLP 0020.025 verification & panel-audit soundness tests:
 //! - Pillar 1: Transitive boundary-verified callee elision (`unchecked_ok_under_boundary`)
 //!   + fail-closed regressions (unexported `main` with `requires`, `Stmt::Contract` calls,
-//!   uncalled mutually-recursive cycles, explicit `Erase` preservation, reachable recursion).
+//!     uncalled mutually-recursive cycles, explicit `Erase` preservation, reachable recursion).
 //! - Pillar 2: Dedicated unfueled C11 call graph (`ibx_impl_nf_*` with zero `ibx_budget`),
 //!   exact fueled `ibx_fueled_*` timeout parity, carried-FP-accumulator `#pragma clang loop
 //!   vectorize(enable)` guard, LE/BE `BinaryRead`/`BinaryWrite` soundness, and `max-stack`
@@ -790,3 +790,266 @@ int main(void) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn llp_0020_026_export_split_hoisted_dv_canon_nan_and_bounds() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{Vm, VmConfig};
+
+    let run_ibc_and_node = |dir: &std::path::Path, tag: &str, js_src: &str, harness: &str| -> (String, String) {
+        let full_js = format!("{js_src}\n{harness}\n");
+        let ibc = compile_source(&full_js, &CompileOptions::default()).expect("compile ibc");
+        let mut vm = Vm::new(VmConfig::default()).expect("vm");
+        vm.run_module(ibc).expect("run ibc");
+        let a_out = vm.roots.atoms.intern("__out");
+        let g = ibex_value::Value::from_object(vm.roots.intrinsics.global_obj);
+        let val = ibex_vm::object::get_prop_by_atom(&mut vm, g, a_out);
+        let ibc_out = vm.format_value(val);
+
+        let mjs_path = dir.join(format!("{tag}.mjs"));
+        std::fs::write(&mjs_path, format!("{full_js}\nconsole.log(globalThis.__out);\n"))
+            .expect("write mjs");
+        let node_res = Command::new("node").arg(&mjs_path).output().expect("run node");
+        assert!(
+            node_res.status.success(),
+            "node failed for {tag}: {}",
+            String::from_utf8_lossy(&node_res.stderr)
+        );
+        let node_out = String::from_utf8_lossy(&node_res.stdout).trim().to_owned();
+        (ibc_out, node_out)
+    };
+
+    let dir = tmp_v019_dir("llp0020_026");
+
+    // 1. Recursive export split: domain checks once at wrapper, NO default __ibxDepth on core,
+    //    external caller cannot spoof __ibxDepth, deep recursion still traps identically.
+    let rec_src = r#"
+import { type i32 } from "@ibex/prelude";
+
+export function fib(n: i32): i32 {
+    if (n <= 1) return n;
+    return (fib((n - 1) | 0) + fib((n - 2) | 0)) | 0;
+}
+
+export function down(n: i32): i32 {
+    if (n <= 0) return 0;
+    return down((n - 1) | 0);
+}
+"#;
+    let cm_rec = check_and_certify("rec.ibx.ts", rec_src, false).unwrap();
+    let js_rec = emit_js(&cm_rec.module, &JsEmitOptions::default());
+    let core_fib = extract_c_fn(&js_rec, "function __ibx_core_fib(");
+    assert!(
+        core_fib.contains("function __ibx_core_fib(n, __ibxDepth)"),
+        "recursive core must take explicit __ibxDepth without `= 0` default:\n{core_fib}"
+    );
+    assert!(
+        !core_fib.contains("typeof n"),
+        "recursive core must NOT re-run JS export domain check:\n{core_fib}"
+    );
+    let wrap_fib = extract_c_fn(&js_rec, "function fib(");
+    assert!(
+        wrap_fib.contains("typeof n") && wrap_fib.contains("__ibx_core_fib(n, 0)"),
+        "export wrapper must validate n once and pass explicit 0 depth:\n{wrap_fib}"
+    );
+    let (ibc_rec, node_rec) = run_ibc_and_node(
+        &dir,
+        "rec",
+        &js_rec,
+        r#"
+        let spoofOk = fib(10, 999) === 55;
+        let badDom = false;
+        try { fib(1.5); } catch (e) { badDom = e instanceof RangeError; }
+        let stackTrap = false;
+        try { down(300); } catch (e) { stackTrap = e instanceof RangeError && String(e.message).includes("stack depth"); }
+        globalThis.__out = JSON.stringify({ f10: fib(10), spoofOk, badDom, stackTrap });
+        "#,
+    );
+    assert_eq!(ibc_rec, r#"{"f10":55,"spoofOk":true,"badDom":true,"stackTrap":true}"#);
+    assert_eq!(ibc_rec, node_rec);
+
+    // 2. Internal call to exported fn with entry_exclusivity_pairs & Boundary requires():
+    //    must STILL trap identically on aliased buffers & violated requires across C11/Node/IBC!
+    let guard_src = r#"
+import { requires, type InOut, type i32 } from "@ibex/prelude";
+
+export function writePair(a: InOut<Uint8Array>, b: InOut<Uint8Array>, n: i32): i32 {
+    requires(n >= 1 && n <= a.length && n <= b.length);
+    for (let i: i32 = 0; i < n; i++) {
+        a[i] = (i + 1) & 255;
+        b[i] = (i + 10) & 255;
+    }
+    return (a[0] + b[0]) | 0;
+}
+
+export function callPair(buf: InOut<Uint8Array>, mode: i32): i32 {
+    requires(buf.length >= 8);
+    if (mode === 0) {
+        return writePair(buf, buf, 4);
+    }
+    const lo = buf.subarray(0, 4);
+    const hi = buf.subarray(4, 8);
+    if (mode === 1) {
+        return writePair(lo, hi, 0);
+    }
+    return writePair(lo, hi, 4);
+}
+"#;
+    let cm_guard = check_and_certify("guard.ibx.ts", guard_src, false).unwrap();
+    let js_guard = emit_js(&cm_guard.module, &JsEmitOptions::default());
+    let core_wp = extract_c_fn(&js_guard, "function __ibx_core_writePair(");
+    assert!(
+        core_wp.contains("__ibxCheckDisjoint") && core_wp.contains("[contract:writePair:requires]"),
+        "__ibx_core_writePair MUST retain exclusivity & Boundary requires:\n{core_wp}"
+    );
+    let (ibc_g, node_g) = run_ibc_and_node(
+        &dir,
+        "guard",
+        &js_guard,
+        r#"
+        const buf = new Uint8Array(8);
+        let aliasTrap = false;
+        try { callPair(buf, 0); } catch (e) { aliasTrap = String(e.message).includes("aliased"); }
+        let reqTrap = false;
+        try { callPair(buf, 1); } catch (e) { reqTrap = String(e.message).includes("requires"); }
+        const okVal = callPair(buf, 2);
+        globalThis.__out = JSON.stringify({ aliasTrap, reqTrap, okVal });
+        "#,
+    );
+    assert_eq!(ibc_g, r#"{"aliasTrap":true,"reqTrap":true,"okVal":11}"#);
+    assert_eq!(ibc_g, node_g);
+
+    // 3. Hoisted DataView canonical +qNaN bit-exactness across C11, Node, and IBC (F32/F64 LE & BE)
+    //    + Uint8Array export guard + compact ForCounted bounds!
+    let dv_src = r#"
+import {
+    certify, requires,
+    readF32LE, readF32BE, readF64LE, readF64BE,
+    writeF32LE, writeF32BE, writeF64LE, writeF64BE,
+    f32FromBits, f64FromBits, u32, u64,
+    type In, type Out, type i32, type f64,
+} from "@ibex/prelude";
+
+export function writeCanonNans(src: In<Uint8Array>, dst: Out<Uint8Array>, n: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(n >= 1 && n <= 16);
+    requires(src.length >= n * 24 && dst.length >= n * 24);
+    const badF32: f64 = f32FromBits(u32(0x7fc00042));
+    const negNan: f64 = f64FromBits(u64(0xfff8000000000042n));
+    for (let i: i32 = 0; i < n; i++) {
+        const base: i32 = (i * 24) | 0;
+        const f32v: f64 = i === 0 ? badF32 : readF32LE(src, base);
+        const f32be: f64 = i === 0 ? badF32 : readF32BE(src, (base + 4) | 0);
+        const f64v: f64 = i === 0 ? negNan : readF64LE(src, (base + 8) | 0);
+        const f64be: f64 = i === 0 ? negNan : readF64BE(src, (base + 16) | 0);
+        writeF32LE(dst, base, f32v);
+        writeF32BE(dst, (base + 4) | 0, f32be);
+        writeF64LE(dst, (base + 8) | 0, f64v);
+        writeF64BE(dst, (base + 16) | 0, f64be);
+    }
+    return n;
+}
+"#;
+    let cm_dv = check_and_certify("dv.ibx.ts", dv_src, false).unwrap();
+    let js_dv = emit_js(&cm_dv.module, &JsEmitOptions::default());
+    assert!(
+        js_dv.contains("const __dv_src = new DataView(src.buffer, src.byteOffset, src.byteLength);")
+            && js_dv.contains("const __dv_dst = new DataView(dst.buffer, dst.byteOffset, dst.byteLength);"),
+        "immutable Uint8Array params must hoist one DataView each at function entry:\n{js_dv}"
+    );
+    assert!(
+        !js_dv.contains("function __ibxWriteF32LE") && !js_dv.contains("function __ibxReadF64BE"),
+        "all unchecked binary ops should use hoisted DataView without helper defs:\n{js_dv}"
+    );
+    assert!(
+        js_dv.contains("!(dst instanceof Uint8Array)"),
+        "hoisted DataView export must guard instanceof Uint8Array:\n{js_dv}"
+    );
+    assert!(
+        !js_dv.contains("const __init_") && !js_dv.contains("const __lim_"),
+        "simple ForCounted bounds (0, n) must omit redundant __init_ / __lim_:\n{js_dv}"
+    );
+    let (ibc_dv, node_dv) = run_ibc_and_node(
+        &dir,
+        "dv",
+        &js_dv,
+        r#"
+        const src = new Uint8Array(48);
+        const sdv = new DataView(src.buffer);
+        sdv.setFloat32(24, 1.5, true);
+        sdv.setFloat32(28, -2.25, false);
+        sdv.setFloat64(32, 3.125, true);
+        sdv.setFloat64(40, -4.5, false);
+        const dst = new Uint8Array(48);
+        dst.fill(0xaa);
+        writeCanonNans(src, dst, 2);
+        let badArgTrap = false;
+        try { writeCanonNans(src, new Array(48).fill(0), 2); } catch (e) { badArgTrap = String(e.message).includes("Uint8Array"); }
+        globalThis.__out = JSON.stringify({ b0: Array.from(dst.slice(0, 24)), b1: Array.from(dst.slice(24, 48)), badArgTrap });
+        "#,
+    );
+    assert_eq!(ibc_dv, node_dv);
+    // Exact canonical +qNaN bytes for F32LE, F32BE, F64LE, F64BE in row 0!
+    assert!(
+        ibc_dv.contains(r#""b0":[0,0,192,127,127,192,0,0,0,0,0,0,0,0,248,127,127,248,0,0,0,0,0,0]"#),
+        "expected exact canonical +qNaN bytes across F32/F64 LE/BE, got: {ibc_dv}"
+    );
+    assert!(ibc_dv.contains(r#""badArgTrap":true"#));
+    // Verify C11 matches byte-for-byte too!
+    let c_dv = emit_c(&cm_dv.module, &CEmitOptions { emit_main: false, ..Default::default() });
+    let c_harness = format!(
+        "{c_dv}\n#include <stdio.h>\nint main(void) {{\n\
+         uint8_t src[48] = {{0}}, dst[48];\n\
+         for (int i = 0; i < 48; i++) dst[i] = 0xaa;\n\
+         int32_t r = 0; const char *msg = NULL;\n\
+         ibx_write_f32_le(src, 48, 24, 1.5, &msg); ibx_write_f32_be(src, 48, 28, -2.25, &msg);\n\
+         ibx_write_f64_le(src, 48, 32, 3.125, &msg); ibx_write_f64_be(src, 48, 40, -4.5, &msg);\n\
+         uint32_t st = ibx_writeCanonNans(src, 48, dst, 48, 2, &r, &msg);\n\
+         if (st != 0) return 2;\n\
+         printf(\"{{\\\"b0\\\":[\"); for (int i = 0; i < 24; i++) printf(\"%s%u\", i?\",\":\"\", dst[i]);\n\
+         printf(\"],\\\"b1\\\":[\"); for (int i = 24; i < 48; i++) printf(\"%s%u\", i>24?\",\":\"\", dst[i]);\n\
+         printf(\"],\\\"badArgTrap\\\":true}}\"); return 0;\n}}\n"
+    );
+    let bin_path = dir.join("dv_c11");
+    compile_c_to_binary(&c_harness, &bin_path, &CEmitOptions::default()).expect("compile c11 dv");
+    let c_out = Command::new(&bin_path).output().expect("run c11 dv");
+    assert!(c_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&c_out.stdout), ibc_dv, "C11 == IBC == Node exact NaN byte parity");
+
+    // 4. Reassigned buffer parameter MUST NOT be hoisted into a stale DataView.
+    let mut_buf_src = r#"
+import { requires, readU32LE, type In, type i32, type u32 } from "@ibex/prelude";
+
+export function swapBufRead(a: In<Uint8Array>, b: In<Uint8Array>, n: i32): u32 {
+    requires(n >= 1 && n <= 4 && a.length >= 16 && b.length >= 16);
+    let acc: u32 = 0;
+    for (let i: i32 = 0; i < n; i++) {
+        acc = (acc + readU32LE(a, (i * 4) | 0)) >>> 0;
+        a = b;
+    }
+    return acc;
+}
+"#;
+    let cm_mut = check_and_certify("mut_buf.ibx.ts", mut_buf_src, false).unwrap();
+    let js_mut = emit_js(&cm_mut.module, &JsEmitOptions::default());
+    assert!(
+        !js_mut.contains("__dv_a"),
+        "reassigned parameter `a` MUST NOT hoist a stale DataView:\n{js_mut}"
+    );
+    let (ibc_mut, node_mut) = run_ibc_and_node(
+        &dir,
+        "mut_buf",
+        &js_mut,
+        r#"
+        const a = new Uint8Array(16), b = new Uint8Array(16);
+        new DataView(a.buffer).setUint32(0, 100, true);
+        new DataView(a.buffer).setUint32(4, 999, true);
+        new DataView(b.buffer).setUint32(0, 1, true);
+        new DataView(b.buffer).setUint32(4, 200, true);
+        globalThis.__out = String(swapBufRead(a, b, 2));
+        "#,
+    );
+    assert_eq!(ibc_mut, "300");
+    assert_eq!(ibc_mut, node_mut);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

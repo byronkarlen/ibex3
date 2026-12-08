@@ -48,30 +48,23 @@ pub(crate) fn def_prop_attrs(
     enumerable: bool,
     configurable: bool,
 ) -> Result<(), OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(target));
-    let r_val = vm.push_root(val);
-    let op = vm.roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(vm, op, 4)?;
-    let r_desc = vm.push_root(Value::from_object(desc));
-    let a_val = vm.roots.atoms.intern("value");
-    let a_w = vm.roots.atoms.intern("writable");
-    let a_e = vm.roots.atoms.intern("enumerable");
-    let a_c = vm.roots.atoms.intern("configurable");
-    let v_live = vm.root_at(r_val);
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_val, v_live)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::from_bool(writable))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::from_bool(enumerable))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::from_bool(configurable))?;
-    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        Value::from_symbol(sym)
+    // @ref LLP 0021.005#3-settled-design-option-4a — direct intrinsic install with zero temporary JS descriptor allocation
+    let atom = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        vm.roots.atoms.intern_symbol(sym)
     } else {
-        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+        vm.roots.atoms.intern(name)
     };
-    let t_live = vm.root_at(saved);
-    let d_live = vm.root_at(r_desc);
-    let _ = crate::descriptor::builtin_define_property(vm, t_live, key_v, d_live);
-    vm.pop_roots(saved);
-    Ok(())
+    let mut attrs = 0u8;
+    if writable {
+        attrs |= crate::shape::PROP_WRITABLE;
+    }
+    if enumerable {
+        attrs |= crate::shape::PROP_ENUMERABLE;
+    }
+    if configurable {
+        attrs |= crate::shape::PROP_CONFIGURABLE;
+    }
+    crate::object::put_own_prop_with_attrs(vm, target, atom, val, attrs)
 }
 
 /// Bootstrap all realm prototypes, constructors, and capability-free `globalThis`.
@@ -168,24 +161,17 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         let r_tf = vm.push_root(Value::from_object(throw_fn));
         let _ = crate::object_es2024::set_integrity_level(vm, vm.root_at(r_tf), true);
         for prop in ["caller", "arguments"] {
-            let op = vm.roots.intrinsics.object_proto;
-            let desc = alloc_object_with_proto(vm, op, 4)?;
-            let r_d = vm.push_root(Value::from_object(desc));
-            let a_g = vm.roots.atoms.intern("get");
-            let a_s = vm.roots.atoms.intern("set");
-            let a_e = vm.roots.atoms.intern("enumerable");
-            let a_c = vm.roots.atoms.intern("configurable");
             let tf_v = vm.root_at(r_tf);
-            put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_g, tf_v)?;
-            let tf_v = vm.root_at(r_tf);
-            put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_s, tf_v)?;
-            put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_e, Value::FALSE)?;
-            put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_c, Value::TRUE)?;
-            let k = vm.alloc_ascii(prop.as_bytes())?;
-            let fp_v = Value::from_object(vm.roots.intrinsics.function_proto);
-            let d_v = vm.root_at(r_d);
-            let _ = crate::descriptor::builtin_define_property(vm, fp_v, Value::from_string(k), d_v);
-            vm.pop_roots(r_d);
+            let pair = crate::descriptor::alloc_accessor_pair(vm, tf_v, tf_v)?;
+            let atom = vm.roots.atoms.intern(prop);
+            let fp = vm.roots.intrinsics.function_proto;
+            crate::object::put_own_prop_with_attrs(
+                vm,
+                fp,
+                atom,
+                pair,
+                crate::shape::PROP_ACCESSOR | crate::shape::PROP_CONFIGURABLE,
+            )?;
         }
         vm.pop_roots(r_tf);
         // ES2024 %GeneratorPrototype% and %GeneratorFunction%.prototype

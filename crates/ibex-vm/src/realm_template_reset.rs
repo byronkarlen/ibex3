@@ -424,17 +424,7 @@ impl Vm {
                 regexps: _regexps_restored,
                 symbols: _symbols_restored,
                 state: _state_reset_below,
-                by_val_get,
-                by_val_put,
-                mega_get,
-                mega_put,
-                regexp_ctor_cache,
-                for_in_cache,
-                assign_cache,
-                rest_cache,
-                gen_proto_cache,
-                priv_brand_cache,
-                instanceof_cache,
+                caches,
                 caches_dirty,
                 has_nursery_pic_holders,
                 obj_to_str_atoms,
@@ -597,32 +587,32 @@ impl Vm {
             let dirty = *caches_dirty;
             if dirty != 0 {
                 if (dirty & 1) != 0 {
-                    by_val_get.fill(ByValEntry::default());
+                    caches.by_val_get.fill(ByValEntry::default());
                 }
                 if (dirty & 2) != 0 {
-                    by_val_put.fill(ByValEntry::default());
+                    caches.by_val_put.fill(ByValEntry::default());
                 }
                 if (dirty & 4) != 0 {
-                    mega_get.fill(crate::abi::MegaGetEntry::default());
+                    caches.mega_get.fill(crate::abi::MegaGetEntry::default());
                 }
                 if (dirty & 8) != 0 {
-                    priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+                    caches.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
                 }
                 if (dirty & 16) != 0 {
-                    mega_put.fill(crate::abi::MegaGetEntry::default());
+                    caches.mega_put.fill(crate::abi::MegaGetEntry::default());
                 }
                 if (dirty & 32) != 0 {
-                    regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+                    caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
                 }
                 if (dirty & 128) != 0 {
-                    for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+                    caches.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
                 }
                 if (dirty & 256) != 0 {
-                    assign_cache.fill(crate::abi::ObjectAssignEntry::default());
+                    caches.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
                 }
-                if (dirty & 512) != 0 { rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
-                if (dirty & 1024) != 0 { gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
-                if (dirty & 2048) != 0 { instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
+                if (dirty & 512) != 0 { caches.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+                if (dirty & 1024) != 0 { caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
+                if (dirty & 2048) != 0 { caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
                 *caches_dirty = 0;
             }
             has_nursery_pic_holders.set(false);
@@ -682,6 +672,7 @@ impl Vm {
         self.state.regexp_replace_valid_epoch = 0;
         self.state.promise_clean_epoch = 0;
         self.state.set_proto_shape = 0;
+        self.state.map_proto_shape = 0;
         self.state.for_in_clean_epoch = 0;
         self.state.args_cache_epoch = 0;
         self.state.args_shapes = [0; 9];
@@ -740,36 +731,36 @@ impl Vm {
         let dirty = self.caches_dirty;
         if dirty != 0 {
             if (dirty & 1) != 0 {
-                self.by_val_get.fill(ByValEntry::default());
+                self.caches.by_val_get.fill(ByValEntry::default());
             }
             if (dirty & 2) != 0 {
-                self.by_val_put.fill(ByValEntry::default());
+                self.caches.by_val_put.fill(ByValEntry::default());
             }
             if (dirty & 4) != 0 {
-                self.mega_get.fill(crate::abi::MegaGetEntry::default());
+                self.caches.mega_get.fill(crate::abi::MegaGetEntry::default());
             }
             if (dirty & 8) != 0 {
-                self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+                self.caches.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
             }
             if (dirty & 16) != 0 {
-                self.mega_put.fill(crate::abi::MegaGetEntry::default());
+                self.caches.mega_put.fill(crate::abi::MegaGetEntry::default());
             }
             if (dirty & 32) != 0 {
-                self.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
+                self.caches.regexp_ctor_cache.fill(crate::abi::RegExpCtorEntry::default());
             }
             if (dirty & 64) != 0 {
                 self.state.proxy_get_shapes = [0; 4];
                 self.state.proxy_set_shapes = [0; 4];
             }
             if (dirty & 128) != 0 {
-                self.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
+                self.caches.for_in_cache.fill(crate::abi::ForInCacheEntry::default());
             }
             if (dirty & 256) != 0 {
-                self.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
+                self.caches.assign_cache.fill(crate::abi::ObjectAssignEntry::default());
             }
-            if (dirty & 512) != 0 { self.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
-            if (dirty & 1024) != 0 { self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
-            if (dirty & 2048) != 0 { self.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
+            if (dirty & 512) != 0 { self.caches.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
+            if (dirty & 1024) != 0 { self.caches.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
+            if (dirty & 2048) != 0 { self.caches.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
             self.caches_dirty = 0;
         }
         self.has_nursery_pic_holders.set(false);

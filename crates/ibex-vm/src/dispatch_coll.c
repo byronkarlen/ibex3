@@ -987,55 +987,9 @@ int ibex_try_call_builtin_extra(
         return 0;
     }
     if (bid == 571u && argc == 3u
-        && (args[0] & PTAG_MASK) == PTAG_OBJECT
-        && (args[1] & PTAG_MASK) == PTAG_STRING) {
-        uint32_t obj_off = (uint32_t)args[0];
-        uint8_t *obj = cage + obj_off;
-        uint64_t ohdr; memcpy(&ohdr, obj, 8);
-        uint32_t meta = (uint32_t)ohdr;
-        if ((meta & (0xffu | FLAG_FROZEN)) == CELL_OBJECT) {
-            uint32_t sh = (uint32_t)(ohdr >> 32), kptr = (uint32_t)args[1];
-            const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_put, sh, kptr);
-            if (be != NULL) {
-                uint32_t sk = be->slot_kind, bkind = sk >> 24, slot = sk & 0x007fffffu, sv;
-                uint32_t icap = meta >> 16;
-                if (bkind == PIC_ADD_INLINE && slot < icap
-                    && try_pack_sv_fast(vm, cage, args[2], &sv)) {
-                    memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
-                    memcpy(obj + 4, &be->new_shape_id, 4);
-                    check_write_barrier(vm, cage, obj_off, sv);
-                    *out_val = args[0];
-                    return 1;
-                }
-                if (bkind == PIC_ADD_OVERFLOW
-                    && ibex_try_put_add_overflow(vm, cage, obj_off, obj, icap, slot, be->new_shape_id, args[2])) {
-                    *out_val = args[0];
-                    return 1;
-                }
-                if (bkind == PIC_OWN_INLINE && (sk & 0x00800000u) != 0u
-                    && (meta & FLAG_OBJ_NON_CONFIG) == 0u) {
-                    if (slot < icap && try_pack_sv_fast(vm, cage, args[2], &sv)) {
-                        memcpy(obj + 16 + (size_t)slot * 4u, &sv, 4);
-                        check_write_barrier(vm, cage, obj_off, sv);
-                        *out_val = args[0];
-                        return 1;
-                    }
-                    if (slot >= icap) {
-                        uint32_t ov_off; memcpy(&ov_off, obj + 8, 4);
-                        if (ov_off != 0u) {
-                            uint32_t ov_len; memcpy(&ov_len, cage + ov_off + 8, 4);
-                            uint32_t ov_idx = slot - icap;
-                            if (ov_idx < ov_len && try_pack_sv_fast(vm, cage, args[2], &sv)) {
-                                memcpy(cage + ov_off + 16 + (size_t)ov_idx * 4u, &sv, 4);
-                                check_write_barrier(vm, cage, ov_off, sv);
-                                *out_val = args[0];
-                                return 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        && ibex_try_create_data_prop_fast(vm, cage, args[0], args[1], args[2])) {
+        *out_val = args[0];
+        return 1;
     }
     if (bid == 412u) return inline_try_call_super_get_proto(cage, args, argc, out_val);
     if (bid == 250u) return inline_try_reflect_get_fast(vm, cage, args, argc, out_val);

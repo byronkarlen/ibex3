@@ -1268,32 +1268,7 @@ pub(crate) fn def_attrs_oom(
     e: bool,
     c: bool,
 ) -> Result<(), ibex_heap::OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(target));
-    let r_val = vm.push_root(val);
-    let op = vm.roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(vm, op, 4)?;
-    let r_d = vm.push_root(Value::from_object(desc));
-    let a_v = vm.roots.atoms.intern("value");
-    let a_w = vm.roots.atoms.intern("writable");
-    let a_e = vm.roots.atoms.intern("enumerable");
-    let a_c = vm.roots.atoms.intern("configurable");
-    put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_v, vm.root_at(r_val))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_w, Value::from_bool(w))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_e, Value::from_bool(e))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_d).as_ptr().unwrap(), a_c, Value::from_bool(c))?;
-    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        Value::from_symbol(sym)
-    } else {
-        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
-    };
-    let _ = crate::descriptor::builtin_define_property(
-        vm,
-        vm.root_at(saved),
-        key_v,
-        vm.root_at(r_d),
-    );
-    vm.pop_roots(saved);
-    Ok(())
+    crate::intrinsics::def_prop_attrs(vm, target, name, val, w, e, c)
 }
 
 /// Wire ES2024 Wave C intrinsics (`Date.prototype[Symbol.toPrimitive]`,

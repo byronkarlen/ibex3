@@ -277,7 +277,9 @@ fn populate_collection_es2024(
         }));
     }
     let h_adder = scope.root(adder);
-    if !is_map {
+    if is_map {
+        crate::fast_paths_w18::warm_map_set_slot(scope.vm(), a_adder);
+    } else {
         crate::fast_paths_w18::warm_set_add_slot(scope.vm(), a_adder);
     }
 

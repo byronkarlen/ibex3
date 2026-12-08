@@ -1178,9 +1178,16 @@ fn emit_inst(
             let _ = writeln!(out, " }}");
         }
         DecodedOp::DefineOwn { obj, key, val, flags } => {
-            let _ = write!(out, "    {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_define_own(vm, r{obj}, r{key}, r{val}, {flags}u);"), "");
-            let _ = writeln!(out, " }}");
+            // @ref LLP 0007.026#3-settled-design — AOT C CreateDataProperty fast path for flags == 0x1c
+            if flags == 0x1c {
+                let _ = write!(out, "    if (__builtin_expect(!ibex_try_create_data_prop_fast(vm, cage, r{obj}, r{key}, r{val}), 0)) {{ ");
+                ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_define_own(vm, r{obj}, r{key}, r{val}, {flags}u);"), "");
+                let _ = writeln!(out, " }}");
+            } else {
+                let _ = write!(out, "    {{ ");
+                ctx.slow_assign(out, inst_idx, pc, live_after, &format!("ibex_slow_define_own(vm, r{obj}, r{key}, r{val}, {flags}u);"), "");
+                let _ = writeln!(out, " }}");
+            }
         }
     }
 }

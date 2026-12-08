@@ -454,7 +454,7 @@ pub(crate) fn fast_object_keys_values_entries(
             .map_err(|_| vm.make_range_error("out of memory"))?;
         if !vm.shapes.is_dict(cur_sh) {
             vm.caches_dirty |= 128;
-            vm.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
+            vm.caches.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
                 shape_id: cur_sh,
                 count: 0,
                 keys: [0; 16],
@@ -500,7 +500,7 @@ pub(crate) fn fast_object_keys_values_entries(
                 keys_arr[i] = SmallValue::from_string(vm.roots.atoms.cells[atom as usize]).0;
             }
             vm.caches_dirty |= 128;
-            vm.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
+            vm.caches.for_in_cache[(cur_sh & 63) as usize] = crate::abi::ForInCacheEntry {
                 shape_id: cur_sh,
                 count: n as u32,
                 keys: keys_arr,

@@ -928,14 +928,13 @@ fn has_outer_float_assign(
                     return true;
                 }
             }
-            Stmt::SwitchInt { arms, default_body, .. } => {
+            Stmt::SwitchInt { arms, default_body, .. }
                 if arms
                     .iter()
                     .any(|(_, b)| has_outer_float_assign(types, func, b, inner_locals))
-                    || has_outer_float_assign(types, func, default_body, inner_locals)
-                {
-                    return true;
-                }
+                    || has_outer_float_assign(types, func, default_body, inner_locals) =>
+            {
+                return true;
             }
             _ => {}
         }

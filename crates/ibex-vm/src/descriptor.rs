@@ -30,7 +30,8 @@ pub fn alloc_accessor_pair(
     vm.push_root(setter);
     let pair = vm.alloc_gc(sv_array_size(2))?;
     unsafe {
-        let raw = vm.heap.ptr_to_raw(pair);
+        // @ref LLP 0007.027#3-settled-design — init fresh accessor-pair header via cage_base before ptr_to_raw
+        let raw = vm.heap.cage_base().add(pair.raw() as usize);
         let cell = raw as *mut SmallValueArrayCell;
         (*cell).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, 2);
         (*cell).len = 2;
@@ -453,6 +454,69 @@ pub(crate) fn add_own_prop_with_attrs(
     Ok(())
 }
 
+/// Lazily materialize a `%Object.prototype%`-backed JS descriptor object from a [`ParsedDesc`]
+/// when forwarding to `Proxy` / `RegExp` / `TypedArray` hooks (`LLP 0007.026`).
+///
+/// @ref LLP 0007.026#3-settled-design — lazy %Object.prototype% descriptor materialization
+fn materialize_desc_obj(
+    vm: &mut Vm,
+    pd: &ParsedDesc,
+    val_r: usize,
+    get_r: usize,
+    set_r: usize,
+) -> Result<Value, Value> {
+    let proto = vm.roots.intrinsics.object_proto;
+    let desc = alloc_object_with_proto(vm, proto, 4)
+        .map_err(|_| vm.make_range_error("Out of memory"))?;
+    let d_r = vm.push_root(Value::from_object(desc));
+    let res: Result<(), Value> = (|| {
+        if pd.has_value {
+            let v = vm.root_at(val_r);
+            add_own_prop_with_attrs(vm, d_r, vm.wk.value, crate::shape::PROP_DEFAULT, v)?;
+        }
+        if pd.has_writable {
+            add_own_prop_with_attrs(
+                vm,
+                d_r,
+                vm.wk.writable,
+                crate::shape::PROP_DEFAULT,
+                Value::from_bool(pd.writable),
+            )?;
+        }
+        if pd.has_get {
+            let g = vm.root_at(get_r);
+            add_own_prop_with_attrs(vm, d_r, vm.wk.get, crate::shape::PROP_DEFAULT, g)?;
+        }
+        if pd.has_set {
+            let s = vm.root_at(set_r);
+            add_own_prop_with_attrs(vm, d_r, vm.wk.set, crate::shape::PROP_DEFAULT, s)?;
+        }
+        if pd.has_enumerable {
+            add_own_prop_with_attrs(
+                vm,
+                d_r,
+                vm.wk.enumerable,
+                crate::shape::PROP_DEFAULT,
+                Value::from_bool(pd.enumerable),
+            )?;
+        }
+        if pd.has_configurable {
+            add_own_prop_with_attrs(
+                vm,
+                d_r,
+                vm.wk.configurable,
+                crate::shape::PROP_DEFAULT,
+                Value::from_bool(pd.configurable),
+            )?;
+        }
+        Ok(())
+    })();
+    let out = vm.root_at(d_r);
+    vm.pop_roots(d_r);
+    res?;
+    Ok(out)
+}
+
 pub fn builtin_define_property(
     vm: &mut Vm,
     obj: Value,
@@ -487,12 +551,73 @@ pub fn builtin_define_property(
         return if ok { Ok(out) } else { Err(vm.make_type_error("Proxy 'defineProperty' trap returned falsish")) };
     }
     let pd = parse_descriptor(vm, desc_r).inspect_err(|_| vm.pop_roots(saved))?;
+    let (o_live, k_live, d_live) = (vm.root_at(saved), vm.root_at(saved + 1), vm.root_at(desc_r));
+    let res = define_property_parsed(vm, o_live, k_live, atom, pd, Some(d_live));
+    vm.pop_roots(saved);
+    res
+}
+
+/// Zero-descriptor `[[DefineOwnProperty]]` core shared by `Object.defineProperty`,
+/// `CreateDataProperty` (`571`), and `OP_DEFINE_OWN`. Lazily materializes a `%Object.prototype%`
+/// descriptor object only for `Proxy`, `RegExp`, and `TypedArray` when `raw_desc` is `None`.
+///
+/// @ref LLP 0007.026#3-settled-design — unified zero-descriptor define_property_parsed
+pub(crate) fn define_property_parsed(
+    vm: &mut Vm,
+    obj: Value,
+    key: Value,
+    atom: u32,
+    pd: ParsedDesc,
+    raw_desc: Option<Value>,
+) -> Result<Value, Value> {
+    if !obj.is_object() {
+        return Err(vm.make_type_error("Object.defineProperty called on non-object"));
+    }
+    let saved = vm.push_root(obj);
+    let key_r = vm.push_root(key);
+    let desc_r = vm.push_root(raw_desc.unwrap_or(Value::UNDEFINED));
     let val_r = vm.push_root(pd.value);
     let get_r = vm.push_root(pd.get);
     let set_r = vm.push_root(pd.set);
 
+    if raw_desc.is_none() {
+        if pd.has_get && !pd.get.is_undefined() && !is_callable(vm, pd.get) {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Getter must be a function"));
+        }
+        if pd.has_set && !pd.set.is_undefined() && !is_callable(vm, pd.set) {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Setter must be a function"));
+        }
+        if pd.is_accessor() && pd.is_data() {
+            vm.pop_roots(saved);
+            return Err(vm.make_type_error("Invalid property descriptor"));
+        }
+    }
+
+    if crate::proxy::is_proxy(vm, vm.root_at(saved)) {
+        let k_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
+            Value::from_symbol(sid)
+        } else {
+            let sp = vm.get_atom_str_cell(atom).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("oom") })?;
+            Value::from_string(sp)
+        };
+        let k_nr = vm.push_root(k_norm);
+        let d_val = match raw_desc {
+            Some(_) => vm.root_at(desc_r),
+            None => materialize_desc_obj(vm, &pd, val_r, get_r, set_r)
+                .inspect_err(|_| vm.pop_roots(saved))?,
+        };
+        let p_ptr = vm.root_at(saved).as_ptr().unwrap();
+        let kn = vm.root_at(k_nr);
+        let ok = crate::proxy::proxy_define_property(vm, p_ptr, kn, d_val)
+            .inspect_err(|_| vm.pop_roots(saved))?;
+        let out = vm.root_at(saved);
+        vm.pop_roots(saved);
+        return if ok { Ok(out) } else { Err(vm.make_type_error("Proxy 'defineProperty' trap returned falsish")) };
+    }
+
     let obj_live = vm.root_at(saved);
-    let key_live = vm.root_at(saved + 1);
     let ptr = obj_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
     if vm.sync_atom_aux_bytes().is_err() {
@@ -501,9 +626,22 @@ pub fn builtin_define_property(
     }
 
     if hdr.kind() == Some(CellKind::RegExp) {
-        let (k, d) = (vm.root_at(saved + 1), vm.root_at(desc_r));
+        let k_cur = vm.root_at(key_r);
+        let k_prim = if k_cur.is_string() || k_cur.is_symbol() {
+            k_cur
+        } else {
+            crate::proxy::key_val_from_atom(vm, atom).inspect_err(|_| vm.pop_roots(saved))?
+        };
+        let kr = vm.push_root(k_prim);
+        let d_val = match raw_desc {
+            Some(_) => vm.root_at(desc_r),
+            None => materialize_desc_obj(vm, &pd, val_r, get_r, set_r)
+                .inspect_err(|_| vm.pop_roots(saved))?,
+        };
+        let re_ptr = vm.root_at(saved).as_ptr().unwrap();
+        let k_live = vm.root_at(kr);
         match vm.subsystems.regexp {
-            Some(h) => (h.define_own_prop)(vm, ptr, atom, k, d).inspect_err(|_| vm.pop_roots(saved))?,
+            Some(h) => (h.define_own_prop)(vm, re_ptr, atom, k_live, d_val).inspect_err(|_| vm.pop_roots(saved))?,
             None => { vm.pop_roots(saved); return Err(vm.make_type_error("RegExp subsystem not linked")); }
         }
         let out = vm.root_at(saved); vm.pop_roots(saved); return Ok(out);
@@ -522,16 +660,37 @@ pub fn builtin_define_property(
     ) {
         let props = ensure_aux_props(vm, ptr).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("Out of memory") })?;
         if props.is_null() { vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property on frozen object")); }
-        let k = vm.root_at(saved + 1);
-        let d = vm.root_at(desc_r);
-        let _ = builtin_define_property(vm, Value::from_object(props), k, d).inspect_err(|_| vm.pop_roots(saved))?;
+        let k = vm.root_at(key_r);
+        let d_opt = raw_desc.map(|_| vm.root_at(desc_r));
+        let pd_live = ParsedDesc {
+            value: vm.root_at(val_r),
+            get: vm.root_at(get_r),
+            set: vm.root_at(set_r),
+            ..pd
+        };
+        let _ = define_property_parsed(vm, Value::from_object(props), k, atom, pd_live, d_opt)
+            .inspect_err(|_| vm.pop_roots(saved))?;
         let out = vm.root_at(saved);
         vm.pop_roots(saved);
         return Ok(out);
     }
     if hdr.kind() == Some(CellKind::TypedArray) {
+        let k_cur = vm.root_at(key_r);
+        let k_prim = if k_cur.is_string() || k_cur.is_symbol() {
+            k_cur
+        } else {
+            crate::proxy::key_val_from_atom(vm, atom).inspect_err(|_| vm.pop_roots(saved))?
+        };
+        let kr = vm.push_root(k_prim);
+        let d_val = match raw_desc {
+            Some(_) => vm.root_at(desc_r),
+            None => materialize_desc_obj(vm, &pd, val_r, get_r, set_r)
+                .inspect_err(|_| vm.pop_roots(saved))?,
+        };
+        let ta_ptr = vm.root_at(saved).as_ptr().unwrap();
+        let k_live = vm.root_at(kr);
         let ok = match vm.subsystems.typed_array {
-            Some(h) => (h.define_own_prop)(vm, ptr, key_live, vm.root_at(desc_r))
+            Some(h) => (h.define_own_prop)(vm, ta_ptr, k_live, d_val)
                 .inspect_err(|_| vm.pop_roots(saved))?,
             None => { vm.pop_roots(saved); return Err(vm.make_type_error("TypedArray subsystem not linked")); }
         };

@@ -115,17 +115,17 @@ pub(crate) fn record_mega_get_key_impl(vm: &mut Vm, mkey: u32, e: crate::abi::Pi
             pad: 0,
         };
         vm.caches_dirty |= 4;
-        let e0 = vm.mega_get[base];
+        let e0 = vm.caches.mega_get[base];
         if e0.shape_id == 0 || (e0.shape_id == e.shape_id && e0.mod_key == mkey) {
-            vm.mega_get[base] = entry;
+            vm.caches.mega_get[base] = entry;
         } else {
-            let e1 = vm.mega_get[base + 1];
+            let e1 = vm.caches.mega_get[base + 1];
             if e1.shape_id == 0 || (e1.shape_id == e.shape_id && e1.mod_key == mkey) {
-                vm.mega_get[base + 1] = entry;
+                vm.caches.mega_get[base + 1] = entry;
             } else {
                 // Shift way 0 -> way 1 (MRU in way 0) so hot pairs both stay resident.
-                vm.mega_get[base + 1] = e0;
-                vm.mega_get[base] = entry;
+                vm.caches.mega_get[base + 1] = e0;
+                vm.caches.mega_get[base] = entry;
             }
         }
     }
@@ -163,9 +163,17 @@ pub(crate) fn refresh_array_push_clean_epoch(vm: &mut Vm) {
     if !chain_ok {
         return;
     }
+    // @ref LLP 0007.027#3-settled-design — reject array indices and negative i16 keys for clean arr[-1] fast path
     let has_any_idx = |sh: u32| {
         vm.shapes.own_keys_in_order(sh).into_iter().any(|(k, _)| {
-            crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(k)).is_some()
+            let s = vm.roots.atoms.get_str(k);
+            crate::descriptor::parse_array_index_str(s).is_some()
+                || s.strip_prefix('-').is_some_and(|rest| {
+                    !rest.is_empty()
+                        && rest.as_bytes()[0] != b'0'
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && rest.parse::<u32>().is_ok_and(|v| (1..=32768).contains(&v))
+                })
         })
     };
     if !has_any_idx(ap_sh) && !has_any_idx(op_sh) {
@@ -250,7 +258,7 @@ pub(crate) fn record_object_assign_cache(
     }
     let idx = ((dst_shape.wrapping_mul(2654435761) ^ src_shape.wrapping_mul(40503)) & 63) as usize;
     vm.caches_dirty |= 256;
-    vm.assign_cache[idx] = crate::abi::ObjectAssignEntry {
+    vm.caches.assign_cache[idx] = crate::abi::ObjectAssignEntry {
         dst_shape,
         src_shape,
         out_shape,
@@ -717,7 +725,7 @@ pub(crate) fn record_mega_put_impl(vm: &mut Vm, mod_str_id: u32, e: crate::abi::
         let mkey = (vm.state.cur_module_id << 16) | mod_str_id;
         let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
         vm.caches_dirty |= 16;
-        vm.mega_put[h as usize] = crate::abi::MegaGetEntry {
+        vm.caches.mega_put[h as usize] = crate::abi::MegaGetEntry {
             shape_id: e.shape_id,
             mod_key: mkey,
             aux_u32: e.aux_u32,
@@ -741,7 +749,7 @@ pub(crate) fn record_regexp_ctor_cache(
         ^ (flags_ptr.raw() >> 3).wrapping_mul(40503))
         & 255;
     vm.caches_dirty |= 32;
-    vm.regexp_ctor_cache[h as usize] = crate::abi::RegExpCtorEntry {
+    vm.caches.regexp_ctor_cache[h as usize] = crate::abi::RegExpCtorEntry {
         pat_str: pat_ptr.raw(),
         flags_str: flags_ptr.raw(),
         src_str: src_ptr.raw(),

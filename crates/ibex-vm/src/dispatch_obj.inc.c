@@ -156,6 +156,13 @@
                         regs[dst] = val;
                         NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                     }
+                } else if (__builtin_expect(sh != 0u && sh == vm->null_proto_shape_id, 0)) {
+                    /* @ref LLP 0007.027#3-settled-design — post-miss empty Object.create(null) fast path */
+                    uint32_t op; memcpy(&op, obj + 12, 4);
+                    if (op == 0u) {
+                        regs[dst] = ETAG_UNDEFINED;
+                        NEXT_AT(ip + OP_LEN_GET_BY_VAL);
+                    }
                 }
             } else if ((meta & 0xffu) == CELL_ARRAY) {
                 uint64_t av;
@@ -468,6 +475,11 @@
         return vm->status;
     }
     OP_LABEL(OP_DEFINE_OWN, define_own) {
+        /* @ref LLP 0007.026#3-settled-design — shared C CreateDataProperty fast path for flags == 0x1c */
+        if (__builtin_expect(ip[4] == 0x1cu
+            && ibex_try_create_data_prop_fast(vm, cage, regs[ip[1]], regs[ip[2]], regs[ip[3]]), 1)) {
+            NEXT_AT(ip + OP_LEN_DEFINE_OWN);
+        }
         PREP_SLOW(); vm->fuel_budget_left = budget;
         ibex_slow_define_own(vm, regs[ip[1]], regs[ip[2]], regs[ip[3]], ip[4]);
         budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();

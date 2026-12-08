@@ -8,6 +8,11 @@
 
 use std::fmt::Write as _;
 
+use crate::emit_js_export::{
+    collect_assigned_locals, collect_hoisted_dv_params, compute_internal_call_targets,
+    compute_split_exports, emit_hoisted_dv_read, emit_js_export_wrapper,
+    emit_js_hoisted_dv_export_guards, leading_contract_prefix,
+};
 use crate::emit_js_rt::{
     UsedHelpers, emit_js_export_domain_checks, emit_js_helpers, empty_js_fn, is_spec_bigint,
     js_bin_read_helper, js_str_op_helper,
@@ -33,6 +38,16 @@ pub struct JsEmitOptions {
 /// Emit clean, zero-runtime ES module JavaScript from `TypedIR`.
 pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
     let recursive_fns = compute_recursive_fns(module);
+    let internal_calls = compute_internal_call_targets(module);
+    let all_assigned: Vec<Vec<bool>> = module.functions.iter().map(collect_assigned_locals).collect();
+    let all_req_prefix: Vec<usize> = module.functions.iter().map(leading_contract_prefix).collect();
+    let all_hoisted_dvs: Vec<Vec<LocalId>> = module
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| collect_hoisted_dv_params(f, opts, &all_assigned[i], all_req_prefix[i]))
+        .collect();
+    let split_exports = compute_split_exports(module, &recursive_fns, &internal_calls, &all_hoisted_dvs);
     let mut body = String::with_capacity(module.functions.len() * 512 + 2048);
     let mut used = UsedHelpers::default();
     let mut byte_lits: Vec<Vec<u8>> = Vec::new();
@@ -49,6 +64,9 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             func: &dummy_fn,
             opts,
             recursive_fns: &recursive_fns,
+            split_exports: &split_exports,
+            assigned_locals: &[],
+            hoisted_dvs: &[],
             out: &mut body,
             indent: 0,
             used: &mut used,
@@ -68,10 +86,12 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         body.push('\n');
     }
 
-    for func in &module.functions {
+    for (fidx, func) in module.functions.iter().enumerate() {
         let is_rec = recursive_fns.get(func.id.0 as usize).copied().unwrap_or(false);
-        let has_bundle_wrapper = func.exported && !func.bundle_params.is_empty();
-        if func.exported && opts.esm_exports && !has_bundle_wrapper {
+        let is_split = split_exports[fidx];
+        let hoisted_dvs = &all_hoisted_dvs[fidx];
+        let req_prefix = all_req_prefix[fidx];
+        if func.exported && opts.esm_exports && !is_split {
             body.push_str("export ");
         }
         if func.exported
@@ -82,7 +102,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         {
             used.open_slab = true;
         }
-        let emit_name = if has_bundle_wrapper {
+        let emit_name = if is_split {
             format!("__ibx_core_{}", func.name)
         } else {
             func.name.clone()
@@ -98,7 +118,11 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             if !func.params.is_empty() {
                 body.push_str(", ");
             }
-            body.push_str("__ibxDepth = 0");
+            if is_split {
+                body.push_str("__ibxDepth");
+            } else {
+                body.push_str("__ibxDepth = 0");
+            }
         }
         body.push_str(") {\n");
         if is_rec {
@@ -107,7 +131,11 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
                 "  if (__ibxDepth >= {IBX_MAX_RECURSION_DEPTH}) throw new RangeError(\"stack depth exceeded\");"
             );
         }
-        emit_js_export_domain_checks(module, func, &mut used, &mut body);
+        if !is_split {
+            let param_names: Vec<String> = func.params.iter().map(|&pid| js_local_name(func, pid)).collect();
+            emit_js_hoisted_dv_export_guards(func, &param_names, hoisted_dvs, &mut used, &mut body);
+            emit_js_export_domain_checks(module, func, &mut used, &mut body);
+        }
         if !func.entry_exclusivity_pairs.is_empty() {
             used.check_disjoint = true;
             for &(a, b) in &func.entry_exclusivity_pairs {
@@ -124,6 +152,9 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             func,
             opts,
             recursive_fns: &recursive_fns,
+            split_exports: &split_exports,
+            assigned_locals: &all_assigned[fidx],
+            hoisted_dvs: &[],
             out: &mut body,
             indent: 1,
             used: &mut used,
@@ -136,57 +167,42 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             while_measures: Vec::new(),
             tmp_id: 0,
         };
-        let mut req_prefix = 0usize;
-        while req_prefix < func.body.len() {
-            match &func.body[req_prefix] {
-                Stmt::Contract {
-                    kind: ContractKind::Requires,
-                    cond,
-                    label,
-                    ..
-                } => {
-                    e.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
-                    req_prefix += 1;
-                }
-                Stmt::Contract {
-                    kind: ContractKind::Ensures,
-                    ..
-                } => {
-                    req_prefix += 1;
-                }
-                _ => break,
+        for stmt in &func.body[..req_prefix] {
+            if let Stmt::Contract {
+                kind: ContractKind::Requires,
+                cond,
+                label,
+                ..
+            } = stmt
+            {
+                e.emit_contract_stmt(ContractKind::Requires, cond, label.as_deref());
             }
         }
+        // @ref LLP 0020.026#3-settled-design-option-a — hoist DataView once at function entry after requires()
+        for &pid in hoisted_dvs {
+            let pname = js_local_name(func, pid);
+            let _ = writeln!(
+                e.out,
+                "  const __dv_{pname} = new DataView({pname}.buffer, {pname}.byteOffset, {pname}.byteLength);"
+            );
+        }
+        e.hoisted_dvs = hoisted_dvs;
         e.emit_fn_contract_entry();
         e.emit_stmts(&func.body[req_prefix..]);
         if !matches!(func.body.last(), Some(Stmt::Return { .. })) {
             e.emit_fn_contract_ensures(None);
         }
         body.push_str("}\n\n");
-        if has_bundle_wrapper {
-            let mut unpack_body = String::new();
-            let (logical_names, flat_vars) = crate::emit_view_bundle::emit_js_single_snapshot_unpack(
+        if is_split {
+            emit_js_export_wrapper(
+                module,
                 func,
-                false,
-                "  ",
-                &mut unpack_body,
+                opts.esm_exports,
+                is_rec,
+                hoisted_dvs,
+                &mut used,
+                &mut body,
             );
-            if opts.esm_exports {
-                body.push_str("export ");
-            }
-            let _ = writeln!(body, "function {}({}) {{", func.name, logical_names.join(", "));
-            body.push_str(&unpack_body);
-            if matches!(func.ret_ty, Ty::Void | Ty::Error) {
-                let _ = writeln!(body, "  __ibx_core_{}({});", func.name, flat_vars.join(", "));
-            } else {
-                let _ = writeln!(
-                    body,
-                    "  return __ibx_core_{}({});",
-                    func.name,
-                    flat_vars.join(", ")
-                );
-            }
-            body.push_str("}\n\n");
         }
         if func.exported {
             for spec in &func.max_out_specs {
@@ -286,6 +302,9 @@ pub(crate) struct JsEmitter<'a> {
     pub(crate) func: &'a Function,
     pub(crate) opts: &'a JsEmitOptions,
     pub(crate) recursive_fns: &'a [bool],
+    pub(crate) split_exports: &'a [bool],
+    pub(crate) assigned_locals: &'a [bool],
+    pub(crate) hoisted_dvs: &'a [LocalId],
     pub(crate) out: &'a mut String,
     pub(crate) indent: usize,
     pub(crate) used: &'a mut UsedHelpers,
@@ -718,7 +737,7 @@ impl<'a> JsEmitter<'a> {
             }
             ExprKind::Call { callee, args } => {
                 let target = self.module.func(*callee);
-                if target.exported && !target.bundle_params.is_empty() {
+                if self.split_exports.get(callee.0 as usize).copied().unwrap_or(false) {
                     let _ = write!(self.out, "__ibx_core_{}(", target.name);
                 } else {
                     let _ = write!(self.out, "{}(", target.name);
@@ -1108,8 +1127,18 @@ impl<'a> JsEmitter<'a> {
                 kind,
                 buf,
                 offset,
-                ..
+                unchecked,
             } => {
+                if *unchecked
+                    && !self.in_old_eval
+                    && self.allow_unchecked()
+                    && let ExprKind::Local(l) = buf.kind
+                    && self.hoisted_dvs.contains(&l)
+                {
+                    let dv = format!("__dv_{}", js_local_name(self.func, l));
+                    emit_hoisted_dv_read(self, *kind, &dv, offset);
+                    return;
+                }
                 let helper = js_bin_read_helper(*kind, self.used);
                 let _ = write!(self.out, "{helper}(");
                 self.emit_expr(buf);

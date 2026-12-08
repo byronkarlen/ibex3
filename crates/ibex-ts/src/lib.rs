@@ -60,6 +60,7 @@ mod emit_c_simd;
 pub mod emit_c_rt;
 mod emit_gen_sm;
 pub mod emit_js;
+mod emit_js_export;
 mod emit_js_i64;
 mod emit_js_stmt;
 mod emit_js_rt;

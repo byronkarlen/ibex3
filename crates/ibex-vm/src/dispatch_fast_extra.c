@@ -1248,7 +1248,18 @@ int ibex_try_get_by_val_int_fast(
     if (kind == CELL_ARRAY) {
         if (si >= 0) return 0;
         uint32_t props; memcpy(&props, obj + 16, 4);
-        if (props == 0u) return 0;
+        if (props == 0u) {
+            /* @ref LLP 0007.027#3-settled-design — clean Array.prototype negative-index miss -> undefined */
+            if ((meta & FLAG_ARRAY_HAS_INDEX_PROPS) == 0u
+                && vm->array_push_clean_epoch == vm->proto_epoch) {
+                uint32_t aproto; memcpy(&aproto, obj + 8, 4);
+                if (aproto == vm->array_proto) {
+                    *out_val = ETAG_UNDEFINED;
+                    return 1;
+                }
+            }
+            return 0;
+        }
         const uint8_t *po = cage + props;
         uint64_t phdr; memcpy(&phdr, po, 8);
         uint32_t pmeta = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32);
@@ -1384,6 +1395,9 @@ int ibex_try_construct_coll_fast(
 ) {
     if (__builtin_expect(vm->gc_stress != 0u || vm->nursery_end < vm->nursery_ptr
                          || vm->nursery_end - vm->nursery_ptr < 80u, 0)) return 0;
+    if (nbid == 210u && argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL) {
+        return ibex_try_new_map_from_array_fast(vm, cage, args[0], out_res);
+    }
     if (argc > 1u || (argc == 1u && args[0] != ETAG_UNDEFINED && args[0] != ETAG_NULL)) return 0;
     uint32_t kind, proto, eflags = 0u;
     if (nbid == 230u) { kind = CELL_WEAKMAP; proto = vm->weakmap_proto; eflags = 0x8000u; }

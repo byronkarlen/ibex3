@@ -22,6 +22,7 @@ pub struct SlowStats {
     pub strict_eq: u64,
     pub array_push: u64,
     pub get_length: u64,
+    pub define_own: u64,
     // Detailed opt-in breakdowns (populated only when `detail == true`):
     pub get_id_pic_full: u64,
     pub get_id_pic_cold: u64,
@@ -127,7 +128,7 @@ impl SlowStats {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "stats-detail: get_id(pic_full={} pic_cold={} non_obj={}) construct(closure={} native={} proxy={}) add(str+str={} str+other={} other={}) get_val={} put_val={} array_push={} get_len={} strict_eq={}",
+            "stats-detail: get_id(pic_full={} pic_cold={} non_obj={}) construct(closure={} native={} proxy={}) add(str+str={} str+other={} other={}) get_val={} put_val={} define_own={} array_push={} get_len={} strict_eq={}",
             self.get_id_pic_full,
             self.get_id_pic_cold,
             self.get_id_non_obj,
@@ -139,6 +140,7 @@ impl SlowStats {
             self.add_other,
             self.get_by_val,
             self.put_by_val,
+            self.define_own,
             self.array_push,
             self.get_length,
             self.strict_eq,

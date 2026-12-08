@@ -10,7 +10,7 @@ use crate::object::{
 use crate::string::value_to_bool;
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, ObjectCell, OutOfMemory};
-use ibex_value::{HeapPtr32, HostCap, Value};
+use ibex_value::{HostCap, Value};
 
 pub use crate::builtin_ids::BuiltinId;
 pub use crate::host::{
@@ -809,7 +809,7 @@ fn builtin_create_data_property(vm: &mut Vm, args: &[Value]) -> Result<Value, Va
 }
 
 /// Core ES2024 §7.3.6 `CreateDataPropertyOrThrow(obj, atom, val)`.
-fn create_data_property_by_atom(
+pub(crate) fn create_data_property_by_atom(
     vm: &mut Vm,
     obj: Value,
     key_val: Option<Value>,
@@ -938,30 +938,25 @@ fn create_data_property_by_atom(
             return Ok(scope.get(h_obj));
         }
     }
-    let desc_ptr = crate::object::alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 4)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let h_desc = scope.root(Value::from_object(desc_ptr));
-    let a_value = scope.vm().roots.atoms.intern("value");
-    let a_writable = scope.vm().roots.atoms.intern("writable");
-    let a_enum = scope.vm().roots.atoms.intern("enumerable");
-    let a_config = scope.vm().roots.atoms.intern("configurable");
-    let v_live = scope.get(h_val);
-    let dp = scope.get_ptr(h_desc);
-    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_value, v_live)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let dp = scope.get_ptr(h_desc);
-    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_writable, Value::TRUE)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let dp = scope.get_ptr(h_desc);
-    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_enum, Value::TRUE)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let dp = scope.get_ptr(h_desc);
-    crate::object::put_own_prop_unchecked(scope.vm(), dp, a_config, Value::TRUE)
-        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-    let key_val = crate::proxy::key_val_from_atom(scope.vm(), atom)?;
+    // @ref LLP 0007.026#3-settled-design — zero-descriptor fallback (lazily materializes %Object.prototype% desc for Proxy/RegExp/TypedArray)
+    let key_val = h_key.map_or(Value::UNDEFINED, |hk| scope.get(hk));
     let o_live = scope.get(h_obj);
-    let d_live = scope.get(h_desc);
-    crate::descriptor::builtin_define_property(scope.vm(), o_live, key_val, d_live)
+    let v_live = scope.get(h_val);
+    let pd = crate::descriptor::ParsedDesc {
+        has_value: true,
+        value: v_live,
+        has_writable: true,
+        writable: true,
+        has_enumerable: true,
+        enumerable: true,
+        has_configurable: true,
+        configurable: true,
+        has_get: false,
+        get: Value::UNDEFINED,
+        has_set: false,
+        set: Value::UNDEFINED,
+    };
+    crate::descriptor::define_property_parsed(scope.vm(), o_live, key_val, atom, pd, None)
 }
 
 /// Builtin 574 (`CopyDataProperties(target, source)`): ES2024 §7.3.24 `CopyDataProperties`

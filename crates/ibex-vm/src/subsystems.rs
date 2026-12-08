@@ -8,9 +8,7 @@
 
 use crate::abi::Pic4;
 use crate::builtins::BuiltinId;
-use crate::object::{
-    alloc_native_fn, alloc_object_with_proto, get_prop_result, put_own_prop_unchecked,
-};
+use crate::object::{alloc_native_fn, get_prop_result};
 use crate::promise::DrainStepOutcome;
 use crate::subsystems_init::{
     COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
@@ -98,6 +96,7 @@ pub fn species_constructor(
     Ok(s)
 }
 
+/// @ref LLP 0021.005#3-settled-design-option-4a — zero-descriptor direct intrinsic getter install
 pub(crate) fn define_getter(
     vm: &mut Vm,
     proto: HeapPtr32,
@@ -114,31 +113,22 @@ pub(crate) fn define_getter(
         format!("get {name}")
     };
     let getter = alloc_native_fn(vm, getter_id as u32, &fn_name, 0)?;
-    let r_get = vm.push_root(Value::from_object(getter));
-    let op = vm.roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(vm, op, 4)?;
-    let r_desc = vm.push_root(Value::from_object(desc));
-    let a_get = vm.roots.atoms.intern("get");
-    let a_enum = vm.roots.atoms.intern("enumerable");
-    let a_conf = vm.roots.atoms.intern("configurable");
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    let g_live = vm.root_at(r_get);
-    put_own_prop_unchecked(vm, d_live, a_get, g_live)?;
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    put_own_prop_unchecked(vm, d_live, a_enum, Value::FALSE)?;
-    let d_live = vm.root_at(r_desc).as_ptr().unwrap();
-    put_own_prop_unchecked(vm, d_live, a_conf, Value::TRUE)?;
-    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        Value::from_symbol(sym)
+    let pair = crate::descriptor::alloc_accessor_pair(vm, Value::from_object(getter), Value::UNDEFINED)?;
+    let atom = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        vm.roots.atoms.intern_symbol(sym)
     } else {
-        let s = vm.alloc_str(name)?;
-        Value::from_string(s)
+        vm.roots.atoms.intern(name)
     };
-    let p_live = vm.root_at(saved);
-    let d_live = vm.root_at(r_desc);
-    let _ = crate::descriptor::builtin_define_property(vm, p_live, key_v, d_live);
+    let p_live = vm.root_at(saved).as_ptr().unwrap();
+    let res = crate::object::put_own_prop_with_attrs(
+        vm,
+        p_live,
+        atom,
+        pair,
+        crate::shape::PROP_ACCESSOR | crate::shape::PROP_CONFIGURABLE,
+    );
     vm.pop_roots(saved);
-    Ok(())
+    res
 }
 
 /// `[[Get]]` on `PromiseCell`: checks own `props` before walking `proto`.
