@@ -188,3 +188,89 @@ fn yield_star_sync_and_async_and_locale_case_work() {
         r#"{"seq":[1,15,14,100,200,true],"thr":[1,12,"caught:err",99],"loc":"hello:HELLO"}"#
     );
 }
+
+#[test]
+fn class_field_nested_functions_capture_outer_bindings() {
+    let out = eval_js(
+        r#"
+        const modConst = 10;
+        let modMut = 1;
+        function makeOuter(outerParam) {
+          function g() {
+            class A {
+              arrow = () => modConst + outerParam + modMut;
+              fnExpr = function() { return modConst * 2 + outerParam; };
+              deep = () => () => outerParam + modMut;
+              obj = { m() { return modConst + 5; } };
+              static st = () => modConst + outerParam;
+              nested = class { inner = () => modConst + outerParam + 1; };
+            }
+            const Expr = class { f = () => outerParam * 3; };
+            const a = new A();
+            modMut = 2;
+            const b = new a.nested();
+            return [
+              a.arrow(),
+              a.fnExpr(),
+              a.deep()(),
+              a.obj.m(),
+              A.st(),
+              b.inner(),
+              new Expr().f(),
+            ];
+          }
+          return g();
+        }
+        class LocalInNestedStaticBlock {
+          inner = class {
+            m() {}
+            static {
+              let x = 1;
+              this.read = () => x;
+            }
+          };
+        }
+        class ArrowParamNestedClass {
+          make = (x) => class {
+            value = x;
+          };
+        }
+        function outerStaticBlockCapture(x) {
+          function g() {
+            return class {
+              inner = class {
+                static {
+                  this.value = x;
+                }
+              };
+            };
+          }
+          const C = g();
+          return new C().inner.value;
+        }
+        function isolatedNestedClassCapture(x) {
+          function g() {
+            return class {
+              inner = class {
+                f = () => x + 100;
+              };
+            };
+          }
+          const C = g();
+          const Inner = new C().inner;
+          return new Inner().f();
+        }
+        globalThis.__out = JSON.stringify({
+          base: makeOuter(7),
+          staticLocal: new LocalInNestedStaticBlock().inner.read(),
+          arrowParamClass: new (new ArrowParamNestedClass().make(99))().value,
+          staticOuter: outerStaticBlockCapture(42),
+          isolatedNested: isolatedNestedClassCapture(5),
+        });
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"base":[19,27,9,15,17,18,21],"staticLocal":1,"arrowParamClass":99,"staticOuter":42,"isolatedNested":105}"#
+    );
+}

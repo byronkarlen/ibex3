@@ -643,6 +643,17 @@ impl<'a> Analysis<'a> {
         let base_fn_span = match self.functions.get(base_owner as usize) {
             Some(Unit::Function(f)) => Some(f.span),
             Some(Unit::Arrow(f)) => Some(f.span),
+            Some(Unit::ClassStaticBlock(ci, ei)) => self.classes.get(*ci as usize).and_then(|c| {
+                c.class
+                    .body
+                    .body
+                    .iter()
+                    .filter_map(|e| match e {
+                        ClassElement::StaticBlock(b) => Some(b.span),
+                        _ => None,
+                    })
+                    .nth(*ei as usize)
+            }),
             _ => None,
         };
         // Find the innermost PropertyDefinition whose value contains `span` and does not
@@ -729,6 +740,7 @@ impl<'a> Analysis<'a> {
                     | AstKind::NewExpression(_)
                     | AstKind::Function(_)
                     | AstKind::ArrowFunctionExpression(_)
+                    | AstKind::StaticBlock(_)
             ) {
                 continue;
             }
@@ -767,7 +779,10 @@ impl<'a> Analysis<'a> {
                 AstKind::Function(f) if f.body.is_some() => {
                     if let Some(scope) = f.scope_id.get()
                         && let Some(&nested_id) = self.function_ids.get(&scope)
-                        && self.parent_function(nested_id) == Some(class_owner)
+                        && matches!(
+                            self.parent_function(nested_id),
+                            Some(p) if p == class_owner || p == field_fn
+                        )
                     {
                         nested_fns_in_fields.push((field_fn, nested_id));
                     }
@@ -775,7 +790,21 @@ impl<'a> Analysis<'a> {
                 AstKind::ArrowFunctionExpression(f) => {
                     if let Some(scope) = f.scope_id.get()
                         && let Some(&nested_id) = self.function_ids.get(&scope)
-                        && self.parent_function(nested_id) == Some(class_owner)
+                        && matches!(
+                            self.parent_function(nested_id),
+                            Some(p) if p == class_owner || p == field_fn
+                        )
+                    {
+                        nested_fns_in_fields.push((field_fn, nested_id));
+                    }
+                }
+                AstKind::StaticBlock(b) => {
+                    if let Some(scope) = b.scope_id.get()
+                        && let Some(&nested_id) = self.function_ids.get(&scope)
+                        && matches!(
+                            self.parent_function(nested_id),
+                            Some(p) if p == class_owner || p == field_fn
+                        )
                     {
                         nested_fns_in_fields.push((field_fn, nested_id));
                     }
@@ -801,6 +830,9 @@ impl<'a> Analysis<'a> {
             let class_owner = self.parent_function(field_fn).unwrap_or(0);
             let nested_uvs = self.upvalues[nested_id as usize].clone();
             for sym in nested_uvs {
+                if self.owners.get(&sym) == Some(&field_fn) {
+                    continue;
+                }
                 let uvs = &mut self.upvalues[field_fn as usize];
                 if !uvs.contains(&sym) {
                     uvs.push(sym);
