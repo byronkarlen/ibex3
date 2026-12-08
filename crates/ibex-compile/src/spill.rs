@@ -326,7 +326,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .sum();
         let has_rest = unit.params().is_some_and(|p| p.rest.is_some());
         let is_derived_empty_ctor = matches!(unit, Unit::DerivedEmptyConstructor(_));
+        let is_args_len_only = analysis.facts.arguments_mode.get(&id)
+            == Some(&crate::facts::ArgumentsMode::LengthOnly);
         let has_raw_args = (analysis.fns_using_arguments.contains(&id)
+            && !is_args_len_only
             && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
             || is_derived_empty_ctor;
         let fixed_est = self.next_reg as usize

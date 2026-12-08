@@ -95,10 +95,18 @@ fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMem
         }
     }
     if vm.iter_obj_shape == 0 {
-        vm.iter_obj_shape = vm
-            .shapes
-            .new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
-        vm.state.iter_obj_shape = vm.iter_obj_shape;
+        // 4 consecutive root shapes isolate Array/Map/Set/String iterators so each kind's
+        // prototype chain (`.next`, `.return`, `[Symbol.iterator]`, `[Symbol.toStringTag]`)
+        // caches cleanly without cross-contaminating other iterator prototypes.
+        let s0 = vm.shapes.new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
+        let s1 = vm.shapes.new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
+        let s2 = vm.shapes.new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
+        let s3 = vm.shapes.new_root_shape_with_reserved(4, SHAPE_FLAG_ITERATOR);
+        debug_assert_eq!(s1, s0 + 1);
+        debug_assert_eq!(s2, s0 + 2);
+        debug_assert_eq!(s3, s0 + 3);
+        vm.iter_obj_shape = s0;
+        vm.state.iter_obj_shape = s0;
         let _ = ensure_iter_result_shape(vm);
     }
     Ok((vm.roots.iter_proto, vm.iter_obj_shape))
@@ -179,19 +187,20 @@ pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 /// Obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`
 /// with the ES2024 `@@toStringTag` property (`"Array Iterator"`, `"String Iterator"`, etc.).
 fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32), OutOfMemory> {
-    let (base, shape_id) = ensure_iter_proto_and_shape(vm)?;
-    let (existing, tag, slot_idx): (HeapPtr32, &[u8], Option<usize>) = match kind {
+    let (base, base_shape_id) = ensure_iter_proto_and_shape(vm)?;
+    let (existing, tag, slot_idx, shape_off): (HeapPtr32, &[u8], Option<usize>, u32) = match kind {
         IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            (vm.roots.intrinsics.array_iter_proto, b"Array Iterator", Some(0))
+            (vm.roots.intrinsics.array_iter_proto, b"Array Iterator", Some(0), 0)
         }
-        IterKind::StringChars => (vm.roots.intrinsics.string_iter_proto, b"String Iterator", None),
+        IterKind::StringChars => (vm.roots.intrinsics.string_iter_proto, b"String Iterator", None, 3),
         IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
-            (vm.roots.intrinsics.map_iter_proto, b"Map Iterator", Some(1))
+            (vm.roots.intrinsics.map_iter_proto, b"Map Iterator", Some(1), 1)
         }
         IterKind::SetValues | IterKind::SetEntries => {
-            (vm.roots.intrinsics.set_iter_proto, b"Set Iterator", Some(2))
+            (vm.roots.intrinsics.set_iter_proto, b"Set Iterator", Some(2), 2)
         }
     };
+    let shape_id = base_shape_id + shape_off;
     if !existing.is_null() {
         if let Some(si) = slot_idx {
             vm.state.iter_protos[si] = existing;
@@ -608,26 +617,57 @@ pub fn builtin_is_fast_array(vm: &mut Vm, args: &[Value]) -> Value {
 
 fn check_array_iterator_unmodified(vm: &mut Vm) -> bool {
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-    let ap = Value::from_object(vm.roots.intrinsics.array_proto);
-    let iter_fn = get_prop_by_atom(vm, ap, a_iter);
-    if !is_builtin_fn(vm, iter_fn, BuiltinId::ArrayValues) {
+    let ap_ptr = vm.roots.intrinsics.array_proto;
+    let av_ptr = vm.roots.intrinsics.array_values_fn;
+    if ap_ptr.is_null() || av_ptr.is_null() {
+        return false;
+    }
+    let ap_sh = unsafe { (*(vm.heap.ptr_to_raw(ap_ptr) as *const ObjectCell)).header.extra };
+    let Some(id) = vm.shapes.lookup(ap_sh, a_iter) else {
+        return false;
+    };
+    if (id.attrs & crate::shape::PROP_ACCESSOR) != 0
+        || crate::object::read_own_slot(vm, ap_ptr, id.slot) != Value::from_object(av_ptr)
+    {
         return false;
     }
     let a_ret = vm.roots.atoms.intern("return");
-    if !vm.roots.iter_proto.is_null() {
-        let ip = Value::from_object(vm.roots.iter_proto);
-        let a_next = vm.roots.atoms.intern("next");
-        let next_fn = get_prop_by_atom(vm, ip, a_next);
-        if !is_builtin_fn(vm, next_fn, BuiltinId::IteratorNext) {
+    let a_next = vm.roots.atoms.intern("next");
+    let aip = vm.roots.intrinsics.array_iter_proto;
+    if !aip.is_null() {
+        let aip_sh = unsafe { (*(vm.heap.ptr_to_raw(aip) as *const ObjectCell)).header.extra };
+        if vm.shapes.lookup(aip_sh, a_next).is_some() || vm.shapes.lookup(aip_sh, a_ret).is_some() {
             return false;
         }
-        if !get_prop_by_atom(vm, ip, a_ret).is_undefined() {
+    }
+    if !vm.roots.iter_proto.is_null() {
+        let ip_ptr = vm.roots.iter_proto;
+        let ip_sh = unsafe { (*(vm.heap.ptr_to_raw(ip_ptr) as *const ObjectCell)).header.extra };
+        let Some(nd) = vm.shapes.lookup(ip_sh, a_next) else {
             return false;
+        };
+        if (nd.attrs & crate::shape::PROP_ACCESSOR) != 0
+            || !is_builtin_fn(vm, crate::object::read_own_slot(vm, ip_ptr, nd.slot), BuiltinId::IteratorNext)
+        {
+            return false;
+        }
+        if vm.shapes.lookup(ip_sh, a_ret).is_some() {
+            return false;
+        }
+        let op_ptr = vm.roots.intrinsics.object_proto;
+        if !op_ptr.is_null() {
+            let op_sh = unsafe { (*(vm.heap.ptr_to_raw(op_ptr) as *const ObjectCell)).header.extra };
+            if vm.shapes.lookup(op_sh, a_ret).is_some() {
+                return false;
+            }
         }
     } else {
-        let op = Value::from_object(vm.roots.intrinsics.object_proto);
-        if !get_prop_by_atom(vm, op, a_ret).is_undefined() {
-            return false;
+        let op_ptr = vm.roots.intrinsics.object_proto;
+        if !op_ptr.is_null() {
+            let op_sh = unsafe { (*(vm.heap.ptr_to_raw(op_ptr) as *const ObjectCell)).header.extra };
+            if vm.shapes.lookup(op_sh, a_ret).is_some() {
+                return false;
+            }
         }
     }
     true
@@ -683,9 +723,22 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     if src_live.is_object() {
         let sp = src_live.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(sp) as *const CellHeader) };
-        if hdr.kind() == Some(CellKind::Object) {
+        if hdr.kind() == Some(CellKind::Object)
+            && crate::es2024_ops::unbox_primitive(vm, src_live).is_none()
+        {
             let sh = hdr.extra;
             if !vm.shapes.is_dict(sh) && !vm.shapes.has_accessor(sh) {
+                match crate::async_fast::try_fast_object_rest_cached(vm, saved, sh, excl_atoms) {
+                    Ok(Some(v)) => {
+                        vm.pop_roots(saved);
+                        return Ok(v);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        vm.pop_roots(saved);
+                        return Err(e);
+                    }
+                }
                 let prop_count = vm.shapes.get(sh).prop_count as usize;
                 let cap = prop_count.saturating_sub(n_excl).clamp(2, 16) as u16;
                 let op = vm.roots.intrinsics.object_proto;
@@ -842,15 +895,21 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     })?;
     let d_root = vm.push_root(Value::from_object(dst));
     let src_live = vm.root_at(saved);
-    if src_live.is_string() {
-        let len = unsafe { string_parts(&vm.heap, src_live.as_ptr().unwrap()).2 };
+    let str_src_ptr = if src_live.is_string() {
+        Some(src_live.as_ptr().unwrap())
+    } else {
+        crate::es2024_ops::unbox_primitive(vm, src_live).and_then(|p| p.as_ptr().filter(|_| p.is_string()))
+    };
+    if let Some(str_ptr_init) = str_src_ptr {
+        let s_root = vm.push_root(Value::from_string(str_ptr_init));
+        let len = unsafe { string_parts(&vm.heap, str_ptr_init).2 };
         for i in 0..len {
             let key_str = i.to_string();
             let atom = vm.roots.atoms.intern(&key_str);
             if excl_atoms.contains(&atom) {
                 continue;
             }
-            let s_ptr = vm.root_at(saved).as_ptr().unwrap();
+            let s_ptr = vm.root_at(s_root).as_ptr().unwrap();
             let ch = unsafe {
                 let (bytes, two_byte, _, _) = string_parts(&vm.heap, s_ptr);
                 if !two_byte {
@@ -876,6 +935,7 @@ pub fn builtin_object_rest(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
                 return Err(vm.make_range_error("Out of memory"));
             }
         }
+        vm.pop_roots(s_root);
         let out = vm.root_at(d_root);
         vm.pop_roots(saved);
         return Ok(out);
@@ -1189,7 +1249,18 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
 
     // Fast path 1: standard unmodified Array.
     if builtin_is_fast_array(vm, &[src]) == Value::TRUE {
-        let len = array_len(vm, src.as_ptr().unwrap());
+        match crate::async_fast::try_fast_array_append_bulk(vm, saved, saved + 1) {
+            Ok(true) => {
+                vm.pop_roots(saved);
+                return Ok(Value::UNDEFINED);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        }
+        let len = array_len(vm, vm.root_at(saved + 1).as_ptr().unwrap());
         for i in 0..len {
             let s_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
             let v = array_get(vm, s_ptr, i);

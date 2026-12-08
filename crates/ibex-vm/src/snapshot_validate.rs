@@ -63,7 +63,7 @@ fn is_string_kind(kind: CellKind) -> bool {
 fn is_compiler_internal_builtin_id(id: u32) -> bool {
     matches!(
         id,
-        400..=408 | 410..=415 | 462 | 502 | 503 | 549 | 550 | 563 | 565 | 568 | 570
+        400..=408 | 410..=415 | 462 | 502 | 503 | 549 | 550 | 563 | 565 | 568 | 570..=581
     )
 }
 

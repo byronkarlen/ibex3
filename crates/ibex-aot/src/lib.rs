@@ -6,12 +6,23 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
+pub mod alloc_opt;
 pub mod analyze;
+pub mod direct_num;
 pub mod emit;
 pub mod emit_ic;
+pub mod explain;
 pub mod fast_leaf;
+pub mod loop_cfg;
+pub mod loop_emit_cfg;
+pub mod loop_emit_obj;
 pub mod loop_opt;
+pub mod math_opt;
+pub mod pgo;
+pub mod pgo_feedback;
 pub mod select;
+
+pub use explain::{AotExplainReport, FnExplain, LoopExplain, explain_module};
 
 pub use select::{
     AotTextReport, FnTextEntry, MeasuredObjectText, ProfileFrameKey, SelectionManifest,
@@ -21,17 +32,16 @@ pub use select::{
 
 use ibex_bc::{verify_function, verify_module_header};
 use std::fmt::Write;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Embedded `dispatch_abi.h` shared verbatim with `ibex-vm`.
 pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-pub const IBEX_AOT_ABI_VERSION: u32 = 2;
+pub const IBEX_AOT_ABI_VERSION: u32 = 6;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -54,6 +64,11 @@ pub struct EmitOptions {
     /// Optional function mask: `Some(mask)` compiles only functions with `mask[id] == true`
     /// and emits `NULL` in the dispatch table for the rest (for mixed-mode testing/partial AOT).
     pub compile_mask: Option<Vec<bool>>,
+    /// Optional PGO `Tier::Full` promotion mask (`LLP 0021.003`): functions with `mask[id] == true`
+    /// (and `num_regs <= 48`, `code_len <= 2048`, `labels <= 64`) compile at full scalar-promoted `-O3`.
+    pub hot_full_mask: Option<Vec<bool>>,
+    /// Optional offline PGO IC cardinality & monomorphic callee feedback (`LLP 0022`).
+    pub pgo_feedback: Option<std::sync::Arc<pgo_feedback::PgoFeedback>>,
 }
 
 impl Default for EmitOptions {
@@ -63,6 +78,8 @@ impl Default for EmitOptions {
             embed_abi_header: true,
             symbol_prefix: "ibex_aot".to_owned(),
             compile_mask: None,
+            hot_full_mask: None,
+            pgo_feedback: None,
         }
     }
 }
@@ -121,7 +138,9 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
             .unwrap_or(true);
         if want_compile {
             let fa = analyze::analyze_function(&view, id)?;
-            if analyze::is_aot_eligible(&fa) {
+            let skip_cold_entry =
+                opts.compile_mask.is_none() && select::is_cold_entry_init(&view, &fa);
+            if analyze::is_aot_eligible(&fa) && !skip_cold_entry {
                 if fa.is_fast_leaf {
                     fast_leaves.push(id);
                 }
@@ -139,29 +158,77 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
             analyses.push(None);
         }
     }
+    let active_feedback = opts
+        .pgo_feedback
+        .as_deref()
+        .filter(|fb| fb.matches_hash(hash));
+    let hot_callees = active_feedback
+        .map(|fb| fb.hot_callees())
+        .unwrap_or_default();
+    let compiled_count = compiled.iter().filter(|&&c| c).count();
+    let max_dispatch_leaves = if active_feedback.is_some() {
+        24
+    } else if compiled_count > 16 {
+        12
+    } else {
+        fast_leaf::MAX_DISPATCH_FAST_LEAVES
+    };
     let inline_leaves: Vec<u32> = if fast_leaves.len() <= fast_leaf::MAX_INLINE_FAST_LEAVES {
         fast_leaves.clone()
     } else {
         Vec::new()
     };
-    let dispatch_leaves: Vec<u32> = if fast_leaves.len() <= fast_leaf::MAX_DISPATCH_FAST_LEAVES {
+    let dispatch_leaves: Vec<u32> = if fast_leaves.len() <= max_dispatch_leaves {
         fast_leaves
     } else {
-        let mut ranked: Vec<(bool, u32, u32)> = fast_leaves
+        let mut ranked: Vec<(u64, bool, u32, u32)> = fast_leaves
             .into_iter()
+            .filter(|&id| {
+                if compiled_count <= 16 || hot_callees.contains_key(&id) {
+                    return true;
+                }
+                let fa = analyses[id as usize].as_ref().unwrap();
+                fa.is_pure_leaf || fa.meta.code_len <= 128
+            })
             .map(|id| {
                 let fa = analyses[id as usize].as_ref().unwrap();
-                (!fa.is_pure_leaf, fa.meta.code_len, id)
+                let hits = hot_callees.get(&id).copied().unwrap_or(0);
+                (u64::MAX - hits, !fa.is_pure_leaf, fa.meta.code_len, id)
             })
             .collect();
         ranked.sort_unstable();
         ranked
             .into_iter()
-            .take(fast_leaf::MAX_DISPATCH_FAST_LEAVES)
-            .map(|(_, _, id)| id)
+            .take(max_dispatch_leaves)
+            .map(|(_, _, _, id)| id)
             .collect()
     };
     let has_dispatch_leaves = !dispatch_leaves.is_empty();
+    let pure_fast_leaves: Vec<u32> = dispatch_leaves
+        .iter()
+        .copied()
+        .filter(|&id| {
+            analyses[id as usize]
+                .as_ref()
+                .is_some_and(fast_leaf::is_pure_noalloc_fast_leaf)
+        })
+        .collect();
+    let allow_loop_leaves = !pure_fast_leaves.is_empty() && pure_fast_leaves.len() <= 16;
+    let raw_typed_leaves: Vec<fast_leaf::RawTypedLeafInfo> = if allow_loop_leaves {
+        pure_fast_leaves
+            .iter()
+            .filter_map(|&lid| {
+                analyses[lid as usize]
+                    .as_ref()
+                    .and_then(|fa| fast_leaf::analyze_raw_typed_leaf(&view, fa))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for fa in analyses.iter_mut().flatten() {
+        loop_cfg::populate_cfg_loops(&view, fa, &pure_fast_leaves);
+    }
 
     // Forward declarations for all compiled functions + shared fast-leaf dispatcher.
     for id in 0..nf {
@@ -175,26 +242,54 @@ pub fn emit_c_module_with_options(ibc_bytes: &[u8], opts: &EmitOptions) -> Resul
     if has_dispatch_leaves {
         let _ = writeln!(
             out,
-            "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret);"
+            "static int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret);"
         );
     }
     out.push('\n');
 
     emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves);
 
-    // Emit speculative fast-leaf helpers + shared dispatcher for selected leaf functions.
+    // Emit speculative fast-leaf helpers + raw typed-array workers + shared dispatcher.
     for &lid in &dispatch_leaves {
         if let Some(fa) = analyses[lid as usize].as_ref() {
             fast_leaf::emit_fast_leaf_helper(&mut out, &view, fa, prefix);
+        }
+    }
+    for info in &raw_typed_leaves {
+        if let Some(fa) = analyses[info.fn_id as usize].as_ref() {
+            fast_leaf::emit_raw_typed_leaf_helper(&mut out, &view, fa, info, prefix);
         }
     }
     if has_dispatch_leaves {
         fast_leaf::emit_fast_leaf_dispatcher(&mut out, prefix, &dispatch_leaves);
     }
 
-    // Emit each compiled function.
+    // Emit each compiled function (with any pure direct-buffer `restrict` chunk helpers
+    // and pure numeric/int32 zero-frame direct recursion helpers).
     for fa in analyses.iter().flatten() {
-        emit::emit_function(&mut out, &view, fa, prefix, &inline_leaves, has_dispatch_leaves);
+        loop_emit_cfg::emit_cfg_loop_helpers(&mut out, &view, fa, prefix);
+        if let Some(ref dnp) = fa.direct_num {
+            direct_num::emit_direct_num_helper(&mut out, &view, fa, dnp, prefix);
+        }
+        let force_full = opts
+            .hot_full_mask
+            .as_ref()
+            .and_then(|m| m.get(fa.fn_id as usize).copied())
+            .unwrap_or(false);
+        emit::emit_function(
+            &mut out,
+            &view,
+            fa,
+            prefix,
+            &inline_leaves,
+            &dispatch_leaves,
+            if allow_loop_leaves { &pure_fast_leaves } else { &[] },
+            &raw_typed_leaves,
+            has_dispatch_leaves,
+            force_full,
+            &compiled,
+            active_feedback,
+        );
     }
 
     // Export function table, hash, ABI version, and embedded .ibc payload.
@@ -244,6 +339,24 @@ pub struct CompileAotOptions {
     pub cc: Option<String>,
 }
 
+/// Pick the fresher of `pgo-release/libibex_aot_rt.a` and `release/libibex_aot_rt.a`
+/// under a `target/` root so fresh PGO runtimes are used automatically without risking
+/// stale archives after a regular `cargo build --release -p ibex-aot-rt`.
+fn pick_fresh_release_rt(target_root: &Path) -> Option<PathBuf> {
+    let pgo = target_root.join("pgo-release/libibex_aot_rt.a");
+    let rel = target_root.join("release/libibex_aot_rt.a");
+    match (pgo.is_file(), rel.is_file()) {
+        (true, true) => {
+            let pgo_m = std::fs::metadata(&pgo).and_then(|m| m.modified()).ok();
+            let rel_m = std::fs::metadata(&rel).and_then(|m| m.modified()).ok();
+            if pgo_m >= rel_m { Some(pgo) } else { Some(rel) }
+        }
+        (true, false) => Some(pgo),
+        (false, true) => Some(rel),
+        (false, false) => None,
+    }
+}
+
 /// Locate `libibex_aot_rt.a` from env var or relative to current executable / workspace target dirs.
 pub fn find_aot_rt_lib() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("IBEX_AOT_RT_LIB") {
@@ -252,24 +365,47 @@ pub fn find_aot_rt_lib() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        candidates.push(dir.join("libibex_aot_rt.a"));
+        if dir.file_name().is_some_and(|n| n == "release" || n == "pgo-release")
+            && let Some(p1) = dir.parent()
+            && let Some(p) = pick_fresh_release_rt(p1)
+        {
+            return Some(p);
+        }
+        let sibling = dir.join("libibex_aot_rt.a");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
         if let Some(p1) = dir.parent() {
-            candidates.push(p1.join("libibex_aot_rt.a"));
-            candidates.push(p1.join("release/libibex_aot_rt.a"));
-            candidates.push(p1.join("debug/libibex_aot_rt.a"));
+            let up = p1.join("libibex_aot_rt.a");
+            if up.is_file() {
+                return Some(up);
+            }
+            if let Some(p) = pick_fresh_release_rt(p1) {
+                return Some(p);
+            }
+            let dbg = p1.join("debug/libibex_aot_rt.a");
+            if dbg.is_file() {
+                return Some(dbg);
+            }
             if let Some(p2) = p1.parent() {
-                candidates.push(p2.join("release/libibex_aot_rt.a"));
-                candidates.push(p2.join("debug/libibex_aot_rt.a"));
+                if let Some(p) = pick_fresh_release_rt(p2) {
+                    return Some(p);
+                }
+                let dbg2 = p2.join("debug/libibex_aot_rt.a");
+                if dbg2.is_file() {
+                    return Some(dbg2);
+                }
             }
         }
     }
-    candidates.push(PathBuf::from("target/release/libibex_aot_rt.a"));
-    candidates.push(PathBuf::from("target/debug/libibex_aot_rt.a"));
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(p) = pick_fresh_release_rt(Path::new("target")) {
+        return Some(p);
+    }
+    let dbg = PathBuf::from("target/debug/libibex_aot_rt.a");
+    dbg.is_file().then_some(dbg)
 }
 
 /// Compile an `.ibc` module via GNU C11 + Clang (`-O3 -ffp-contract=off -fno-fast-math`)
@@ -306,36 +442,6 @@ fn allocate_unique_temp_path(hash: u64, ext: &str) -> Result<PathBuf, String> {
     Err(format!("failed to allocate unique temporary .{ext} file"))
 }
 
-fn create_unique_temp_c(hash: u64, c_src: &str) -> Result<(PathBuf, TempFileGuard), String> {
-    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let dir = std::env::temp_dir();
-    for _ in 0..1024 {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!("ibex_aot_{pid}_{hash:016x}_{seq}.c"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut f) => {
-                let guard = TempFileGuard(Some(candidate.clone()));
-                f.write_all(c_src.as_bytes())
-                    .map_err(|e| format!("failed to write {}: {e}", candidate.display()))?;
-                return Ok((candidate, guard));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "failed to create temp C source {}: {e}",
-                    candidate.display()
-                ));
-            }
-        }
-    }
-    Err("failed to allocate unique temporary C source file".to_owned())
-}
-
 fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     // Normal AOT builds compile at -O3; UBSan verification builds compile at -O0 so
     // every Clang frontend UB trap check stays intact without quadratic RAGreedy/UBSan
@@ -359,29 +465,56 @@ fn configure_cc_common(cmd: &mut Command, opts: &CompileAotOptions) {
     }
 }
 
+/// Invoke `cc` piping `c_src` directly over stdin on a scoped writer thread (avoiding pipe deadlocks
+/// and eliminating temp `.c` disk I/O per `LLP 0018.004`).
+///
+/// @ref LLP 0018.004#21-single-tu-stdin-clang-piping-cratesibex-aotsrclibrs — stdin clang piping
+fn run_cc_with_stdin(cmd: &mut Command, cc: &str, c_src: &str) -> Result<(), String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("failed to open stdin pipe for `{cc}`"))?;
+    let write_res = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(c_src.as_bytes())?;
+            drop(stdin);
+            Ok(())
+        });
+        let out = child.wait_with_output();
+        let w = writer.join().map_err(|_| "clang stdin writer thread panicked".to_owned())?;
+        Ok::<_, String>((out, w))
+    })?;
+    let (out_res, _w_res) = write_res;
+    let out = out_res.map_err(|e| format!("failed waiting on `{cc}`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+    }
+    Ok(())
+}
+
 /// Compile emitted GNU C11 source to a temporary relocatable `.o` object file (for exact
-/// per-function `.text` symbol measurement before linking).
+/// per-function `.text` symbol measurement before linking), piped directly via stdin.
 pub(crate) fn compile_c_to_object(
     c_src: &str,
     hash: u64,
     opts: &CompileAotOptions,
 ) -> Result<(PathBuf, TempFileGuard), String> {
-    let (c_path, _c_guard) = create_unique_temp_c(hash, c_src)?;
     let obj_path = allocate_unique_temp_path(hash, "o")?;
     let obj_guard = TempFileGuard(Some(obj_path.clone()));
 
     let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
     configure_cc_common(&mut cmd, opts);
-    cmd.arg("-c").arg(&c_path).arg("-o").arg(&obj_path);
+    cmd.args(["-c", "-x", "c", "-"]).arg("-o").arg(&obj_path);
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
-    }
+    run_cc_with_stdin(&mut cmd, cc, c_src)?;
     Ok((obj_path, obj_guard))
 }
 
@@ -402,18 +535,23 @@ pub fn compile_aot_binary_with_emit(
             "cannot locate libibex_aot_rt.a (build with `cargo build --release -p ibex-aot-rt` or set IBEX_AOT_RT_LIB)".to_owned()
         })?;
 
-    let (c_path, _temp_guard) = if let Some(ref p) = opts.emit_c_path {
-        std::fs::write(p, &c_src)
-            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
-        (p.clone(), TempFileGuard(None))
-    } else {
-        create_unique_temp_c(fnv1a64(ibc_bytes), &c_src)?
-    };
-
     let cc = opts.cc.as_deref().unwrap_or("clang");
     let mut cmd = Command::new(cc);
     configure_cc_common(&mut cmd, opts);
-    cmd.arg(&c_path).arg(&rt_lib).arg("-o").arg(output);
+
+    let use_stdin = if let Some(ref p) = opts.emit_c_path {
+        std::fs::write(p, &c_src)
+            .map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        cmd.arg(p).arg(&rt_lib).arg("-o").arg(output);
+        false
+    } else {
+        // Explicit `-x none` before `rt_lib` ensures Clang never parses `libibex_aot_rt.a` as C source!
+        cmd.args(["-x", "c", "-", "-x", "none"])
+            .arg(&rt_lib)
+            .arg("-o")
+            .arg(output);
+        true
+    };
     #[cfg(target_os = "linux")]
     {
         cmd.arg("-Wl,--gc-sections");
@@ -428,14 +566,18 @@ pub fn compile_aot_binary_with_emit(
         cmd.args(["-lm", "-lpthread"]);
     }
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+    if use_stdin {
+        run_cc_with_stdin(&mut cmd, cc, &c_src)
+    } else {
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("`{cc}` failed ({}):\n{stderr}", out.status));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Plan selective AOT (with optional manifest + absolute `__TEXT` KiB cap), compile the
@@ -449,11 +591,31 @@ pub fn compile_selective_aot_binary(
     manifest: Option<&SelectionManifest>,
     text_budget_kb: Option<u64>,
 ) -> Result<AotTextReport, String> {
-    let base_emit = EmitOptions::default();
-    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, &base_emit)?;
+    compile_selective_aot_binary_with_emit(
+        ibc_bytes,
+        output,
+        opts,
+        manifest,
+        text_budget_kb,
+        &EmitOptions::default(),
+    )
+}
+
+/// Plan selective AOT with custom base [`EmitOptions`] (e.g. offline [`pgo_feedback::PgoFeedback`]),
+/// compile the final standalone binary, and return the exact measured [`AotTextReport`].
+pub fn compile_selective_aot_binary_with_emit(
+    ibc_bytes: &[u8],
+    output: &Path,
+    opts: &CompileAotOptions,
+    manifest: Option<&SelectionManifest>,
+    text_budget_kb: Option<u64>,
+    base_emit: &EmitOptions,
+) -> Result<AotTextReport, String> {
+    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, base_emit)?;
     let emit_opts = EmitOptions {
         compile_mask: Some(report.compile_mask.clone()),
-        ..base_emit
+        hot_full_mask: report.hot_full_mask.clone(),
+        ..base_emit.clone()
     };
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
     Ok(report)

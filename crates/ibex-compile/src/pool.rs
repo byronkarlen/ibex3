@@ -11,6 +11,7 @@ pub(crate) struct Pools {
     constants: HashMap<u64, u16>,
     objects: usize,
     arrays: usize,
+    pub length_atom: Option<u16>,
 }
 
 impl Pools {

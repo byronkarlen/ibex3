@@ -84,6 +84,7 @@ pub(crate) struct ExecScratch {
     bt: Vec<BtEntry>,
     bt_caps: Vec<usize>,
     bt_prog: Vec<usize>,
+    pub(crate) bitstate: crate::regexp_bitstate::BitStateScratch,
 }
 
 impl ExecScratch {
@@ -94,6 +95,7 @@ impl ExecScratch {
             bt: Vec::with_capacity(32),
             bt_caps: Vec::with_capacity(num_cap_slots * 8),
             bt_prog: Vec::with_capacity(num_prog_slots * 8),
+            bitstate: crate::regexp_bitstate::BitStateScratch::default(),
         }
     }
 
@@ -327,7 +329,10 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
-        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+        if let Some(fast) = self
+            .try_fast_single_atom(input, start_index)
+            .or_else(|| crate::regexp_bitstate::try_fast_entry_latin1(self, input, start_index))
+        {
             return (
                 Ok(fast.map(|(start, end)| RegExpMatch {
                     start,
@@ -337,6 +342,7 @@ impl CompiledRegExp {
                 1,
             );
         }
+        if let Some(r) = crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, step_budget) { return r; }
         if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {
             if (self.anchored_start && start_index > 0) || start_index >= input.len() {
                 return (Ok(None), 1);
@@ -382,9 +388,13 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
-        if let Some(fast) = self.try_fast_single_atom(input, start_index) {
+        if let Some(fast) = self
+            .try_fast_single_atom(input, start_index)
+            .or_else(|| crate::regexp_bitstate::try_fast_entry_latin1(self, input, start_index))
+        {
             return (Ok(fast.map(|(_, end)| end)), 1);
         }
+        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, step_budget) { return r; }
         if self.has_first_ascii_mask && ((self.flags & FLAG_Y) != 0 || self.anchored_start) {
             if (self.anchored_start && start_index > 0) || start_index >= input.len() {
                 return (Ok(None), 1);
@@ -481,6 +491,7 @@ impl CompiledRegExp {
         }
         *steps_left -= 1;
         let len = input.len();
+        scratch.bitstate.reset_for_search(len);
         if start_index > len {
             return Ok(false);
         }
@@ -780,13 +791,19 @@ impl CompiledRegExp {
         let cap_len = scratch.caps.len();
         let prog_len = scratch.prog.len();
 
+        let bs_plan = if !reverse { self.bitstate.as_ref() } else { None };
         loop {
             if *steps_left == 0 {
                 return Err(RegExpError::BudgetExceeded);
             }
             *steps_left -= 1;
 
-            let matched = match &ops[pc] {
+            let matched = if let Some(plan) = bs_plan
+                && scratch.bitstate.tick_and_check(plan, pc, sp, len)
+            {
+                false
+            } else {
+                match &ops[pc] {
                 Op::Match => return Ok(true),
                 Op::Lit(u) => {
                     if !reverse {
@@ -1378,6 +1395,7 @@ impl CompiledRegExp {
                         false
                     }
                 }
+            }
             };
 
             if !matched {

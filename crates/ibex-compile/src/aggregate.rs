@@ -132,12 +132,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     ObjectPropertyKind::SpreadProperty(p) => {
                         let value = self.expr(&p.argument)?;
-                        let object = self.alloc()?;
-                        self.get_global(object, "Object")?;
-                        let assign = self.alloc()?;
-                        self.get_id(assign, object, "assign")?;
                         let ignored = self.alloc()?;
-                        self.call_registers(ignored, assign, Some(object), &[dst, value])?;
+                        self.call_builtin(
+                            ignored,
+                            crate::class::BUILTIN_OBJECT_ASSIGN,
+                            &[dst, value],
+                        )?;
                     }
                 }
                 self.release(mark);
@@ -150,11 +150,8 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub(crate) fn define_accessor(&mut self, dst: u8, key: Key, value: u8, get: bool) -> Result<()> {
-        let object = self.alloc()?;
-        self.get_global(object, "Object")?;
-        let define = self.alloc()?;
-        self.get_id(define, object, "defineProperty")?;
-        let key = match key {
+        let mark = self.mark();
+        let key_reg = match key {
             Key::Register(reg) => reg,
             Key::Id(atom) => {
                 let reg = self.alloc()?;
@@ -163,15 +160,15 @@ impl<'a> Lower<'_, '_, 'a> {
                 reg
             }
         };
-        let descriptor = self.alloc()?;
-        self.emit(Opcode::NewObject, &[descriptor, 3]);
-        self.put_id(descriptor, if get { "get" } else { "set" }, value)?;
-        let flag = self.alloc()?;
-        self.emit(Opcode::LoadTrue, &[flag]);
-        self.put_id(descriptor, "enumerable", flag)?;
-        self.put_id(descriptor, "configurable", flag)?;
-        let ignored = self.alloc()?;
-        self.call_registers(ignored, define, Some(object), &[dst, key, descriptor])?;
+        self.define_class_prop(
+            dst,
+            key_reg,
+            if get { "get" } else { "set" },
+            value,
+            true,
+            None,
+        )?;
+        self.release(mark);
         Ok(())
     }
 

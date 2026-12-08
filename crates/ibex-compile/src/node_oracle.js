@@ -2,24 +2,113 @@
 // independently of the VM, so compiler extensions can be tested before runtime lanes land.
 function executeIbc(blob, widths) {
   const u16 = p => blob.readUInt16LE(p), u32 = p => blob.readUInt32LE(p);
-  const globals = Object.create(globalThis);
-  const strings = Array.from({length:u32(20)}, (_,i) => {
-    const p=u32(16)+i*16, start=u32(p);
-    return blob.subarray(start,start+u32(p+4)).toString(blob[p+8]?'utf16le':'utf8');
-  });
-  function literal(p) {
-    switch(blob[p]) {
-      case 0:return undefined; case 1:return null; case 2:return !!blob[p+1];
-      case 3:return blob.readDoubleLE(p+1); case 4:return strings[u32(p+1)];
-      default:throw Error('bad literal');
+  function uleb(st) {
+    let res = 0, shift = 0;
+    for (;;) {
+      const b = blob[st.p++];
+      res |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return res >>> 0;
+      shift += 7;
     }
   }
-  const functions = Array.from({length:u32(8)}, (_,i) => {
-    const p=u32(48)+i*32;
-    return {start:u32(52)+u32(p),end:u32(p+4),regs:u16(p+18),handlers:Array.from({length:u16(p+16)},(_,j)=>{
-      const e=u32(60)+(u32(p+12)+j)*16;
-      return {start:u32(e),end:u32(e+4),target:u32(e+8),reg:u16(e+12)};
-    })};
+  const globals = Object.create(globalThis);
+  const numStrings = u32(20);
+  const strings = [];
+  if (numStrings > 0) {
+    const sBase = u32(16), ovCount = u32(sBase);
+    const dirOff = sBase + 8, ovOff = dirOff + numStrings * 4, dataOff = ovOff + ovCount * 8;
+    for (let i = 0; i < numStrings; i++) {
+      const w = u32(dirOff + i * 4), isTwoByte = (w & 1) !== 0, lf = w >>> 24;
+      let rel, len;
+      if (lf === 255) {
+        const oi = (w >>> 1) & 0x7fffff;
+        rel = u32(ovOff + oi * 8); len = u32(ovOff + oi * 8 + 4);
+      } else {
+        rel = (w >>> 1) & 0x7fffff; len = lf;
+      }
+      strings.push(blob.subarray(dataOff + rel, dataOff + rel + len).toString(isTwoByte ? 'utf16le' : 'utf8'));
+    }
+  }
+  function decodeLitSlice(st, count) {
+    const out = [];
+    while (out.length < count) {
+      const tag = blob[st.p++];
+      switch (tag) {
+        case 0: out.push(undefined); break;
+        case 1: out.push(null); break;
+        case 2: out.push(false); break;
+        case 3: out.push(true); break;
+        case 4: out.push(0); break;
+        case 5: out.push(1); break;
+        case 6: out.push(blob.readInt8(st.p)); st.p += 1; break;
+        case 7: out.push(blob.readInt16LE(st.p)); st.p += 2; break;
+        case 8: out.push(blob.readInt32LE(st.p)); st.p += 4; break;
+        case 9: out.push(blob.readDoubleLE(st.p)); st.p += 8; break;
+        case 10: out.push(strings[blob[st.p++]]); break;
+        case 11: out.push(strings[u16(st.p)]); st.p += 2; break;
+        case 12: out.push(strings[u32(st.p)]); st.p += 4; break;
+        case 13: { const run = blob[st.p++]; for (let k = 0; k < run; k++) out.push(undefined); break; }
+        default: throw Error('bad literal tag ' + tag);
+      }
+    }
+    return out;
+  }
+  function makeObjTmpl(id) {
+    const base = u32(32), numObj = u32(36);
+    const rawNk = u32(base), wide = (rawNk & 0x80000000) !== 0, numKs = rawNk & 0x7fffffff;
+    const ksLen = u32(base + 4), stride = wide ? 4 : 2;
+    const ksDirOff = base + 12, valDirOff = ksDirOff + numKs * stride;
+    const ksBlobOff = valDirOff + numObj * stride, valBlobOff = ksBlobOff + ksLen;
+    const valRel = wide ? u32(valDirOff + id * 4) : u16(valDirOff + id * 2);
+    const vst = { p: valBlobOff + valRel };
+    const ksId = uleb(vst);
+    const ksRel = wide ? u32(ksDirOff + ksId * 4) : u16(ksDirOff + ksId * 2);
+    const kst = { p: ksBlobOff + ksRel };
+    const cnt = uleb(kst);
+    const keys = [];
+    for (let i = 0; i < cnt; i++) keys.push(strings[uleb(kst)]);
+    const vals = decodeLitSlice(vst, cnt);
+    const obj = {};
+    for (let i = 0; i < cnt; i++) {
+      Object.defineProperty(obj, keys[i], { value: vals[i], writable: true, enumerable: true, configurable: true });
+    }
+    return obj;
+  }
+  function makeArrTmpl(id) {
+    const base = u32(40), numArr = u32(44);
+    const ahdr = u32(base), wide = (ahdr & 0x80000000) !== 0, stride = wide ? 4 : 2;
+    const dirOff = base + 4, blobOff = dirOff + numArr * stride;
+    const rel = wide ? u32(dirOff + id * 4) : u16(dirOff + id * 2);
+    const st = { p: blobOff + rel };
+    const cnt = uleb(st);
+    return decodeLitSlice(st, cnt);
+  }
+  const excMap = new Map();
+  if (u32(64) > 0) {
+    const eBase = u32(60), numExcFuncs = u32(eBase);
+    const dirOff = eBase + 8, streamOff = dirOff + numExcFuncs * 8;
+    for (let i = 0; i < numExcFuncs; i++) {
+      const fid = u32(dirOff + i * 8), rel = u32(dirOff + i * 8 + 4);
+      const st = { p: streamOff + rel }, cnt = uleb(st), hs = [];
+      for (let j = 0; j < cnt; j++) {
+        const start = uleb(st), len = uleb(st), target = uleb(st), reg = uleb(st);
+        hs.push({ start, end: start + len, target, reg });
+      }
+      excMap.set(fid, hs);
+    }
+  }
+  const numFuncs = u32(8), funcsOff = u32(48), codeBase = u32(52);
+  const ovOff = funcsOff + numFuncs * 12 + 4;
+  const functions = Array.from({length: numFuncs}, (_, i) => {
+    const p = funcsOff + i * 12, w0 = u32(p), w1 = u32(p + 4);
+    let codeOff, codeLen, regs;
+    if ((w0 & 0x80000000) !== 0) {
+      const op = ovOff + (w0 & 0x7fffffff) * 28;
+      codeOff = u32(op); codeLen = u32(op + 4); regs = u16(op + 12);
+    } else {
+      codeOff = w0 & 0x3fffff; regs = ((w0 >>> 22) & 0xff) + 1; codeLen = w1 & 0x3fff;
+    }
+    return { start: codeBase + codeOff, end: codeLen, regs, handlers: excMap.get(i) || [] };
   });
   function closure(id, upvalues=[]) {
     const f=function(...args) {return frame(id,args,this,upvalues);};
@@ -43,7 +132,7 @@ function executeIbc(blob, widths) {
           case 0x09:r[a]=blob.readInt32LE(p+2);break;
           case 0x0a:r[a]=blob.readDoubleLE(u32(24)+u16(p+2)*8);break;
           case 0x0b:r[a]=strings[u32(p+2)];break;
-          case 0x0c:r[a]=globals;break;case 0x0d:r[a]=receiver;break;
+          case 0x0c:r[a]=globals;break;case 0x0d:r[a]=receiver;break;case 0x0e:r[a]=args.length;break;
           case 0x10:case 0x11:r[a]=r[b]+r[c];break;
           case 0x12:case 0x13:r[a]=r[b]-r[c];break;
           case 0x14:case 0x15:r[a]=r[b]*r[c];break;
@@ -70,18 +159,14 @@ function executeIbc(blob, widths) {
           case 0x38:if(r[a]!==r[b])next=pc+blob.readInt16LE(p+3);break;
           case 0x39:if(++r[a]<r[b])next=pc+blob.readInt16LE(p+3);break;
           case 0x40:r[a]={};break;
-          case 0x41:{
-            const t=u32(u32(32)+u16(p+2)*4);r[a]={};
-            for(let i=0;i<u16(t);i++){const k=t+2+i*13;Object.defineProperty(r[a],strings[u32(k)],{value:literal(k+4),writable:true,enumerable:true,configurable:true});}
-            break;
-          }
+          case 0x41:r[a]=makeObjTmpl(u16(p+2));break;
           case 0x42:r[a]=r[b][strings[u16(p+3)]];break;
           case 0x43:r[a][strings[u16(p+3)]]=r[b];break;
           case 0x44:r[a]=globals[strings[u16(p+2)]];break;
           case 0x45:globals[strings[u16(p+2)]]=r[a];break;
           case 0x46:r[a]=r[b][r[c]];break;case 0x47:r[a][r[b]]=r[c];break;
           case 0x48:r[a]=[];break;
-          case 0x49:{const t=u32(u32(40)+u16(p+2)*4);r[a]=Array.from({length:u32(t)},(_,i)=>literal(t+4+i*9));break;}
+          case 0x49:r[a]=makeArrTmpl(u16(p+2));break;
           case 0x4a:r[a].push(r[b]);break;case 0x4b:r[a]=r[b].length;break;
           case 0x4c:r[a][Reflect.ownKeys(r[a])[b]]=r[c];break;
           case 0x4d:r[a]=Object.create(r[b]);break;
@@ -124,6 +209,16 @@ function executeIbc(blob, widths) {
               case 565:if(!globalThis.__tplCache)globalThis.__tplCache=Object.create(null);if(ba.length>=2){globalThis.__tplCache[ba[0]]=ba[1];r[a]=ba[1];}else{r[a]=globalThis.__tplCache[ba[0]];}break;
               case 568:{const out=[];if(ba[0]!=null){for(const k in ba[0])out.push(k);}r[a]=out;break;}
               case 570:{const seen=new Set();const walk=(v)=>{if((typeof v!=='object'&&typeof v!=='function')||v===null||seen.has(v)||Object.isFrozen(v))return;seen.add(v);const p=Object.getPrototypeOf(v);if(p)walk(p);for(const k of Reflect.ownKeys(v)){const d=Object.getOwnPropertyDescriptor(v,k);if(!d)continue;if('value'in d)walk(d.value);else{if(d.get)walk(d.get);if(d.set)walk(d.set);}}if(!ArrayBuffer.isView(v)||v.byteLength===0)Object.freeze(v);};walk(ba[0]);r[a]=ba[0];break;}
+              case 571:{let rs,rj;const pr=new Promise((a,b)=>{rs=a;rj=b;});pr.__res=rs;pr.__rej=rj;r[a]=pr;break;}
+              case 572:{ba[0].__res(ba[1]);r[a]=undefined;break;}
+              case 573:{ba[0].__rej(ba[1]);r[a]=undefined;break;}
+              case 574:{r[a]=false;break;}
+              case 575:{const it=ba[0];if(it==null)throw new TypeError('Value is not iterable');const res=Reflect.apply(it[Symbol.iterator],it,[]);if(!res||(typeof res!=='object'&&typeof res!=='function'))throw new TypeError('Result of the Symbol.iterator method is not an object');r[a]=res;break;}
+              case 576:{const res=Reflect.apply(ba[1],ba[0],[]);if(!res||(typeof res!=='object'&&typeof res!=='function'))throw new TypeError('Iterator result is not an object');r[a]=res.done?undefined:res;break;}
+              case 577:case 578:{const sup=bid===578;try{const rf=ba[0].return;if(rf!=null){if(typeof rf!=='function')throw new TypeError('Iterator return is not callable');const cl=Reflect.apply(rf,ba[0],[]);if(!cl||(typeof cl!=='object'&&typeof cl!=='function'))throw new TypeError('Iterator return result is not an object');}}catch(e){if(!sup)throw e;}r[a]=undefined;break;}
+              case 579:{const out=[];for(;;){const res=Reflect.apply(ba[1],ba[0],[]);if(!res||(typeof res!=='object'&&typeof res!=='function'))throw new TypeError('Iterator result is not an object');if(res.done)break;out.push(res.value);}r[a]=out;break;}
+              case 580:{const [t,k,v,fl]=ba;const en=(fl&1)!==0,cf=(fl&2)!==0,wr=(fl&4)!==0,ig=(fl&8)!==0,is=(fl&16)!==0;if(!ig&&!is&&k==='prototype'&&typeof t==='function'){t.prototype=v;r[a]=t;}else{const d=ig?{get:v,enumerable:en,configurable:cf}:is?{set:v,enumerable:en,configurable:cf}:{value:v,writable:wr,enumerable:en,configurable:cf};r[a]=Object.defineProperty(t,k,d);}break;}
+              case 581:{if(ba[0]==null)throw new TypeError('Cannot destructure or access property of null or undefined');r[a]=undefined;break;}
               default:throw Error('unsupported builtin '+bid);
             }
             break;
@@ -137,6 +232,32 @@ function executeIbc(blob, widths) {
           case 0x5f:r[a]=args.slice(b);break;
           case 0x60:throw r[a];case 0x61:r[a]=r[b] instanceof r[c];break;
           case 0x62:r[a]=r[b] in r[c];break;
+          case 0x63:Object.defineProperty(r[a],strings[u16(p+3)],{value:r[b],writable:true,enumerable:true,configurable:true});break;
+          case 0x70:r[a]=1;break;
+          case 0x71:r[a]=blob.readInt16LE(p+2);break;
+          case 0x72:r[a]=strings[b];break;
+          case 0x73:r[a]=strings[u16(p+2)];break;
+          case 0x74:next=pc+blob.readInt8(p+1);break;
+          case 0x75:if(r[a])next=pc+blob.readInt8(p+2);break;
+          case 0x76:if(!r[a])next=pc+blob.readInt8(p+2);break;
+          case 0x77:case 0x78:if(r[a]<r[b])next=pc+blob.readInt8(p+3);break;
+          case 0x79:if(r[a]<=r[b])next=pc+blob.readInt8(p+3);break;
+          case 0x7a:if(r[a]===r[b])next=pc+blob.readInt8(p+3);break;
+          case 0x7b:if(r[a]!==r[b])next=pc+blob.readInt8(p+3);break;
+          case 0x7c:if(++r[a]<r[b])next=pc+blob.readInt8(p+3);break;
+          case 0x7d:r[a]=r[b][strings[c]];break;
+          case 0x7e:r[a][strings[c]]=r[b];break;
+          case 0x7f:r[a]=globals[strings[b]];break;
+          case 0x80:globals[strings[b]]=r[a];break;
+          case 0x81:Object.defineProperty(r[a],strings[c],{value:r[b],writable:true,enumerable:true,configurable:true});break;
+          case 0x82:{const o=r[b];r[a]=Reflect.apply(o[strings[c]],o,[]);break;}
+          case 0x83:r[a]=makeObjTmpl(b);break;
+          case 0x84:r[a]=makeArrTmpl(b);break;
+          case 0x85:r[a]=[];break;
+          case 0x86:r[a]=closure(u16(p+2),[]);break;
+          case 0x87:r[a]=closure(b,[]);break;
+          case 0x88:r[a]=closure(b,Array(c).fill(undefined));break;
+          case 0x89:r[a]=closure(b,[r[c]]);break;
           default:throw Error('unsupported opcode '+op);
         }
         pc=next;

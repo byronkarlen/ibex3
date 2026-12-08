@@ -28,6 +28,8 @@ pub struct SelectionManifest {
     pub weights: BTreeMap<String, u64>,
     /// Profile call-frame `(functionName, url, lineNumber)` -> positive hotness weight.
     pub profile_weights: BTreeMap<ProfileFrameKey, u64>,
+    /// Adjacent JS `(caller -> callee)` edge weights from `.folded` stacks (`LLP 0021.003`).
+    pub call_edges: BTreeMap<(ProfileFrameKey, ProfileFrameKey), u64>,
 }
 
 impl SelectionManifest {
@@ -57,6 +59,8 @@ pub struct FnTextEntry {
 #[derive(Clone, Debug)]
 pub struct AotTextReport {
     pub compile_mask: Vec<bool>,
+    /// Optional PGO `Tier::Full` promotion mask (`LLP 0021.003`).
+    pub hot_full_mask: Option<Vec<bool>>,
     pub entries: Vec<FnTextEntry>,
     pub other_text_bytes: u64,
     pub total_text_bytes: u64,
@@ -149,8 +153,30 @@ pub fn load_selection_manifest(path: &Path) -> Result<SelectionManifest, String>
         .map_err(|e| format!("invalid AOT selection manifest {}: {e}", path.display()))
 }
 
+/// Returns `true` when `fn_id` is a large loop-free module/script entry initializer (e.g.
+/// literal table setup like `boot-1400str`), which runs once at boot and bloats `.text` if AOTed.
+// @ref LLP 0019.003#2-settled-design-post-5-seat-panel — skip cold giant loop-free entry scripts
+pub fn is_cold_entry_init(view: &ibex_bc::ModuleView<'_>, fa: &crate::analyze::FuncAnalysis) -> bool {
+    fa.fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len >= 1024
+}
+
+/// Tier-aware estimated native `.text` byte cost for pre-filtering and density ranking (`LLP 0020.001`).
+#[inline]
+fn est_aot_text_bytes(fa: &crate::analyze::FuncAnalysis) -> u64 {
+    let per_byte = if crate::emit::is_full_tier(fa) { 28u64 } else { 10u64 };
+    (fa.meta.code_len as u64).max(16).saturating_mul(per_byte)
+}
+
+#[inline]
+fn is_cold_wrapper_name(name: &str) -> bool {
+    matches!(
+        name,
+        "<ibex-module-graph>" | "<fields>" | "<async_executor>" | "<async_gen_executor>"
+    )
+}
+
 /// Automatically select loop-bearing compute kernels and their hot helper callees from an
-/// `.ibc` module for selective AOT, leaving cold OO/setup glue in bytecode to avoid bloat.
+/// `.ibc` module for selective AOT, ranked by benefit-per-estimated-byte density (`LLP 0020.001`).
 pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     use crate::analyze::{DecodedOp, analyze_function, is_aot_eligible};
     let view = verify_module_header(ibc).map_err(|e| format!("invalid .ibc: {e}"))?;
@@ -172,13 +198,17 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
     let mut base_scores = vec![0u64; nf];
     let mut seed_fns: BTreeSet<usize> = BTreeSet::new();
     for (fn_id, fa) in fas.iter().enumerate() {
-        if !is_aot_eligible(fa) {
+        let fn_name = &names[fn_id];
+        if !is_aot_eligible(fa) || is_cold_wrapper_name(fn_name) {
             continue;
         }
         if fn_id as u32 == view.header.entry_func && !fa.has_loops {
             continue;
         }
         let mut compute = 0u64;
+        let mut setup_ops = 0usize;
+        let mut self_name_read = false;
+        let mut has_call = false;
         for inst in &fa.insts {
             if matches!(
                 inst.op,
@@ -195,19 +225,53 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
             ) {
                 compute += 10;
             }
+            if matches!(
+                inst.op,
+                DecodedOp::LoadStr { .. }
+                    | DecodedOp::ArrayPush { .. }
+                    | DecodedOp::PutGlobalById { .. }
+                    | DecodedOp::NewClosure { .. }
+                    | DecodedOp::NewClosure1 { .. }
+            ) {
+                setup_ops += 1;
+            }
+            if !fn_name.is_empty()
+                && let DecodedOp::GetGlobalById { atom, .. } = inst.op
+                && view
+                    .string_entry(u32::from(atom))
+                    .is_some_and(|se| se.raw == fn_name.as_bytes())
+            {
+                self_name_read = true;
+            }
+            if matches!(
+                inst.op,
+                DecodedOp::Call { .. }
+                    | DecodedOp::Call0 { .. }
+                    | DecodedOp::Call1 { .. }
+                    | DecodedOp::Call2 { .. }
+                    | DecodedOp::Call3 { .. }
+            ) {
+                has_call = true;
+            }
+        }
+        // Skip literal-soup setup functions with zero numeric/array compute.
+        if fa.insts.len() >= 64 && compute == 0 && setup_ops * 10 >= fa.insts.len() * 6 {
+            continue;
         }
         if fa.has_loops {
-            let s = (fa.counted_loops.len() as u64) * 1000 + 200 + compute;
+            let s = (fa.counted_loops.len() as u64) * 2000 + 2000 + compute * 2;
             base_scores[fn_id] = s;
             seed_fns.insert(fn_id);
+        } else if self_name_read && has_call && fa.meta.code_len <= 1536 {
+            base_scores[fn_id] = 1200 + compute * 2;
+            seed_fns.insert(fn_id);
         } else if fa.is_pure_leaf && compute > 0 && fa.meta.code_len <= 1024 {
-            base_scores[fn_id] = compute;
+            base_scores[fn_id] = 300 + compute;
         }
     }
 
-    // 2-hop call-graph expansion from loop-bearing functions: pull in small helper functions
-    // and methods referenced by name or direct closure creation inside loops (eliminates
-    // AOT<->interpreter trampoline overhead on OO/codec kernels like richards & fflate).
+    // 2-hop call-graph expansion from loop-bearing functions: pull in helper functions
+    // and methods referenced by name or direct closure creation inside loops.
     let mut frontier = seed_fns.clone();
     let mut visited = seed_fns;
     for hop in 0..2u64 {
@@ -235,16 +299,18 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         }
         let mut next_frontier = BTreeSet::new();
         for (fn_id, fa) in fas.iter().enumerate() {
+            let n = &names[fn_id];
             if visited.contains(&fn_id)
                 || fn_id as u32 == view.header.entry_func
                 || !is_aot_eligible(fa)
-                || fa.meta.code_len > 1024
+                || is_cold_wrapper_name(n)
+                || fa.meta.code_len > 1536
+                || (fa.meta.code_len < 16 && !fa.has_loops && !fa.is_pure_leaf)
             {
                 continue;
             }
-            let n = &names[fn_id];
             if direct_ids.contains(&fn_id) || (!n.is_empty() && called_names.contains(n)) {
-                let bonus = if hop == 0 { 120 } else { 60 };
+                let bonus = if hop == 0 { 160 } else { 60 };
                 base_scores[fn_id] = base_scores[fn_id].max(bonus);
                 visited.insert(fn_id);
                 next_frontier.insert(fn_id);
@@ -256,29 +322,44 @@ pub fn auto_select_manifest(ibc: &[u8]) -> Result<SelectionManifest, String> {
         }
     }
 
-    let mut scored: Vec<(u64, u32)> = base_scores
+    // Rank by benefit-per-estimated-byte density so compact hot helpers & tight compute loops
+    // pack ahead of giant setup functions (LLP 0020.001).
+    let mut scored: Vec<(u64, u64, u32)> = base_scores
         .into_iter()
         .enumerate()
         .filter(|&(_, s)| s > 0)
-        .map(|(id, s)| (s, id as u32))
+        .map(|(id, s)| (s, est_aot_text_bytes(&fas[id]), id as u32))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_by(|a, b| {
+        ((b.0 as u128) * (a.1.max(2048) as u128))
+            .cmp(&((a.0 as u128) * (b.1.max(2048) as u128)))
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     let mut manifest = SelectionManifest::default();
-    let mut total_bc = 0u64;
-    for (score, fn_id) in scored.into_iter().take(48) {
-        let bc = fas[fn_id as usize].meta.code_len as u64;
-        if total_bc > 0 && total_bc + bc > 16_384 {
+    let mut total_est = 0u64;
+    let mut count = 0usize;
+    for (score, est, fn_id) in scored {
+        if count >= 96 {
+            break;
+        }
+        if total_est > 0 && (est > 96 * 1024 || total_est.saturating_add(est) > 256 * 1024) {
             continue;
         }
-        total_bc += bc;
+        total_est = total_est.saturating_add(est);
+        count += 1;
         manifest.weights.insert(format!("fn#{fn_id}"), score);
     }
     Ok(manifest)
 }
 
-/// Parse an explicit function manifest (`["a", "b"]`, `{"functions":[...]}`, `{"hot":[...]}`)
-/// or a Chrome DevTools `.cpuprofile` JSON emitted by `ibex-inspect`.
+/// Parse an explicit function manifest (`["a", "b"]`, `{"functions":[...]}`, `{"hot":[...]}`),
+/// a Chrome DevTools `.cpuprofile` JSON, or a deterministic `.folded` fuel profile.
 pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String> {
+    let trimmed = json.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return crate::pgo::parse_folded_profile(trimmed);
+    }
     let val = parse_json(json)?;
     let mut weights = BTreeMap::new();
     let mut profile_weights = BTreeMap::new();
@@ -345,6 +426,7 @@ pub fn parse_selection_manifest(json: &str) -> Result<SelectionManifest, String>
     Ok(SelectionManifest {
         weights,
         profile_weights,
+        call_edges: BTreeMap::new(),
     })
 }
 
@@ -695,7 +777,9 @@ pub(crate) fn measure_object_symbols(
 }
 
 fn is_anonymous_raw_name(raw_name: &str, fn_id: u32, entry_func: u32) -> bool {
-    raw_name == "<arrow>" || (raw_name.is_empty() && fn_id != entry_func)
+    raw_name == "<arrow>"
+        || raw_name == "<anonymous>"
+        || (raw_name.is_empty() && fn_id != entry_func)
 }
 
 fn normalize_fn_name(raw_name: &str, fn_id: u32, entry_func: u32) -> &str {
@@ -810,7 +894,11 @@ pub fn plan_selective_aot(
     let source_file = view.debug_source_file();
 
     let mut fn_names = Vec::with_capacity(nf);
+    let mut fn_analyses: Vec<Option<crate::analyze::FuncAnalysis>> = Vec::with_capacity(nf);
+    let mut fn_all_lines: Vec<BTreeSet<i64>> = Vec::with_capacity(nf);
+    let mut fn_eligible = vec![false; nf];
     let mut weights = vec![0u64; nf];
+    let mut est_sizes = vec![0u64; nf];
     let mut candidate_mask = vec![false; nf];
     let mut matched_explicit = BTreeSet::new();
 
@@ -823,10 +911,12 @@ pub fn plan_selective_aot(
             .map(|s| String::from_utf8_lossy(s.raw).into_owned())
             .unwrap_or_else(|| format!("fn_{id}"));
         let fa = crate::analyze::analyze_function(&view, id as u32)?;
+        est_sizes[id] = est_aot_text_bytes(&fa);
         let eligible = crate::analyze::is_aot_eligible(&fa);
+        fn_eligible[id] = eligible;
+        let mut fn_lines = BTreeSet::new();
         if let Some(m) = manifest {
-            let mut fn_lines = BTreeSet::new();
-            if !m.profile_weights.is_empty() {
+            if !m.profile_weights.is_empty() || !m.call_edges.is_empty() {
                 if let Some((line1, _)) = view.lookup_line(id as u32, 0)
                     && line1 > 0
                 {
@@ -857,7 +947,21 @@ pub fn plan_selective_aot(
             weights[id] = loop_bonus + (meta.code_len as u64).max(1);
             candidate_mask[id] = eligible;
         }
+        fn_all_lines.push(fn_lines);
+        fn_analyses.push(Some(fa));
         fn_names.push(name);
+    }
+    if let Some(m) = manifest {
+        crate::pgo::apply_call_edge_bonuses(
+            m,
+            &fn_names,
+            &fn_all_lines,
+            source_file.as_deref(),
+            entry_func,
+            &fn_eligible,
+            &mut weights,
+            &mut candidate_mask,
+        );
     }
 
     let unmatched_selectors: Vec<String> = manifest
@@ -870,8 +974,55 @@ pub fn plan_selective_aot(
         })
         .unwrap_or_default();
 
+    let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
+    // Pre-filter giant candidate sets under a budget by benefit-per-estimated-byte density
+    // so Clang measures a tight, high-value candidate subset quickly (LLP 0020.001).
+    if let Some(cap) = budget_bytes {
+        let total_est: u64 = (0..nf)
+            .filter(|&i| candidate_mask[i])
+            .map(|i| est_sizes[i])
+            .sum();
+        let prefilter_cap = cap.saturating_mul(3);
+        if total_est > prefilter_cap {
+            let mut cands: Vec<usize> = (0..nf).filter(|&i| candidate_mask[i]).collect();
+            cands.sort_by(|&a, &b| {
+                ((weights[b] as u128) * (est_sizes[a].max(2048) as u128))
+                    .cmp(&((weights[a] as u128) * (est_sizes[b].max(2048) as u128)))
+                    .then_with(|| weights[b].cmp(&weights[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut filtered = vec![false; nf];
+            let mut acc_est = 0u64;
+            let mut kept = 0usize;
+            for &id in &cands {
+                let est = est_sizes[id];
+                if kept > 0 && (est > cap.saturating_mul(2) || acc_est.saturating_add(est) > prefilter_cap) {
+                    continue;
+                }
+                filtered[id] = true;
+                acc_est = acc_est.saturating_add(est);
+                kept += 1;
+            }
+            if kept > 0 {
+                candidate_mask = filtered;
+            }
+        }
+    }
+
+    let hot_full_mask = if manifest.is_some_and(|m| !m.profile_weights.is_empty()) {
+        crate::pgo::compute_hot_full_mask(
+            &fn_analyses,
+            &weights,
+            &candidate_mask,
+            base_emit.pgo_feedback.is_some(),
+        )
+    } else {
+        base_emit.hot_full_mask.clone()
+    };
+
     let mut cand_emit = base_emit.clone();
     cand_emit.compile_mask = Some(candidate_mask.clone());
+    cand_emit.hot_full_mask = hot_full_mask.clone();
 
     let measured_cand = measure_aot_object_text(ibc_bytes, compile_opts, &cand_emit)?;
     for (id, &is_cand) in candidate_mask.iter().enumerate() {
@@ -886,14 +1037,22 @@ pub fn plan_selective_aot(
         }
     }
 
-    let budget_bytes = text_budget_kb.map(|kb| kb.saturating_mul(1024));
     let mut final_mask = candidate_mask;
     let mut final_measured = measured_cand.clone();
 
     if let Some(cap) = budget_bytes {
-        // Rank candidates hottest-first (weight desc, fn_id asc) and pack a strict hotness prefix.
+        // Density-ranked skip-oversized greedy knapsack (`weight / measured_bytes`, LLP 0020.001):
+        // skipping oversized functions (`continue`, never `break`) ensures giant functions never
+        // block smaller hot functions from packing cleanly into the budget.
         let mut ranked: Vec<usize> = (0..nf).filter(|&i| final_mask[i]).collect();
-        ranked.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+        ranked.sort_by(|&a, &b| {
+            let sa = measured_cand.fn_sizes.get(&(a as u32)).copied().unwrap_or(2048).max(2048);
+            let sb = measured_cand.fn_sizes.get(&(b as u32)).copied().unwrap_or(2048).max(2048);
+            ((weights[b] as u128) * (sa as u128))
+                .cmp(&((weights[a] as u128) * (sb as u128)))
+                .then_with(|| weights[b].cmp(&weights[a]))
+                .then_with(|| a.cmp(&b))
+        });
 
         let mut packed = vec![false; nf];
         let mut used = measured_cand.other_text_bytes;
@@ -905,19 +1064,22 @@ pub fn plan_selective_aot(
                 used = used.saturating_add(sz);
                 chosen_order.push(id);
             } else {
-                // Strict hottest-first prefix: stop packing once the next hottest function exceeds cap.
-                break;
+                continue;
             }
         }
         // If `other_text_bytes` from the full candidate object included cold shared helpers
-        // that the hottest function does not reference, still try packing the hottest prefix
-        // whose own `.text` fits within `cap`; the exact measurement loop below enforces `cap`.
-        if chosen_order.is_empty()
-            && let Some(&hottest) = ranked.first()
-            && measured_cand.fn_sizes.get(&(hottest as u32)).copied().unwrap_or(0) <= cap
-        {
-            packed[hottest] = true;
-            chosen_order.push(hottest);
+        // that smaller candidates do not reference, still try packing the highest-density
+        // candidates whose own `.text` fits within `cap`; the exact loop below enforces `cap`.
+        if chosen_order.is_empty() {
+            let mut own_used = 0u64;
+            for &id in &ranked {
+                let sz = measured_cand.fn_sizes.get(&(id as u32)).copied().unwrap_or(0);
+                if sz > 0 && own_used.saturating_add(sz) <= cap {
+                    packed[id] = true;
+                    own_used = own_used.saturating_add(sz);
+                    chosen_order.push(id);
+                }
+            }
         }
 
         // Measure the exact packed `.o` and shed lowest-priority functions if codegen/helpers pushed
@@ -925,6 +1087,7 @@ pub fn plan_selective_aot(
         loop {
             let mut pack_emit = base_emit.clone();
             pack_emit.compile_mask = Some(packed.clone());
+            pack_emit.hot_full_mask = hot_full_mask.clone();
             let m = measure_aot_object_text(ibc_bytes, compile_opts, &pack_emit)?;
             if m.total_text_bytes <= cap {
                 final_mask = packed;
@@ -971,6 +1134,7 @@ pub fn plan_selective_aot(
 
     Ok(AotTextReport {
         compile_mask: final_mask,
+        hot_full_mask,
         entries,
         other_text_bytes: final_measured.other_text_bytes,
         total_text_bytes: final_measured.total_text_bytes,

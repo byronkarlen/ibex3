@@ -214,7 +214,13 @@ pub struct FuncAnalysis {
     pub needs_ics: bool,
     pub is_pure_leaf: bool,
     pub is_fast_leaf: bool,
+    /// Optional pure numeric/int32 zero-frame direct recursion plan (`LLP 0018.000`).
+    pub direct_num: Option<crate::direct_num::DirectNumPlan>,
     pub counted_loops: BTreeMap<usize, CountedLoop>,
+    /// Multi-block unboxed loops discovered by `loop_cfg` (`LLP 0018.001`).
+    pub cfg_loops: BTreeMap<usize, crate::loop_cfg::CfgUnboxedLoop>,
+    /// Actionable per-loop fallback blocker reasons for `--aot-explain` (`LLP 0018.004`).
+    pub loop_blockers: BTreeMap<usize, String>,
     /// Exact registers live on entry to each instruction `insts[i]`.
     pub live_in: Vec<RegSet>,
     /// Exact registers live across `insts[i]` after `def[i]` is written, unioned with
@@ -245,24 +251,32 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::LoadTrue
         | Opcode::LoadFalse
         | Opcode::LoadZero
+        | Opcode::LoadOne
         | Opcode::LoadI8
+        | Opcode::LoadI16
         | Opcode::LoadI32
         | Opcode::LoadConstF64
         | Opcode::LoadGlobal
         | Opcode::LoadThis
+        | Opcode::LoadArgCount
         | Opcode::Jmp
+        | Opcode::Jmp8
         | Opcode::Jmp32 => (false, false, false),
 
         Opcode::Not
         | Opcode::TypeOf
         | Opcode::JTrue
+        | Opcode::JTrue8
         | Opcode::JFalse
+        | Opcode::JFalse8
         | Opcode::GetUpval
         | Opcode::LoadCell => (true, false, false),
 
         Opcode::Throw => (false, true, false),
 
         Opcode::LoadStr
+        | Opcode::LoadStr8
+        | Opcode::LoadStr16
         | Opcode::Add
         | Opcode::AddN
         | Opcode::Sub
@@ -291,20 +305,34 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Gt
         | Opcode::Ge
         | Opcode::JLess
+        | Opcode::JLess8
         | Opcode::JLessN
+        | Opcode::JLessN8
         | Opcode::JLeN
+        | Opcode::JLeN8
         | Opcode::JStrictEq
+        | Opcode::JStrictEq8
         | Opcode::JStrictNeq
+        | Opcode::JStrictNeq8
         | Opcode::NewObject
         | Opcode::NewObjectWithBuffer
+        | Opcode::NewObjectWithBuffer8
         | Opcode::GetById
+        | Opcode::GetById8
         | Opcode::PutById
+        | Opcode::PutById8
+        | Opcode::DefineOwnById
+        | Opcode::DefineOwnById8
         | Opcode::GetGlobalById
+        | Opcode::GetGlobalById8
         | Opcode::PutGlobalById
+        | Opcode::PutGlobalById8
         | Opcode::GetByVal
         | Opcode::PutByVal
         | Opcode::NewArray
+        | Opcode::NewArray8
         | Opcode::NewArrayWithBuffer
+        | Opcode::NewArrayWithBuffer8
         | Opcode::ArrayPush
         | Opcode::GetLength
         | Opcode::PutOwnBySlot
@@ -312,15 +340,20 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::DeleteById
         | Opcode::DeleteByVal
         | Opcode::NewClosure
+        | Opcode::NewClosure0
+        | Opcode::NewClosure0_8
+        | Opcode::NewClosure8
         | Opcode::SetClosureUpval
         | Opcode::NewCell
         | Opcode::StoreCell
         | Opcode::NewClosure1
+        | Opcode::NewClosure1_8
         | Opcode::NewRestArray
         | Opcode::InstanceOf
         | Opcode::In => (true, true, false),
 
         Opcode::IncAndJLessN
+        | Opcode::IncAndJLessN8
         | Opcode::Call
         | Opcode::Construct
         | Opcode::CallBuiltin
@@ -328,7 +361,8 @@ const fn aot_op_reqs(op: Opcode) -> (bool, bool, bool) {
         | Opcode::Call1
         | Opcode::Call2
         | Opcode::Call3
-        | Opcode::CallProp0 => (true, true, true),
+        | Opcode::CallProp0
+        | Opcode::CallProp0_8 => (true, true, true),
     }
 }
 
@@ -359,7 +393,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         if spec.operands.iter().any(|o| o.kind == OperandKind::IcU8) {
             needs_ics = true;
         }
-        if decoded.opcode == Opcode::IncAndJLessN {
+        if matches!(decoded.opcode, Opcode::IncAndJLessN | Opcode::IncAndJLessN8) {
             has_loops = true;
         }
         if let Some(target) = decoded.op.jump_target() {
@@ -378,12 +412,9 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         pc += decoded.len;
     }
 
-    let mut handlers = Vec::with_capacity(meta.exc_count as usize);
-    for i in 0..meta.exc_count {
-        if let Some(h) = view.exception_handler(meta.exc_start + (i as u32)) {
-            label_pcs.insert(h.handler_pc as usize);
-            handlers.push(h);
-        }
+    let handlers = view.function_handlers(fn_id).unwrap_or_default();
+    for h in &handlers {
+        label_pcs.insert(h.handler_pc as usize);
     }
     if !handlers.is_empty() {
         needs_fm = true;
@@ -414,12 +445,16 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         needs_ics,
         is_pure_leaf,
         is_fast_leaf: false,
+        direct_num: None,
         counted_loops,
+        cfg_loops: BTreeMap::new(),
+        loop_blockers: BTreeMap::new(),
         live_in,
         live_after,
         pc_to_idx,
     };
-    fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(&fa);
+    fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(view, &fa);
+    fa.direct_num = crate::direct_num::analyze_direct_num(view, &fa);
     Ok(fa)
 }
 
@@ -455,6 +490,7 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         | DecodedOp::LoadStr { dst, .. }
         | DecodedOp::LoadGlobal(dst)
         | DecodedOp::LoadThis(dst)
+        | DecodedOp::LoadArgCount(dst)
         | DecodedOp::NewObject { dst, .. }
         | DecodedOp::NewObjectWithBuffer { dst, .. }
         | DecodedOp::GetGlobalById { dst, .. }
@@ -515,7 +551,9 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             u.insert(obj);
             d.insert(dst);
         }
-        DecodedOp::PutById { obj, val, .. } | DecodedOp::PutOwnBySlot { obj, val, .. } => {
+        DecodedOp::PutById { obj, val, .. }
+        | DecodedOp::DefineOwnById { obj, val, .. }
+        | DecodedOp::PutOwnBySlot { obj, val, .. } => {
             u.insert(obj);
             u.insert(val);
         }

@@ -52,6 +52,7 @@ pub enum DecodedOp {
     LoadStr { dst: u8, sid: u32 },
     LoadGlobal(u8),
     LoadThis(u8),
+    LoadArgCount(u8),
 
     Add { dst: u8, a: u8, b: u8 },
     AddN { dst: u8, a: u8, b: u8 },
@@ -132,6 +133,7 @@ pub enum DecodedOp {
     Throw(u8),
     InstanceOf { dst: u8, lhs: u8, rhs: u8 },
     In { dst: u8, key: u8, obj: u8 },
+    DefineOwnById { obj: u8, val: u8, atom: u16, ic: u8 },
 }
 
 impl DecodedOp {
@@ -226,7 +228,9 @@ impl DecodedOp {
             | Self::NewRestArray { .. }
             | Self::Throw(_)
             | Self::InstanceOf { .. }
-            | Self::In { .. } => None,
+            | Self::In { .. }
+            | Self::LoadArgCount(_)
+            | Self::DefineOwnById { .. } => None,
         }
     }
 }
@@ -251,6 +255,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
     let Some(ins) = code.get(pc..pc + len) else {
         return Err(DecodeError::Truncated { pc, op: opcode });
     };
+    let tgt8 = |off: usize| -> usize { ((pc as isize).wrapping_add(ins[off] as i8 as isize)) as usize };
     let tgt16 = |off: usize| -> usize { ((pc as isize).wrapping_add(rd_i16(ins, off) as isize)) as usize };
     let tgt32 = |off: usize| -> usize { ((pc as isize).wrapping_add(rd_i32(ins, off) as isize)) as usize };
 
@@ -269,6 +274,7 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::LoadStr => DecodedOp::LoadStr { dst: ins[1], sid: rd_u32(ins, 2) },
         Opcode::LoadGlobal => DecodedOp::LoadGlobal(ins[1]),
         Opcode::LoadThis => DecodedOp::LoadThis(ins[1]),
+        Opcode::LoadArgCount => DecodedOp::LoadArgCount(ins[1]),
 
         Opcode::Add => DecodedOp::Add { dst: ins[1], a: ins[2], b: ins[3] },
         Opcode::AddN => DecodedOp::AddN { dst: ins[1], a: ins[2], b: ins[3] },
@@ -349,6 +355,34 @@ pub fn decode_inst(code: &[u8], pc: usize) -> Result<DecodedInst, DecodeError> {
         Opcode::Throw => DecodedOp::Throw(ins[1]),
         Opcode::InstanceOf => DecodedOp::InstanceOf { dst: ins[1], lhs: ins[2], rhs: ins[3] },
         Opcode::In => DecodedOp::In { dst: ins[1], key: ins[2], obj: ins[3] },
+        Opcode::DefineOwnById => DecodedOp::DefineOwnById { obj: ins[1], val: ins[2], atom: rd_u16(ins, 3), ic: ins[5] },
+
+        Opcode::LoadOne => DecodedOp::LoadI8 { dst: ins[1], imm: 1 },
+        Opcode::LoadI16 => DecodedOp::LoadI32 { dst: ins[1], imm: rd_i16(ins, 2) as i32 },
+        Opcode::LoadStr8 => DecodedOp::LoadStr { dst: ins[1], sid: ins[2] as u32 },
+        Opcode::LoadStr16 => DecodedOp::LoadStr { dst: ins[1], sid: rd_u16(ins, 2) as u32 },
+        Opcode::Jmp8 => DecodedOp::Jmp { target: tgt8(1) },
+        Opcode::JTrue8 => DecodedOp::JTrue { cond: ins[1], target: tgt8(2) },
+        Opcode::JFalse8 => DecodedOp::JFalse { cond: ins[1], target: tgt8(2) },
+        Opcode::JLess8 => DecodedOp::JLess { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JLessN8 => DecodedOp::JLessN { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JLeN8 => DecodedOp::JLeN { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JStrictEq8 => DecodedOp::JStrictEq { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::JStrictNeq8 => DecodedOp::JStrictNeq { a: ins[1], b: ins[2], target: tgt8(3) },
+        Opcode::IncAndJLessN8 => DecodedOp::IncAndJLessN { ra: ins[1], rb: ins[2], target: tgt8(3) },
+        Opcode::GetById8 => DecodedOp::GetById { dst: ins[1], obj: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::PutById8 => DecodedOp::PutById { obj: ins[1], val: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::GetGlobalById8 => DecodedOp::GetGlobalById { dst: ins[1], atom: ins[2] as u16, ic: ins[3] },
+        Opcode::PutGlobalById8 => DecodedOp::PutGlobalById { val: ins[1], atom: ins[2] as u16, ic: ins[3] },
+        Opcode::DefineOwnById8 => DecodedOp::DefineOwnById { obj: ins[1], val: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::CallProp0_8 => DecodedOp::CallProp0 { dst: ins[1], obj: ins[2], atom: ins[3] as u16, ic: ins[4] },
+        Opcode::NewObjectWithBuffer8 => DecodedOp::NewObjectWithBuffer { dst: ins[1], tid: ins[2] as u16 },
+        Opcode::NewArrayWithBuffer8 => DecodedOp::NewArrayWithBuffer { dst: ins[1], tid: ins[2] as u16 },
+        Opcode::NewArray8 => DecodedOp::NewArray { dst: ins[1], cap: ins[2] as u16 },
+        Opcode::NewClosure0 => DecodedOp::NewClosure { dst: ins[1], fn_id: rd_u16(ins, 2), nuv: 0 },
+        Opcode::NewClosure0_8 => DecodedOp::NewClosure { dst: ins[1], fn_id: ins[2] as u16, nuv: 0 },
+        Opcode::NewClosure8 => DecodedOp::NewClosure { dst: ins[1], fn_id: ins[2] as u16, nuv: ins[3] },
+        Opcode::NewClosure1_8 => DecodedOp::NewClosure1 { dst: ins[1], fn_id: ins[2] as u16, uv: ins[3] },
     };
 
     Ok(DecodedInst {

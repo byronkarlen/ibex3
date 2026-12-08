@@ -170,12 +170,30 @@ impl SlotVisitor for ReadOnlyPtrCollector<'_> {
 impl Vm {
     /// Attach or replace the optional Rust-side profiler sink (`None` detaches).
     pub fn set_profiler(&mut self, sink: Option<Box<dyn ProfilerSink>>) -> Option<Box<dyn ProfilerSink>> {
-        core::mem::replace(&mut self.profiler, sink)
+        self.profiler_attached = sink.is_some();
+        let prev = core::mem::replace(&mut self.profiler, sink);
+        self.refresh_fast_flags();
+        prev
     }
 
     /// Detach and return the active profiler sink, if any.
     pub fn take_profiler(&mut self) -> Option<Box<dyn ProfilerSink>> {
-        self.profiler.take()
+        self.profiler_attached = false;
+        let prev = self.profiler.take();
+        self.refresh_fast_flags();
+        prev
+    }
+
+    /// Borrow the currently attached profiler sink, if any.
+    #[inline]
+    pub fn profiler(&self) -> Option<&dyn ProfilerSink> {
+        self.profiler.as_deref()
+    }
+
+    /// Returns `true` if a profiler sink is currently attached (including during sink callbacks).
+    #[inline]
+    pub fn has_profiler(&self) -> bool {
+        self.profiler_attached || self.profiler.is_some()
     }
 
     /// Read a heap string cell safely as a Rust `String` (for inspection tools).
@@ -282,6 +300,82 @@ impl Vm {
         }
 
         out.reverse();
+    }
+
+    /// Export offline PGO shape-cardinality feedback for module 0 from warmed runtime `Pic4` arrays.
+    ///
+    /// Emits site-level cardinality & kind codes (`1..=8`, never raw `shape_id`s) plus `fn <id>`
+    /// lines for all verified functions so `ibex-aot` knows which IC slots were cold (never hit).
+    ///
+    /// @ref LLP 0022 — offline PGO IC feedback export
+    pub fn write_pgo_ic_feedback(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+        use crate::abi::{
+            FN_PROPS_SHAPE_BIT, PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW,
+            PIC_PROTO_INLINE,
+        };
+        let Some(module) = self.modules.first() else {
+            return Ok(());
+        };
+        let hash = crate::aot_rt::fnv1a64(&module.bytes);
+        writeln!(writer, "# ibex-pgo-feedback v1")?;
+        writeln!(writer, "# hash={hash:016x}")?;
+        writeln!(writer, "# fn_count={}", module.funcs.len())?;
+        for (fn_id, &is_ver) in module.verified.iter().enumerate() {
+            if !is_ver {
+                continue;
+            }
+            writeln!(writer, "fn {fn_id}")?;
+            let Some(pics) = module.ics_storage.get(fn_id) else {
+                continue;
+            };
+            for (slot, pic) in pics.iter().enumerate() {
+                if slot > u8::MAX as usize {
+                    break;
+                }
+                let mut count = 0u32;
+                let mut own_inline = 0u32;
+                let mut any_synth = false;
+                let mut first_kind = 0u32;
+                for e in &pic.entries {
+                    if e.shape_id == 0 {
+                        continue;
+                    }
+                    let kd = e.kind_epoch & 0xff;
+                    if count == 0 {
+                        first_kind = kd;
+                    }
+                    count += 1;
+                    if e.shape_id >= FN_PROPS_SHAPE_BIT {
+                        any_synth = true;
+                    } else if kd == PIC_OWN_INLINE {
+                        own_inline += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let kind_code: u8 = if any_synth {
+                    8
+                } else if count == 1 {
+                    match first_kind {
+                        PIC_OWN_INLINE => 1,
+                        PIC_PROTO_INLINE => 4,
+                        PIC_OWN_OVERFLOW => 5,
+                        PIC_ABSENT => 6,
+                        PIC_ADD_INLINE => 7,
+                        _ => 8,
+                    }
+                } else if count == 2 && own_inline == 2 {
+                    2
+                } else if own_inline == count {
+                    3
+                } else {
+                    8
+                };
+                writeln!(writer, "ic {fn_id} {slot} {kind_code}")?;
+            }
+        }
+        Ok(())
     }
 
     /// Resolve a [`RawFrame`] into its human-readable function name and `file:line:col` location.

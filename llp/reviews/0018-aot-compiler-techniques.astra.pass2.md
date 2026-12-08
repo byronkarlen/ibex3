@@ -1,0 +1,16 @@
+# Panel Review (Pass 2): LLP 0018 & 0018.000–0018.004 — Astra
+
+- **Documents:** `llp/0018-aot-compiler-techniques.research.md`, `llp/0018.000`–`0018.004` (Pass 2 Revised Draft)
+- **Reviewer:** Seat 3 (Weight 3) — Astra (`codex exec -s read-only -m gpt-6-astra -c model_reasoning_effort=max`)
+- **Date:** 2026-12-06
+- **Mode:** Mutually blind 5-seat weighted panel (`Neon > Fable > Astra > Opus > Grok`)
+
+---
+
+1. **FIX — Budget suspension cannot use an ordinary bailout jump.** [0018.001 §2.5](/Users/ccheever/projects/ibex3/llp/0018.001-aot-ssa-loop-ir-narrow-abc-peeling.rfc.md:67) includes `DISPATCH_BUDGET` among exits that jump to `L_pc_*`. That continues guest execution after suspension and breaks resumable fuel. The [existing emitter](/Users/ccheever/projects/ibex3/crates/ibex-aot/src/emit.rs:159) instead publishes interpreter resume state and returns `DISPATCH_BUDGET`. **Concrete fix:** distinguish ordinary guard bailouts from suspension exits; suspension must materialize `fp->regs`, publish the exact resume PC and paused-frame fields, settle fuel, and unwind native execution.
+
+2. **FIX — Frozen Math methods are not necessarily the original builtins.** [0018.003 §2.1](/Users/ccheever/projects/ibex3/llp/0018.003-lockdown-devirt-proto-hooks-and-aot-regexp.rfc.md:34), also used by 0018.000/0018.001, guards only lockdown and Math-object identity. [Lockdown](/Users/ccheever/projects/ibex3/crates/ibex-vm/src/lockdown.rs:418) freezes the currently installed graph, including replacements/accessors installed during the supported host-shim window. Inlining would silently bypass their behavior. **Concrete fix:** establish per-method proof of an own data property containing the expected builtin native ID before enabling substitution; otherwise retain normal lookup/call behavior.
+
+3. **FIX — TypedArray identity and fixed backing length do not justify hoisting JavaScript `.length`.** [0018.001 §2.2](/Users/ccheever/projects/ibex3/llp/0018.001-aot-ssa-loop-ir-narrow-abc-peeling.rfc.md:43) omits shadowed-property eligibility. The [runtime explicitly honors TypedArray own properties/accessors first](/Users/ccheever/projects/ibex3/crates/ibex-vm/src/typed_array_es2024.rs:450). A `.length` getter can change results, run effects, or allocate on every condition evaluation, invalidating both invariance and the GC-free-body premise. **Concrete fix:** require an unshadowed intrinsic length read—conservatively retain the existing `props == null` guard—and exclude the loop otherwise.
+
+4. **FIX — The proposed no-backtracking RegExp subset includes a pattern requiring backtracking.** [0018.003 §2.2](/Users/ccheever/projects/ibex3/llp/0018.003-lockdown-devirt-proto-hooks-and-aot-regexp.rfc.md:50) explicitly includes `^##\s+(.+)$`. On `"##  "`, this matches with capture `" "` because `\s+` gives back a space; greedy `SpacePlus` followed by `DotPlusToLineEnd` would fail. This changes matching semantics, including a named target workload’s pattern. **Concrete fix:** admit only runs with the [existing proven-disjoint successor condition](/Users/ccheever/projects/ibex3/crates/ibex-vm/src/regexp.rs:1084); keep overlapping runs in the existing matcher unless their backtracking semantics are explicitly preserved. Streaming replacement can remain independent.

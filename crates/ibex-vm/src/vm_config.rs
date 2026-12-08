@@ -132,6 +132,8 @@ pub struct Intrinsics {
     pub map_iter_proto: HeapPtr32,
     pub set_iter_proto: HeapPtr32,
     pub regexp_str_iter_proto: HeapPtr32,
+    /// GC-rooted `Array.prototype.values` native function (`LLP 0021.000`).
+    pub array_values_fn: HeapPtr32,
     pub extra_ta_protos: [HeapPtr32; 8],
     pub extra_ta_ctors: [HeapPtr32; 8],
     pub typeof_strs: [HeapPtr32; 8],
@@ -273,7 +275,7 @@ impl Intrinsics {
     }
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(86);
+        let mut out = Vec::with_capacity(87);
         for p in self.all_ptrs() {
             out.push(p.offset());
         }
@@ -286,11 +288,12 @@ impl Intrinsics {
         for s in self.typeof_strs {
             out.push(s.offset());
         }
+        out.push(self.array_values_fn.offset());
         out
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 86 {
+        if slice.len() != 87 {
             return None;
         }
         let mut intr = Self::default();
@@ -306,6 +309,7 @@ impl Intrinsics {
         for (i, &v) in slice[78..86].iter().enumerate() {
             intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
+        intr.array_values_fn = HeapPtr32::try_new(slice[86])?;
         Some(intr)
     }
 
@@ -313,6 +317,7 @@ impl Intrinsics {
         for ptr in self.all_ptrs_mut() {
             v.visit_ptr(ptr);
         }
+        v.visit_ptr(&mut self.array_values_fn);
         for p in &mut self.extra_ta_protos {
             v.visit_ptr(p);
         }

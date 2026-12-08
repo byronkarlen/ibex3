@@ -574,6 +574,23 @@ pub fn builtin_string_replace(
             let s_live = scope.get(h_search);
             let t_live = scope.get(h_this);
             let r_live = scope.get(h_repl);
+            if !scope.vm_ref().has_profiler()
+                && scope.vm_ref().state.fuel_remaining_u64 == u64::MAX
+                && let Some(rp) = replacer.as_ptr()
+                && replacer.is_object()
+            {
+                let rh = unsafe { *(scope.vm_ref().heap.ptr_to_raw(rp) as *const ibex_heap::CellHeader) };
+                if rh.kind() == Some(ibex_heap::CellKind::NativeFn)
+                    && rh.extra == crate::builtins::BuiltinId::RegExpSymbolReplace as u32
+                {
+                    return crate::regexp_es2024::builtin_regexp_symbol_replace(
+                        scope.vm(),
+                        s_live,
+                        t_live,
+                        r_live,
+                    );
+                }
+            }
             return scope.vm().call_value(replacer, s_live, &[t_live, r_live]);
         }
         let s_live = scope.get(h_search);
@@ -674,6 +691,23 @@ pub fn builtin_string_replace_all(
             let s_live = scope.get(h_search);
             let t_live = scope.get(h_this);
             let r_live = scope.get(h_repl);
+            if !scope.vm_ref().has_profiler()
+                && scope.vm_ref().state.fuel_remaining_u64 == u64::MAX
+                && let Some(rp) = replacer.as_ptr()
+                && replacer.is_object()
+            {
+                let rh = unsafe { *(scope.vm_ref().heap.ptr_to_raw(rp) as *const ibex_heap::CellHeader) };
+                if rh.kind() == Some(ibex_heap::CellKind::NativeFn)
+                    && rh.extra == crate::builtins::BuiltinId::RegExpSymbolReplace as u32
+                {
+                    return crate::regexp_es2024::builtin_regexp_symbol_replace(
+                        scope.vm(),
+                        s_live,
+                        t_live,
+                        r_live,
+                    );
+                }
+            }
             return scope.vm().call_value(replacer, s_live, &[t_live, r_live]);
         }
         let s_live = scope.get(h_search);

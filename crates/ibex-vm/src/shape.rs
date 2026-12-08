@@ -55,8 +55,13 @@ pub const SHAPE_FLAG_HAS_ACCESSOR: u16 = 1 << 4;
 pub const SHAPE_FLAG_NON_EXTENSIBLE: u16 = 1 << 5;
 pub const SHAPE_FLAG_IS_PROTO: u16 = 1 << 6;
 pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
+pub const SHAPE_FLAG_GLOBAL: u16 = 1 << 8;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 64;
+/// Higher dictionary-mode threshold reserved for `globalThis` (which boots with ~62 builtins)
+/// so multi-function scripts retain `Pic4` caching on `GetGlobalById` without raising the 64-prop
+/// cap on plain objects.
+pub const GLOBAL_DICT_PROPERTY_THRESHOLD: u32 = 256;
 
 /// Property attributes (writable / enumerable / configurable / accessor).
 pub const PROP_WRITABLE: u8 = 1 << 0;
@@ -113,6 +118,10 @@ pub struct ShapeTable {
     pub(crate) shapes: Vec<Shape>,
     /// Monotonic epoch bumped whenever any prototype object is mutated.
     pub proto_epoch: u32,
+    /// Monotonic epoch bumped whenever any dictionary shape is mutated in-place (`LLP 0021.000`).
+    pub dict_epoch: u32,
+    /// Monotonic epoch bumped on dictionary key addition or `proto_epoch` bump (`LLP 0022`).
+    pub dict_absent_epoch: u32,
     /// Cached frozen empty shape ID (created lazily on first empty intrinsic freeze).
     pub(crate) frozen_empty_shape: u32,
     /// Monotonic epoch bumped on any shape creation or mutation (for O(1) RealmTemplate reset check).
@@ -155,6 +164,8 @@ impl ShapeTable {
         Self {
             shapes,
             proto_epoch: 1,
+            dict_epoch: 1,
+            dict_absent_epoch: 1,
             frozen_empty_shape: 0,
             mutation_epoch: 0,
             approx_bytes: 0,
@@ -296,7 +307,16 @@ impl ShapeTable {
         } else {
             next
         };
+        self.bump_dict_absent_epoch();
         self.proto_epoch
+    }
+
+    #[inline]
+    pub fn bump_dict_absent_epoch(&mut self) {
+        self.dict_absent_epoch = self.dict_absent_epoch.wrapping_add(1);
+        if (self.dict_absent_epoch & 0x00ff_ffff) == 0 {
+            self.dict_absent_epoch = self.dict_absent_epoch.wrapping_add(1);
+        }
     }
 
     /// Look up property `key` in shape `id`. Uses materialized `prop_map` if present,
@@ -365,10 +385,15 @@ impl ShapeTable {
             }
         }
         let parent_count = self.shapes[parent_id as usize].prop_count;
-        if parent_count >= DICT_PROPERTY_THRESHOLD {
+        let mut parent_flags = self.shapes[parent_id as usize].flags;
+        let dict_threshold = if (parent_flags & SHAPE_FLAG_GLOBAL) != 0 {
+            GLOBAL_DICT_PROPERTY_THRESHOLD
+        } else {
+            DICT_PROPERTY_THRESHOLD
+        };
+        if parent_count >= dict_threshold {
             return None;
         }
-        let mut parent_flags = self.shapes[parent_id as usize].flags;
         if (attrs & PROP_ACCESSOR) != 0 {
             parent_flags |= SHAPE_FLAG_HAS_ACCESSOR;
         }
@@ -570,6 +595,15 @@ impl ShapeTable {
     /// Create a fresh shape inheriting all properties of `base_id` with additional `extra_flags`
     /// (used for `Object.freeze`, `Object.seal`, `lockdown_intrinsics`, `IS_PROTO`, etc.).
     /// `clear_attr_mask` clears specified property attribute bits on every copied property.
+    /// Bump the dictionary mutation epoch on in-place dict attribute/integrity change (`LLP 0021.000`).
+    #[inline]
+    pub fn bump_dict_epoch(&mut self) {
+        self.dict_epoch = self.dict_epoch.wrapping_add(1);
+        if (self.dict_epoch & 0x00ff_ffff) == 0 {
+            self.dict_epoch = self.dict_epoch.wrapping_add(1);
+        }
+    }
+
     pub fn derive_with_attrs_cleared(
         &mut self,
         base_id: u32,
@@ -580,6 +614,7 @@ impl ShapeTable {
         let new_flags = old_flags | extra_flags;
         if (old_flags & SHAPE_FLAG_DICT) != 0 {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.bump_dict_epoch();
             let sh = &mut self.shapes[base_id as usize];
             sh.flags = new_flags;
             if clear_attr_mask != 0
@@ -662,6 +697,7 @@ impl ShapeTable {
         let old_flags = self.shapes[base_id as usize].flags;
         if (old_flags & SHAPE_FLAG_DICT) != 0 {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+            self.bump_dict_epoch();
             let sh = &mut self.shapes[base_id as usize];
             sh.flags |= extra_flags;
             if let Some(map) = sh.prop_map.as_mut()

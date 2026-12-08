@@ -981,12 +981,19 @@ fn is_object_proto_for_in_clean(vm: &mut Vm) -> bool {
         return vm.for_in_obj_proto_clean;
     }
     let op = vm.roots.intrinsics.object_proto;
-    let sh = unsafe { (*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell)).header.extra };
-    let clean = vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
-        (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom)
-    });
+    let (sh, op_proto) = unsafe {
+        let oc = &*(vm.heap.ptr_to_raw(op) as *const ibex_heap::ObjectCell);
+        (oc.header.extra, oc.proto)
+    };
+    let clean = op_proto.is_null()
+        && vm.shapes.own_keys_in_order(sh).into_iter().all(|(atom, desc)| {
+            (desc.attrs & crate::shape::PROP_ENUMERABLE) == 0 || vm.roots.atoms.is_hidden_atom(atom)
+        });
     vm.for_in_obj_proto_epoch = cur_epoch;
     vm.for_in_obj_proto_clean = clean;
+    if clean {
+        vm.state.obj_proto_enum_clean_epoch = cur_epoch;
+    }
     clean
 }
 
@@ -1007,52 +1014,14 @@ pub fn builtin_for_in_keys(vm: &mut Vm, target: Value) -> Result<Value, Value> {
             let proto = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ObjectCell)).proto };
             let proto_clean = proto.is_null()
                 || (proto == vm.roots.intrinsics.object_proto && is_object_proto_for_in_clean(vm));
-            if proto_clean && crate::es2024_ops::boxed_string_indices(vm, target).is_none() {
-                let raw_keys = vm.shapes.own_keys_in_order(hdr.extra);
-                if raw_keys.is_empty() {
-                    let arr = crate::array::alloc_array(vm, 0, ibex_heap::ElementsKind::PackedValues)
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
-                    return Ok(Value::from_object(arr));
+            if proto_clean {
+                // @ref LLP 0020.002#2-settled-design-post-5-seat-panel — ShapeEnumCache-backed ForInKeys
+                let r = vm.push_root(target);
+                let fast = crate::object_fast::fast_object_keys_values_entries(vm, r, 0);
+                vm.pop_roots(r);
+                if let Some(arr) = fast? {
+                    return Ok(arr);
                 }
-                let has_index_like = raw_keys.iter().any(|&(atom, _)| {
-                    vm.roots
-                        .atoms
-                        .get_str(atom)
-                        .as_bytes()
-                        .first()
-                        .is_some_and(u8::is_ascii_digit)
-                });
-                let ordered = if has_index_like {
-                    crate::descriptor::order_own_prop_keys(&vm.roots.atoms, raw_keys)
-                } else {
-                    raw_keys
-                };
-                let mut enum_atoms: Vec<u32> = Vec::with_capacity(ordered.len());
-                for (atom, desc) in ordered {
-                    if (desc.attrs & crate::shape::PROP_ENUMERABLE) != 0
-                        && !vm.roots.atoms.is_hidden_atom(atom)
-                    {
-                        enum_atoms.push(atom);
-                    }
-                }
-                let mut scope = vm.root_scope();
-                let arr = crate::array::alloc_array(
-                    scope.vm(),
-                    enum_atoms.len(),
-                    ibex_heap::ElementsKind::PackedValues,
-                )
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                let h_arr = scope.root(Value::from_object(arr));
-                for atom in enum_atoms {
-                    let sp = scope
-                        .vm()
-                        .get_atom_str_cell(atom)
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                    let arr_p = scope.get_ptr(h_arr);
-                    crate::array::array_push(scope.vm(), arr_p, Value::from_string(sp))
-                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-                }
-                return Ok(scope.get(h_arr));
             }
         }
     }
@@ -1323,7 +1292,7 @@ pub(crate) fn cache_ctor_proto_shape_impl(
 /// Record `PIC_OWN_GETTER` or `PIC_PROTO_GETTER` when an accessor's getter is a JS `ClosureCell`.
 #[inline]
 pub(crate) fn try_record_getter_pic(
-    vm: &Vm,
+    vm: &mut Vm,
     receiver_shape: u32,
     holder_opt: Option<ibex_value::HeapPtr32>,
     slot: u32,
@@ -1331,7 +1300,11 @@ pub(crate) fn try_record_getter_pic(
     pic: Option<&mut crate::abi::Pic4>,
 ) {
     let Some(p) = pic else { return };
-    if receiver_shape == 0 || vm.shapes.is_dict(receiver_shape) || !slot_val.is_cell() {
+    if receiver_shape == 0
+        || receiver_shape >= 0xFFFF_FF00
+        || vm.shapes.is_dict(receiver_shape)
+        || !slot_val.is_cell()
+    {
         return;
     }
     let (getter, _) = crate::descriptor::read_accessor_pair(vm, slot_val);
@@ -1345,7 +1318,12 @@ pub(crate) fn try_record_getter_pic(
         return;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
-        Some(h) => (crate::abi::PIC_PROTO_GETTER, h.raw(), vm.shapes.proto_epoch),
+        Some(h) => {
+            if vm.heap.is_nursery(h) {
+                vm.has_nursery_proto_pic = true;
+            }
+            (crate::abi::PIC_PROTO_GETTER, h.raw(), vm.shapes.proto_epoch)
+        }
         None => (crate::abi::PIC_OWN_GETTER, 0, 0),
     };
     crate::object::insert_pic(
@@ -1357,35 +1335,6 @@ pub(crate) fn try_record_getter_pic(
             kind_epoch: crate::abi::PicEntry::pack_kind_epoch(kind, epoch),
         },
     );
-}
-
-/// Cache `(shape_id, inline_slot)` for own non-accessor `.length` on `ObjectCell` (e.g. `arguments`).
-#[inline]
-pub(crate) fn cache_obj_len_shape(vm: &mut Vm, obj: Value) {
-    if !obj.is_object() {
-        return;
-    }
-    let ptr = obj.as_ptr().unwrap();
-    let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::CellHeader) };
-    if hdr.kind() != Some(ibex_heap::CellKind::Object) {
-        return;
-    }
-    let sh = hdr.extra;
-    if sh == 0 || vm.shapes.is_dict(sh) || vm.state.obj_len_shapes.contains(&sh) {
-        return;
-    }
-    if let Some(desc) = vm.shapes.lookup(sh, vm.wk.length)
-        && (desc.attrs & crate::shape::PROP_ACCESSOR) == 0
-        && desc.slot < hdr.aux() as u32
-    {
-        for k in 0..4 {
-            if vm.state.obj_len_shapes[k] == 0 {
-                vm.state.obj_len_shapes[k] = sh;
-                vm.state.obj_len_slots[k] = desc.slot;
-                return;
-            }
-        }
-    }
 }
 
 /// Record `PIC_ARRAY_LEN_PUT` when setting `.length` on a plain `ArrayCell` with `props == null`.

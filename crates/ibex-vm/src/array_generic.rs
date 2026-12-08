@@ -53,7 +53,7 @@ fn cell_kind(vm: &Vm, val: Value) -> Option<CellKind> {
 }
 
 #[inline]
-fn charge_loop_fuel(vm: &mut Vm, step: u64) -> Result<(), Value> {
+pub(crate) fn charge_loop_fuel(vm: &mut Vm, step: u64) -> Result<(), Value> {
     if (step & 1023) == 1023 {
         vm.charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
     }
@@ -465,6 +465,7 @@ pub fn builtin_array_unshift(vm: &mut Vm, this_val: Value, args: &[Value]) -> Re
 }
 
 pub fn builtin_array_slice(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    let _ = crate::ic_cache::refresh_array_species_clean_epoch(vm);
     let mut scope = vm.root_scope();
     let h_arg0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_arg1 = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
@@ -822,6 +823,12 @@ pub fn builtin_array_iter(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    if op == IterOp::Map && let Some(fast) = crate::async_fast::fast_array_map(vm, this_val, args)? {
+        return Ok(fast);
+    }
+    if let Some(fast) = crate::async_fast::fast_array_iter_op(vm, op, this_val, args)? {
+        return Ok(fast);
+    }
     let mut scope = vm.root_scope();
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_this_arg = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
@@ -906,6 +913,9 @@ pub fn builtin_array_reduce(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    if !right && let Some(fast) = crate::async_fast::fast_array_reduce(vm, this_val, args)? {
+        return Ok(fast);
+    }
     let mut scope = vm.root_scope();
     let h_cb = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let h_init = scope.root(args.get(1).copied().unwrap_or(Value::UNDEFINED));

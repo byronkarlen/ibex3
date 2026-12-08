@@ -113,6 +113,7 @@ pub struct RealmTemplate {
     active_module: u32,
     root_value: Value,
     locked_down: bool,
+    math_pristine_locked: bool,
     allow_eval: bool,
     rng_state: u64,
     min_heap_bytes: usize,
@@ -605,6 +606,7 @@ impl Vm {
             active_module: self.active_module,
             root_value: relocated_root,
             locked_down: self.locked_down,
+            math_pristine_locked: self.math_pristine_locked,
             allow_eval: self.allow_eval,
             rng_state: self.rng_state,
             min_heap_bytes,
@@ -696,17 +698,14 @@ impl Vm {
             .map(|slot| match slot {
                 Some(bytes) => {
                     let data = bytes.as_ref().to_vec().into_boxed_slice();
-                    let used_len = data.len();
                     ExternalPayload {
                         data,
-                        used_len,
                         marked: true,
                         live: true,
                     }
                 }
                 None => ExternalPayload {
                     data: Box::new([]),
-                    used_len: 0,
                     marked: false,
                     live: false,
                 },
@@ -842,6 +841,10 @@ impl Vm {
                 let mut funcs = Vec::with_capacity(nf);
                 let mut ics_storage = Vec::with_capacity(nf);
                 let mut verified = Vec::with_capacity(nf);
+                let view = ibex_bc::ModuleView {
+                    bytes: &tm.bytes,
+                    header: tm.header,
+                };
                 for i in 0..nf {
                     let meta = tm.func_metas[i];
                     let mut ics =
@@ -851,6 +854,7 @@ impl Vm {
                         Some(off) => (unsafe { base_ptr.add(off) }, true),
                         None => (core::ptr::null(), false),
                     };
+                    let name_str_id = crate::modules_rt::normalized_fn_name_id(&view, meta.name_str);
                     funcs.push(FuncExecMeta {
                         code,
                         ics: ics_ptr,
@@ -862,7 +866,7 @@ impl Vm {
                         num_ics: meta.num_ics,
                         flags: meta.flags,
                         pad0: 0,
-                        pad1: 0,
+                        name_str_id,
                     });
                     ics_storage.push(ics);
                     verified.push(is_ver);
@@ -985,7 +989,12 @@ impl Vm {
                 by_val_get,
                 by_val_put,
                 mega_get,
+                mega_put,
+                obj_len_cache,
                 priv_brand_cache,
+                ext_caches,
+                has_nursery_proto_pic,
+                gc_reloc_epoch,
                 obj_to_str_atoms,
                 modules: _modules_restored,
                 active_module: _active_module_reset_below,
@@ -994,7 +1003,9 @@ impl Vm {
                 capability_resolver: _host_preserved_resolver,
                 eval_compiler: _host_preserved_eval,
                 profiler: _host_preserved_profiler,
+                profiler_attached: _host_preserved_profiler_attached,
                 locked_down,
+                math_pristine_locked,
                 resolver_active,
                 allow_eval,
                 host_env: _host_preserved_env,
@@ -1035,6 +1046,10 @@ impl Vm {
                 obj_proto_desc_clean,
                 promise_then_epoch,
                 promise_then_clean,
+                promise_ctor_epoch,
+                promise_ctor_clean,
+                array_species_epoch,
+                array_species_clean,
                 construct_targets: _construct_targets_cleared,
                 prelude_cap_invoked: _prelude_cap_reset,
                 fast_array_iter_ok: _fast_arr_ok_reset,
@@ -1127,9 +1142,15 @@ impl Vm {
             by_val_get.fill(ByValEntry::default());
             by_val_put.fill(ByValEntry::default());
             mega_get.fill(crate::abi::MegaGetEntry::default());
+            mega_put.fill(crate::abi::MegaGetEntry::default());
+            obj_len_cache.fill(crate::abi::ObjLenEntry::default());
             priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            ext_caches.clear_all();
+            *has_nursery_proto_pic = false;
+            *gc_reloc_epoch = gc_reloc_epoch.wrapping_add(1);
             *obj_to_str_atoms = [0; 8];
             *locked_down = tmpl.locked_down;
+            *math_pristine_locked = tmpl.math_pristine_locked;
             *resolver_active = false;
             *allow_eval = tmpl.allow_eval;
             *rng_state = tmpl.rng_state;
@@ -1155,6 +1176,10 @@ impl Vm {
             *obj_proto_desc_clean = false;
             *promise_then_epoch = u32::MAX;
             *promise_then_clean = false;
+            *promise_ctor_epoch = u32::MAX;
+            *promise_ctor_clean = false;
+            *array_species_epoch = u32::MAX;
+            *array_species_clean = false;
             regexp_lit_cache.fill((0, 0, 0, 0));
             *regexp_lit_cache_gc = u64::MAX;
             *regexp_scratch = Some(crate::regexp_exec::ExecScratch::default());
@@ -1175,12 +1200,16 @@ impl Vm {
         self.state.dataview_shape_id = 0;
         self.state.iter_protos = [HeapPtr32::NULL; 3];
         self.state.null_proto_shape_id = 0;
-        self.state.obj_len_shapes = [0; 4];
-        self.state.obj_len_slots = [0; 4];
+        self.state.array_proto_clean_epoch = 0;
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
         self.state.fast_array_valid_epoch = 0;
         self.state.to_string_tag_clean_epoch = 0;
+        self.state.obj_proto_assign_clean_epoch = 0;
+        self.state.obj_proto_enum_clean_epoch = 0;
+        self.state.array_species_clean_epoch = 0;
+        self.state.dict_epoch = self.shapes.dict_epoch;
+        self.state.dict_absent_epoch = self.shapes.dict_absent_epoch;
         self.state.obj_to_str = [HeapPtr32::NULL; 8];
         self.state.regexp_fast = self.regexps.fast_table.as_ptr();
         self.state.num_regexp_fast = self.regexps.fast_table.len() as u32;

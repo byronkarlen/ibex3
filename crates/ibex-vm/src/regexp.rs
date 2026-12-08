@@ -339,6 +339,10 @@ pub struct CompiledRegExp {
     pub(crate) literal_prefix: Vec<u8>, // case-sensitive ASCII prefix for fast scanning
     pub(crate) first_ascii_mask: [u64; 2],
     pub(crate) has_first_ascii_mask: bool,
+    pub(crate) segment_plan: Option<crate::regexp_fast::SegmentPlan>,
+    pub(crate) bitstate: Option<crate::regexp_bitstate::BitStatePlan>,
+    pub(crate) fast_entry: crate::abi::RegExpFastEntry,
+    pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
 }
 
 impl CompiledRegExp {
@@ -379,76 +383,6 @@ pub struct RegExpCache {
     pub tracked_bytes: usize,
 }
 
-fn build_regexp_fast_entry(c: &CompiledRegExp) -> crate::abi::RegExpFastEntry {
-    use crate::abi::RegExpFastEntry;
-    let icase = (c.flags & FLAG_I) != 0;
-    let multiline = (c.flags & FLAG_M) != 0;
-    let unicode = (c.flags & FLAG_U) != 0;
-    // Kind 3 / Kind 1: unanchored single-character op `[Save(0), op, Save(1), Match]`.
-    if !unicode
-        && c.ops.len() == 4
-        && matches!(c.ops[0], Op::Save(0))
-        && matches!(c.ops[2], Op::Save(1))
-        && matches!(c.ops[3], Op::Match)
-    {
-        match c.ops[1] {
-            Op::Lit(u) if u < 128 && !icase => {
-                return RegExpFastEntry { mask_lo: 0, mask_hi: 0, kind: 3, aux: u as u32 };
-            }
-            Op::Lit(u) if u < 128 => {
-                let mut m = [0u64; 2];
-                set_mask_bit(&mut m, u as u8);
-                set_mask_bit(&mut m, ascii_flip_case(u as u8));
-                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: 0 };
-            }
-            Op::Class(cid) => {
-                let cls = &c.classes[cid as usize];
-                if !cls.negated
-                    && cls.ranges.is_empty()
-                    && cls.astral_ranges.is_empty()
-                    && cls.unicode_props.is_empty()
-                {
-                    let mut m = [0u64; 2];
-                    for b in 0..128u8 {
-                        if cls.matches(b as u16, icase) {
-                            set_mask_bit(&mut m, b);
-                        }
-                    }
-                    let non_ascii_bail = if cls.specials != 0 { 1 } else { 0 };
-                    return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
-                }
-            }
-            Op::Digit(false) | Op::Word(false) | Op::Space(false) => {
-                let mut m = [0u64; 2];
-                for b in 0..128u8 {
-                    let hit = match c.ops[1] {
-                        Op::Digit(false) => is_digit(b as u16),
-                        Op::Word(false) => is_word(b as u16),
-                        Op::Space(false) => is_space(b as u16),
-                        _ => false,
-                    };
-                    if hit {
-                        set_mask_bit(&mut m, b);
-                    }
-                }
-                let non_ascii_bail = if matches!(c.ops[1], Op::Space(false)) { 1 } else { 0 };
-                return RegExpFastEntry { mask_lo: m[0], mask_hi: m[1], kind: 1, aux: non_ascii_bail };
-            }
-            _ => {}
-        }
-    }
-    // Kind 2: anchored non-multiline start-byte reject (`^...` rules like marked/js-yaml).
-    if c.anchored_start && !multiline && c.has_first_ascii_mask {
-        return RegExpFastEntry {
-            mask_lo: c.first_ascii_mask[0],
-            mask_hi: c.first_ascii_mask[1],
-            kind: 2,
-            aux: 0,
-        };
-    }
-    RegExpFastEntry::default()
-}
-
 #[inline]
 fn fnv1a_str(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -485,9 +419,10 @@ impl RegExpCache {
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
+            .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
             .saturating_add(128);
         let id = self.programs.len() as u32;
-        self.fast_table.push(build_regexp_fast_entry(&compiled));
+        self.fast_table.push(compiled.fast_entry);
         self.programs.push(compiled.clone());
         self.tracked_bytes = self.tracked_bytes.saturating_add(prog_bytes);
         self.by_key.insert((source.to_string(), flags), id);
@@ -774,27 +709,27 @@ impl Compiler {
                     Some(mx) => {
                         let extra = mx - min_count;
                         if extra == 1 {
-                            if self.num_progress_slots >= u16::MAX as usize {
-                                self.error = Some("RegExp progress/counter slot limit exceeded".into());
-                                return;
-                            }
-                            let slot = self.num_progress_slots as u16;
-                            self.num_progress_slots += 1;
+                            let nullable = crate::regexp_bitstate::can_match_empty(inner);
+                            let slot = if nullable {
+                                if self.num_progress_slots >= u16::MAX as usize {
+                                    self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                                    return;
+                                }
+                                let s = self.num_progress_slots as u16;
+                                self.num_progress_slots += 1;
+                                Some(s)
+                            } else {
+                                None
+                            };
                             let split_idx = ops.len();
                             ops.push(Op::Split(0, 0));
                             let body_start = ops.len();
-                            ops.push(Op::MarkProgress(slot));
-                            if let Some((lo, hi)) = cap_range {
-                                ops.push(Op::ClearCaptures(lo, hi));
-                            }
+                            if let Some(s) = slot { ops.push(Op::MarkProgress(s)); }
+                            if let Some((lo, hi)) = cap_range { ops.push(Op::ClearCaptures(lo, hi)); }
                             self.emit(ops, inner, reverse);
-                            ops.push(Op::CheckProgress(slot));
+                            if let Some(s) = slot { ops.push(Op::CheckProgress(s)); }
                             let after = ops.len();
-                            ops[split_idx] = if *greedy {
-                                Op::Split(body_start, after)
-                            } else {
-                                Op::Split(after, body_start)
-                            };
+                            ops[split_idx] = if *greedy { Op::Split(body_start, after) } else { Op::Split(after, body_start) };
                         } else {
                             if self.num_progress_slots + 2 > u16::MAX as usize {
                                 self.error = Some("RegExp progress/counter slot limit exceeded".into());
@@ -827,24 +762,23 @@ impl Compiler {
                         }
                     }
                     None => {
-                        let slot = self.num_progress_slots as u16;
-                        self.num_progress_slots += 1;
+                        let slot = if crate::regexp_bitstate::can_match_empty(inner) {
+                            let s = self.num_progress_slots as u16;
+                            self.num_progress_slots += 1;
+                            Some(s)
+                        } else {
+                            None
+                        };
                         let loop_head = ops.len();
                         ops.push(Op::Split(0, 0));
                         let body_start = ops.len();
-                        ops.push(Op::MarkProgress(slot));
-                        if let Some((lo, hi)) = cap_range {
-                            ops.push(Op::ClearCaptures(lo, hi));
-                        }
+                        if let Some(s) = slot { ops.push(Op::MarkProgress(s)); }
+                        if let Some((lo, hi)) = cap_range { ops.push(Op::ClearCaptures(lo, hi)); }
                         self.emit(ops, inner, reverse);
-                        ops.push(Op::CheckProgress(slot));
+                        if let Some(s) = slot { ops.push(Op::CheckProgress(s)); }
                         ops.push(Op::Jump(loop_head));
                         let after = ops.len();
-                        ops[loop_head] = if *greedy {
-                            Op::Split(body_start, after)
-                        } else {
-                            Op::Split(after, body_start)
-                        };
+                        ops[loop_head] = if *greedy { Op::Split(body_start, after) } else { Op::Split(after, body_start) };
                     }
                 }
             }
@@ -1063,8 +997,15 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
     ops.push(Op::Save(1));
     ops.push(Op::Match);
     optimize_possessive(&mut ops, &compiler.classes, flags);
+    let segment_plan = crate::regexp_fast::compile_segment_plan(
+        &ops,
+        &compiler.classes,
+        flags,
+        parser.num_captures,
+    );
 
-    Ok(CompiledRegExp {
+    let bitstate = crate::regexp_bitstate::BitStatePlan::compile(&ops);
+    let mut compiled = CompiledRegExp {
         source: source.to_string(),
         flags,
         num_captures: parser.num_captures,
@@ -1078,7 +1019,16 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         literal_prefix,
         first_ascii_mask,
         has_first_ascii_mask,
-    })
+        segment_plan,
+        bitstate,
+        fast_entry: crate::abi::RegExpFastEntry::default(),
+        dfa: None,
+    };
+    compiled.fast_entry = crate::regexp_bitstate::build_regexp_fast_entry(&compiled);
+    if compiled.fast_entry.kind == 0 || compiled.fast_entry.kind == 2 {
+        compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);
+    }
+    Ok(compiled)
 }
 
 /// Promote `GreedyClass` / `GreedyDot` to zero-backtrack `Possessive*` whenever the

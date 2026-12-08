@@ -6,9 +6,8 @@
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — Target 2 verifier soundness
 
 use crate::format::{
-    EXC_SIZE, FUNC_DEBUG_ENTRY_SIZE, FUNC_META_SIZE, HEADER_SIZE, IBC_FLAG_DEBUG_FUNC_FILE,
-    IBC_FLAG_HAS_DEBUG, IBC_MAGIC, IBC_VERSION, IbcHeader, LEGACY_FUNC_DEBUG_ENTRY_SIZE,
-    LINE_ENTRY_SIZE, ModuleView, rd_u16, rd_u32,
+    HEADER_SIZE, IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_FUNC_PACKAGES, IBC_FLAG_HAS_DEBUG, IBC_MAGIC,
+    IBC_VERSION, IbcHeader, ModuleView, rd_u16, rd_u32,
 };
 use crate::manifest::{IBC_FLAG_CAP_MANIFEST, verify_cap_manifest};
 use crate::opcode::Opcode;
@@ -78,7 +77,10 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
         num_exc: rd_u32(bytes, 64),
     };
 
-    let known_flags = IBC_FLAG_HAS_DEBUG | IBC_FLAG_DEBUG_FUNC_FILE | IBC_FLAG_CAP_MANIFEST;
+    let known_flags = IBC_FLAG_HAS_DEBUG
+        | IBC_FLAG_DEBUG_FUNC_FILE
+        | IBC_FLAG_CAP_MANIFEST
+        | IBC_FLAG_FUNC_PACKAGES;
     if (header.flags & !known_flags) != 0 {
         return Err(VerifyError::new(
             "header.flags",
@@ -94,13 +96,7 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
             "constant or template pool count exceeds u16 index space",
         ));
     }
-    check_range(
-        bytes.len(),
-        header.strings_off,
-        header.num_strings,
-        16,
-        "strings",
-    )?;
+    crate::pack::verify_strings(bytes, &header)?;
     check_range(
         bytes.len(),
         header.consts_off,
@@ -108,29 +104,9 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
         8,
         "consts",
     )?;
-    check_range(
-        bytes.len(),
-        header.obj_tmpls_off,
-        header.num_obj_tmpls,
-        4,
-        "obj_tmpls",
-    )?;
-    check_range(
-        bytes.len(),
-        header.arr_tmpls_off,
-        header.num_arr_tmpls,
-        4,
-        "arr_tmpls",
-    )?;
-    check_range(
-        bytes.len(),
-        header.funcs_off,
-        header.num_functions,
-        FUNC_META_SIZE,
-        "funcs",
-    )?;
     check_range(bytes.len(), header.code_off, header.code_len, 1, "code")?;
-    check_range(bytes.len(), header.exc_off, header.num_exc, EXC_SIZE, "exc")?;
+    crate::pack::verify_exc(bytes, &header)?;
+    let funcs_end = crate::pack::verify_funcs(bytes, &header)?;
 
     let has_debug = (header.flags & IBC_FLAG_HAS_DEBUG) != 0;
     let has_func_file = (header.flags & IBC_FLAG_DEBUG_FUNC_FILE) != 0;
@@ -141,86 +117,15 @@ pub fn verify_module_header(bytes: &[u8]) -> Result<ModuleView<'_>, VerifyError>
             "IBC_FLAG_DEBUG_FUNC_FILE requires IBC_FLAG_HAS_DEBUG",
         ));
     }
-    let funcs_end = (header.funcs_off as usize)
-        .checked_add(
-            (header.num_functions as usize)
-                .checked_mul(FUNC_META_SIZE)
-                .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?,
-        )
-        .ok_or_else(|| VerifyError::new("debug.overflow", "debug offset overflow"))?;
     let mut section_end = funcs_end;
     if has_debug {
-        let debug_off = funcs_end;
-        let debug_hdr = bytes
-            .get(debug_off..debug_off.saturating_add(8))
-            .ok_or_else(|| {
-                VerifyError::new("debug.truncated", "debug header exceeds file length")
-            })?;
-        let src_id = rd_u32(debug_hdr, 0);
-        let num_entries = rd_u32(debug_hdr, 4);
-        if src_id != u32::MAX && src_id >= header.num_strings {
-            return Err(VerifyError::new(
-                "debug.source_file",
-                "debug source file string id out of bounds",
-            ));
-        }
-        let stride = if has_func_file {
-            FUNC_DEBUG_ENTRY_SIZE
-        } else {
-            LEGACY_FUNC_DEBUG_ENTRY_SIZE
-        };
-        let idx_off = debug_off + 8;
-        let idx_len = (header.num_functions as usize)
-            .checked_mul(stride)
-            .ok_or_else(|| VerifyError::new("debug.overflow", "debug index size overflow"))?;
-        let entries_off = idx_off
-            .checked_add(idx_len)
-            .ok_or_else(|| VerifyError::new("debug.overflow", "debug entries offset overflow"))?;
-        let entries_len = (num_entries as usize)
-            .checked_mul(LINE_ENTRY_SIZE)
-            .ok_or_else(|| VerifyError::new("debug.overflow", "debug entries size overflow"))?;
-        let debug_end = entries_off
-            .checked_add(entries_len)
-            .ok_or_else(|| VerifyError::new("debug.overflow", "debug section end overflow"))?;
-        if debug_end > bytes.len() {
-            return Err(VerifyError::new(
-                "debug.bounds",
-                "debug line table exceeds file length",
-            ));
-        }
-        if has_func_file {
-            for fn_id in 0..header.num_functions as usize {
-                let entry_off = idx_off + fn_id * FUNC_DEBUG_ENTRY_SIZE;
-                let raw_src = rd_u32(bytes, entry_off + 8);
-                if raw_src > header.num_strings {
-                    return Err(VerifyError::new(
-                        "debug.func_source_file",
-                        "debug per-function source file string id out of bounds",
-                    ));
-                }
-            }
-        }
-        section_end = debug_end;
+        section_end = crate::pack::verify_debug(bytes, &header, funcs_end)?;
     }
     if has_cap_manifest {
         verify_cap_manifest(bytes, section_end)?;
     }
 
     let view = ModuleView { bytes, header };
-    for sid in 0..header.num_strings {
-        let se = view.string_entry(sid).ok_or_else(|| {
-            VerifyError::new(
-                "strings.entry",
-                format!("string table entry {sid} out of bounds or invalid"),
-            )
-        })?;
-        if se.is_two_byte && !se.raw.len().is_multiple_of(2) {
-            return Err(VerifyError::new(
-                "strings.utf16_align",
-                format!("UTF-16 string #{sid} has odd byte length"),
-            ));
-        }
-    }
     for oid in 0..header.num_obj_tmpls {
         let oid16 = u16::try_from(oid)
             .map_err(|_| VerifyError::new("obj_tmpls.count", "num_obj_tmpls exceeds u16::MAX"))?;
@@ -441,9 +346,24 @@ fn verify_function_structure(
                         return Err(VerifyError::new("inst.const", "f64 const out of bounds"));
                     }
                 }
+                OperandKind::StrU8 => {
+                    if (ins[off] as u32) >= module.header.num_strings {
+                        return Err(VerifyError::new("inst.str", "string id out of bounds"));
+                    }
+                }
+                OperandKind::StrU16 => {
+                    if (rd_u16(ins, off) as u32) >= module.header.num_strings {
+                        return Err(VerifyError::new("inst.str", "string id out of bounds"));
+                    }
+                }
                 OperandKind::StrU32 => {
                     if rd_u32(ins, off) >= module.header.num_strings {
                         return Err(VerifyError::new("inst.str", "string id out of bounds"));
+                    }
+                }
+                OperandKind::AtomU8 => {
+                    if (ins[off] as u32) >= module.header.num_strings {
+                        return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
                     }
                 }
                 OperandKind::AtomU16 => {
@@ -451,11 +371,27 @@ fn verify_function_structure(
                         return Err(VerifyError::new("inst.atom", "property atom out of bounds"));
                     }
                 }
+                OperandKind::ObjTmplU8 => {
+                    if (ins[off] as u32) >= module.header.num_obj_tmpls {
+                        return Err(VerifyError::new(
+                            "inst.obj_tmpl",
+                            "obj template out of bounds",
+                        ));
+                    }
+                }
                 OperandKind::ObjTmplU16 => {
                     if (rd_u16(ins, off) as u32) >= module.header.num_obj_tmpls {
                         return Err(VerifyError::new(
                             "inst.obj_tmpl",
                             "obj template out of bounds",
+                        ));
+                    }
+                }
+                OperandKind::ArrTmplU8 => {
+                    if (ins[off] as u32) >= module.header.num_arr_tmpls {
+                        return Err(VerifyError::new(
+                            "inst.arr_tmpl",
+                            "arr template out of bounds",
                         ));
                     }
                 }
@@ -467,8 +403,12 @@ fn verify_function_structure(
                         ));
                     }
                 }
-                OperandKind::FuncU16 => {
-                    let target_fn = rd_u16(ins, off) as u32;
+                OperandKind::FuncU8 | OperandKind::FuncU16 => {
+                    let target_fn = if operand.kind == OperandKind::FuncU8 {
+                        ins[off] as u32
+                    } else {
+                        rd_u16(ins, off) as u32
+                    };
                     let target_meta = module.function_meta(target_fn).ok_or_else(|| {
                         VerifyError::new("inst.fn", "closure function id out of bounds")
                     })?;
@@ -479,7 +419,19 @@ fn verify_function_structure(
                                 "NewClosure allocates fewer upvalues than target requires",
                             ));
                         }
-                        Opcode::NewClosure1 if target_meta.num_upvalues > 1 => {
+                        Opcode::NewClosure8 if (ins[off + 1] as u16) < target_meta.num_upvalues => {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                "NewClosure8 allocates fewer upvalues than target requires",
+                            ));
+                        }
+                        Opcode::NewClosure0 | Opcode::NewClosure0_8 if target_meta.num_upvalues > 0 => {
+                            return Err(VerifyError::new(
+                                "inst.upval",
+                                "NewClosure0 target requires upvalues",
+                            ));
+                        }
+                        Opcode::NewClosure1 | Opcode::NewClosure1_8 if target_meta.num_upvalues > 1 => {
                             return Err(VerifyError::new(
                                 "inst.upval",
                                 "NewClosure1 target requires more than 1 upvalue",
@@ -504,6 +456,9 @@ fn verify_function_structure(
                         ));
                     }
                 }
+                OperandKind::Rel8 => {
+                    jumps.push((pc, (ins[off] as i8) as isize));
+                }
                 OperandKind::Rel16 => {
                     let rel = i16::from_le_bytes([ins[off], ins[off + 1]]) as isize;
                     jumps.push((pc, rel));
@@ -514,7 +469,11 @@ fn verify_function_structure(
                             as isize;
                     jumps.push((pc, rel));
                 }
-                OperandKind::U8 | OperandKind::I8 | OperandKind::U16 | OperandKind::I32 => {}
+                OperandKind::U8
+                | OperandKind::I8
+                | OperandKind::I16
+                | OperandKind::U16
+                | OperandKind::I32 => {}
             }
         }
         // @ref LLP 0015#6-phased-execution-plan — Pass-1 CallBuiltin (bid, argc) allowlist across all decoded instructions
@@ -558,18 +517,11 @@ fn verify_function_structure(
     }
 
     // Pass 3: verify exception handlers.
-    let exc_end = (meta.exc_start as u64) + (meta.exc_count as u64);
-    if exc_end > (module.header.num_exc as u64) {
-        return Err(VerifyError::new(
-            "func.exc",
-            "exception handler range out of bounds",
-        ));
-    }
-    let mut handlers = Vec::with_capacity(meta.exc_count as usize);
-    for i in 0..meta.exc_count {
-        let h = module
-            .exception_handler(meta.exc_start + (i as u32))
-            .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
+    let raw_handlers = module
+        .function_handlers(func_id)
+        .ok_or_else(|| VerifyError::new("func.exc", "missing handler"))?;
+    let mut handlers = Vec::with_capacity(raw_handlers.len());
+    for h in raw_handlers {
         let s = h.try_start as usize;
         let e = h.try_end as usize;
         let hp = h.handler_pc as usize;
@@ -640,6 +592,13 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         565 => argc == 1 || argc == 2, // GetTemplateObject
         568 => argc == 1,              // ForInKeys
         570 => argc == 1,              // HardenExportGraph
+        571 => argc == 0,              // AsyncAllocPromise
+        572 | 573 => argc == 2,        // AsyncResolveTryFast / AsyncReject
+        574 => argc == 3,              // AsyncAwaitTryFast
+        575 | 577 | 578 => argc == 1,  // IterOpen / IterClose / IterCloseSuppress
+        576 | 579 => argc == 2,        // IterStep / IterRest
+        580 => argc == 4,              // DefinePropFast
+        581 => argc == 1,              // CheckNotNullish
         _ => false,
     }
 }
@@ -802,17 +761,25 @@ fn op_can_throw_catchable(op: Opcode) -> bool {
             | Opcode::LoadTrue
             | Opcode::LoadFalse
             | Opcode::LoadZero
+            | Opcode::LoadOne
             | Opcode::LoadThis
+            | Opcode::LoadArgCount
             | Opcode::LoadI8
+            | Opcode::LoadI16
             | Opcode::LoadI32
             | Opcode::LoadConstF64
             | Opcode::LoadStr
+            | Opcode::LoadStr8
+            | Opcode::LoadStr16
             | Opcode::LoadGlobal
             | Opcode::Mov
             | Opcode::Jmp
+            | Opcode::Jmp8
             | Opcode::Jmp32
             | Opcode::JTrue
+            | Opcode::JTrue8
             | Opcode::JFalse
+            | Opcode::JFalse8
             | Opcode::Ret
             | Opcode::RetUndef
             | Opcode::LoadCell
@@ -821,7 +788,11 @@ fn op_can_throw_catchable(op: Opcode) -> bool {
             | Opcode::SetClosureUpval
             | Opcode::NewCell
             | Opcode::NewClosure
+            | Opcode::NewClosure0
+            | Opcode::NewClosure0_8
+            | Opcode::NewClosure8
             | Opcode::NewClosure1
+            | Opcode::NewClosure1_8
     )
 }
 
@@ -1073,19 +1044,31 @@ fn analyze_fn_types(
                 | Opcode::LoadTrue
                 | Opcode::LoadFalse
                 | Opcode::LoadZero
+                | Opcode::LoadOne
                 | Opcode::LoadThis
+                | Opcode::LoadArgCount
                 | Opcode::LoadI8
+                | Opcode::LoadI16
                 | Opcode::LoadI32
                 | Opcode::LoadConstF64
-                | Opcode::GetGlobalById => {
+                | Opcode::GetGlobalById
+                | Opcode::GetGlobalById8 => {
                     state[ins[1] as usize] = RegType::Any;
                 }
                 Opcode::LoadStr => {
                     state[ins[1] as usize] = RegType::ConstStr(rd_u32(ins, 2));
                 }
+                Opcode::LoadStr8 => {
+                    state[ins[1] as usize] = RegType::ConstStr(ins[2] as u32);
+                }
+                Opcode::LoadStr16 => {
+                    state[ins[1] as usize] = RegType::ConstStr(rd_u16(ins, 2) as u32);
+                }
                 Opcode::LoadGlobal
                 | Opcode::NewArray
-                | Opcode::NewArrayWithBuffer => {
+                | Opcode::NewArray8
+                | Opcode::NewArrayWithBuffer
+                | Opcode::NewArrayWithBuffer8 => {
                     state[ins[1] as usize] = RegType::Any;
                 }
                 Opcode::NewRestArray => {
@@ -1098,7 +1081,7 @@ fn analyze_fn_types(
                     }
                     state[ins[1] as usize] = RegType::Any;
                 }
-                Opcode::NewObject | Opcode::NewObjectWithBuffer => {
+                Opcode::NewObject | Opcode::NewObjectWithBuffer | Opcode::NewObjectWithBuffer8 => {
                     state[ins[1] as usize] = RegType::Object;
                 }
                 Opcode::NewObjectWithProto => {
@@ -1117,15 +1100,20 @@ fn analyze_fn_types(
                 | Opcode::AddI8N
                 | Opcode::BitAndI8N
                 | Opcode::GetById
+                | Opcode::GetById8
                 | Opcode::DeleteById => {
                     check_js_val(state[ins[2] as usize], &mut my_demands)?;
                     state[ins[1] as usize] = RegType::Any;
                 }
-                Opcode::ArrayPush | Opcode::PutById => {
+                Opcode::ArrayPush
+                | Opcode::PutById
+                | Opcode::PutById8
+                | Opcode::DefineOwnById
+                | Opcode::DefineOwnById8 => {
                     check_js_val(state[ins[1] as usize], &mut my_demands)?;
                     check_js_val(state[ins[2] as usize], &mut my_demands)?;
                 }
-                Opcode::PutGlobalById => {
+                Opcode::PutGlobalById | Opcode::PutGlobalById8 => {
                     check_js_val(state[ins[1] as usize], &mut my_demands)?;
                 }
                 Opcode::PutOwnBySlot => {
@@ -1176,6 +1164,11 @@ fn analyze_fn_types(
                     check_js_val(state[ins[2] as usize], &mut my_demands)?;
                     check_js_val(state[ins[3] as usize], &mut my_demands)?;
                 }
+                Opcode::Jmp8 => {
+                    let tgt = ((pc as isize) + (ins[1] as i8) as isize) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                    falls_through = false;
+                }
                 Opcode::Jmp => {
                     let rel = i16::from_le_bytes([ins[1], ins[2]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
@@ -1188,10 +1181,25 @@ fn analyze_fn_types(
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                     falls_through = false;
                 }
+                Opcode::JTrue8 | Opcode::JFalse8 => {
+                    check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                    let tgt = ((pc as isize) + (ins[2] as i8) as isize) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
                 Opcode::JTrue | Opcode::JFalse => {
                     check_js_val(state[ins[1] as usize], &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[2], ins[3]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::JLess8
+                | Opcode::JLessN8
+                | Opcode::JLeN8
+                | Opcode::JStrictEq8
+                | Opcode::JStrictNeq8 => {
+                    check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                    check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::JLess
@@ -1203,6 +1211,13 @@ fn analyze_fn_types(
                     check_js_val(state[ins[2] as usize], &mut my_demands)?;
                     let rel = i16::from_le_bytes([ins[3], ins[4]]) as isize;
                     let tgt = ((pc as isize) + rel) as usize;
+                    jump_target = Some(decoded.pc_to_idx[tgt] as usize);
+                }
+                Opcode::IncAndJLessN8 => {
+                    check_js_val(state[ins[1] as usize], &mut my_demands)?;
+                    check_js_val(state[ins[2] as usize], &mut my_demands)?;
+                    state[ins[1] as usize] = RegType::Any;
+                    let tgt = ((pc as isize) + (ins[3] as i8) as isize) as usize;
                     jump_target = Some(decoded.pc_to_idx[tgt] as usize);
                 }
                 Opcode::IncAndJLessN => {
@@ -1228,18 +1243,27 @@ fn analyze_fn_types(
                 Opcode::GetUpval => {
                     state[ins[1] as usize] = RegType::Upval(ins[2]);
                 }
-                Opcode::NewClosure => {
-                    let target_fn = rd_u16(ins, 2) as u32;
-                    let nuv = ins[4];
+                Opcode::NewClosure | Opcode::NewClosure8 | Opcode::NewClosure0 | Opcode::NewClosure0_8 => {
+                    let (target_fn, nuv) = match op {
+                        Opcode::NewClosure => (rd_u16(ins, 2) as u32, ins[4]),
+                        Opcode::NewClosure8 => (ins[2] as u32, ins[3]),
+                        Opcode::NewClosure0 => (rd_u16(ins, 2) as u32, 0),
+                        Opcode::NewClosure0_8 => (ins[2] as u32, 0),
+                        _ => unreachable!(),
+                    };
                     state[ins[1] as usize] = RegType::Closure {
                         fn_id: target_fn,
                         nuv,
                         cell_init: UpvalMask::default(),
                     };
                 }
-                Opcode::NewClosure1 => {
-                    let target_fn = rd_u16(ins, 2) as u32;
-                    let uv_ty = state[ins[4] as usize];
+                Opcode::NewClosure1 | Opcode::NewClosure1_8 => {
+                    let (target_fn, uv_off) = if op == Opcode::NewClosure1 {
+                        (rd_u16(ins, 2) as u32, 4usize)
+                    } else {
+                        (ins[2] as u32, 3usize)
+                    };
+                    let uv_ty = state[ins[uv_off] as usize];
                     let req = child_demands.get(&target_fn).copied().unwrap_or_default();
                     let mut cell_init = UpvalMask::default();
                     if req.cell.contains(0) {
@@ -1335,7 +1359,7 @@ fn analyze_fn_types(
                     check_js_val(state[ins[5] as usize], &mut my_demands)?;
                     state[ins[1] as usize] = RegType::Any;
                 }
-                Opcode::CallProp0 => {
+                Opcode::CallProp0 | Opcode::CallProp0_8 => {
                     check_js_val(state[ins[2] as usize], &mut my_demands)?;
                     state[ins[1] as usize] = RegType::Any;
                 }

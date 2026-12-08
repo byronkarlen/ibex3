@@ -26,6 +26,7 @@ pub enum Opcode {
     LoadStr = 0x0B,
     LoadGlobal = 0x0C,
     LoadThis = 0x0D,
+    LoadArgCount = 0x0E,
 
     // Arithmetic & unary
     Add = 0x10,
@@ -112,6 +113,35 @@ pub enum Opcode {
     Throw = 0x60,
     InstanceOf = 0x61,
     In = 0x62,
+    DefineOwnById = 0x63,
+
+    // Compact short wire encodings (decode to identical semantic DecodedOp variants)
+    LoadOne = 0x70,
+    LoadI16 = 0x71,
+    LoadStr8 = 0x72,
+    LoadStr16 = 0x73,
+    Jmp8 = 0x74,
+    JTrue8 = 0x75,
+    JFalse8 = 0x76,
+    JLess8 = 0x77,
+    JLessN8 = 0x78,
+    JLeN8 = 0x79,
+    JStrictEq8 = 0x7A,
+    JStrictNeq8 = 0x7B,
+    IncAndJLessN8 = 0x7C,
+    GetById8 = 0x7D,
+    PutById8 = 0x7E,
+    GetGlobalById8 = 0x7F,
+    PutGlobalById8 = 0x80,
+    DefineOwnById8 = 0x81,
+    CallProp0_8 = 0x82,
+    NewObjectWithBuffer8 = 0x83,
+    NewArrayWithBuffer8 = 0x84,
+    NewArray8 = 0x85,
+    NewClosure0 = 0x86,
+    NewClosure0_8 = 0x87,
+    NewClosure8 = 0x88,
+    NewClosure1_8 = 0x89,
 }
 
 impl Opcode {

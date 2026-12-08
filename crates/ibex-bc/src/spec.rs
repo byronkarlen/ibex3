@@ -31,26 +31,42 @@ pub enum OperandKind {
     U8,
     /// Signed 8-bit immediate (`LoadI8`, `AddI8N`, `BitAndI8N`).
     I8,
+    /// Signed 16-bit immediate (`LoadI16`).
+    I16,
     /// Unsigned 16-bit immediate (`cap` in `NewArray`, `bid` in `CallBuiltin`).
     U16,
     /// Signed 32-bit immediate (`LoadI32`).
     I32,
+    /// 8-bit string table index (`LoadStr8`, `< header.num_strings`).
+    StrU8,
+    /// 16-bit string table index (`LoadStr16`, `< header.num_strings`).
+    StrU16,
     /// 32-bit string table index (`LoadStr`, `< header.num_strings`).
     StrU32,
+    /// 8-bit string/property atom index (`< header.num_strings`).
+    AtomU8,
     /// 16-bit string/property atom index (`< header.num_strings`).
     AtomU16,
     /// 16-bit f64 constant pool index (`< header.num_consts`).
     ConstU16,
+    /// 8-bit object literal template index (`< header.num_obj_tmpls`).
+    ObjTmplU8,
     /// 16-bit object literal template index (`< header.num_obj_tmpls`).
     ObjTmplU16,
+    /// 8-bit array literal template index (`< header.num_arr_tmpls`).
+    ArrTmplU8,
     /// 16-bit array literal template index (`< header.num_arr_tmpls`).
     ArrTmplU16,
+    /// 8-bit function table index (`< header.num_functions`).
+    FuncU8,
     /// 16-bit function table index (`< header.num_functions`).
     FuncU16,
     /// 8-bit per-function IC slot index (`< meta.num_ics`).
     IcU8,
     /// 8-bit per-function upvalue index (`< meta.num_upvalues`).
     UpvalU8,
+    /// Signed 8-bit PC-relative branch offset.
+    Rel8,
     /// Signed 16-bit PC-relative branch offset.
     Rel16,
     /// Signed 32-bit PC-relative branch offset.
@@ -71,9 +87,17 @@ impl OperandKind {
             | Self::BuiltinBase
             | Self::U8
             | Self::I8
+            | Self::StrU8
+            | Self::AtomU8
+            | Self::ObjTmplU8
+            | Self::ArrTmplU8
+            | Self::FuncU8
             | Self::IcU8
-            | Self::UpvalU8 => 1,
+            | Self::UpvalU8
+            | Self::Rel8 => 1,
             Self::U16
+            | Self::I16
+            | Self::StrU16
             | Self::AtomU16
             | Self::ConstU16
             | Self::ObjTmplU16
@@ -206,10 +230,19 @@ const JCOND1_OPS: &[OperandSpec] = &[
     opnd("cond", OperandKind::RegSrc, 1),
     opnd("rel", OperandKind::Rel16, 2),
 ];
+const JCOND1_8_OPS: &[OperandSpec] = &[
+    opnd("cond", OperandKind::RegSrc, 1),
+    opnd("rel", OperandKind::Rel8, 2),
+];
 const JCOND2_OPS: &[OperandSpec] = &[
     opnd("a", OperandKind::RegSrc, 1),
     opnd("b", OperandKind::RegSrc, 2),
     opnd("rel", OperandKind::Rel16, 3),
+];
+const JCOND2_8_OPS: &[OperandSpec] = &[
+    opnd("a", OperandKind::RegSrc, 1),
+    opnd("b", OperandKind::RegSrc, 2),
+    opnd("rel", OperandKind::Rel8, 3),
 ];
 const CALL_WIN_OPS: &[OperandSpec] = &[
     opnd("dst", OperandKind::RegDst, 1),
@@ -314,6 +347,36 @@ pub const OPCODE_SPECS: &[OpcodeSpec] = &[
     spec(Opcode::Throw, 0x60, "Throw", "THROW", "L_throw_op", 2, &[opnd("val", OperandKind::RegSrc, 1)], F_TERM.may_throw()),
     spec(Opcode::InstanceOf, 0x61, "InstanceOf", "INSTANCE_OF", "L_instanceof_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("lhs", OperandKind::RegSrc, 2), opnd("rhs", OperandKind::RegSrc, 3)], F_THROW_GC),
     spec(Opcode::In, 0x62, "In", "IN", "L_in_op", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("key", OperandKind::RegSrc, 2), opnd("obj", OperandKind::RegSrc, 3)], F_THROW_GC),
+    // LLP 0020.002 extensions (0x0E, 0x63)
+    spec(Opcode::LoadArgCount, 0x0E, "LoadArgCount", "LOAD_ARG_COUNT", "L_load_arg_count", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::DefineOwnById, 0x63, "DefineOwnById", "DEFINE_OWN_BY_ID", "L_define_own_by_id", 6, &[opnd("obj", OperandKind::RegSrc, 1), opnd("val", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU16, 3), opnd("ic", OperandKind::IcU8, 5)], F_THROW_GC),
+    // Compact short wire encodings (0x70..0x89)
+    spec(Opcode::LoadOne, 0x70, "LoadOne", "LOAD_ONE", "L_load_one", 2, DST_ONLY_OPS, F_NONE),
+    spec(Opcode::LoadI16, 0x71, "LoadI16", "LOAD_I16", "L_load_i16", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("imm", OperandKind::I16, 2)], F_NONE),
+    spec(Opcode::LoadStr8, 0x72, "LoadStr8", "LOAD_STR8", "L_load_str8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("sid", OperandKind::StrU8, 2)], F_GC),
+    spec(Opcode::LoadStr16, 0x73, "LoadStr16", "LOAD_STR16", "L_load_str16", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("sid", OperandKind::StrU16, 2)], F_GC),
+    spec(Opcode::Jmp8, 0x74, "Jmp8", "JMP8", "L_jmp8", 2, &[opnd("rel", OperandKind::Rel8, 1)], F_TERM_FUEL),
+    spec(Opcode::JTrue8, 0x75, "JTrue8", "JTRUE8", "L_jtrue8", 3, JCOND1_8_OPS, F_FUEL),
+    spec(Opcode::JFalse8, 0x76, "JFalse8", "JFALSE8", "L_jfalse8", 3, JCOND1_8_OPS, F_FUEL),
+    spec(Opcode::JLess8, 0x77, "JLess8", "JLESS8", "L_jless8", 4, JCOND2_8_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JLessN8, 0x78, "JLessN8", "JLESS_N8", "L_jless8", 4, JCOND2_8_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JLeN8, 0x79, "JLeN8", "JLE_N8", "L_jle_n8", 4, JCOND2_8_OPS, F_FUEL_THROW_GC),
+    spec(Opcode::JStrictEq8, 0x7A, "JStrictEq8", "JSTRICT_EQ8", "L_jstrict_eq8", 4, JCOND2_8_OPS, F_FUEL),
+    spec(Opcode::JStrictNeq8, 0x7B, "JStrictNeq8", "JSTRICT_NEQ8", "L_jstrict_neq8", 4, JCOND2_8_OPS, F_FUEL),
+    spec(Opcode::IncAndJLessN8, 0x7C, "IncAndJLessN8", "INC_AND_JLESS_N8", "L_inc_and_jless_n8", 4, &[opnd("ra", OperandKind::RegInOut, 1), opnd("rb", OperandKind::RegSrc, 2), opnd("rel", OperandKind::Rel8, 3)], F_FUEL_THROW_GC),
+    spec(Opcode::GetById8, 0x7D, "GetById8", "GET_BY_ID8", "L_get_by_id8", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU8, 3), opnd("ic", OperandKind::IcU8, 4)], F_THROW_GC),
+    spec(Opcode::PutById8, 0x7E, "PutById8", "PUT_BY_ID8", "L_put_by_id8", 5, &[opnd("obj", OperandKind::RegSrc, 1), opnd("val", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU8, 3), opnd("ic", OperandKind::IcU8, 4)], F_THROW_GC),
+    spec(Opcode::GetGlobalById8, 0x7F, "GetGlobalById8", "GET_GLOBAL_BY_ID8", "L_get_global_by_id8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("atom", OperandKind::AtomU8, 2), opnd("ic", OperandKind::IcU8, 3)], F_THROW_GC),
+    spec(Opcode::PutGlobalById8, 0x80, "PutGlobalById8", "PUT_GLOBAL_BY_ID8", "L_put_global_by_id8", 4, &[opnd("val", OperandKind::RegSrc, 1), opnd("atom", OperandKind::AtomU8, 2), opnd("ic", OperandKind::IcU8, 3)], F_THROW_GC),
+    spec(Opcode::DefineOwnById8, 0x81, "DefineOwnById8", "DEFINE_OWN_BY_ID8", "L_define_own_by_id8", 5, &[opnd("obj", OperandKind::RegSrc, 1), opnd("val", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU8, 3), opnd("ic", OperandKind::IcU8, 4)], F_THROW_GC),
+    spec(Opcode::CallProp0_8, 0x82, "CallProp0_8", "CALL_PROP0_8", "L_call_prop0_8", 5, &[opnd("dst", OperandKind::RegDst, 1), opnd("obj", OperandKind::RegSrc, 2), opnd("atom", OperandKind::AtomU8, 3), opnd("ic", OperandKind::IcU8, 4)], F_FUEL_THROW_GC.call_width(0)),
+    spec(Opcode::NewObjectWithBuffer8, 0x83, "NewObjectWithBuffer8", "NEW_OBJECT_WITH_BUFFER8", "L_new_object_buf8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("tid", OperandKind::ObjTmplU8, 2)], F_GC),
+    spec(Opcode::NewArrayWithBuffer8, 0x84, "NewArrayWithBuffer8", "NEW_ARRAY_WITH_BUFFER8", "L_new_array_buf8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("tid", OperandKind::ArrTmplU8, 2)], F_GC),
+    spec(Opcode::NewArray8, 0x85, "NewArray8", "NEW_ARRAY8", "L_new_array8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("cap", OperandKind::U8, 2)], F_GC),
+    spec(Opcode::NewClosure0, 0x86, "NewClosure0", "NEW_CLOSURE0", "L_new_closure0", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU16, 2)], F_GC),
+    spec(Opcode::NewClosure0_8, 0x87, "NewClosure0_8", "NEW_CLOSURE0_8", "L_new_closure0_8", 3, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU8, 2)], F_GC),
+    spec(Opcode::NewClosure8, 0x88, "NewClosure8", "NEW_CLOSURE8", "L_new_closure8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU8, 2), opnd("nuv", OperandKind::U8, 3)], F_GC),
+    spec(Opcode::NewClosure1_8, 0x89, "NewClosure1_8", "NEW_CLOSURE1_8", "L_new_closure1_8", 4, &[opnd("dst", OperandKind::RegDst, 1), opnd("fn_id", OperandKind::FuncU8, 2), opnd("uv", OperandKind::RegSrc, 3)], F_GC),
 ];
 
 /// Exhaustive index mapping guaranteeing at compile time that every `Opcode`
@@ -408,6 +471,34 @@ const fn opcode_spec_index(op: Opcode) -> usize {
         Opcode::Throw => 85,
         Opcode::InstanceOf => 86,
         Opcode::In => 87,
+        Opcode::LoadArgCount => 88,
+        Opcode::DefineOwnById => 89,
+        Opcode::LoadOne => 90,
+        Opcode::LoadI16 => 91,
+        Opcode::LoadStr8 => 92,
+        Opcode::LoadStr16 => 93,
+        Opcode::Jmp8 => 94,
+        Opcode::JTrue8 => 95,
+        Opcode::JFalse8 => 96,
+        Opcode::JLess8 => 97,
+        Opcode::JLessN8 => 98,
+        Opcode::JLeN8 => 99,
+        Opcode::JStrictEq8 => 100,
+        Opcode::JStrictNeq8 => 101,
+        Opcode::IncAndJLessN8 => 102,
+        Opcode::GetById8 => 103,
+        Opcode::PutById8 => 104,
+        Opcode::GetGlobalById8 => 105,
+        Opcode::PutGlobalById8 => 106,
+        Opcode::DefineOwnById8 => 107,
+        Opcode::CallProp0_8 => 108,
+        Opcode::NewObjectWithBuffer8 => 109,
+        Opcode::NewArrayWithBuffer8 => 110,
+        Opcode::NewArray8 => 111,
+        Opcode::NewClosure0 => 112,
+        Opcode::NewClosure0_8 => 113,
+        Opcode::NewClosure8 => 114,
+        Opcode::NewClosure1_8 => 115,
     }
 }
 
@@ -431,7 +522,7 @@ const fn build_by_byte() -> [Option<&'static OpcodeSpec>; 256] {
         table[s.byte as usize] = Some(s);
         i += 1;
     }
-    assert!(OPCODE_SPECS.len() == 88, "Update OPCODE_SPECS count when adding/removing opcodes");
+    assert!(OPCODE_SPECS.len() == 116, "Update OPCODE_SPECS count when adding/removing opcodes");
     table
 }
 

@@ -313,7 +313,6 @@ mod tests {
             .iter()
             .map(|e| ExternalPayload {
                 data: e.data.clone(),
-                used_len: e.used_len,
                 marked: e.marked,
                 live: e.live,
             })

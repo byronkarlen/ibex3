@@ -1150,11 +1150,16 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let mut scope = vm.root_scope();
             let h_t = scope.root(target);
             let h_r = scope.root(recv);
+            let h_k = scope.root(key);
             let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
             let tv = scope.get(h_t);
             let rv = scope.get(h_r);
+            let kv = scope.get(h_k);
             if is_proxy(scope.vm_ref(), tv) {
                 return proxy_get(scope.vm(), tv.as_ptr().unwrap(), atom, rv);
+            }
+            if let Some(v) = crate::ic_cache::try_reflect_get_ordinary(scope.vm(), tv, kv, atom) {
+                return Ok(v);
             }
             if tv == rv {
                 return get_prop_result(scope.vm(), tv, atom, None);

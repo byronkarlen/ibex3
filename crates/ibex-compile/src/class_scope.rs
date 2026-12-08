@@ -845,14 +845,102 @@ pub(crate) fn inferred_binding_name<'a>(
     }
 }
 
-/// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, and ES2024 `.length`).
-pub(crate) fn compute_fn_flags(unit: Unit<'_>, is_ctor: bool, needs_argc: bool) -> u16 {
+/// Collect static `this.<prop> = ...` assignments in a constructor body (without descending into
+/// nested functions/classes) to size constructor inline-slot capacity accurately (`LLP 0020.002`).
+fn collect_this_prop_writes<'a>(stmts: &'a [Statement<'a>], out: &mut std::collections::HashSet<&'a str>) {
+    fn visit_expr<'a>(expr: &'a Expression<'a>, out: &mut std::collections::HashSet<&'a str>) {
+        match expr {
+            Expression::AssignmentExpression(a) => {
+                if let AssignmentTarget::StaticMemberExpression(m) = &a.left
+                    && matches!(m.object, Expression::ThisExpression(_))
+                {
+                    out.insert(m.property.name.as_str());
+                }
+                visit_expr(&a.right, out);
+            }
+            Expression::SequenceExpression(s) => {
+                for e in &s.expressions { visit_expr(e, out); }
+            }
+            Expression::ParenthesizedExpression(p) => visit_expr(&p.expression, out),
+            Expression::LogicalExpression(l) => { visit_expr(&l.left, out); visit_expr(&l.right, out); }
+            Expression::ConditionalExpression(c) => { visit_expr(&c.consequent, out); visit_expr(&c.alternate, out); }
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        match stmt {
+            Statement::ExpressionStatement(e) => visit_expr(&e.expression, out),
+            Statement::BlockStatement(b) => collect_this_prop_writes(&b.body, out),
+            Statement::IfStatement(i) => {
+                collect_this_prop_writes(std::slice::from_ref(&i.consequent), out);
+                if let Some(a) = &i.alternate {
+                    collect_this_prop_writes(std::slice::from_ref(a), out);
+                }
+            }
+            Statement::ForStatement(f) => collect_this_prop_writes(std::slice::from_ref(&f.body), out),
+            Statement::WhileStatement(w) => collect_this_prop_writes(std::slice::from_ref(&w.body), out),
+            Statement::TryStatement(t) => {
+                collect_this_prop_writes(&t.block.body, out);
+                if let Some(h) = &t.handler { collect_this_prop_writes(&h.body.body, out); }
+                if let Some(f) = &t.finalizer { collect_this_prop_writes(&f.body, out); }
+            }
+            Statement::SwitchStatement(s) => {
+                for c in &s.cases { collect_this_prop_writes(&c.consequent, out); }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, ctor cap hint, and ES2024 `.length`).
+pub(crate) fn compute_fn_flags(
+    unit: Unit<'_>,
+    analysis: &Analysis<'_>,
+    fn_id: u16,
+    needs_argc: bool,
+) -> u16 {
+    let is_ctor = analysis.ctor_class.contains_key(&fn_id);
     let mut fn_flags: u16 = 0;
     if is_ctor || matches!(unit, Unit::EmptyConstructor(_) | Unit::DerivedEmptyConstructor(_)) {
         fn_flags |= ibex_bc::FUNC_FLAG_CLASS_CTOR;
     }
     if needs_argc {
         fn_flags |= ibex_bc::FUNC_FLAG_NEEDS_ARGC;
+    }
+    // Static constructor inline-slot capacity hint (bits 5..6: 8/12/16/24 slots).
+    let mut ctor_fields = std::collections::HashSet::<&str>::new();
+    if let Some(&class_id) = analysis.ctor_class.get(&fn_id) {
+        for el in &analysis.classes[class_id as usize].class.body.body {
+            if let ClassElement::PropertyDefinition(p) = el
+                && !p.r#static
+                && !p.declare
+                && !p.r#type.is_abstract()
+                && !p.computed
+                && !matches!(p.key, PropertyKey::PrivateIdentifier(_))
+                && let Some(name) = match &p.key {
+                    PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+                    PropertyKey::StringLiteral(s) => s.value.as_str(),
+                    _ => None,
+                }
+            {
+                ctor_fields.insert(name);
+            }
+        }
+    }
+    if let Unit::Function(f) = unit {
+        for param in &f.params.items {
+            if (param.accessibility.is_some() || param.readonly || param.r#override)
+                && let BindingPattern::BindingIdentifier(id) = &param.pattern
+            {
+                ctor_fields.insert(id.name.as_str());
+            }
+        }
+        if let Some(body) = &f.body {
+            collect_this_prop_writes(&body.statements, &mut ctor_fields);
+        }
+    }
+    if ctor_fields.len() > 8 {
+        fn_flags |= ibex_bc::encode_ctor_cap_flags(ctor_fields.len());
     }
     match unit {
         Unit::Function(f) => {

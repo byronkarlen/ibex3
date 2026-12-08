@@ -227,13 +227,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             BindingPattern::ObjectPattern(p) => {
-                let not_nullish = self.ir.label();
-                let nullish = self.ir.label();
-                self.branch_nullish(value, nullish)?;
-                self.ir.jump(not_nullish);
-                self.ir.bind(nullish);
-                self.throw_internal_type_error("Cannot destructure property of undefined or null")?;
-                self.ir.bind(not_nullish);
+                self.check_not_nullish(value)?;
                 let spill_obj = self.is_resumable() && pattern_suspends(pattern);
                 let sm = self.spill_mark();
                 let val_slot = if spill_obj {
@@ -324,21 +318,9 @@ impl<'a> Lower<'_, '_, 'a> {
         let iterator = self.alloc()?;
         let next = self.alloc()?;
         let done = self.alloc()?;
-        let mark = self.mark();
-        let symbol = self.alloc()?;
-        self.get_global(symbol, "Symbol")?;
-        let key = self.alloc()?;
-        self.get_id(key, symbol, "iterator")?;
-        let method = self.alloc()?;
-        self.emit(Opcode::GetByVal, &[method, value, key]);
-        self.call_registers(iterator, method, Some(value), &[])?;
-        self.require_object(
-            iterator,
-            "Result of the Symbol.iterator method is not an object",
-        )?;
+        self.call_builtin(iterator, crate::class::BUILTIN_ITER_OPEN, &[value])?;
         self.get_id(next, iterator, "next")?;
         self.emit(Opcode::LoadFalse, &[done]);
-        self.release(mark);
         Ok((iterator, next, done))
     }
 
@@ -357,11 +339,8 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         self.emit(Opcode::LoadTrue, &[done]);
         let result = self.alloc()?;
-        self.call_registers(result, next, Some(iterator), &[])?;
-        self.require_object(result, "Iterator result is not an object")?;
-        let is_done = self.alloc()?;
-        self.get_id(is_done, result, "done")?;
-        self.ir.branch(Opcode::JTrue, &[is_done], after);
+        self.call_builtin(result, crate::class::BUILTIN_ITER_STEP, &[iterator, next])?;
+        self.ir.branch(Opcode::JFalse, &[result], after);
         if let Some(dst) = value_dst {
             self.get_id(dst, result, "value")?;
         }
@@ -373,25 +352,15 @@ impl<'a> Lower<'_, '_, 'a> {
 
     fn iterator_rest(&mut self, iterator: u8, next: u8, done: u8) -> Result<u8> {
         let array = self.alloc()?;
-        self.emit_u16(Opcode::NewArray, array, 0);
-        let top = self.ir.label();
-        let end = self.ir.label();
-        let mark = self.mark();
-        let result = self.alloc()?;
-        let temp = self.alloc()?;
-        self.ir.bind(top);
-        self.ir.branch(Opcode::JTrue, &[done], end);
+        let skip = self.ir.label();
+        let after = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[done], skip);
         self.emit(Opcode::LoadTrue, &[done]);
-        self.call_registers(result, next, Some(iterator), &[])?;
-        self.require_object(result, "Iterator result is not an object")?;
-        self.get_id(temp, result, "done")?;
-        self.ir.branch(Opcode::JTrue, &[temp], end);
-        self.get_id(temp, result, "value")?;
-        self.emit(Opcode::LoadFalse, &[done]);
-        self.emit(Opcode::ArrayPush, &[array, temp]);
-        self.ir.jump(top);
-        self.ir.bind(end);
-        self.release(mark);
+        self.call_builtin(array, crate::class::BUILTIN_ITER_REST, &[iterator, next])?;
+        self.ir.jump(after);
+        self.ir.bind(skip);
+        self.emit_u16(Opcode::NewArray, array, 0);
+        self.ir.bind(after);
         Ok(array)
     }
 
@@ -406,37 +375,13 @@ impl<'a> Lower<'_, '_, 'a> {
         // Mark done BEFORE invoking `.return()` so re-entrant closes cannot run twice.
         self.emit(Opcode::LoadTrue, &[done]);
         let mark = self.mark();
-        let close_start = self.ir.label();
-        let close_end = self.ir.label();
-        let close_catch = self.ir.label();
-        let close_exc = if suppress_errors {
-            Some(self.alloc()?)
+        let ign = self.alloc()?;
+        let bid = if suppress_errors {
+            crate::class::BUILTIN_ITER_CLOSE_SUPPRESS
         } else {
-            None
+            crate::class::BUILTIN_ITER_CLOSE
         };
-        if suppress_errors {
-            self.ir.bind(close_start);
-        }
-        let close_fn = self.alloc()?;
-        self.get_id(close_fn, iterator, "return")?;
-        self.branch_nullish(close_fn, close_end)?;
-        let tag = self.alloc()?;
-        let func_str = self.alloc()?;
-        let ok = self.ir.label();
-        self.emit(Opcode::TypeOf, &[tag, close_fn]);
-        self.string(func_str, "function");
-        self.ir.branch(Opcode::JStrictEq, &[tag, func_str], ok);
-        self.throw_error("TypeError", "Iterator return is not callable")?;
-        self.ir.bind(ok);
-        let closed = self.alloc()?;
-        self.call_registers(closed, close_fn, Some(iterator), &[])?;
-        self.require_object(closed, "Iterator return result is not an object")?;
-        self.ir.bind(close_end);
-        if let Some(exc) = close_exc {
-            self.ir.jump(skip);
-            self.ir.bind(close_catch);
-            self.ir.handler(close_start, close_end, close_catch, exc);
-        }
+        self.call_builtin(ign, bid, &[iterator])?;
         self.release(mark);
         self.ir.bind(skip);
         Ok(())
@@ -652,13 +597,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             AssignmentTarget::ObjectAssignmentTarget(p) => {
-                let not_nullish = self.ir.label();
-                let nullish = self.ir.label();
-                self.branch_nullish(value, nullish)?;
-                self.ir.jump(not_nullish);
-                self.ir.bind(nullish);
-                self.throw_internal_type_error("Cannot destructure property of undefined or null")?;
-                self.ir.bind(not_nullish);
+                self.check_not_nullish(value)?;
                 let spill_obj = self.is_resumable() && target_suspends(target);
                 let sm = self.spill_mark();
                 let val_slot = if spill_obj {

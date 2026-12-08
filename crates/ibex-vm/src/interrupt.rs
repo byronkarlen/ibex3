@@ -126,6 +126,7 @@ impl crate::vm::Vm {
     pub fn set_interrupt_handle(&mut self, handle: Option<InterruptHandle>) {
         self.interrupt_handle = handle;
         self.interrupted_abort = false;
+        self.refresh_fast_flags();
     }
 
     /// Borrow the currently attached [`InterruptHandle`], if any.

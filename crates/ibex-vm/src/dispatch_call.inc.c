@@ -46,38 +46,10 @@
         NEXT_AT(nip);
     }
 
-    OP_LABEL(OP_NEW_CLOSURE, new_closure) {
-        uint8_t dst = ip[1];
-        uint16_t fn_id = rd_u16(ip + 2);
-        uint8_t nuv = ip[4];
-        uint32_t sz = (24u + (uint32_t)nuv * 4u + 7u) & ~7u;
-        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + sz <= vm->nursery_end, 1)) {
-            uint32_t off = vm->nursery_ptr;
-            vm->nursery_ptr = off + sz;
-            uint8_t *p = cage + off;
-            uint64_t w0 = (uint64_t)(CELL_CLOSURE | ((uint32_t)nuv << 16)) | ((uint64_t)fn_id << 32);
-            uint64_t w1 = (uint64_t)vm->function_proto;
-            uint64_t w2 = ((uint64_t)vm->cur_module_id) << 32;
-            memcpy(p, &w0, 8);
-            memcpy(p + 8, &w1, 8);
-            memcpy(p + 16, &w2, 8);
-            if (__builtin_expect(nuv <= 2u, 1)) {
-                uint32_t *uvs = (uint32_t *)(p + 24);
-                if (nuv >= 1u) uvs[0] = SV_UNDEFINED;
-                if (nuv == 2u) uvs[1] = SV_UNDEFINED;
-            } else {
-                uint32_t *uvs = (uint32_t *)(p + 24);
-                for (uint8_t _i = 0; _i < nuv; _i++) uvs[_i] = SV_UNDEFINED;
-            }
-            regs[dst] = PTAG_OBJECT | (uint64_t)off;
-            NEXT_AT(ip + OP_LEN_NEW_CLOSURE);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_new_closure(vm, fn_id, nuv);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r;
-        NEXT_AT(ip + OP_LEN_NEW_CLOSURE);
-    }
+    OP_LABEL(OP_NEW_CLOSURE, new_closure) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE0, new_closure0) { sh_u32 = rd_u16(ip + 2); sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE8, new_closure8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE8; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE0_8, new_closure0_8) { sh_u32 = ip[2]; sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0_8; goto L_new_closure_body; }
 
     OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) {
         uint8_t cl_r = ip[1], idx = ip[2], val_r = ip[3];
@@ -167,10 +139,7 @@
             }
             if ((uint32_t)argc < nregs) fill_undef_regs(new_regs, argc, nregs);
         });
-        slow_callee = callee_v; slow_this = regs[base + 1];
-        slow_args = &regs[base + 2]; slow_argc = argc;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL;
-        goto L_call_native_slow;
+        CALL_NATIVE_SLOW(callee_v, regs[base + 1], &regs[base + 2], argc, dst, ip + OP_LEN_CALL);
     }
 
     OP_LABEL(OP_CONSTRUCT, construct) {
@@ -180,8 +149,7 @@
         if (__builtin_expect(ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT, dst, base, argc, &cnxt, &ccode), 1)) {
             FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
             if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
-                slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
-                goto L_call_aot_slow;
+                CALL_AOT_SLOW(cfm->aot_fn, cnxt, ccode);
             }
             fp = cnxt; regs = cnxt->regs; ics = cfm->ics;
             if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
@@ -228,10 +196,42 @@
                 regs[dst] = ETAG_TRUE;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
+        } else if (bid == 568u && argc >= 1u && !vm->gc_stress
+            && vm->obj_proto_enum_clean_epoch == vm->proto_epoch
+            && (regs[base] & PTAG_MASK) == PTAG_OBJECT) {
+            const uint8_t *fo = cage + (uint32_t)regs[base];
+            uint32_t fmeta, fproto;
+            memcpy(&fmeta, fo, 4); memcpy(&fproto, fo + 12, 4);
+            if ((fmeta & 0xffu) == CELL_OBJECT && (fproto == vm->object_proto || fproto == 0u)) {
+                uint64_t fk;
+                if (ibex_try_shape_keys_alloc(vm, cage, regs[base], &fk)) {
+                    regs[dst] = fk;
+                    NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                }
+            }
         } else if (bid == 402u && argc == 2u) {
             uint64_t pbr;
             if (__builtin_expect(ibex_try_private_brand_get(vm, cage, regs[base], regs[base + 1], &pbr), 1)) {
                 regs[dst] = pbr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == 576u && argc == 2u) {
+            uint64_t next_v = regs[base + 1];
+            if (__builtin_expect((next_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
+                uint64_t nhdr; memcpy(&nhdr, cage + (uint32_t)next_v, 8);
+                if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nhdr >> 32) == 409u, 1)) {
+                    uint64_t ires = ETAG_UNDEFINED;
+                    if (__builtin_expect(ibex_try_call_coll_fast(vm, cage, 409u, regs[base], NULL, 0u, &ires), 1)) {
+                        uint32_t done_sv; memcpy(&done_sv, cage + (uint32_t)ires + 20, 4);
+                        regs[dst] = (done_sv == SV_TRUE) ? ETAG_UNDEFINED : ires;
+                        NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                    }
+                }
+            }
+        } else if (bid == 581u && argc == 1u) {
+            uint64_t a = regs[base];
+            if (__builtin_expect((a != ETAG_UNDEFINED) & (a != ETAG_NULL), 1)) {
+                regs[dst] = ETAG_UNDEFINED;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
         }
@@ -241,26 +241,8 @@
         regs[dst] = r; NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
     }
 
-    OP_LABEL(OP_NEW_CLOSURE1, new_closure1) {
-        uint8_t dst = ip[1], uv_r = ip[4];
-        uint16_t fn_id = rd_u16(ip + 2);
-        uint32_t sv;
-        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 32u <= vm->nursery_end && pack_sv_noalloc(regs[uv_r], &sv), 1)) {
-            uint32_t off = vm->nursery_ptr;
-            vm->nursery_ptr = off + 32u;
-            uint8_t *p = cage + off;
-            uint64_t w0 = (uint64_t)(CELL_CLOSURE | (1u << 16)) | ((uint64_t)fn_id << 32);
-            uint64_t w1 = (uint64_t)vm->function_proto, w2 = ((uint64_t)vm->cur_module_id) << 32, w3 = (uint64_t)sv;
-            memcpy(p, &w0, 8); memcpy(p + 8, &w1, 8);
-            memcpy(p + 16, &w2, 8); memcpy(p + 24, &w3, 8);
-            regs[dst] = PTAG_OBJECT | (uint64_t)off;
-            NEXT_AT(ip + OP_LEN_NEW_CLOSURE1);
-        }
-        PREP_SLOW();
-        uint64_t r = ibex_slow_new_closure1(vm, fn_id, regs[uv_r]);
-        CHECK_SLOW_STATUS();
-        regs[dst] = r; NEXT_AT(ip + OP_LEN_NEW_CLOSURE1);
-    }
+    OP_LABEL(OP_NEW_CLOSURE1, new_closure1) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE1; goto L_new_closure1_body; }
+    OP_LABEL(OP_NEW_CLOSURE1_8, new_closure1_8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE1_8; goto L_new_closure1_body; }
 
     OP_LABEL(OP_CALL0, call0) {
         uint8_t dst = ip[1];
@@ -270,10 +252,7 @@
             else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
             else { fill_undef_regs(new_regs, 0, nregs); }
         });
-        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_args = NULL; slow_argc = 0u;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL0;
-        goto L_call_native_slow;
+        CALL_NATIVE_SLOW(callee_v, ETAG_UNDEFINED, NULL, 0u, dst, ip + OP_LEN_CALL0);
     }
 
     OP_LABEL(OP_CALL1, call1) {
@@ -283,10 +262,8 @@
             new_regs[0] = regs[ip[3]];
             if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
         });
-        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
-        goto L_call_native_slow;
+        uint64_t _ab[1] = { regs[ip[3]] };
+        CALL_NATIVE_SLOW(callee_v, ETAG_UNDEFINED, _ab, 1u, dst, ip + OP_LEN_CALL1);
     }
 
     OP_LABEL(OP_CALL2, call2) {
@@ -297,11 +274,8 @@
             new_regs[1] = regs[ip[4]];
             if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
         });
-        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
-        slow_args = slow_abuf; slow_argc = 2u;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL2;
-        goto L_call_native_slow;
+        uint64_t _ab[2] = { regs[ip[3]], regs[ip[4]] };
+        CALL_NATIVE_SLOW(callee_v, ETAG_UNDEFINED, _ab, 2u, dst, ip + OP_LEN_CALL2);
     }
 
     OP_LABEL(OP_CALL3, call3) {
@@ -311,33 +285,12 @@
             new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
             if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
         });
-        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
-        slow_args = slow_abuf; slow_argc = 3u;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL3;
-        goto L_call_native_slow;
+        uint64_t _ab[3] = { regs[ip[3]], regs[ip[4]], regs[ip[5]] };
+        CALL_NATIVE_SLOW(callee_v, ETAG_UNDEFINED, _ab, 3u, dst, ip + OP_LEN_CALL3);
     }
 
-    OP_LABEL(OP_CALL_PROP0, call_prop0) {
-        uint8_t dst = ip[1];
-        uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
-        if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[ip[5]], &callee_v), 0)) {
-            PREP_SLOW();
-            uint64_t ov_tmp = ov;
-            callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, rd_u16(ip + 3), &ics[ip[5]]);
-            ov = ov_tmp;
-            CHECK_SLOW_STATUS();
-        }
-        TRY_CALL_CLOSURE(callee_v, ov, ip + OP_LEN_CALL_PROP0, dst, OP_LEN_CALL_PROP0, 0u, 0, {
-            if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
-            else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
-            else { fill_undef_regs(new_regs, 0, nregs); }
-        });
-        slow_callee = callee_v; slow_this = ov;
-        slow_args = NULL; slow_argc = 0u;
-        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_PROP0;
-        goto L_call_native_slow;
-    }
+    OP_LABEL(OP_CALL_PROP0, call_prop0) { sh_u8 = ip[5]; goto L_call_prop0_body; }
+    OP_LABEL(OP_CALL_PROP0_8, call_prop0_8) { sh_u8 = ip[4]; goto L_call_prop0_body; }
 
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
         PREP_SLOW();
@@ -349,9 +302,12 @@
 
     OP_LABEL(OP_THROW, throw_op) { HANDLE_THROW(regs[ip[1]]); }
     OP_LABEL(OP_INSTANCE_OF, instanceof_op) {
-        PREP_SLOW();
-        uint32_t r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
-        CHECK_SLOW_STATUS();
+        uint32_t r = 0u;
+        if (__builtin_expect(!ibex_rt_instanceof_fast(vm, cage, regs[ip[2]], regs[ip[3]], &r), 0)) {
+            PREP_SLOW();
+            r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
+            CHECK_SLOW_STATUS();
+        }
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_INSTANCE_OF);
     }

@@ -347,6 +347,10 @@ pub fn builtin_regexp_symbol_replace(
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.replace] requires an object"));
     }
+    // @ref LLP 0018.003#22-unified-utf-16--latin-1-streaming-fast-regexp-cratesibex-vmsrcregexp_fastrs--option-c1-only — streaming fast replace
+    if let Some(fast_res) = crate::regexp_fast::try_fast_regexp_replace(vm, rx, arg_s, arg_repl)? {
+        return Ok(fast_res);
+    }
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);
     let h_repl = scope.root(arg_repl);
@@ -515,6 +519,41 @@ pub fn builtin_regexp_symbol_split(
 ) -> Result<Value, Value> {
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.split] requires an object"));
+    }
+    if arg_s.is_string()
+        && (arg_lim.is_undefined()
+            || arg_lim
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 && n.trunc() == n))
+        && let Some(re_ptr) = crate::regexp_fast::is_plain_fast_regexp_for_split(vm, rx)
+    {
+        let limit = arg_lim.as_f64().map_or(u32::MAX as usize, |n| n as u32 as usize);
+        if limit == 0 {
+            let empty = alloc_array(vm, 0, ElementsKind::PackedValues)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            return Ok(Value::from_object(empty));
+        }
+        let cid = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra };
+        let compiled = vm.regexps.get(cid).unwrap().clone();
+        let saved = vm.push_root(arg_s);
+        let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let arr_root = vm.push_root(Value::from_object(arr));
+        let fast_ok = crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit);
+        match fast_ok {
+            Ok(true) => {
+                let out = vm.root_at(arr_root);
+                vm.pop_roots(saved);
+                return Ok(out);
+            }
+            Ok(false) => {
+                vm.pop_roots(saved);
+            }
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        }
     }
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);

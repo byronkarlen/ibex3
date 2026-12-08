@@ -73,8 +73,14 @@
 #define FLAG_TA_AUTO_LEN    (1u << 15)
 #define FLAG_TWO_BYTE       (1u << 10)
 #define FLAG_IMMUTABLE_PROTO (1u << 10)
+#define FLAG_EXTERNAL       (1u << 11)
+#define FLAG_HOST_ARENA     (1u << 12)
 #define FLAG_COW            (1u << 13)
 #define FLAG_REMEMBERED     (1u << 14)
+#define FLAG_FN_NAME_DELETED (1u << 13)
+#define FLAG_FN_LENGTH_DELETED (1u << 15)
+#define IBEX_TEMPLATE_END   65536u
+#define IBEX_MAX_STRING_LEN 0x1fffffffu
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
 #define PIC_EMPTY           0u
@@ -94,6 +100,11 @@
 #define PIC_TA_BUFFER       14u
 #define PIC_AB_BYTE_LEN     15u
 #define PIC_ARRAY_LEN_PUT   16u
+#define PIC_ADD_OVERFLOW    17u
+#define PIC_DICT_INLINE     18u
+#define PIC_DICT_OVERFLOW   19u
+#define PIC_FN_NAME         20u
+#define PIC_DICT_ABSENT     21u
 
 #define SYNTH_SHAPE_STRING  0xffffff01u
 #define SYNTH_SHAPE_ARRAY   0xffffff02u
@@ -105,6 +116,9 @@
 #define SYNTH_SHAPE_TYPED_ARRAY 0xffffff08u
 #define SYNTH_SHAPE_ARRAY_BUFFER 0xffffff09u
 #define SYNTH_SHAPE_WEAKMAP 0xffffff0au
+#define SYNTH_SHAPE_NUMBER  0xffffff0bu
+#define FN_PROPS_SHAPE_BIT  0x80000000u
+#define FN_NAME_EMPTY       0xfffffffeu
 
 /* Dispatch statuses */
 #define DISPATCH_OK         0
@@ -114,10 +128,20 @@
 #define DISPATCH_VERIFY_ERR 4
 
 /* AOT ABI constants (exact lockstep with crates/ibex-vm/src/abi.rs) */
-#define IBEX_AOT_ABI_VERSION 2u
+#define IBEX_AOT_ABI_VERSION 6u
+#define VM_FLAG_MATH_PRISTINE_LOCKED (1u << 0)
+#define VM_FLAG_FAST_DIRECT_OK       (1u << 1)
 #define FUNC_FLAG_CLASS_CTOR 1u
 #define FUNC_FLAG_NEEDS_ARGC 2u
+#define FUNC_FLAG_HAS_SPEC_LENGTH (1u << 4)
+#define FUNC_FLAG_CTOR_CAP_SHIFT 5u
+#define FUNC_SPEC_LENGTH_SHIFT 8u
 #define IBEX_AOT_MAX_DEPTH   256u
+
+static inline uint32_t ctor_inline_cap_from_flags(uint16_t flags) {
+    static const uint16_t k_caps[4] = { 8u, 12u, 16u, 24u };
+    return (uint32_t)k_caps[(flags >> FUNC_FLAG_CTOR_CAP_SHIFT) & 3u];
+}
 
 /* External Pointer Table constants & entry (exact lockstep with crates/ibex-heap/src/ept.rs) */
 #define EPT_KIND_EMPTY      0u
@@ -155,10 +179,19 @@ typedef struct __attribute__((aligned(64))) {
 
 typedef struct {
     uint32_t shape_id;
+    uint32_t key_hash;
     uint32_t key_str;
-    uint32_t slot_kind;
-    uint32_t new_shape_id;
+    uint32_t aux_u32;
+    uint32_t slot;
+    uint32_t kind_epoch;
 } ByValEntry;
+
+typedef struct {
+    uint32_t shape_id;
+    uint32_t aux_u32;
+    uint32_t slot;
+    uint32_t kind_epoch;
+} ObjLenEntry;
 
 typedef struct {
     uint32_t shape_id;
@@ -177,6 +210,47 @@ typedef struct {
 } RegExpFastEntry;
 
 typedef struct {
+    uint32_t shape_id;
+    uint32_t key_id;
+    uint32_t aux_u32;
+    uint32_t slot;
+    uint32_t kind_epoch;
+    uint32_t pad;
+} SymValEntry;
+
+typedef struct {
+    uint32_t shape_id;
+    uint16_t count;
+    uint16_t pad;
+    uint32_t atoms[16];
+} ShapeKeysEntry;
+
+typedef struct {
+    uint32_t shape_id;
+    uint16_t slot_count;
+    uint16_t flags;
+} ShapeAssignEntry;
+
+typedef struct {
+    uint32_t tgt_sh;
+    uint32_t src_sh;
+    uint32_t dst_sh;
+    uint16_t count;
+    uint8_t max_tgt_slot;
+    uint8_t max_src_slot;
+    uint8_t src_slots[12];
+    uint8_t tgt_slots[12];
+} AssignTransEntry;
+
+typedef struct {
+    uint32_t rhs_props_shape;
+    uint32_t proto_epoch;
+    uint16_t proto_slot;
+    uint16_t flags;
+    uint32_t pad;
+} InstanceOfEntry;
+
+typedef struct {
     const uint8_t *code;
     Pic4 *ics;
     const double *consts;
@@ -187,7 +261,7 @@ typedef struct {
     uint16_t num_ics;
     uint16_t flags;
     uint16_t pad0;
-    uint32_t pad1;
+    uint32_t name_str_id;
 } FuncExecMeta;
 
 typedef struct {
@@ -298,13 +372,33 @@ struct VmState {
     uint32_t weakmap_proto;
     uint32_t empty_str;
     uint32_t null_proto_shape_id;
-    uint32_t pad2;
-    uint32_t obj_len_shapes[4];
-    uint32_t obj_len_slots[4];
+    uint32_t vm_fast_flags;
+    ObjLenEntry *obj_len_cache;
+    MegaGetEntry *mega_put;
+    uint32_t *ept_used_lens;
+    uint32_t ept_used_len_count;
+    uint32_t array_proto_clean_epoch;
     const EptEntry *ept_entries;
     const EptEntry *arena_ept_entries;
     uint32_t ept_len;
     uint32_t arena_ept_len;
+    uint32_t math_obj;
+    uint32_t dict_epoch;
+    SymValEntry *sym_val_get;
+    SymValEntry *sym_val_put;
+    const ShapeKeysEntry *shape_keys_cache;
+    const ShapeAssignEntry *shape_assign_cache;
+    const uint32_t *atom_cells;
+    uint32_t atom_cells_len;
+    uint32_t sym_iterator_id;
+    uint32_t array_values_fn;
+    uint32_t obj_proto_assign_clean_epoch;
+    uint32_t array_species_clean_epoch;
+    uint32_t dict_absent_epoch;
+    const AssignTransEntry *assign_trans_cache;
+    uint32_t obj_proto_enum_clean_epoch;
+    uint32_t pad5;
+    const InstanceOfEntry *instanceof_cache;
 };
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
@@ -312,10 +406,16 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "ibex3 fast paths assu
 #endif
 _Static_assert(sizeof(PicEntry) == 16, "PicEntry size mismatch");
 _Static_assert(sizeof(Pic4) == 64, "Pic4 size mismatch");
-_Static_assert(sizeof(ByValEntry) == 16, "ByValEntry size mismatch");
+_Static_assert(sizeof(ByValEntry) == 24, "ByValEntry size mismatch");
+_Static_assert(sizeof(ObjLenEntry) == 16, "ObjLenEntry size mismatch");
 _Static_assert(sizeof(MegaGetEntry) == 24, "MegaGetEntry size mismatch");
 _Static_assert(sizeof(RegExpFastEntry) == 24, "RegExpFastEntry size mismatch");
 _Static_assert(sizeof(PrivBrandEntry) == 16, "PrivBrandEntry size mismatch");
+_Static_assert(sizeof(SymValEntry) == 24, "SymValEntry size mismatch");
+_Static_assert(sizeof(ShapeKeysEntry) == 72, "ShapeKeysEntry size mismatch");
+_Static_assert(sizeof(ShapeAssignEntry) == 8, "ShapeAssignEntry size mismatch");
+_Static_assert(sizeof(AssignTransEntry) == 40, "AssignTransEntry size mismatch");
+_Static_assert(sizeof(InstanceOfEntry) == 16, "InstanceOfEntry size mismatch");
 #if UINTPTR_MAX == UINT64_MAX
 _Static_assert(sizeof(FuncExecMeta) == 48, "FuncExecMeta size mismatch");
 _Static_assert(offsetof(FuncExecMeta, aot_fn) == 24, "FuncExecMeta aot_fn offset mismatch");
@@ -324,6 +424,10 @@ _Static_assert(sizeof(ArrTmplEntry) == 24, "ArrTmplEntry size mismatch");
 _Static_assert(sizeof(CallFrame) == 64, "CallFrame size mismatch");
 _Static_assert(offsetof(VmState, aot_depth) == 292, "VmState aot_depth offset mismatch");
 _Static_assert(offsetof(VmState, cur_module_id) == 296, "VmState cur_module_id offset mismatch");
+_Static_assert(offsetof(VmState, vm_fast_flags) == 468, "VmState vm_fast_flags offset mismatch");
+_Static_assert(offsetof(VmState, math_obj) == 528, "VmState math_obj offset mismatch");
+_Static_assert(offsetof(VmState, sym_val_get) == 536, "VmState sym_val_get offset mismatch");
+_Static_assert(sizeof(VmState) == 624, "VmState size mismatch");
 #endif
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -375,14 +479,32 @@ extern int32_t ibex_slow_store_cell(VmState *vm, uint64_t cell, uint64_t val) IB
 extern uint32_t ibex_slow_box_double(VmState *vm, double val) IBEX_COLD;
 extern const uint8_t *ibex_slow_verify_fn(VmState *vm, uint32_t fn_id) IBEX_COLD;
 extern uint64_t ibex_slow_call_native(VmState *vm, uint64_t callee, uint64_t this_val, const uint64_t *args, uint32_t argc) IBEX_COLD;
-extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
+extern int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint32_t *budget_io, uint64_t *out_res);
 extern int ibex_try_private_brand_get(const VmState *vm, const uint8_t *cage, uint64_t brand_v, uint64_t target_v, uint64_t *out_val);
 extern uint64_t ibex_slow_construct(VmState *vm, uint64_t callee, const uint64_t *args, uint32_t argc) IBEX_COLD;
 extern uint64_t ibex_slow_call_builtin(VmState *vm, uint32_t builtin_id, const uint64_t *args, uint32_t argc) IBEX_COLD;
+/* Shared C fast-path IC / ByVal / length / string helpers (dispatch_ic.c). */
+extern int ibex_rt_mega_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t sh, uint16_t atom_id, uint64_t *out_val);
+extern int ibex_rt_mega_get_own(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t sh, uint16_t atom_id, uint64_t *out_val);
+extern int ibex_rt_mega_put(VmState *vm, uint8_t *cage, uint32_t obj_off, uint32_t meta, uint32_t sh, uint16_t atom_id, uint64_t vv);
+extern int ibex_rt_by_val_get(VmState *vm, uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t sh, uint32_t kptr, uint64_t *out_val);
+extern int ibex_rt_by_val_put(VmState *vm, uint8_t *cage, uint32_t obj_off, uint32_t meta, uint32_t sh, uint32_t kptr, uint64_t vv);
+extern int ibex_rt_by_val_has_own(VmState *vm, uint8_t *cage, uint32_t sh, uint32_t kptr, uint64_t *out_val);
+extern int ibex_rt_sym_val_get(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint32_t sh, uint32_t sym_key, uint64_t *out_val);
+extern int ibex_rt_sym_val_put(VmState *vm, uint8_t *cage, uint32_t obj_off, uint32_t meta, uint32_t sh, uint32_t sym_key, uint64_t vv);
+extern int ibex_rt_obj_get_length(const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint64_t *out_val);
+extern int ibex_try_shape_keys_alloc(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t *out_res);
+extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *args, uint32_t argc, uint64_t *out_res);
+extern int ibex_rt_str_concat_fast(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint64_t *out_val);
+extern int ibex_rt_define_own_by_id(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t vv, const Pic4 *pic);
+extern int32_t ibex_slow_define_own_by_id(VmState *vm, uint64_t obj, uint64_t val, uint32_t mod_str_id, Pic4 *pic) IBEX_COLD;
 extern const uint8_t *ibex_slow_throw(VmState *vm, uint64_t exc) IBEX_COLD;
 extern uint32_t ibex_slow_find_handler_in_frame(VmState *vm, uint32_t fn_id, uint32_t bc_pc, uint32_t *out_exc_reg) IBEX_COLD;
 extern int32_t ibex_slow_stack_overflow(VmState *vm) IBEX_COLD;
+extern int32_t ibex_slow_stack_overflow_aot(VmState *vm, uint32_t fn_id, uint32_t extra_depth) IBEX_COLD;
 extern int32_t ibex_aot_dispatch_interpreted(VmState *vm, CallFrame *nxt, uint32_t fn_id, uint64_t *out_ret) IBEX_COLD;
+extern int32_t ibex_aot_dispatch_interpreted_c(VmState *vm, CallFrame *nxt, uint32_t fn_id, uint64_t *out_ret);
+extern int32_t ibex_aot_try_fn_call_fast(VmState *vm, CallFrame *fp, const uint8_t *ret_ip, Pic4 *ics, uint8_t dst, uint64_t target, const uint64_t *call_args, uint32_t call_argc, int is_apply, uint64_t *out_ret);
 extern int32_t ibex_aot_main(
     const uint8_t *ibc_ptr,
     size_t ibc_len,
@@ -781,6 +903,7 @@ IBEX_ALWAYS_INLINE uint32_t inline_str_strict_eq(VmState *vm, const uint8_t *cag
 }
 
 IBEX_ALWAYS_INLINE uint32_t inline_truthy(VmState *vm, const uint8_t *cage, uint64_t v) {
+    if (v >= PTAG_OBJECT) return 1u;
     if (v < FIRST_TAG_BITS) {
         double d = u64_to_f64(v);
         return (d != 0.0 && d == d) ? 1u : 0u;
@@ -792,6 +915,7 @@ IBEX_ALWAYS_INLINE uint32_t inline_truthy(VmState *vm, const uint8_t *cage, uint
         memcpy(&len, cage + (uint32_t)v + 4, 4);
         return len != 0u;
     }
+    if (__builtin_expect((v & PTAG_MASK) != PTAG_BIGINT, 1)) return 1u;
     return ibex_slow_to_bool(vm, v);
 }
 
@@ -811,81 +935,6 @@ IBEX_ALWAYS_INLINE uint64_t inline_typeof_val(const VmState *vm, const uint8_t *
     else if ((v & PTAG_MASK) == PTAG_BIGINT) sid = vm->typeof_strs[6];
     else sid = vm->typeof_strs[1];
     return PTAG_STRING | (uint64_t)sid;
-}
-
-IBEX_ALWAYS_INLINE int inline_short_ascii_concat(
-    VmState *vm,
-    uint8_t *cage,
-    uint64_t a,
-    uint64_t b,
-    uint64_t *out_val
-) {
-    if (!(((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING) & !vm->gc_stress)) {
-        return 0;
-    }
-    const uint8_t *pa = cage + (uint32_t)a;
-    const uint8_t *pb = cage + (uint32_t)b;
-    uint64_t ha, hb;
-    memcpy(&ha, pa, 8);
-    memcpy(&hb, pb, 8);
-    uint32_t ma = (uint32_t)ha, mb = (uint32_t)hb;
-    const uint8_t *sa, *sb;
-    uint32_t ua, ub, ba, bb;
-    if (!str_raw_view(vm, cage, pa, ma, &sa, &ua, &ba) || !str_raw_view(vm, cage, pb, mb, &sb, &ub, &bb)) return 0;
-    if (__builtin_expect(ua == 0u, 0)) { *out_val = b; return 1; }
-    if (__builtin_expect(ub == 0u, 0)) { *out_val = a; return 1; }
-    uint32_t tb_a = ma & FLAG_TWO_BYTE;
-    uint32_t tb_b = mb & FLAG_TWO_BYTE;
-    uint32_t total_units = ua + ub;
-    if ((tb_a | tb_b) == 0u) {
-        if (total_units > 1024u) return 0;
-        uint32_t sz = (16u + total_units + 7u) & ~7u;
-        if (__builtin_expect(vm->nursery_ptr + sz > vm->nursery_end, 0)) return 0;
-        uint32_t off = vm->nursery_ptr;
-        vm->nursery_ptr = off + sz;
-        uint8_t *dst = cage + off;
-        uint64_t hdr0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)total_units << 32);
-        uint64_t hdr1 = (uint64_t)total_units << 32;
-        memcpy(dst, &hdr0, 8);
-        memcpy(dst + 8, &hdr1, 8);
-        uint8_t *out = dst + 16;
-        if (ba <= 8u && bb <= 8u) {
-            for (uint32_t _i = 0; _i < ba; _i++) out[_i] = sa[_i];
-            for (uint32_t _i = 0; _i < bb; _i++) out[ba + _i] = sb[_i];
-        } else {
-            memcpy(out, sa, ba);
-            memcpy(out + ba, sb, bb);
-        }
-        *out_val = PTAG_STRING | (uint64_t)off;
-        return 1;
-    }
-    if (total_units > 512u) return 0;
-    uint32_t total_bytes = total_units * 2u;
-    uint32_t sz = (16u + total_bytes + 7u) & ~7u;
-    if (__builtin_expect(vm->nursery_ptr + sz > vm->nursery_end, 0)) return 0;
-    uint32_t off = vm->nursery_ptr;
-    vm->nursery_ptr = off + sz;
-    uint8_t *dst = cage + off;
-    uint64_t hdr0 = (uint64_t)(CELL_STRING_INLINE | FLAG_TWO_BYTE) | ((uint64_t)total_units << 32);
-    uint64_t hdr1 = (uint64_t)total_bytes << 32;
-    memcpy(dst, &hdr0, 8);
-    memcpy(dst + 8, &hdr1, 8);
-    uint8_t *out = dst + 16;
-    if (tb_a) {
-        memcpy(out, sa, ba);
-    } else {
-        uint16_t *o16 = (uint16_t *)out;
-        for (uint32_t _i = 0; _i < ua; _i++) o16[_i] = (uint16_t)sa[_i];
-    }
-    uint8_t *out_b = out + ua * 2u;
-    if (tb_b) {
-        memcpy(out_b, sb, bb);
-    } else {
-        uint16_t *o16 = (uint16_t *)out_b;
-        for (uint32_t _i = 0; _i < ub; _i++) o16[_i] = (uint16_t)sb[_i];
-    }
-    *out_val = PTAG_STRING | (uint64_t)off;
-    return 1;
 }
 
 IBEX_ALWAYS_INLINE void fill_undef_regs(uint64_t *dst, uint32_t from, uint32_t to) {
@@ -976,6 +1025,22 @@ IBEX_ALWAYS_INLINE int inline_pic_get_synth_cell(
     } else if (kd == PIC_AB_BYTE_LEN) {
         *out_val = f64_to_u64((double)(uint32_t)(ohdr >> 32));
         return 1;
+    } else if (kd == PIC_FN_NAME) {
+        uint32_t meta = (uint32_t)ohdr;
+        if ((meta & 0xffu) == CELL_CLOSURE && (meta & FLAG_FN_NAME_DELETED) == 0u) {
+            uint32_t cl_mod, fn_id = (uint32_t)(ohdr >> 32);
+            memcpy(&cl_mod, obj + 20, 4);
+            if (cl_mod == vm->cur_module_id && fn_id < vm->num_funcs) {
+                uint32_t nid = vm->funcs[fn_id].name_str_id;
+                if (nid == FN_NAME_EMPTY) {
+                    if (vm->empty_str != 0u) { *out_val = PTAG_STRING | (uint64_t)vm->empty_str; return 1; }
+                } else if (nid < vm->num_mod_strings) {
+                    uint32_t s = vm->mod_strings[nid];
+                    if (s != 0u) { *out_val = PTAG_STRING | (uint64_t)s; return 1; }
+                }
+            }
+        }
+        return 0;
     }
     if (__builtin_expect((ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
         if (__builtin_expect(kd == PIC_PROTO_INLINE, 1)) {
@@ -1229,7 +1294,13 @@ IBEX_ALWAYS_INLINE int inline_ta_get(
     const uint8_t *dp = dp_rw;
     uint16_t tk = (uint16_t)(meta >> 16);
     double dv;
-    if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
+    // @ref LLP 0019.003#2-settled-design-post-5-seat-panel — hoist Float64Array alongside Uint8Array
+    if (__builtin_expect(tk == 8u, 1)) {
+        if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
+        memcpy(&dv, dp + (size_t)idx * 8u, 8);
+        *out_val = f64_to_u64(dv);
+        return 1;
+    } else if (__builtin_expect(tk == 0u || tk == 2u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
         dv = (double)dp[idx];
     } else if (tk == 4u) {
@@ -1255,11 +1326,6 @@ IBEX_ALWAYS_INLINE int inline_ta_get(
         if (__builtin_expect((uint64_t)idx * 4u + 4u > (uint64_t)avail_bytes, 0)) return 0;
         float fv; memcpy(&fv, dp + (size_t)idx * 4u, 4);
         *out_val = f64_to_u64((double)fv);
-        return 1;
-    } else if (tk == 8u) {
-        if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
-        memcpy(&dv, dp + (size_t)idx * 8u, 8);
-        *out_val = f64_to_u64(dv);
         return 1;
     } else {
         return 0;
@@ -1291,7 +1357,11 @@ IBEX_ALWAYS_INLINE int inline_ta_put(
     if (__builtin_expect(!ept_resolve_typed_array(vm, obj, &dp, &avail_bytes), 0)) return 0;
     uint16_t tk = (uint16_t)(meta >> 16);
     double dv = u64_to_f64(vv);
-    if (__builtin_expect(tk == 0u, 1)) {
+    if (__builtin_expect(tk == 8u, 1)) {
+        if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
+        memcpy(dp + (size_t)idx * 8u, &dv, 8);
+        return 1;
+    } else if (__builtin_expect(tk == 0u, 1)) {
         if (__builtin_expect(idx >= avail_bytes, 0)) return 0;
         dp[idx] = (uint8_t)js_to_i32(dv);
         return 1;
@@ -1338,10 +1408,6 @@ IBEX_ALWAYS_INLINE int inline_ta_put(
         float fv = (float)dv;
         memcpy(dp + (size_t)idx * 4u, &fv, 4);
         return 1;
-    } else if (tk == 8u) {
-        if (__builtin_expect((uint64_t)idx * 8u + 8u > (uint64_t)avail_bytes, 0)) return 0;
-        memcpy(dp + (size_t)idx * 8u, &dv, 8);
-        return 1;
     }
     return 0;
 }
@@ -1363,6 +1429,41 @@ static inline int str_key_eq_1b(
     return 0;
 }
 
+IBEX_ALWAYS_INLINE double ibex_math_round(double x) {
+    if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) return x;
+    if (x > 0.0 && x < 0.5) return 0.0;
+    if (x >= -0.5 && x < 0.0) return -0.0;
+    double f = floor(x);
+    return (x - f >= 0.5) ? (f + 1.0) : f;
+}
+
+IBEX_ALWAYS_INLINE double ibex_math_min(double a, double b) {
+    if (__builtin_expect(a != a || b != b, 0)) return NAN;
+    if (a == 0.0 && b == 0.0) {
+        uint64_t ua, ub; memcpy(&ua, &a, 8); memcpy(&ub, &b, 8);
+        return u64_to_f64(ua | ub);
+    }
+    return a < b ? a : b;
+}
+
+IBEX_ALWAYS_INLINE double ibex_math_max(double a, double b) {
+    if (__builtin_expect(a != a || b != b, 0)) return NAN;
+    if (a == 0.0 && b == 0.0) {
+        uint64_t ua, ub; memcpy(&ua, &a, 8); memcpy(&ub, &b, 8);
+        return u64_to_f64(ua & ub);
+    }
+    return a > b ? a : b;
+}
+
+IBEX_ALWAYS_INLINE double ibex_math_clz32(double x) {
+    uint32_t u = (uint32_t)js_to_i32(x);
+    return (double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u));
+}
+
+IBEX_ALWAYS_INLINE double ibex_math_imul(double a, double b) {
+    return (double)(int32_t)((uint32_t)js_to_i32(a) * (uint32_t)js_to_i32(b));
+}
+
 extern int ibex_try_call_coll_fast(
     VmState *vm,
     uint8_t *cage,
@@ -1371,6 +1472,13 @@ extern int ibex_try_call_coll_fast(
     const uint64_t *slow_args,
     uint32_t slow_argc,
     uint64_t *out_res
+);
+extern int ibex_rt_instanceof_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t lhs,
+    uint64_t rhs,
+    uint32_t *out_res
 );
 
 #endif

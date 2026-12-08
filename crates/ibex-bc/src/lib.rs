@@ -2,11 +2,13 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — .ibc wire format and lazy per-function verification
 
+pub(crate) mod compact;
 pub mod decode;
 pub mod disasm;
 pub mod format;
 pub mod manifest;
 pub mod opcode;
+pub(crate) mod pack;
 pub mod spec;
 pub mod verify;
 
@@ -14,10 +16,11 @@ pub use decode::{DecodeError, DecodedInst, DecodedOp, decode_all, decode_inst};
 pub use disasm::disassemble_module;
 pub use format::{
     Emitter, ExceptionHandler, FUNC_DEBUG_ENTRY_SIZE, FUNC_FLAG_ASYNC, FUNC_FLAG_CLASS_CTOR,
-    FUNC_FLAG_GENERATOR, FUNC_FLAG_HAS_SPEC_LENGTH, FUNC_FLAG_NEEDS_ARGC, FUNC_SPEC_LENGTH_SHIFT,
-    FuncBuild, FunctionMeta, IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_HAS_DEBUG, IbcHeader,
+    FUNC_FLAG_CTOR_CAP_MASK, FUNC_FLAG_CTOR_CAP_SHIFT, FUNC_FLAG_GENERATOR,
+    FUNC_FLAG_HAS_SPEC_LENGTH, FUNC_FLAG_NEEDS_ARGC, FUNC_SPEC_LENGTH_SHIFT, FuncBuild,
+    FunctionMeta, IBC_FLAG_DEBUG_FUNC_FILE, IBC_FLAG_FUNC_PACKAGES, IBC_FLAG_HAS_DEBUG, IbcHeader,
     LEGACY_FUNC_DEBUG_ENTRY_SIZE, LINE_ENTRY_SIZE, LineEntry, LiteralConst, ModuleBuilder,
-    ModuleView, StringEntry, fnv1a_str,
+    ModuleView, StringEntry, ctor_inline_cap_from_flags, encode_ctor_cap_flags, fnv1a_str,
 };
 pub use manifest::{
     CapManifest, IBC_FLAG_CAP_MANIFEST, PROFILE_ALL_KNOWN, PROFILE_CRYPTO, PROFILE_FETCH,
@@ -180,31 +183,29 @@ mod tests {
         let truncated = &bytes[..bytes.len() - 4];
         assert_eq!(verify_module_header(truncated).err().unwrap().kind, "debug.bounds");
 
-        // Legacy v1 debug image: IBC_FLAG_HAS_DEBUG without IBC_FLAG_DEBUG_FUNC_FILE
-        // uses 8-byte `(start, count)` per-function debug entries and falls back to module file.
-        let debug_off = view.debug_section_off().unwrap();
-        let mut legacy = bytes[..debug_off].to_vec();
-        legacy[6..8].copy_from_slice(&IBC_FLAG_HAS_DEBUG.to_le_bytes());
-        // Debug header: source_file_str (u32), num_entries = 3 (u32)
-        legacy.extend_from_slice(&bytes[debug_off..debug_off + 8]);
-        // Two 8-byte func entries: fn0=(0, 3), fn1=(3, 0)
-        legacy.extend_from_slice(&0u32.to_le_bytes());
-        legacy.extend_from_slice(&3u32.to_le_bytes());
-        legacy.extend_from_slice(&3u32.to_le_bytes());
-        legacy.extend_from_slice(&0u32.to_le_bytes());
-        // Copy the 3 LineEntry records from the 12-byte image
-        let orig_entries_off = debug_off + 8 + 2 * FUNC_DEBUG_ENTRY_SIZE;
-        legacy.extend_from_slice(&bytes[orig_entries_off..]);
-
-        let legacy_view = verify_module_header(&legacy).expect("valid legacy 8-byte v1 debug");
-        assert_eq!(legacy_view.func_debug_entry_size(), LEGACY_FUNC_DEBUG_ENTRY_SIZE);
-        assert_eq!(legacy_view.debug_source_file().as_deref(), Some("app.js"));
-        assert_eq!(legacy_view.debug_func_source_file(0).as_deref(), Some("app.js"));
-        assert_eq!(legacy_view.debug_func_source_file(1).as_deref(), Some("app.js"));
-        assert_eq!(legacy_view.lookup_line(0, pc0), Some((2, 5)));
-        assert_eq!(legacy_view.lookup_line(0, pc1), Some((4, 9)));
-        assert_eq!(legacy_view.lookup_line(0, pc2), Some((7, 3)));
-        assert_eq!(legacy_view.lookup_line(1, 0), None);
+        // Single-file module omits IBC_FLAG_DEBUG_FUNC_FILE automatically and falls back cleanly.
+        let mut single_mb = ModuleBuilder::new();
+        let sn = single_mb.intern_string("single");
+        let sfn = single_mb.add_function(FuncBuild {
+            name_str: sn,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: vec![Opcode::RetUndef as u8],
+            handlers: vec![],
+        });
+        single_mb.set_source_file("app.js");
+        single_mb.set_func_source_file(sfn, "app.js");
+        single_mb.set_func_line_table(sfn, vec![LineEntry { pc: 0, line: 3, col: 4 }]);
+        single_mb.set_entry(sfn as u32);
+        let single_bytes = single_mb.finish();
+        let single_view = verify_module_header(&single_bytes).expect("valid single-file v2 debug");
+        assert_eq!(single_view.header.flags & IBC_FLAG_DEBUG_FUNC_FILE, 0);
+        assert_eq!(single_view.debug_source_file().as_deref(), Some("app.js"));
+        assert_eq!(single_view.debug_func_source_file(0).as_deref(), Some("app.js"));
+        assert_eq!(single_view.lookup_line(0, 0), Some((3, 4)));
 
         // IBC_FLAG_DEBUG_FUNC_FILE without IBC_FLAG_HAS_DEBUG must be rejected.
         let mut bad_flags = bytes.clone();

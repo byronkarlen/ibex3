@@ -323,6 +323,63 @@ pub unsafe extern "C" fn ibex_slow_stack_overflow(state: *mut VmState) -> i32 {
     DISPATCH_THROW
 }
 
+/// Cold stack-overflow path for zero-frame direct numeric recursion (`LLP 0018.000`):
+/// temporarily materializes up to 64 synthetic recursive frames of `fn_id` above `vm->fp`
+/// (with `num_regs = 0` so GC root walking is 100% safe!) while capturing `RangeError.stack`,
+/// then restores `vm->fp` and `active_frames` cleanly before throwing.
+///
+/// @ref LLP 0018.000#22-private-non-allocating-overflow-sentinel-dispatch_stack_overflow--rangeerrorstack-parity — zero-frame RangeError.stack parity
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_stack_overflow_aot(
+    state: *mut VmState,
+    fn_id: u32,
+    extra_depth: u32,
+) -> i32 {
+    let vm = unsafe { &mut *((*state).vm_ptr as *mut Vm) };
+    vm.heap.nursery_ptr = vm.state.nursery_ptr;
+    let orig_fp = vm.state.fp;
+    let orig_active = vm.roots.active_frames;
+    let mut pushed = 0usize;
+    if !orig_fp.is_null() && !vm.state.frames_end.is_null() && orig_fp < vm.state.frames_end {
+        let avail = unsafe { vm.state.frames_end.offset_from(orig_fp) - 1 }.max(0) as usize;
+        pushed = (extra_depth as usize).min(avail).min(64);
+        if pushed > 0 {
+            let saved_ip = vm.state.cur_ip;
+            let mod_id = vm.state.cur_module_id;
+            let base_regs = unsafe { (*orig_fp).regs };
+            for k in 1..=pushed {
+                unsafe {
+                    let dst = orig_fp.add(k);
+                    *dst = crate::abi::CallFrame {
+                        saved_ip,
+                        saved_regs: core::ptr::null_mut(),
+                        saved_ics: core::ptr::null_mut(),
+                        regs: base_regs,
+                        closure: Value::UNDEFINED,
+                        this_val: Value::UNDEFINED,
+                        fn_id,
+                        num_regs: 0,
+                        dst_reg: 0,
+                        call_len: 0,
+                        argc: 0,
+                        mod_id,
+                    };
+                }
+            }
+            vm.state.fp = unsafe { orig_fp.add(pushed) };
+            vm.roots.active_frames = orig_active + pushed;
+        }
+    }
+    let err = vm.make_range_error("Maximum call stack size exceeded");
+    if pushed > 0 {
+        vm.state.fp = orig_fp;
+        vm.roots.active_frames = orig_active;
+    }
+    vm.record_throw(err);
+    DISPATCH_THROW
+}
+
 /// Invoke an interpreted `.ibc` callee from an AOT-compiled caller, establishing an
 /// `entry_fp = nxt` boundary so `L_ret` and `ibex_slow_throw` stop cleanly at the AOT caller.
 ///

@@ -11,6 +11,11 @@ use ibex_heap::{
 use ibex_value::{HeapPtr32, Value};
 use std::collections::HashMap;
 
+/// Maximum supported JS string length in UTF-16 code units (`2^28`, preventing `u32` truncation).
+///
+/// @ref LLP 0018.002#23-dead-string-concat-length-peephole-m-alloc-concat — MAX_STRING_LEN bound
+pub const MAX_STRING_LEN: usize = 1 << 28;
+
 /// Fast FNV-1a 32-bit hash matching `ibex_bc::format::fnv1a_str`.
 #[inline]
 pub fn fnv1a_bytes(bytes: &[u8]) -> u32 {

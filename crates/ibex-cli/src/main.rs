@@ -35,7 +35,7 @@ const EXIT_OOM: i32 = 5;
 const EXIT_CAP_DENIED: i32 = 6;
 
 fn usage() -> &'static str {
-    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--web] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
+    "Usage: ibex3 [--print-result] [--print-boot-ms] [--print-fuel] [--stats] [--stats-detail] [--json] [--describe] [--no-lockdown] [--allow-eval] [--web-core] [--web] [--fuel <n>] [--timeout-ms <ms>] [--max-heap-mb <n>] [--now-ms <i64>] [--seed <u64>] [--tz <minutes>] [--load-snapshot <file.ibs>] [--save-snapshot <file.ibs>] [--call <globalFn>] [--cpu-profile <out.cpuprofile>] [--fuel-profile <out.folded>] [--pgo-feedback <out.pgo>] [--heap-snapshot <out.heapsnapshot>] [<file.ibc> | -]"
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -66,6 +66,8 @@ struct CliOptions {
     cpu_profile: Option<String>,
     #[cfg(feature = "inspect")]
     fuel_profile: Option<String>,
+    #[cfg(feature = "inspect")]
+    pgo_feedback: Option<String>,
     #[cfg(feature = "inspect")]
     heap_snapshot: Option<String>,
 }
@@ -246,6 +248,19 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 opts.fuel_profile = Some(raw.to_string());
             }
             #[cfg(feature = "inspect")]
+            "--pgo-feedback" => {
+                opts.pgo_feedback =
+                    Some(take_flag_value("--pgo-feedback", args, &mut i)?.to_string());
+            }
+            #[cfg(feature = "inspect")]
+            a if a.starts_with("--pgo-feedback=") => {
+                let raw = &a["--pgo-feedback=".len()..];
+                if raw.is_empty() {
+                    return Err("--pgo-feedback requires an output file path".to_string());
+                }
+                opts.pgo_feedback = Some(raw.to_string());
+            }
+            #[cfg(feature = "inspect")]
             "--heap-snapshot" => {
                 opts.heap_snapshot =
                     Some(take_flag_value("--heap-snapshot", args, &mut i)?.to_string());
@@ -259,7 +274,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 opts.heap_snapshot = Some(raw.to_string());
             }
             #[cfg(not(feature = "inspect"))]
-            flag @ ("--cpu-profile" | "--fuel-profile" | "--heap-snapshot") => {
+            flag @ ("--cpu-profile" | "--fuel-profile" | "--pgo-feedback" | "--heap-snapshot") => {
                 return Err(format!(
                     "{flag} requires building ibex3 with `--features inspect`"
                 ));
@@ -267,6 +282,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             #[cfg(not(feature = "inspect"))]
             a if a.starts_with("--cpu-profile=")
                 || a.starts_with("--fuel-profile=")
+                || a.starts_with("--pgo-feedback=")
                 || a.starts_with("--heap-snapshot=") =>
             {
                 let flag = a.split('=').next().unwrap_or(a);
@@ -496,6 +512,8 @@ fn main() {
         #[cfg(feature = "inspect")]
         fuel_profile,
         #[cfg(feature = "inspect")]
+        pgo_feedback,
+        #[cfg(feature = "inspect")]
         heap_snapshot,
     } = opts;
 
@@ -652,12 +670,13 @@ fn main() {
 
     #[cfg(feature = "inspect")]
     {
-        if cpu_profile.is_some() || fuel_profile.is_some() {
+        if cpu_profile.is_some() || fuel_profile.is_some() || pgo_feedback.is_some() {
             ibex_inspect::Profiler::attach(
                 &mut vm,
                 ibex_inspect::ProfilerConfig {
                     record_cpu: cpu_profile.is_some(),
-                    record_fuel: fuel_profile.is_some(),
+                    record_fuel: fuel_profile.is_some() || pgo_feedback.is_some(),
+                    record_calls: pgo_feedback.is_some(),
                     ..ibex_inspect::ProfilerConfig::default()
                 },
             );
@@ -772,6 +791,17 @@ fn main() {
             {
                 if !json_output {
                     eprintln!("ibex3: failed to write fuel profile {fuel_path}: {e}");
+                }
+                exit_code = EXIT_USAGE_OR_IO;
+            }
+            if let Some(ref pgo_path) = pgo_feedback
+                && let Err(e) = fs::File::create(pgo_path).and_then(|mut f| {
+                    vm.write_pgo_ic_feedback(&mut f)?;
+                    prof.write_pgo_call_feedback(&mut f)
+                })
+            {
+                if !json_output {
+                    eprintln!("ibex3: failed to write PGO feedback {pgo_path}: {e}");
                 }
                 exit_code = EXIT_USAGE_OR_IO;
             }

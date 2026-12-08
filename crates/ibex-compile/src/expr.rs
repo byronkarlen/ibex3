@@ -22,23 +22,65 @@ impl<'a> Lower<'_, '_, 'a> {
         let Expression::Identifier(id) = callee else {
             return Ok(false);
         };
-        let Some(&function) = self
-            .analysis
-            .symbol(id)
-            .and_then(|s| self.analysis.facts.inline.get(&s))
-        else {
+        let Some(sym) = self.analysis.symbol(id) else {
             return Ok(false);
         };
+        let Some(&function) = self.analysis.facts.inline.get(&sym) else {
+            return Ok(false);
+        };
+        if let Some(&(owner_fn, min_pos)) = self.analysis.facts.inline_after.get(&sym)
+            && (self.id != owner_fn || id.span.start < min_pos)
+        {
+            return Ok(false);
+        }
         let unit = self.analysis.functions[function as usize];
         let params = unit.params().unwrap();
-        if self.next_reg as usize + arguments.len().max(params.items.len()) + 24 > 256 {
+        if self.next_reg as usize + arguments.len().max(params.items.len()) + 32 > 256 {
             return Ok(false);
         }
         let mark = self.mark();
         let mut values = Vec::new();
         // All arguments, including unused extras, must run before the inlined body.
-        for argument in arguments {
-            values.push(self.expr(argument.to_expression())?);
+        // Avoid redundant `Mov` copies for non-cell, non-TDZ locals/bindings that are not
+        // mutated by any later argument (keeps loop-invariant arrays/scalars directly usable
+        // by `loop_cfg` and saves 4 `Mov`s per inlined call in the interpreter!).
+        let rest_start_spans: Vec<u32> = arguments
+            .iter()
+            .map(|a| a.to_expression().span().start)
+            .collect();
+        let last_arg_end = arguments
+            .last()
+            .map_or(0, |a| a.to_expression().span().end);
+        for (idx, argument) in arguments.iter().enumerate() {
+            let arg_expr = argument.to_expression();
+            let direct_reg = if let Expression::Identifier(arg_id) = arg_expr.without_parentheses()
+                && let Some(sym) = self.analysis.symbol(arg_id)
+                && !self.analysis.is_cell(sym)
+                && !self.analysis.needs_tdz(sym)
+                && let Some(reg) = self
+                    .bindings
+                    .get(&sym)
+                    .copied()
+                    .or_else(|| self.locals.get(&sym).copied())
+            {
+                let mutated_later = if idx + 1 < arguments.len() {
+                    let later_start = rest_start_spans[idx + 1];
+                    self.analysis.writes.get(&sym).is_some_and(|ws| {
+                        ws.iter()
+                            .any(|w| w.start >= later_start && w.end <= last_arg_end)
+                    })
+                } else {
+                    false
+                };
+                if !mutated_later { Some(reg) } else { None }
+            } else {
+                None
+            };
+            if let Some(reg) = direct_reg {
+                values.push(reg);
+            } else {
+                values.push(self.expr(arg_expr)?);
+            }
         }
         let saved_numbers = self.numbers.clone();
         let mut saved_bindings = Vec::new();
@@ -63,7 +105,71 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             saved_bindings.push((symbol, self.bindings.insert(symbol, value)));
         }
-        self.expr_into(self.analysis.facts.returns[function as usize].unwrap(), dst)?;
+        if let Some(ret_expr) = self.analysis.facts.returns[function as usize] {
+            self.expr_into(ret_expr, dst)?;
+        } else {
+            // @ref LLP 0019.001#2-settled-design-post-5-seat-panel — lower small early-return leaf body
+            let stmts = match unit {
+                crate::scope::Unit::Function(func) => &func.body.as_ref().unwrap().statements,
+                crate::scope::Unit::Arrow(arrow) => match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(b) => &b.statements,
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            };
+            let exit_label = self.ir.label();
+            let mut used_exit = false;
+            for stmt in stmts {
+                match stmt {
+                    Statement::VariableDeclaration(decl) => {
+                        for d in &decl.declarations {
+                            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                                unreachable!()
+                            };
+                            let sym = id.symbol_id.get().unwrap();
+                            let init = d.init.as_ref().unwrap();
+                            let local_reg = self.alloc()?;
+                            let init_mark = self.mark();
+                            self.expr_into(init, local_reg)?;
+                            self.release(init_mark);
+                            if opt::is_number(init, self.analysis, &self.numbers) {
+                                self.numbers.insert(sym);
+                            }
+                            saved_bindings.push((sym, self.bindings.insert(sym, local_reg)));
+                        }
+                    }
+                    Statement::IfStatement(ifs) => {
+                        let skip = self.ir.label();
+                        let cond_mark = self.mark();
+                        self.branch_condition(&ifs.test, skip, false)?;
+                        self.release(cond_mark);
+                        let ret_expr = crate::facts::extract_single_return(&ifs.consequent).unwrap();
+                        let ret_mark = self.mark();
+                        self.expr_into(ret_expr, dst)?;
+                        self.release(ret_mark);
+                        self.ir.jump(exit_label);
+                        used_exit = true;
+                        self.ir.bind(skip);
+                        if let Some(alt) = &ifs.alternate {
+                            let alt_expr = crate::facts::extract_single_return(alt).unwrap();
+                            let alt_mark = self.mark();
+                            self.expr_into(alt_expr, dst)?;
+                            self.release(alt_mark);
+                            self.ir.jump(exit_label);
+                        }
+                    }
+                    Statement::ReturnStatement(ret) => {
+                        let ret_mark = self.mark();
+                        self.expr_into(ret.argument.as_ref().unwrap(), dst)?;
+                        self.release(ret_mark);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            if used_exit {
+                self.ir.bind(exit_label);
+            }
+        }
         for (symbol, previous) in saved_bindings.into_iter().rev() {
             if let Some(reg) = previous {
                 self.bindings.insert(symbol, reg);
@@ -107,17 +213,20 @@ impl<'a> Lower<'_, '_, 'a> {
                     numeric,
                 )?;
             }
-            Expression::UpdateExpression(e)
+            Expression::UpdateExpression(e) => {
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &e.argument
                     && let Some(symbol) = self.analysis.symbol(id)
                     && self.numbers.contains(&symbol)
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
                     && !self.analysis.scoping.symbol_flags(symbol).is_const_variable()
-                    && let Some(&local) = self.locals.get(&symbol) =>
-            {
-                let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
-                self.emit(Opcode::AddI8N, &[local, local, delta as u8]);
+                    && let Some(&local) = self.locals.get(&symbol)
+                {
+                    let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
+                    self.emit(Opcode::AddI8N, &[local, local, delta as u8]);
+                } else {
+                    self.update_inner(e, None)?;
+                }
             }
             _ => {
                 self.expr(expression)?;
@@ -224,6 +333,21 @@ impl<'a> Lower<'_, '_, 'a> {
                 if matches!(e.object, Expression::Super(_)) {
                     let key = Key::Id(self.atom(e.property.name.as_str())?);
                     self.emit_super_get(dst, &key)?;
+                } else if !e.optional
+                    && e.property.name == "length"
+                    && let Expression::Identifier(id) = &e.object
+                    && id.name == "arguments"
+                    && self.analysis.symbol(id).is_none()
+                    && matches!(
+                        self.analysis.facts.arguments_mode.get(&self.id),
+                        Some(
+                            crate::facts::ArgumentsMode::LengthOnly
+                                | crate::facts::ArgumentsMode::NumericIndexOnly
+                        )
+                    )
+                {
+                    self.needs_argc = true;
+                    self.emit(Opcode::LoadArgCount, &[dst]);
                 } else {
                     let obj = self.expr(&e.object)?;
                     self.get_id(dst, obj, e.property.name.as_str())?;
@@ -752,13 +876,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let place = self.place(&expression.left)?;
         match place {
             Place::Property(obj, Key::Register(key_reg)) => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(obj, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.check_not_nullish(obj)?;
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(Key::Register(key_reg)) => {
@@ -799,16 +917,14 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     pub fn update(&mut self, expression: &UpdateExpression<'a>, dst: u8) -> Result<()> {
+        self.update_inner(expression, Some(dst))
+    }
+
+    fn update_inner(&mut self, expression: &UpdateExpression<'a>, dst: Option<u8>) -> Result<()> {
         let place = self.simple_place(&expression.argument)?;
         match place {
             Place::Property(obj, Key::Register(key_reg)) => {
-                let ok = self.ir.label();
-                let bad = self.ir.label();
-                self.branch_nullish(obj, bad)?;
-                self.ir.jump(ok);
-                self.ir.bind(bad);
-                self.throw_internal_type_error("Cannot read properties of null or undefined")?;
-                self.ir.bind(ok);
+                self.check_not_nullish(obj)?;
                 self.call_builtin(key_reg, 549, &[key_reg])?;
             }
             Place::SuperProperty(Key::Register(key_reg)) => {
@@ -832,7 +948,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::AddI8N, &[value, old, delta as u8]);
         } else {
             let d_reg = self.alloc()?;
-            if !expression.prefix {
+            if !expression.prefix && dst.is_some() {
                 self.number(d_reg, 0.0)?;
                 self.call_builtin(old, 550, &[old, d_reg])?;
             }
@@ -840,7 +956,9 @@ impl<'a> Lower<'_, '_, 'a> {
             self.call_builtin(value, 550, &[old, d_reg])?;
         }
         self.store_place(&place, value)?;
-        self.mov(dst, if expression.prefix { value } else { old });
+        if let Some(dst) = dst {
+            self.mov(dst, if expression.prefix { value } else { old });
+        }
         Ok(())
     }
 

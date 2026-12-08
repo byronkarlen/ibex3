@@ -160,10 +160,15 @@ pub struct Vm {
     pub regexps: RegExpCache,
     pub symbols: SymbolTable,
     pub state: StateBox,
-    pub by_val_get: Box<[ByValEntry; 256]>,
-    pub by_val_put: Box<[ByValEntry; 256]>,
-    pub mega_get: Box<[crate::abi::MegaGetEntry; 1024]>,
+    pub by_val_get: Box<[ByValEntry; crate::ic_cache::BY_VAL_GET_LEN]>,
+    pub by_val_put: Box<[ByValEntry; crate::ic_cache::BY_VAL_PUT_LEN]>,
+    pub mega_get: Box<[crate::abi::MegaGetEntry; crate::ic_cache::MEGA_GET_LEN]>,
+    pub mega_put: Box<[crate::abi::MegaGetEntry; crate::ic_cache::MEGA_PUT_LEN]>,
+    pub obj_len_cache: Box<[crate::abi::ObjLenEntry; crate::ic_cache::OBJ_LEN_CACHE_LEN]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
+    pub(crate) ext_caches: Box<crate::ic_cache::Wave4Caches>,
+    pub(crate) has_nursery_proto_pic: bool,
+    pub(crate) gc_reloc_epoch: u64,
     pub obj_to_str_atoms: [u32; 8],
     pub modules: Vec<LoadedModule>,
     pub active_module: u32,
@@ -172,8 +177,12 @@ pub struct Vm {
     pub(crate) capability_resolver: Option<Box<dyn crate::modules_rt::CapabilityResolver>>,
     pub eval_compiler: Option<EvalCompilerFn>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
-    pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
+    pub(crate) profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
+    /// Stays `true` across `profiler.take()` callback windows so `VM_FLAG_FAST_DIRECT_OK` never latches on.
+    pub(crate) profiler_attached: bool,
     pub locked_down: bool,
+    /// Verified pristine locked `Math` intrinsic state (never trusted blindly from snapshots).
+    pub(crate) math_pristine_locked: bool,
     /// True while `builtin_host_cap_resolve` has temporarily taken `capability_resolver`.
     /// Prevents re-entrant `load_module_id` from bypassing `verify_module_load`.
     pub(crate) resolver_active: bool,
@@ -216,6 +225,10 @@ pub struct Vm {
     pub(crate) obj_proto_desc_clean: bool,
     pub(crate) promise_then_epoch: u32,
     pub(crate) promise_then_clean: bool,
+    pub(crate) promise_ctor_epoch: u32,
+    pub(crate) promise_ctor_clean: bool,
+    pub(crate) array_species_epoch: u32,
+    pub(crate) array_species_clean: bool,
     pub(crate) construct_targets: Vec<(usize, usize)>,
     pub(crate) prelude_cap_invoked: bool,
     pub(crate) fast_array_iter_ok: bool,
@@ -253,10 +266,13 @@ impl Vm {
         let nursery_ptr = heap.nursery_ptr;
         let gc_stress = if heap.gc_stress { 1 } else { 0 };
 
-        let mut by_val_get = Box::new([ByValEntry::default(); 256]);
-        let mut by_val_put = Box::new([ByValEntry::default(); 256]);
-        let mut mega_get = Box::new([crate::abi::MegaGetEntry::default(); 1024]);
+        let mut by_val_get: Box<[ByValEntry; crate::ic_cache::BY_VAL_GET_LEN]> = vec![ByValEntry::default(); crate::ic_cache::BY_VAL_GET_LEN].into_boxed_slice().try_into().unwrap();
+        let mut by_val_put: Box<[ByValEntry; crate::ic_cache::BY_VAL_PUT_LEN]> = vec![ByValEntry::default(); crate::ic_cache::BY_VAL_PUT_LEN].into_boxed_slice().try_into().unwrap();
+        let mut mega_get: Box<[crate::abi::MegaGetEntry; crate::ic_cache::MEGA_GET_LEN]> = vec![crate::abi::MegaGetEntry::default(); crate::ic_cache::MEGA_GET_LEN].into_boxed_slice().try_into().unwrap();
+        let mut mega_put: Box<[crate::abi::MegaGetEntry; crate::ic_cache::MEGA_PUT_LEN]> = vec![crate::abi::MegaGetEntry::default(); crate::ic_cache::MEGA_PUT_LEN].into_boxed_slice().try_into().unwrap();
+        let mut obj_len_cache: Box<[crate::abi::ObjLenEntry; crate::ic_cache::OBJ_LEN_CACHE_LEN]> = vec![crate::abi::ObjLenEntry::default(); crate::ic_cache::OBJ_LEN_CACHE_LEN].into_boxed_slice().try_into().unwrap();
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
+        let mut ext_caches = Box::new(crate::ic_cache::Wave4Caches::default());
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
         let ascii_chars_ptr = ascii_chars.as_ptr();
 
@@ -329,13 +345,29 @@ impl Vm {
             weakmap_proto: HeapPtr32::NULL,
             empty_str: HeapPtr32::NULL,
             null_proto_shape_id: 0,
-            pad2: 0,
-            obj_len_shapes: [0; 4],
-            obj_len_slots: [0; 4],
+            vm_fast_flags: 0,
+            obj_len_cache: obj_len_cache.as_mut_ptr(),
+            mega_put: mega_put.as_mut_ptr(),
+            ept_used_lens: core::ptr::null_mut(),
+            ept_used_len_count: 0,
+            array_proto_clean_epoch: 0,
             ept_entries: heap.ept.gc_raw_parts().0,
             arena_ept_entries: heap.ept.arena_raw_parts().0,
             ept_len: heap.ept.gc_raw_parts().1,
             arena_ept_len: heap.ept.arena_raw_parts().1,
+            math_obj: HeapPtr32::NULL,
+            dict_epoch: 1,
+            sym_val_get: ext_caches.sym_val_get.as_mut_ptr(),
+            sym_val_put: ext_caches.sym_val_put.as_mut_ptr(),
+            shape_keys_cache: ext_caches.shape_keys_cache.as_ptr(),
+            shape_assign_cache: ext_caches.shape_assign_cache.as_ptr(),
+            atom_cells: core::ptr::null(),
+            atom_cells_len: 0,
+            sym_iterator_id: crate::collections::SYM_ITERATOR.0,
+            array_values_fn: HeapPtr32::NULL,
+            obj_proto_assign_clean_epoch: 0, array_species_clean_epoch: 0,
+            dict_absent_epoch: 1, assign_trans_cache: ext_caches.assign_trans_cache.as_ptr(),
+            obj_proto_enum_clean_epoch: 0, pad5: 0, instanceof_cache: ext_caches.instanceof_cache.as_ptr(),
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -380,6 +412,7 @@ impl Vm {
             shapes: ShapeTable {
                 shapes: Vec::new(),
                 proto_epoch: 1,
+                dict_epoch: 1, dict_absent_epoch: 1,
                 frozen_empty_shape: 0,
                 mutation_epoch: 0,
                 approx_bytes: 0,
@@ -392,7 +425,12 @@ impl Vm {
             by_val_get,
             by_val_put,
             mega_get,
+            mega_put,
+            obj_len_cache,
             priv_brand_cache,
+            ext_caches,
+            has_nursery_proto_pic: false,
+            gc_reloc_epoch: 0,
             obj_to_str_atoms: [0; 8],
             modules: Vec::new(),
             active_module: 0,
@@ -401,7 +439,9 @@ impl Vm {
             capability_resolver: None,
             eval_compiler: None,
             profiler: None,
+            profiler_attached: false,
             locked_down: false,
+            math_pristine_locked: false,
             resolver_active: false,
             allow_eval: cfg.allow_eval,
             host_env: cfg.host_env,
@@ -442,6 +482,10 @@ impl Vm {
             obj_proto_desc_clean: false,
             promise_then_epoch: u32::MAX,
             promise_then_clean: false,
+            promise_ctor_epoch: u32::MAX,
+            promise_ctor_clean: false,
+            array_species_epoch: u32::MAX,
+            array_species_clean: false,
             construct_targets: Vec::new(),
             prelude_cap_invoked: false,
             fast_array_iter_ok: false,
@@ -503,6 +547,12 @@ impl Vm {
             ] {
                 if !p.is_null() {
                     object::mark_as_prototype_chain(&mut vm, p);
+                }
+            }
+            for ctor in [vm.roots.intrinsics.array_ctor, vm.roots.intrinsics.promise_ctor] {
+                if !ctor.is_null() {
+                    let cp = unsafe { (*(vm.heap.ptr_to_raw(ctor) as *const ibex_heap::NativeFnCell)).props };
+                    if !cp.is_null() { object::mark_as_prototype_chain(&mut vm, cp); }
                 }
             }
         }
@@ -678,10 +728,7 @@ impl Vm {
     #[inline(always)]
     pub fn sync_epoch_and_caches(&mut self) {
         if self.state.proto_epoch != self.shapes.proto_epoch {
-            self.by_val_get.fill(ByValEntry::default());
-            self.by_val_put.fill(ByValEntry::default());
-            self.mega_get.fill(crate::abi::MegaGetEntry::default());
-            self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+            self.clear_all_ephemeral_caches();
             if (self.state.proto_epoch >> 24) != (self.shapes.proto_epoch >> 24) {
                 self.invalidate_all_pics();
             }
@@ -692,6 +739,7 @@ impl Vm {
             ];
             self.state.proto_epoch = self.shapes.proto_epoch;
         }
+        self.state.dict_epoch = self.shapes.dict_epoch; self.state.dict_absent_epoch = self.shapes.dict_absent_epoch;
     }
 
     #[inline(always)]
@@ -700,14 +748,9 @@ impl Vm {
         if self.heap.is_poisoned() {
             self.state.nursery_end = self.heap.nursery_ptr;
         } else {
-            let rem = self
-                .heap
-                .max_heap_bytes
-                .saturating_sub(self.heap.charged_bytes());
+            let rem = self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes());
             self.state.nursery_end = self.heap.nursery_end.min(
-                self.heap
-                    .nursery_ptr
-                    .saturating_add(rem.min(u32::MAX as usize) as u32),
+                self.heap.nursery_ptr.saturating_add(rem.min(u32::MAX as usize) as u32),
             );
         }
         self.state.cage_base = self.heap.cage_base();
@@ -717,22 +760,10 @@ impl Vm {
         self.state.arena_ept_entries = arena_ept_entries;
         self.state.ept_len = ept_len;
         self.state.arena_ept_len = arena_ept_len;
-        self.state.global_obj = self.roots.intrinsics.global_obj;
-        self.state.object_proto = self.roots.intrinsics.object_proto;
-        self.state.array_proto = self.roots.intrinsics.array_proto;
-        self.state.function_proto = self.roots.intrinsics.function_proto;
-        self.state.map_proto = self.roots.intrinsics.map_proto;
-        self.state.set_proto = self.roots.intrinsics.set_proto;
-        self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
-        self.state.promise_proto = self.roots.intrinsics.promise_proto;
-        self.state.array_buffer_proto = self.roots.intrinsics.array_buffer_proto;
-        self.state.weakmap_proto = self.roots.intrinsics.weakmap_proto;
-        self.state.iter_protos = [
-            self.roots.intrinsics.array_iter_proto,
-            self.roots.intrinsics.map_iter_proto,
-            self.roots.intrinsics.set_iter_proto,
-        ];
-        self.state.empty_str = self.roots.empty_str;
+        let (used_ptr, used_len) = self.heap.ext_used_lens_raw();
+        self.state.ept_used_lens = used_ptr;
+        self.state.ept_used_len_count = used_len;
+        self.sync_intrinsics_and_flags();
         if self.state.status == DISPATCH_THROW {
             self.state.exception = self.roots.pending_exception;
         }
@@ -766,14 +797,12 @@ impl Vm {
         kind: u32,
     ) -> Result<(u32, u32), OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let res = self
             .heap
             .alloc_external_gc(data, kind, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(res)
     }
@@ -782,23 +811,6 @@ impl Vm {
     #[inline]
     pub fn try_intern_atom(&mut self, s: &str) -> Result<u32, OutOfMemory> {
         self.roots.atoms.try_intern(&mut self.heap, s)
-    }
-
-    /// Populate the 1024-entry megamorphic `GetById` cache from a resolved `PicEntry`.
-    #[inline]
-    pub(crate) fn record_mega_get(&mut self, mod_str_id: u32, e: crate::abi::PicEntry) {
-        if e.shape_id != 0 && (e.shape_id < 0xffffff00 || e.shape_id == crate::abi::SYNTH_SHAPE_STRING) {
-            let mkey = (self.state.cur_module_id << 16) | mod_str_id;
-            let h = ((e.shape_id.wrapping_mul(2654435761)) ^ (mkey.wrapping_mul(40503))) & 1023;
-            self.mega_get[h as usize] = crate::abi::MegaGetEntry {
-                shape_id: e.shape_id,
-                mod_key: mkey,
-                aux_u32: e.aux_u32,
-                slot: e.slot,
-                kind_epoch: e.kind_epoch,
-                pad: 0,
-            };
-        }
     }
 
     #[inline]
@@ -844,7 +856,7 @@ impl Vm {
     pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
         self.sync_atom_aux_bytes()?;
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = self
             .heap
             .alloc_gc(size, &mut self.roots)
@@ -854,10 +866,7 @@ impl Vm {
                     self.state.nursery_end = self.heap.nursery_ptr;
                 }
             })?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            // Invalidate any prototype-holder PIC entries whose HeapPtr32 moved during GC.
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }
@@ -902,24 +911,20 @@ impl Vm {
 
     pub fn alloc_str(&mut self, s: &str) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_rust_string(&mut self.heap, s, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }
 
     pub fn alloc_ascii(&mut self, bytes: &[u8]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_ascii_string(&mut self.heap, bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }
@@ -960,36 +965,30 @@ impl Vm {
 
     pub fn alloc_ascii_owned(&mut self, bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_ascii_owned(&mut self.heap, bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }
 
     pub fn alloc_utf16_raw(&mut self, raw_bytes: Vec<u8>) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_utf16_raw_bytes(&mut self.heap, raw_bytes, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }
 
     pub fn alloc_utf16(&mut self, units: &[u16]) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        let prev_gcs = self.heap.minor_gcs + self.heap.major_gcs;
+        let (pm, pj) = (self.heap.minor_gcs, self.heap.major_gcs);
         let ptr = alloc_utf16_string(&mut self.heap, units, &mut self.roots)
             .inspect_err(|_| self.state.nursery_ptr = self.heap.nursery_ptr)?;
-        if self.heap.minor_gcs + self.heap.major_gcs != prev_gcs {
-            self.shapes.bump_proto_epoch();
-        }
+        self.on_gc_after_alloc(pm, pj);
         self.sync_state_from_heap();
         Ok(ptr)
     }

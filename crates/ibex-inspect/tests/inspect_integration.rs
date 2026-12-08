@@ -358,6 +358,7 @@ globalThis.out = driver();
             sample_interval_us: 0,
             record_cpu: true,
             record_fuel: true,
+            record_calls: false,
         },
     );
     vm.run_module(ibc).unwrap();
@@ -428,6 +429,8 @@ globalThis.aotRes = countedLoop(40000) + branchyLoop(40000);
             embed_abi_header: true,
             symbol_prefix: "real_aot".to_owned(),
             compile_mask: Some(compile_mask),
+            hot_full_mask: None,
+            pgo_feedback: None,
         },
     )
     .expect("emit_c_module_with_options failed");
@@ -571,6 +574,7 @@ void real_aot_bind_rt(
             sample_interval_us: 0,
             record_cpu: true,
             record_fuel: true,
+            record_calls: false,
         },
     );
     vm.run_aot_module(ibc, hash, IBEX_AOT_ABI_VERSION, &fns_vec)
@@ -762,7 +766,7 @@ globalThis.out = total;
     vm_on.set_profiler(Some(Box::new(DummySink)));
     assert!(Profiler::detach(&mut vm_on).is_none());
     assert!(
-        vm_on.profiler.is_some(),
+        vm_on.has_profiler(),
         "Profiler::detach must preserve non-Profiler custom sinks"
     );
 }
@@ -801,6 +805,7 @@ globalThis.out = runAll();
                 sample_interval_us: 0,
                 record_cpu: true,
                 record_fuel: true,
+                record_calls: false,
             },
         );
         vm.run_module(bytes).unwrap();

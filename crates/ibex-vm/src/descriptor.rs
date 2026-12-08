@@ -413,10 +413,9 @@ fn add_own_prop_with_attrs(
             if (attrs & PROP_ACCESSOR) != 0 {
                 sh.flags |= SHAPE_FLAG_HAS_ACCESSOR;
             }
-            if let Some(ref mut map) = sh.prop_map {
-                map.insert(atom, PropDesc { slot, attrs });
-            }
+            if let Some(ref mut map) = sh.prop_map { map.insert(atom, PropDesc { slot, attrs }); }
         }
+        vm.shapes.bump_dict_absent_epoch(); vm.sync_dict_epoch();
         write_own_slot(vm, obj_ptr, slot, vm.root_at(val_r))
             .map_err(|_| vm.make_range_error("Out of memory"))?;
     } else if let Some((new_shape, slot)) = vm.shapes.transition_add(shape_id, atom, attrs) {
@@ -470,41 +469,36 @@ fn add_own_prop_with_attrs(
     Ok(())
 }
 
-pub fn builtin_define_property(
-    vm: &mut Vm,
-    obj: Value,
-    key: Value,
-    desc: Value,
-) -> Result<Value, Value> {
-    if !obj.is_object() {
-        return Err(vm.make_type_error("Object.defineProperty called on non-object"));
-    }
+pub fn builtin_define_property(vm: &mut Vm, obj: Value, key: Value, desc: Value) -> Result<Value, Value> {
+    if !obj.is_object() { return Err(vm.make_type_error("Object.defineProperty called on non-object")); }
     let saved = vm.push_root(obj);
     vm.push_root(key);
     let desc_r = vm.push_root(desc);
-    let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(saved + 1))
-        .inspect_err(|_| vm.pop_roots(saved))?;
-    if !vm.root_at(desc_r).is_object() {
-        vm.pop_roots(saved);
-        return Err(vm.make_type_error("Property description must be an object"));
-    }
+    let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(saved + 1)).inspect_err(|_| vm.pop_roots(saved))?;
+    if !vm.root_at(desc_r).is_object() { vm.pop_roots(saved); return Err(vm.make_type_error("Property description must be an object")); }
     if crate::proxy::is_proxy(vm, vm.root_at(saved)) {
-        let k_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
-            Value::from_symbol(sid)
-        } else {
+        let k_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) { Value::from_symbol(sid) } else {
             let s = vm.roots.atoms.get_str(atom).to_owned();
             let sp = vm.alloc_str(&s).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("oom") })?;
             Value::from_string(sp)
         };
-        let p_ptr = vm.root_at(saved).as_ptr().unwrap();
-        let d_val = vm.root_at(desc_r);
-        let ok = crate::proxy::proxy_define_property(vm, p_ptr, k_norm, d_val)
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let out = vm.root_at(saved);
-        vm.pop_roots(saved);
+        let ok = crate::proxy::proxy_define_property(vm, vm.root_at(saved).as_ptr().unwrap(), k_norm, vm.root_at(desc_r)).inspect_err(|_| vm.pop_roots(saved))?;
+        let out = vm.root_at(saved); vm.pop_roots(saved);
         return if ok { Ok(out) } else { Err(vm.make_type_error("Proxy 'defineProperty' trap returned falsish")) };
     }
     let pd = parse_descriptor(vm, desc_r).inspect_err(|_| vm.pop_roots(saved))?;
+    define_property_with_parsed(vm, saved, Some(desc_r), atom, pd)
+}
+
+pub(crate) fn define_property_parsed(vm: &mut Vm, obj: Value, key: Value, pd: ParsedDesc) -> Result<Value, Value> {
+    if !obj.is_object() { return Err(vm.make_type_error("Object.defineProperty called on non-object")); }
+    let saved = vm.push_root(obj);
+    vm.push_root(key);
+    let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(saved + 1)).inspect_err(|_| vm.pop_roots(saved))?;
+    define_property_with_parsed(vm, saved, None, atom, pd)
+}
+
+fn define_property_with_parsed(vm: &mut Vm, saved: usize, desc_r: Option<usize>, atom: u32, pd: ParsedDesc) -> Result<Value, Value> {
     let val_r = vm.push_root(pd.value);
     let get_r = vm.push_root(pd.get);
     let set_r = vm.push_root(pd.set);
@@ -522,14 +516,18 @@ pub fn builtin_define_property(
         let props = ensure_aux_props(vm, ptr).map_err(|_| { vm.pop_roots(saved); vm.make_range_error("Out of memory") })?;
         if props.is_null() { vm.pop_roots(saved); return Err(vm.make_type_error("Cannot define property on frozen object")); }
         let k = vm.root_at(saved + 1);
-        let d = vm.root_at(desc_r);
-        let _ = builtin_define_property(vm, Value::from_object(props), k, d).inspect_err(|_| vm.pop_roots(saved))?;
+        let _ = if let Some(dr) = desc_r {
+            builtin_define_property(vm, Value::from_object(props), k, vm.root_at(dr))
+        } else {
+            let pd2 = ParsedDesc { value: vm.root_at(val_r), get: vm.root_at(get_r), set: vm.root_at(set_r), ..pd };
+            define_property_parsed(vm, Value::from_object(props), k, pd2)
+        }.inspect_err(|_| vm.pop_roots(saved))?;
         let out = vm.root_at(saved);
         vm.pop_roots(saved);
         return Ok(out);
     }
-    if hdr.kind() == Some(CellKind::TypedArray) {
-        let ok = crate::typed_array_es2024::ta_define_own_prop(vm, ptr, key_live, vm.root_at(desc_r))
+    if hdr.kind() == Some(CellKind::TypedArray) && let Some(dr) = desc_r {
+        let ok = crate::typed_array_es2024::ta_define_own_prop(vm, ptr, key_live, vm.root_at(dr))
             .inspect_err(|_| vm.pop_roots(saved))?;
         let out = vm.root_at(saved);
         vm.pop_roots(saved);
@@ -851,14 +849,18 @@ pub fn builtin_define_property(
                 if is_proto {
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();
+                } else if vm.shapes.is_dict(new_sh) {
+                    vm.sync_dict_epoch();
                 }
                 if new_is_acc && is_proto {
                     invalidate_add_ics(vm);
                 }
-            } else if is_proto && new_is_acc {
+            } else if is_proto {
                 vm.shapes.bump_proto_epoch();
                 vm.sync_epoch_and_caches();
-                invalidate_add_ics(vm);
+                if new_is_acc {
+                    invalidate_add_ics(vm);
+                }
             }
         }
     }

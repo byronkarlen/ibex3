@@ -19,79 +19,6 @@
  * Used by both `dispatch.c` (`L_call_native_slow`) and `ibex-aot` (avoiding
  * register spills and Rust FFI crossings on hot string/array/map/set/math calls).
  */
-static __attribute__((noinline)) int ibex_try_mega_get(
-    const VmState *vm,
-    const uint8_t *cage,
-    const uint8_t *obj,
-    uint32_t meta,
-    uint32_t sh,
-    uint16_t mod_str_id,
-    uint64_t *out_val
-) {
-    uint32_t mkey = (vm->cur_module_id << 16) | (uint32_t)mod_str_id;
-    const MegaGetEntry *me = &vm->mega_get[((sh * 2654435761u) ^ (mkey * 40503u)) & 1023u];
-    if (__builtin_expect(me->shape_id != sh || me->mod_key != mkey, 0)) return 0;
-    uint32_t ke = me->kind_epoch;
-    uint32_t kind = ke & 0xffu;
-    uint32_t sl = me->slot;
-    if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
-        if (__builtin_expect(sl < (meta >> 16), 1)) {
-            uint32_t sv; memcpy(&sv, obj + 16 + sl * 4u, 4);
-            *out_val = unpack_sv(cage, sv);
-            return 1;
-        }
-    } else if (kind == PIC_OWN_OVERFLOW && __builtin_expect((meta >> 16) == me->aux_u32, 1)) {
-        uint32_t ov_off, ov_len; memcpy(&ov_off, obj + 8, 4);
-        if (__builtin_expect(ov_off != 0u, 1)) {
-            memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (__builtin_expect(sl < ov_len, 1)) {
-                uint32_t sv; memcpy(&sv, cage + ov_off + 16 + (size_t)sl * 4u, 4);
-                *out_val = unpack_sv(cage, sv);
-                return 1;
-            }
-        }
-    } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        const uint8_t *holder = cage + me->aux_u32;
-        uint32_t sv; memcpy(&sv, holder + 16 + sl * 4u, 4);
-        *out_val = unpack_sv(cage, sv);
-        return 1;
-    } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        uint32_t ov_off, ov_len, sv;
-        memcpy(&ov_off, cage + me->aux_u32 + 8, 4);
-        if (__builtin_expect(ov_off != 0u, 1)) {
-            memcpy(&ov_len, cage + ov_off + 8, 4);
-            if (__builtin_expect(sl < ov_len, 1)) {
-                memcpy(&sv, cage + ov_off + 16 + (size_t)sl * 4u, 4);
-                *out_val = unpack_sv(cage, sv);
-                return 1;
-            }
-        }
-    } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
-        *out_val = ETAG_UNDEFINED;
-        return 1;
-    } else if (kind == PIC_OWN_GETTER || (kind == PIC_PROTO_GETTER && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu))) {
-        const uint8_t *holder = (kind == PIC_OWN_GETTER) ? obj : (cage + me->aux_u32);
-        uint32_t hmeta; memcpy(&hmeta, holder, 4);
-        uint32_t icap = hmeta >> 16, acc_sv;
-        if (sl < icap) {
-            memcpy(&acc_sv, holder + 16 + sl * 4u, 4);
-        } else {
-            uint32_t ov_off; memcpy(&ov_off, holder + 8, 4);
-            if (ov_off == 0u) return 0;
-            memcpy(&acc_sv, cage + ov_off + 16 + (sl - icap) * 4u, 4);
-        }
-        if ((acc_sv & STAG_MASK) == STAG_CELL) {
-            uint32_t g_sv; memcpy(&g_sv, cage + (acc_sv & ~7u) + 16, 4);
-            if (g_sv == SV_UNDEFINED) { *out_val = ETAG_UNDEFINED; return 1; }
-            if ((g_sv & STAG_MASK) == STAG_OBJECT) {
-                *out_val = PTAG_OBJECT | (uint64_t)(g_sv & ~7u);
-                return 2;
-            }
-        }
-    }
-    return 0;
-}
-
 static __attribute__((noinline)) int ibex_try_getter_entry(
     const VmState *vm,
     const uint8_t *cage,
@@ -143,6 +70,7 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const uint8_t *cage,
     const uint8_t *obj,
     uint64_t ohdr,
+    uint16_t atom_id,
     const Pic4 *pic,
     uint64_t *out_val
 ) {
@@ -181,10 +109,27 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
         if (props == 0u && proto == vm->weakmap_proto) synth = SYNTH_SHAPE_WEAKMAP;
     } else if (ck == CELL_NATIVE_FN || ck == CELL_CLOSURE) {
         uint32_t proto, props; memcpy(&proto, obj + 8, 4); memcpy(&props, obj + 16, 4);
-        if (props != 0u) return inline_pic_get_own_props(cage, props, pic, out_val);
+        if (props != 0u) {
+            if (inline_pic_get_own_props(cage, props, pic, out_val)) return 1;
+            const uint8_t *po = cage + props;
+            uint64_t phdr; memcpy(&phdr, po, 8);
+            uint32_t pmeta = (uint32_t)phdr, psh = (uint32_t)(phdr >> 32);
+            if (ibex_rt_mega_get_own(vm, cage, po, pmeta, psh, atom_id, out_val) == 1) return 1;
+            if (proto == vm->function_proto && psh < 0x7fffff00u) {
+                uint32_t fs = psh | FN_PROPS_SHAPE_BIT;
+                if (inline_pic_get_synth_cell(vm, cage, obj, ohdr, fs, pic, out_val)
+                    || ibex_rt_mega_get(vm, cage, obj, meta, fs, atom_id, out_val) == 1) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
         if (proto == vm->function_proto) synth = SYNTH_SHAPE_FUNCTION;
     }
-    return synth ? inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, pic, out_val) : 0;
+    return synth
+        ? (inline_pic_get_synth_cell(vm, cage, obj, ohdr, synth, pic, out_val)
+           || ibex_rt_mega_get(vm, cage, obj, meta, synth, atom_id, out_val) == 1)
+        : 0;
 }
 
 static __attribute__((noinline)) int ibex_try_push_getter_frame(
@@ -197,6 +142,7 @@ static __attribute__((noinline)) int ibex_try_push_getter_frame(
     uint8_t dst,
     uint64_t getter_v,
     uint64_t this_v,
+    uint8_t call_len,
     CallFrame **out_nxt,
     const uint8_t **out_code
 ) {
@@ -215,7 +161,7 @@ static __attribute__((noinline)) int ibex_try_push_getter_frame(
     if (nregs > 0u) fill_undef_regs(new_regs, 0u, nregs);
     nxt->saved_ip = ret_ip; nxt->saved_regs = regs; nxt->saved_ics = ics;
     nxt->regs = new_regs; nxt->closure = getter_v; nxt->this_val = this_v;
-    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)nregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)OP_LEN_GET_BY_ID << 56);
+    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)nregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
     memcpy(&nxt->fn_id, &fmeta, 8);
     nxt->argc = 0u; nxt->mod_id = cl_mod;
     *out_nxt = nxt; *out_code = fm->code;
@@ -259,24 +205,6 @@ static __attribute__((noinline)) int ibex_try_array_push_empty_sv(
     return 1;
 }
 
-static __attribute__((noinline)) int ibex_try_obj_get_length(
-    const VmState *vm, const uint8_t *cage, const uint8_t *obj, uint32_t meta, uint64_t *out_val
-) {
-    uint32_t sh; memcpy(&sh, obj + 4, 4);
-    if (sh == 0u) return 0;
-    uint32_t sl = 0xffffffffu;
-    if (vm->obj_len_shapes[0] == sh) sl = vm->obj_len_slots[0];
-    else if (vm->obj_len_shapes[1] == sh) sl = vm->obj_len_slots[1];
-    else if (vm->obj_len_shapes[2] == sh) sl = vm->obj_len_slots[2];
-    else if (vm->obj_len_shapes[3] == sh) sl = vm->obj_len_slots[3];
-    if (sl < (meta >> 16)) {
-        uint32_t sv; memcpy(&sv, obj + 16 + (size_t)sl * 4u, 4);
-        *out_val = unpack_sv(cage, sv);
-        return 1;
-    }
-    return 0;
-}
-
 static __attribute__((noinline)) int ibex_try_construct_fast(
     VmState *vm,
     uint8_t *cage,
@@ -291,8 +219,7 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     const uint8_t **out_code
 ) {
     uint64_t callee_v = regs[base];
-    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr + 48u > vm->nursery_end
-        || (callee_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    if (__builtin_expect(vm->gc_stress || (callee_v & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
     const uint8_t *cl = cage + (uint32_t)callee_v;
     uint64_t cl_hdr; memcpy(&cl_hdr, cl, 8);
     if (__builtin_expect((uint8_t)cl_hdr != CELL_CLOSURE, 0)) return 0;
@@ -325,20 +252,20 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
     uint64_t *new_regs = regs + fp->num_regs;
     uint16_t nregs = fm->num_regs;
     uint16_t fregs = (uint32_t)argc > (uint32_t)nregs ? (uint16_t)argc : nregs;
+    uint32_t cap = ctor_inline_cap_from_flags(fm->flags);
+    uint32_t sz = 16u + cap * 4u;
     if (__builtin_expect(code == NULL || nxt >= vm->frames_end
+        || vm->nursery_ptr + sz > vm->nursery_end
         || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs, 0)) return 0;
     uint32_t off = vm->nursery_ptr;
-    vm->nursery_ptr = off + 48u;
+    vm->nursery_ptr = off + sz;
     uint8_t *inst = cage + off;
-    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (8u << 16)) | ((uint64_t)inst_sh << 32);
+    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (cap << 16)) | ((uint64_t)inst_sh << 32);
     uint64_t iw1 = ((uint64_t)(uint32_t)proto_v) << 32;
     uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
     memcpy(inst, &iw0, 8);
     memcpy(inst + 8, &iw1, 8);
-    memcpy(inst + 16, &emp2, 8);
-    memcpy(inst + 24, &emp2, 8);
-    memcpy(inst + 32, &emp2, 8);
-    memcpy(inst + 40, &emp2, 8);
+    for (uint32_t _s = 0; _s < cap; _s += 2u) memcpy(inst + 16 + (size_t)_s * 4u, &emp2, 8);
     for (uint32_t _i = 0; _i < (uint32_t)argc; _i++) new_regs[_i] = regs[base + 2 + _i];
     if ((uint32_t)argc < nregs) fill_undef_regs(new_regs, argc, nregs);
     nxt->saved_ip = ret_ip;
@@ -368,6 +295,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
     const uint64_t *call_args,
     uint32_t call_argc,
     int is_apply,
+    uint32_t *budget_io,
     CallFrame **out_nxt,
     const uint8_t **out_code,
     uint64_t *out_native_res
@@ -440,7 +368,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
         return 1;
     }
     if (tk == CELL_NATIVE_FN) {
-        if (ibex_try_call_native_fast(vm, cage, (uint32_t)(thdr >> 32), new_this, new_args, new_argc, out_native_res)) {
+        if (ibex_try_call_native_fast(vm, cage, (uint32_t)(thdr >> 32), new_this, new_args, new_argc, budget_io, out_native_res)) {
             return 2;
         }
     }
@@ -455,35 +383,32 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
 #  define OP_LABEL(code, name) case code:
 #  define NEXT_AT(next_ip) do { ip = (next_ip); goto dispatch_top; } while (0)
 #endif
-
-#define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; } while (0)
-
 #define HANDLE_THROW(exc_val) \
     do { \
-        vm->cur_ip = ip; \
-        vm->fp = fp; \
-        vm->fuel_budget_left = budget; \
-        vm->exception = (exc_val); \
-        goto L_handle_throw; \
+        vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; \
+        vm->exception = (exc_val); goto L_handle_throw; \
     } while (0)
-
 #define CHECK_SLOW_STATUS() \
     do { \
-        cage = vm->cage_base; \
-        budget = vm->fuel_budget_left; \
+        cage = vm->cage_base; budget = vm->fuel_budget_left; \
         if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { \
-            if (vm->status == DISPATCH_THROW) { \
-                vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; \
-                goto L_handle_throw; \
-            } \
-            vm->fp = fp; \
-            vm->fuel_budget_left = budget; \
-            return vm->status; \
+            if (vm->status == DISPATCH_THROW) { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; goto L_handle_throw; } \
+            vm->fp = fp; vm->fuel_budget_left = budget; return vm->status; \
         } \
     } while (0)
+#define REFILL_BUDGET_AT(target_ip) do { ip = (target_ip); goto L_refill_budget; } while (0)
+#define VERIFY_AND_RETRY(fn_id_) do { slow_fn_id = (fn_id_); goto L_verify_and_retry; } while (0)
+#define CALL_GETTER_SLOW(callee_v_, this_v_, dst_, ret_ip_) do { slow_callee = (callee_v_); slow_this = (this_v_); slow_dst = (dst_); slow_ret_ip = (ret_ip_); goto L_call_getter_slow; } while (0)
+#define CALL_NATIVE_SLOW(callee_v_, this_v_, args_, argc_, dst_, ret_ip_) do { \
+        slow_callee = (callee_v_); slow_this = (this_v_); slow_argc = (argc_); slow_dst = (dst_); slow_ret_ip = (ret_ip_); \
+        const uint64_t *_ap = (args_); \
+        if (_ap != NULL && slow_argc <= 3u) { for (uint32_t _k = 0; _k < slow_argc; _k++) slow_abuf[_k] = _ap[_k]; slow_args = slow_abuf; } \
+        else { slow_args = _ap; } \
+        goto L_call_native_slow; \
+    } while (0)
+#define CALL_AOT_SLOW(aot_fn_, nxt_, code_) do { slow_aot_fn = (aot_fn_); slow_aot_nxt = (nxt_); slow_aot_code = (code_); goto L_call_aot_slow; } while (0)
 
-#define REFILL_BUDGET_AT(target_ip) \
-    do { ip = (target_ip); goto L_refill_budget; } while (0)
+#define PREP_SLOW() do { vm->cur_ip = ip; vm->fp = fp; vm->fuel_budget_left = budget; } while (0)
 
 #define TRY_CALL_CLOSURE(callee_v_, this_v_, ret_ip_, dst_, call_len_, argc_, allow_retry_, init_regs_) \
     do { \
@@ -500,7 +425,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
                     if (__builtin_expect((_fm->flags & FUNC_FLAG_CLASS_CTOR) == 0u, 1)) { \
                     const uint8_t *_code = _fm->code; \
                     if (__builtin_expect(_code == NULL, 0)) { \
-                        if (allow_retry_) { slow_fn_id = _fn_id; goto L_verify_and_retry; } \
+                        if (allow_retry_) { VERIFY_AND_RETRY(_fn_id); } \
                         PREP_SLOW(); _code = ibex_slow_verify_fn(vm, _fn_id); \
                         if (!_code) return vm->status; cage = vm->cage_base; \
                     } \
@@ -522,8 +447,7 @@ static __attribute__((noinline)) int ibex_try_fn_call_fast(
                         _nxt->argc = _argc; \
                         _nxt->mod_id = _cl_mod; \
                         if (__builtin_expect(_fm->aot_fn != NULL, 0)) { \
-                            slow_aot_fn = _fm->aot_fn; slow_aot_nxt = _nxt; slow_aot_code = _code; \
-                            goto L_call_aot_slow; \
+                            CALL_AOT_SLOW(_fm->aot_fn, _nxt, _code); \
                         } \
                         fp = _nxt; regs = new_regs; ics = _fm->ics; \
                         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(_code); } \
@@ -586,6 +510,10 @@ int32_t ibex_dispatch_enter(
     uint32_t budget
 ) {
     CallFrame *fp = vm->fp;
+    uint32_t sh_u32 = 0u;
+    uint8_t sh_u8 = 0u;
+    int32_t sh_rel = 0;
+    const uint8_t *sh_next = NULL;
     uint32_t slow_fn_id = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
     uint64_t slow_abuf[3];
@@ -647,8 +575,9 @@ L_verify_and_retry: {
     cage = vm->cage_base; NEXT_AT(ip);
 }
 L_call_getter_slow: {
+    uint8_t g_len = (uint8_t)(slow_ret_ip - ip);
     CallFrame *gnxt = NULL; const uint8_t *gcode = NULL;
-    if (__builtin_expect(ibex_try_push_getter_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_callee, slow_this, &gnxt, &gcode), 1)) {
+    if (__builtin_expect(ibex_try_push_getter_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_callee, slow_this, g_len, &gnxt, &gcode), 1)) {
         FuncExecMeta *gfm = &vm->funcs[gnxt->fn_id];
         if (__builtin_expect(gfm->aot_fn != NULL, 0)) {
             slow_aot_fn = gfm->aot_fn; slow_aot_nxt = gnxt; slow_aot_code = gcode;
@@ -658,8 +587,10 @@ L_call_getter_slow: {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(gcode); }
         NEXT_AT(gcode);
     }
+    uint16_t g_atom = (g_len == OP_LEN_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+    Pic4 *g_pic = &ics[(g_len == OP_LEN_GET_BY_ID8) ? ip[4] : ip[5]];
     PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint64_t gr = ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]]);
+    uint64_t gr = ibex_slow_get_by_id(vm, slow_this, g_atom, g_pic);
     budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
     regs[slow_dst] = gr;
     NEXT_AT(slow_ret_ip);
@@ -672,7 +603,7 @@ L_call_native_slow: {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
             if (__builtin_expect((nbid == 131u || nbid == 132u) && (slow_this & PTAG_MASK) == PTAG_OBJECT, 0)) {
                 CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
-                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_this, slow_args, slow_argc, nbid == 132u, &fnxt, &fcode, &fres);
+                int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, slow_this, slow_args, slow_argc, nbid == 132u, &budget, &fnxt, &fcode, &fres);
                 if (fk == 1) {
                     FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];
                     if (__builtin_expect(ffm->aot_fn != NULL, 0)) {
@@ -688,7 +619,7 @@ L_call_native_slow: {
                 }
             } else {
                 uint64_t nres = ETAG_UNDEFINED;
-                if (ibex_try_call_native_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &nres)) {
+                if (ibex_try_call_native_fast(vm, cage, nbid, slow_this, slow_args, slow_argc, &budget, &nres)) {
                     regs[slow_dst] = nres;
                     NEXT_AT(slow_ret_ip);
                 }
@@ -714,4 +645,83 @@ L_call_aot_slow: {
     if (st == DISPATCH_THROW) HANDLE_THROW(vm->exception);
     vm->fp = fp; return st;
 }
+#include "dispatch_shared.inc.c"
+}
+
+/* Direct C-to-C AOT -> interpreter seam (LLP 0021.003).
+ * Falls back to Rust `ibex_aot_dispatch_interpreted` for unverified callees (`cfm->code == NULL`),
+ * unconditionally restores `vm->entry_fp` on ALL return statuses (including `DISPATCH_BUDGET`),
+ * and writes `*out_ret = vm->return_val` on `DISPATCH_OK`. */
+int32_t ibex_aot_dispatch_interpreted_c(
+    VmState *vm,
+    CallFrame *nxt,
+    uint32_t fn_id,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect(fn_id >= vm->num_funcs, 0)) {
+        return ibex_aot_dispatch_interpreted(vm, nxt, fn_id, out_ret);
+    }
+    FuncExecMeta *cfm = &vm->funcs[fn_id];
+    if (__builtin_expect(cfm->code == NULL, 0)) {
+        return ibex_aot_dispatch_interpreted(vm, nxt, fn_id, out_ret);
+    }
+    CallFrame *prev_entry = vm->entry_fp;
+    vm->entry_fp = nxt;
+    vm->fp = nxt;
+    vm->status = DISPATCH_OK;
+    int32_t st = ibex_dispatch_enter(vm, cfm->code, nxt->regs, vm->cage_base, cfm->ics, vm->fuel_budget_left);
+    vm->entry_fp = prev_entry;
+    if (__builtin_expect(st == DISPATCH_OK && out_ret != NULL, 1)) {
+        *out_ret = vm->return_val;
+    }
+    return st;
+}
+
+/* Exported AOT fast path for `Function.prototype.{call,apply}` (bid 131 / 132, LLP 0021.003).
+ * Returns -1 when unhandled (caller falls back cleanly to `ibex_slow_call_native`),
+ * or a DISPATCH_* status (>= 0) when executed (with `vm->fp` restored except on DISPATCH_BUDGET). */
+int32_t ibex_aot_try_fn_call_fast(
+    VmState *vm,
+    CallFrame *fp,
+    const uint8_t *ret_ip,
+    Pic4 *ics,
+    uint8_t dst,
+    uint64_t target,
+    const uint64_t *call_args,
+    uint32_t call_argc,
+    int is_apply,
+    uint64_t *out_ret
+) {
+    if (__builtin_expect((target & PTAG_MASK) != PTAG_OBJECT, 0)) return -1;
+    uint8_t *cage = vm->cage_base;
+    CallFrame *nxt = NULL;
+    const uint8_t *code = NULL;
+    uint64_t nres = ETAG_UNDEFINED;
+    int fk = ibex_try_fn_call_fast(
+        vm, cage, fp, fp->regs, ics, ret_ip, dst, target, call_args, call_argc, is_apply,
+        &vm->fuel_budget_left, &nxt, &code, &nres
+    );
+    if (fk == 2) {
+        *out_ret = nres;
+        return DISPATCH_OK;
+    }
+    if (fk != 1) return -1;
+    if (__builtin_expect(vm->fuel_budget_left <= 1u || vm->aot_depth >= IBEX_AOT_MAX_DEPTH, 0)) {
+        return -1;
+    }
+    vm->fuel_budget_left -= 1u;
+    vm->fp = nxt;
+    FuncExecMeta *cfm = &vm->funcs[nxt->fn_id];
+    int32_t st;
+    if (__builtin_expect(cfm->aot_fn != NULL, 1)) {
+        vm->aot_depth++;
+        st = cfm->aot_fn(vm, nxt, out_ret);
+        vm->aot_depth--;
+    } else {
+        st = ibex_aot_dispatch_interpreted_c(vm, nxt, nxt->fn_id, out_ret);
+    }
+    if (__builtin_expect(st != DISPATCH_BUDGET, 1)) {
+        vm->fp = fp;
+    }
+    return st;
 }

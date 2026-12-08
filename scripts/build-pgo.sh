@@ -26,12 +26,14 @@ PGO_DATA="$ROOT/target/pgo-data"
 PGO_BUILD="$ROOT/target/pgo-build"
 OUT_DIR="$ROOT/target/pgo-release"
 OUT_BIN="$OUT_DIR/ibex3"
+OUT_AOT_RT="$OUT_DIR/libibex_aot_rt.a"
 IBEX3C="${IBEX3C_BIN:-$ROOT/target/release/ibex3c}"
 
 CLANG_BIN="${CC:-clang}"
 RUST_SYSROOT="$(rustc --print sysroot)"
 RUST_HOST="$(rustc -vV | awk '/^host:/ { print $2 }')"
 TARGET_BIN="$PGO_BUILD/$RUST_HOST/release/ibex3"
+TARGET_AOT_RT="$PGO_BUILD/$RUST_HOST/release/libibex_aot_rt.a"
 
 if ! command -v "$CLANG_BIN" >/dev/null 2>&1; then
   echo "error: Clang compiler '$CLANG_BIN' not found in PATH" >&2
@@ -115,11 +117,18 @@ IBEX_PGO_GEN="$PGO_DATA/c-raw" \
   cargo rustc -p ibex-cli --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \
     "${C_LINK_ARGS[@]}"
 
+TRAIN_EXTRA_ARGS=()
+REAL_APPS_DIR="${IBEX_PGO_REAL_APPS_DIR:-${HOME}/.cache/ibex3-real-apps/work}"
+if [[ "${IBEX_PGO_REAL_APPS:-1}" != "0" && -d "$REAL_APPS_DIR" ]]; then
+  TRAIN_EXTRA_ARGS+=(--real-apps --real-apps-dir "$REAL_APPS_DIR")
+fi
+
 LLVM_PROFILE_FILE="$PGO_DATA/c-raw/c-%p-%m.profraw" \
   node "$ROOT/bench/pgo-train.mjs" \
     --bin "$TARGET_BIN" \
     --compiler "$IBEX3C" \
-    --cache-dir "$PGO_DATA/ibc"
+    --cache-dir "$PGO_DATA/ibc" \
+    "${TRAIN_EXTRA_ARGS[@]}"
 
 shopt -s nullglob
 C_RAW_FILES=("$PGO_DATA/c-raw"/*.profraw)
@@ -139,7 +148,8 @@ LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" \
   node "$ROOT/bench/pgo-train.mjs" \
     --bin "$TARGET_BIN" \
     --compiler "$IBEX3C" \
-    --cache-dir "$PGO_DATA/ibc"
+    --cache-dir "$PGO_DATA/ibc" \
+    "${TRAIN_EXTRA_ARGS[@]}"
 
 RUST_RAW_FILES=("$PGO_DATA/rust-raw"/*.profraw)
 if [[ ${#RUST_RAW_FILES[@]} -eq 0 ]]; then
@@ -149,20 +159,24 @@ fi
 "$R_PROFDATA_BIN" merge -o "$PGO_DATA/rust.profdata" "${RUST_RAW_FILES[@]}"
 echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdata"
 
-echo "==> [3/4] Building final PGO release ibex3 (Clang PGO + Rust PGO + fat LTO)..."
+echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
-RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-pgo-warn-missing-function" \
-  cargo build --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0" \
+  cargo build --release -p ibex-cli -p ibex-aot-rt --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 cp "$TARGET_BIN" "$OUT_BIN"
 chmod +x "$OUT_BIN"
+cp "$TARGET_AOT_RT" "$OUT_AOT_RT"
 
 echo "==> [4/4] Done!"
 PGO_BYTES="$(wc -c < "$OUT_BIN" | tr -d ' ')"
 PGO_MIB="$(awk "BEGIN { printf \"%.2f\", $PGO_BYTES / (1024 * 1024) }")"
+AOT_RT_BYTES="$(wc -c < "$OUT_AOT_RT" | tr -d ' ')"
+AOT_RT_MIB="$(awk "BEGIN { printf \"%.2f\", $AOT_RT_BYTES / (1024 * 1024) }")"
 echo "    PGO binary:      $OUT_BIN"
 echo "    PGO size:        $PGO_BYTES bytes ($PGO_MIB MiB, stripped)"
+echo "    PGO AOT runtime: $OUT_AOT_RT ($AOT_RT_MIB MiB)"
 
 STD_BIN="$ROOT/target/release/ibex3"
 if [[ -f "$STD_BIN" ]]; then

@@ -333,18 +333,80 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
-        let obj = alloc_object_fast(vm, vm.roots.intrinsics.object_proto, 8)
-            .map_err(|_| vm.make_range_error("out of memory"))?;
-        let saved = vm.push_root(Value::from_object(obj));
         self.skip_ws();
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
             self.pos += 1;
-            let res = vm.root_at(saved);
-            vm.pop_roots(saved);
-            return Ok(res);
+            let obj = alloc_object_fast(vm, vm.roots.intrinsics.object_proto, 2)
+                .map_err(|_| vm.make_range_error("out of memory"))?;
+            return Ok(Value::from_object(obj));
         }
+        // @ref LLP 0019.003#2-settled-design-post-5-seat-panel — V8 BuildJsonObject staging
+        // Stage up to 8 shape-predicted field values on `vm.roots.handles` BEFORE allocating the
+        // `ObjectCell`, then materialize an exact-sized object in one shot at `}`.
+        let stage_base = vm.roots.handles.len();
         let mut cur_shape = vm.shapes.root_shape_id();
-        let mut fast_inline = true;
+        let mut stage_count = 0usize;
+        loop {
+            if stage_count >= 8 {
+                break;
+            }
+            self.skip_ws();
+            let pred = self.key_pred[(cur_shape as usize) & 255];
+            let plen = pred.raw_len as usize;
+            if plen == 0
+                || pred.parent_shape != cur_shape
+                || pred.slot as usize != stage_count
+                || self.pos + plen > self.bytes.len()
+                || self.bytes[self.pos..self.pos + plen]
+                    != self.bytes[pred.raw_start..pred.raw_start + plen]
+            {
+                break;
+            }
+            self.pos += plen;
+            let val = match self.parse_value(vm) {
+                Ok(v) => v,
+                Err(e) => {
+                    vm.pop_roots(stage_base);
+                    return Err(e);
+                }
+            };
+            vm.push_root(val);
+            cur_shape = pred.next_shape;
+            stage_count += 1;
+            self.skip_ws();
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b',' {
+                self.pos += 1;
+                continue;
+            }
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'}' {
+                self.pos += 1;
+                let cap = stage_count.clamp(2, 8) as u16;
+                let obj = match materialize_staged_object(vm, stage_base, stage_count, cur_shape, cap) {
+                    Ok(o) => o,
+                    Err(_) => {
+                        vm.pop_roots(stage_base);
+                        return Err(vm.make_range_error("out of memory"));
+                    }
+                };
+                vm.pop_roots(stage_base);
+                return Ok(Value::from_object(obj));
+            }
+            vm.pop_roots(stage_base);
+            return Err(self.syntax_err(vm, "JSON.parse: expected ',' or '}'"));
+        }
+
+        // Prediction miss (cold shape, duplicate key, `__proto__`, or >8 fields): materialize any
+        // staged prefix into an 8-slot object and continue with the incremental loop.
+        let obj = match materialize_staged_object(vm, stage_base, stage_count, cur_shape, 8) {
+            Ok(o) => o,
+            Err(_) => {
+                vm.pop_roots(stage_base);
+                return Err(vm.make_range_error("out of memory"));
+            }
+        };
+        vm.pop_roots(stage_base);
+        let saved = vm.push_root(Value::from_object(obj));
+        let mut fast_inline = stage_count < 8;
         loop {
             self.skip_ws();
             // Shape-guided key prediction: single memcmp on raw `"key":` skips scanning, FNV, and trans_cache!
@@ -820,6 +882,65 @@ impl<'a> Parser<'a> {
             .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid number"))?;
         Ok(Value::from_f64(n))
     }
+}
+
+#[inline]
+fn materialize_staged_object(
+    vm: &mut Vm,
+    stage_base: usize,
+    count: usize,
+    shape_id: u32,
+    inline_cap: u16,
+) -> Result<HeapPtr32, ibex_heap::OutOfMemory> {
+    let obj = alloc_object_fast(vm, vm.roots.intrinsics.object_proto, inline_cap)?;
+    if count == 0 {
+        return Ok(obj);
+    }
+    let mut packed = [SmallValue::EMPTY; 8];
+    let mut all_inline = true;
+    for (i, slot_sv) in packed.iter_mut().take(count).enumerate() {
+        match SmallValue::try_pack_inline(vm.root_at(stage_base + i)) {
+            Ok(sv) => *slot_sv = sv,
+            Err(_) => {
+                all_inline = false;
+                break;
+            }
+        }
+    }
+    if all_inline {
+        unsafe {
+            let raw = vm.heap.ptr_to_raw(obj);
+            let slots = object_inline_slots_mut(vm.heap.cage_base(), obj);
+            slots[..count].copy_from_slice(&packed[..count]);
+            (*(raw as *mut ObjectCell)).header.extra = shape_id;
+        }
+        if !vm.heap.is_nursery(obj) {
+            for &sv in &packed[..count] {
+                vm.heap.write_barrier_sv(obj, sv);
+            }
+        }
+        return Ok(obj);
+    }
+    let obj_root = vm.push_root(Value::from_object(obj));
+    for i in 0..count {
+        let v = vm.root_at(stage_base + i);
+        let sv = match SmallValue::try_pack_inline(v) {
+            Ok(s) => s,
+            Err(_) => vm.pack_small_value(v)?,
+        };
+        let cur_obj = vm.root_at(obj_root).as_ptr().unwrap();
+        unsafe {
+            let slots = object_inline_slots_mut(vm.heap.cage_base(), cur_obj);
+            slots[i] = sv;
+        }
+        vm.heap.write_barrier_sv(cur_obj, sv);
+    }
+    let cur_obj = vm.root_at(obj_root).as_ptr().unwrap();
+    unsafe {
+        (*(vm.heap.ptr_to_raw(cur_obj) as *mut ObjectCell)).header.extra = shape_id;
+    }
+    vm.pop_roots(obj_root);
+    Ok(cur_obj)
 }
 
 #[inline(always)]

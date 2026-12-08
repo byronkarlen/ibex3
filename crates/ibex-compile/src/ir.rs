@@ -26,6 +26,7 @@ pub(crate) struct Ir {
     pub(crate) instructions: Vec<Instruction>,
     pub(crate) spans: Vec<Option<u32>>,
     pub(crate) current_span: Option<u32>,
+    pub(crate) unit_start: Option<u32>,
     labels: usize,
     handlers: Vec<(Label, Label, Label, u8)>,
     pub(crate) effectful_properties: bool,
@@ -35,6 +36,10 @@ pub(crate) struct Ir {
 impl Ir {
     pub fn set_span(&mut self, span: Option<u32>) -> Option<u32> {
         std::mem::replace(&mut self.current_span, span)
+    }
+
+    pub fn set_unit_start(&mut self, span: Option<u32>) {
+        self.unit_start = span;
     }
 
     pub fn label(&mut self) -> Label {
@@ -111,6 +116,7 @@ impl Ir {
         crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
         self.forward_moves(temp_start);
         crate::opt::peephole(&mut self, temp_start);
+        self.remove_unreachable_after_terminators();
         self.remove_fallthrough_jumps();
         *max_regs = self.compute_max_regs(num_params);
         loop {
@@ -194,8 +200,43 @@ impl Ir {
                 pad: 0,
             })
             .collect();
-        let lines = build_line_table(&positions, &self.instructions, &self.spans, line_index);
+        let lines = build_line_table(
+            &positions,
+            &self.instructions,
+            &self.spans,
+            self.unit_start,
+            line_index,
+        );
         Ok((code, handlers, lines))
+    }
+
+    fn remove_unreachable_after_terminators(&mut self) {
+        let mut dead = false;
+        for instruction in &mut self.instructions {
+            match instruction {
+                Instruction::Label(_) => {
+                    dead = false;
+                }
+                Instruction::Bytes(b) if b.is_empty() => {}
+                Instruction::Bytes(b) => {
+                    if dead {
+                        b.clear();
+                    } else if matches!(
+                        Opcode::from_u8(b[0]),
+                        Some(Opcode::Ret | Opcode::RetUndef | Opcode::Throw)
+                    ) {
+                        dead = true;
+                    }
+                }
+                Instruction::Branch { op, .. } => {
+                    if dead {
+                        *instruction = Instruction::Bytes(Vec::new());
+                    } else if *op == Opcode::Jmp {
+                        dead = true;
+                    }
+                }
+            }
+        }
     }
 
     fn forward_moves(&mut self, temp_start: u16) {

@@ -11,7 +11,7 @@
  *   6. css-linter-postcss     — Real PostCSS AST parse + 6 lint/autofix passes + CSS stringify
  *
  * Usage:
- *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--aot] [--no-detail] [--json out.json]
+ *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--aot] [--pgo] [--no-detail] [--json out.json]
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -21,8 +21,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const IBEX3C = join(ROOT, 'target/release/ibex3c');
-const IBEX3 = join(ROOT, 'target/release/ibex3');
+const IBEX3C = process.env.IBEX3C_BIN || join(ROOT, 'target/release/ibex3c');
+const IBEX3 = process.env.IBEX3_BIN || join(ROOT, 'target/release/ibex3');
 const CACHE = join(homedir(), '.cache', 'ibex3-real-apps');
 const WORK = join(CACHE, 'work');
 
@@ -31,6 +31,7 @@ let samples = 3;
 let only = null;
 let runBun = false;
 let runAot = false;
+let runPgo = false;
 let showDetail = true;
 let jsonOut = null;
 
@@ -40,6 +41,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--only') only = new Set(String(args[++i] || '').split(',').filter(Boolean));
   else if (a === '--bun') runBun = true;
   else if (a === '--aot') runAot = true;
+  else if (a === '--pgo') runPgo = true;
   else if (a === '--no-detail') showDetail = false;
   else if (a === '--json') jsonOut = args[++i];
 }
@@ -984,7 +986,7 @@ function runTimed(cmd, cmdArgs, cwd) {
 }
 
 const selected = only ? APPS.filter((a) => only.has(a.name)) : APPS;
-console.log(`Running ${selected.length} real-world messy apps (samples=${samples}, aot=${runAot}, bun=${runBun})\n`);
+console.log(`Running ${selected.length} real-world messy apps (samples=${samples}, aot=${runAot}, pgo=${runPgo}, bun=${runBun})\n`);
 
 const results = [];
 let failures = 0;
@@ -1089,26 +1091,93 @@ for (const app of selected) {
   let aotMs = null;
   if (runAot) {
     const aComp = spawnSync(IBEX3C, [compileTarget, '-o', aotPath, '--aot', '--aot-select', 'auto', '--aot-text-budget-kb', '128'], { cwd: compileCwd, encoding: 'utf8', timeout: 90000 });
-    if (aComp.status === 0) {
-      const aotRuns = [];
-      for (let s = 0; s < samples; s++) {
-        const r = runTimed(aotPath, [], CACHE);
-        if (r.ok && r.parsed.check === refCheck) aotRuns.push(r.parsed.ms || r.wallMs);
-      }
-      if (aotRuns.length) aotMs = median(aotRuns);
+    if (aComp.status !== 0) {
+      failures++;
+      const err = (aComp.stderr || aComp.stdout || `exit ${aComp.status}`).trim().split('\n').slice(-4).join(' | ');
+      console.log(`[FAIL] ${app.name.padEnd(22)} AOT compile error: ${err}`);
+      results.push({ name: app.name, ok: false, stage: 'aot-compile', error: err });
+      continue;
     }
+    const aotRuns = [];
+    let aotErr = null;
+    let aotCheck = null;
+    for (let s = 0; s < samples; s++) {
+      const r = runTimed(aotPath, [], CACHE);
+      if (!r.ok) { aotErr = r.error; break; }
+      aotRuns.push(r.parsed.ms || r.wallMs);
+      aotCheck = r.parsed.check;
+    }
+    if (aotErr) {
+      failures++;
+      console.log(`[FAIL] ${app.name.padEnd(22)} AOT runtime error: ${aotErr}`);
+      results.push({ name: app.name, ok: false, stage: 'aot-runtime', error: aotErr });
+      continue;
+    }
+    if (aotCheck !== refCheck) {
+      failures++;
+      console.log(`[FAIL] ${app.name.padEnd(22)} AOT OUTPUT MISMATCH!\n   node: ${refCheck}\n   aot : ${aotCheck}`);
+      results.push({ name: app.name, ok: false, stage: 'aot-mismatch', refCheck, aotCheck });
+      continue;
+    }
+    aotMs = median(aotRuns);
+  }
+
+  let pgoMs = null;
+  if (runPgo) {
+    const profPath = join(WORK, `${app.name}.folded`);
+    const fbPath = join(WORK, `${app.name}.pgo`);
+    const pgoPath = join(WORK, `${app.name}.pgo.aot`);
+    const pRun = spawnSync(IBEX3, ['--fuel-profile', profPath, '--pgo-feedback', fbPath, ibcPath], { cwd: CACHE, encoding: 'utf8', timeout: 90000 });
+    if (pRun.status !== 0 || !existsSync(profPath) || !existsSync(fbPath)) {
+      failures++;
+      const err = (pRun.stderr || pRun.stdout || `exit ${pRun.status}`).trim().split('\n').slice(-4).join(' | ');
+      console.log(`[FAIL] ${app.name.padEnd(22)} PGO profile error: ${err}`);
+      results.push({ name: app.name, ok: false, stage: 'pgo-profile', error: err });
+      continue;
+    }
+    const pComp = spawnSync(IBEX3C, [compileTarget, '-o', pgoPath, '--aot', '--aot-select', profPath, '--aot-feedback', fbPath, '--aot-text-budget-kb', '128'], { cwd: compileCwd, encoding: 'utf8', timeout: 90000 });
+    if (pComp.status !== 0) {
+      failures++;
+      const err = (pComp.stderr || pComp.stdout || `exit ${pComp.status}`).trim().split('\n').slice(-4).join(' | ');
+      console.log(`[FAIL] ${app.name.padEnd(22)} PGO compile error: ${err}`);
+      results.push({ name: app.name, ok: false, stage: 'pgo-compile', error: err });
+      continue;
+    }
+    const pgoRuns = [];
+    let pgoErr = null;
+    let pgoCheck = null;
+    for (let s = 0; s < samples; s++) {
+      const r = runTimed(pgoPath, [], CACHE);
+      if (!r.ok) { pgoErr = r.error; break; }
+      pgoRuns.push(r.parsed.ms || r.wallMs);
+      pgoCheck = r.parsed.check;
+    }
+    if (pgoErr) {
+      failures++;
+      console.log(`[FAIL] ${app.name.padEnd(22)} PGO runtime error: ${pgoErr}`);
+      results.push({ name: app.name, ok: false, stage: 'pgo-runtime', error: pgoErr });
+      continue;
+    }
+    if (pgoCheck !== refCheck) {
+      failures++;
+      console.log(`[FAIL] ${app.name.padEnd(22)} PGO OUTPUT MISMATCH!\n   node: ${refCheck}\n   pgo : ${pgoCheck}`);
+      results.push({ name: app.name, ok: false, stage: 'pgo-mismatch', refCheck, pgoCheck });
+      continue;
+    }
+    pgoMs = median(pgoRuns);
   }
 
   const gcStr = `gc=${lastStats.minor_gcs || 0}/${lastStats.major_gcs || 0}`;
   const slowStr = `slow[get=${lastStats.slow_get || 0} put=${lastStats.slow_put || 0} call=${lastStats.slow_call || 0} new=${lastStats.slow_construct || 0} add=${lastStats.slow_add || 0} gval=${lastStats.slow_get_val || 0} pval=${lastStats.slow_put_val || 0}]`;
   const bunStr = bunMs !== null ? `  bun=${bunMs.toFixed(1).padStart(6)}ms` : '';
   const aotStr = aotMs !== null ? `  aot=${aotMs.toFixed(1).padStart(6)}ms` : '';
-  console.log(`[PASS] ${app.name.padEnd(22)} ibex3=${ibexMs.toFixed(1).padStart(6)}ms  node=${nodeMs.toFixed(1).padStart(6)}ms (${ratio.padStart(6)})${bunStr}${aotStr}  ibc=${String(ibcKb).padStart(4)}K  ${gcStr}  ${slowStr}`);
+  const pgoStr = pgoMs !== null ? `  pgo=${pgoMs.toFixed(1).padStart(6)}ms` : '';
+  console.log(`[PASS] ${app.name.padEnd(22)} ibex3=${ibexMs.toFixed(1).padStart(6)}ms  node=${nodeMs.toFixed(1).padStart(6)}ms (${ratio.padStart(6)})${bunStr}${aotStr}${pgoStr}  ibc=${String(ibcKb).padStart(4)}K  ${gcStr}  ${slowStr}`);
   if (showDetail && lastDetail.length > 0) {
     for (const line of lastDetail) console.log(`       ${line}`);
   }
 
-  results.push({ name: app.name, ok: true, ibexMs, nodeMs, bunMs, aotMs, ibcKb, check: ibexCheck, stats: lastStats });
+  results.push({ name: app.name, ok: true, ibexMs, nodeMs, bunMs, aotMs, pgoMs, ibcKb, check: ibexCheck, stats: lastStats });
 }
 
 console.log(`\n=== SUMMARY: ${selected.length - failures}/${selected.length} passed, ${failures} failed ===`);

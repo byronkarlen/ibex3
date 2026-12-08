@@ -42,7 +42,7 @@ pub(super) fn opcodes(bytes: &[u8]) -> Vec<Opcode> {
 fn arithmetic_and_fused_loop() {
     let bytes = compile("function f(n) { let s=0; for(let i=0;i<n;i++) s+=i&1; return s; }");
     let ops = opcodes(&bytes);
-    assert!(ops.contains(&Opcode::IncAndJLessN));
+    assert!(ops.contains(&Opcode::IncAndJLessN) || ops.contains(&Opcode::IncAndJLessN8));
     assert!(ops.contains(&Opcode::AddN));
     assert!(ops.contains(&Opcode::BitAndI8N));
 }
@@ -285,8 +285,14 @@ fn generator_state_machines_resume_with_sent_values() {
 #[test]
 fn literal_templates_only_patch_dynamic_slots() {
     let constant = opcodes(&compile("const o={a:1,b:'x',c:true};const a=[1,2,3];"));
-    assert!(constant.contains(&Opcode::NewObjectWithBuffer));
-    assert!(constant.contains(&Opcode::NewArrayWithBuffer));
+    assert!(
+        constant.contains(&Opcode::NewObjectWithBuffer)
+            || constant.contains(&Opcode::NewObjectWithBuffer8)
+    );
+    assert!(
+        constant.contains(&Opcode::NewArrayWithBuffer)
+            || constant.contains(&Opcode::NewArrayWithBuffer8)
+    );
     assert!(!constant.contains(&Opcode::PutOwnBySlot));
     let dynamic = opcodes(&compile("function f(v){return {a:1,b:v,c:3};}"));
     assert_eq!(
@@ -325,14 +331,21 @@ fn large_string_tables_preserve_small_property_atoms() {
     let meta = module.function_meta(1).unwrap();
     let code = module.function_code(&meta).unwrap();
     let mut pc = 0;
+    let mut saw_get = false;
     while pc < code.len() {
         let op = Opcode::from_u8(code[pc]).unwrap();
         if op == Opcode::GetById {
             let atom = u16::from_le_bytes([code[pc + 3], code[pc + 4]]);
             assert_eq!(module.string_entry(atom as u32).unwrap().raw, b"property");
+            saw_get = true;
+        } else if op == Opcode::GetById8 {
+            let atom = code[pc + 3] as u32;
+            assert_eq!(module.string_entry(atom).unwrap().raw, b"property");
+            saw_get = true;
         }
         pc += op.byte_len();
     }
+    assert!(saw_get, "expected GetById or GetById8 for o.property");
 }
 
 #[test]
@@ -466,7 +479,10 @@ fn every_canonical_benchmark_verifies() {
                         while pc < code.len() {
                             let op = Opcode::from_u8(code[pc]).unwrap();
                             instructions += 1;
-                            fused += usize::from(op == Opcode::IncAndJLessN);
+                            fused += usize::from(matches!(
+                                op,
+                                Opcode::IncAndJLessN | Opcode::IncAndJLessN8
+                            ));
                             pc += op.byte_len();
                         }
                     }

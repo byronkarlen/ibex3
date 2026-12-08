@@ -24,10 +24,39 @@ fn instructions(code: &[u8]) -> Vec<(usize, Opcode)> {
     result
 }
 
+fn canonical(op: Opcode) -> Opcode {
+    match op {
+        Opcode::LoadOne => Opcode::LoadI8,
+        Opcode::LoadI16 => Opcode::LoadI32,
+        Opcode::LoadStr8 | Opcode::LoadStr16 => Opcode::LoadStr,
+        Opcode::Jmp8 => Opcode::Jmp,
+        Opcode::JTrue8 => Opcode::JTrue,
+        Opcode::JFalse8 => Opcode::JFalse,
+        Opcode::JLess8 => Opcode::JLess,
+        Opcode::JLessN8 => Opcode::JLessN,
+        Opcode::JLeN8 => Opcode::JLeN,
+        Opcode::JStrictEq8 => Opcode::JStrictEq,
+        Opcode::JStrictNeq8 => Opcode::JStrictNeq,
+        Opcode::IncAndJLessN8 => Opcode::IncAndJLessN,
+        Opcode::GetById8 => Opcode::GetById,
+        Opcode::PutById8 => Opcode::PutById,
+        Opcode::GetGlobalById8 => Opcode::GetGlobalById,
+        Opcode::PutGlobalById8 => Opcode::PutGlobalById,
+        Opcode::DefineOwnById8 => Opcode::DefineOwnById,
+        Opcode::CallProp0_8 => Opcode::CallProp0,
+        Opcode::NewObjectWithBuffer8 => Opcode::NewObjectWithBuffer,
+        Opcode::NewArrayWithBuffer8 => Opcode::NewArrayWithBuffer,
+        Opcode::NewArray8 => Opcode::NewArray,
+        Opcode::NewClosure0 | Opcode::NewClosure0_8 | Opcode::NewClosure8 => Opcode::NewClosure,
+        Opcode::NewClosure1_8 => Opcode::NewClosure1,
+        other => other,
+    }
+}
+
 fn count(code: &[u8], opcode: Opcode) -> usize {
     instructions(code)
         .iter()
-        .filter(|(_, op)| *op == opcode)
+        .filter(|(_, op)| canonical(*op) == canonical(opcode))
         .count()
 }
 
@@ -36,7 +65,7 @@ fn call_count(code: &[u8]) -> usize {
         .iter()
         .filter(|(_, op)| {
             matches!(
-                op,
+                canonical(*op),
                 Opcode::Call
                     | Opcode::Call0
                     | Opcode::Call1
@@ -88,12 +117,16 @@ pub(super) fn assert_workload_shape(id: &str, bytes: &[u8]) {
             1,
             "{id}: hoisted ITEMS"
         );
-        let (pc, _) = instructions(&bench)
+        let (pc, op) = instructions(&bench)
             .into_iter()
-            .find(|(_, op)| *op == Opcode::IncAndJLessN)
+            .find(|(_, op)| matches!(op, Opcode::IncAndJLessN | Opcode::IncAndJLessN8))
             .unwrap();
-        let top =
-            (pc as isize + i16::from_le_bytes([bench[pc + 3], bench[pc + 4]]) as isize) as usize;
+        let rel = if op == Opcode::IncAndJLessN8 {
+            bench[pc + 3] as i8 as isize
+        } else {
+            i16::from_le_bytes([bench[pc + 3], bench[pc + 4]]) as isize
+        };
+        let top = (pc as isize + rel) as usize;
         assert_eq!(count(&bench[top..pc], Opcode::GetLength), 0);
         assert_eq!(count(&bench[top..pc], Opcode::GetGlobalById), 0);
         assert_eq!(count(&bench[top..pc], Opcode::LoadCell), 0);

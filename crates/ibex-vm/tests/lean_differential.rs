@@ -661,6 +661,9 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                 OperandKind::RegCell | OperandKind::RegClosure => {
                     ins[off] = 1;
                 }
+                OperandKind::Rel8 => {
+                    ins[off] = len as i8 as u8;
+                }
                 OperandKind::Rel16 => {
                     let rel = (len as i16).to_le_bytes();
                     ins[off] = rel[0];
@@ -723,7 +726,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
             _ => {}
         }
         code.extend_from_slice(&ins);
-        if !spec.flags.terminator || matches!(spec.op, Opcode::Jmp | Opcode::Jmp32) {
+        if !spec.flags.terminator || matches!(spec.op, Opcode::Jmp | Opcode::Jmp8 | Opcode::Jmp32) {
             code.push(Opcode::RetUndef as u8);
         }
         code
@@ -894,6 +897,14 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         ("allow_14_argc2", 14u16, 2u8, true),
                         ("allow_550_argc2", 550u16, 2u8, true),
                         ("allow_570_argc1", 570u16, 1u8, true),
+                        ("allow_575_argc1", 575u16, 1u8, true),
+                        ("allow_576_argc2", 576u16, 2u8, true),
+                        ("allow_577_argc1", 577u16, 1u8, true),
+                        ("allow_578_argc1", 578u16, 1u8, true),
+                        ("allow_579_argc2", 579u16, 2u8, true),
+                        ("allow_580_argc4", 580u16, 4u8, true),
+                        ("allow_581_argc1", 581u16, 1u8, true),
+                        ("bad_arity_580_argc3", 580u16, 3u8, false),
                         ("forbid_0_argc0", 0u16, 0u8, false),
                         ("forbid_host_cap_7", 7u16, 0u8, false),
                         ("forbid_eval_333", 333u16, 1u8, false),
@@ -916,6 +927,37 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                             expect_rust_err_kind: if expect_ok { None } else { Some("inst.forbidden_builtin") },
                         });
                     }
+                }
+                OperandKind::Rel8 => {
+                    let len = spec.byte_len as i8;
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel8_valid", spec.name),
+                        code: build_stream(spec, &[(off, vec![len as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel8_mid_inst", spec.name),
+                        code: build_stream(spec, &[(off, vec![1u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel8_past_end", spec.name),
+                        code: build_stream(spec, &[(off, vec![(len + 1) as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.rel8_negative", spec.name),
+                        code: build_stream(spec, &[(off, vec![(-1i8) as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: false,
+                        expect_rust_err_kind: Some("inst.jump_target"),
+                    });
                 }
                 OperandKind::Rel16 => {
                     let len = spec.byte_len as i16;
@@ -995,6 +1037,38 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_err_kind: Some("inst.const"),
                     });
                 }
+                OperandKind::StrU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.str8_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_STRINGS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.str8_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_STRINGS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.str"),
+                    });
+                }
+                OperandKind::StrU16 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.str16_max", spec.name),
+                        code: build_stream(spec, &[(off, (NUM_STRINGS - 1).to_le_bytes().to_vec())]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.str16_oob", spec.name),
+                        code: build_stream(spec, &[(off, NUM_STRINGS.to_le_bytes().to_vec())]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.str"),
+                    });
+                }
                 OperandKind::StrU32 => {
                     cases.push(LeanCase {
                         desc: format!("{}.str_max", spec.name),
@@ -1021,6 +1095,22 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_err_kind: Some("inst.str"),
                     });
                 }
+                OperandKind::AtomU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.atom8_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_STRINGS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.atom8_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_STRINGS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.atom"),
+                    });
+                }
                 OperandKind::AtomU16 => {
                     cases.push(LeanCase {
                         desc: format!("{}.atom_max", spec.name),
@@ -1035,6 +1125,22 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.atom"),
+                    });
+                }
+                OperandKind::ObjTmplU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.obj_tmpl8_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_OBJ_TMPLS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.obj_tmpl8_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_OBJ_TMPLS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.obj_tmpl"),
                     });
                 }
                 OperandKind::ObjTmplU16 => {
@@ -1056,6 +1162,22 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_err_kind: Some("inst.obj_tmpl"),
                     });
                 }
+                OperandKind::ArrTmplU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.arr_tmpl8_max", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_ARR_TMPLS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.arr_tmpl8_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![NUM_ARR_TMPLS as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.arr_tmpl"),
+                    });
+                }
                 OperandKind::ArrTmplU16 => {
                     cases.push(LeanCase {
                         desc: format!("{}.arr_tmpl_max", spec.name),
@@ -1073,6 +1195,22 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         expect_rust_ok: false,
                         expect_lean_ok: true,
                         expect_rust_err_kind: Some("inst.arr_tmpl"),
+                    });
+                }
+                OperandKind::FuncU8 => {
+                    cases.push(LeanCase {
+                        desc: format!("{}.fn8_max_helper", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_HELPER_FUNCS - 1) as u8])]),
+                        expect_rust_ok: true,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: None,
+                    });
+                    cases.push(LeanCase {
+                        desc: format!("{}.fn8_oob", spec.name),
+                        code: build_stream(spec, &[(off, vec![(NUM_HELPER_FUNCS + 1) as u8])]),
+                        expect_rust_ok: false,
+                        expect_lean_ok: true,
+                        expect_rust_err_kind: Some("inst.fn"),
                     });
                 }
                 OperandKind::FuncU16 => {
@@ -1166,7 +1304,7 @@ fn lean_and_rust_verifiers_agree_on_generated_boundary_vectors() {
                         }
                     }
                 }
-                OperandKind::U8 | OperandKind::I8 | OperandKind::I32 => {}
+                OperandKind::U8 | OperandKind::I8 | OperandKind::I16 | OperandKind::I32 => {}
             }
         }
 

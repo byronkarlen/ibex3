@@ -422,6 +422,7 @@ impl<'a> Oracle<'a> {
                     }
                     LoadStr { dst, sid } => Some((dst, Value::String(self.string(sid)))),
                     LoadThis(dst) => Some((dst, this.clone())),
+                    LoadArgCount(dst) => Some((dst, Value::Number(args.len() as f64))),
                     LoadGlobal(dst) => Some((dst, self.globals.clone())),
                     GetGlobalById { dst, atom, .. } => {
                         Some((dst, Self::get(&self.globals, &self.string(atom as u32))))
@@ -634,7 +635,7 @@ impl<'a> Oracle<'a> {
                     }
                     GetByVal { dst, obj, key } => Some((dst, Self::get(&r(obj), &r(key).text()))),
                     GetLength { dst, obj } => Some((dst, Self::get(&r(obj), "length"))),
-                    PutById { obj, val, atom, .. } => {
+                    PutById { obj, val, atom, .. } | DefineOwnById { obj, val, atom, .. } => {
                         Self::put(&r(obj), &self.string(atom as u32), r(val));
                         None
                     }
@@ -796,6 +797,69 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Undefined))
                     }
+                    CallBuiltin { dst, bid: 575, base, .. } => {
+                        let iterable = regs[base as usize].clone();
+                        let sym = Self::get(&self.globals, "Symbol");
+                        let key = Self::get(&sym, "iterator").text();
+                        let method = Self::get(&iterable, &key);
+                        let iter = self.call(method, iterable, &[])?;
+                        Some((dst, iter))
+                    }
+                    CallBuiltin { dst, bid: 576, base, .. } => {
+                        let iter = regs[base as usize].clone();
+                        let next = regs[base as usize + 1].clone();
+                        let res = self.call(next, iter, &[])?;
+                        if Self::get(&res, "done").truthy() {
+                            Some((dst, Value::Undefined))
+                        } else {
+                            Some((dst, res))
+                        }
+                    }
+                    CallBuiltin { dst, bid: 577 | 578, base, .. } => {
+                        let iter = regs[base as usize].clone();
+                        let suppress = matches!(inst.op, CallBuiltin { bid: 578, .. });
+                        let ret_fn = Self::get(&iter, "return");
+                        if !matches!(ret_fn, Value::Undefined | Value::Null) {
+                            match self.call(ret_fn, iter, &[]) {
+                                Ok(_) => {}
+                                Err(e) if !suppress => return Err(e),
+                                Err(_) => {}
+                            }
+                        }
+                        Some((dst, Value::Undefined))
+                    }
+                    CallBuiltin { dst, bid: 579, base, .. } => {
+                        let iter = regs[base as usize].clone();
+                        let next = regs[base as usize + 1].clone();
+                        let mut items = Vec::new();
+                        loop {
+                            let res = self.call(next.clone(), iter.clone(), &[])?;
+                            if Self::get(&res, "done").truthy() {
+                                break;
+                            }
+                            items.push(Self::get(&res, "value"));
+                        }
+                        Some((dst, Value::Array(Rc::new(RefCell::new(items)))))
+                    }
+                    CallBuiltin { dst, bid: 580, base, .. } => {
+                        let target = regs[base as usize].clone();
+                        let key = match &regs[base as usize + 1] {
+                            Value::String(s) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let val = regs[base as usize + 2].clone();
+                        let flags = regs[base as usize + 3].number() as u32;
+                        if (flags & (8 | 16)) == 0 {
+                            Self::put(&target, &key, val);
+                        }
+                        Some((dst, target))
+                    }
+                    CallBuiltin { dst, bid: 581, base, .. } => {
+                        if matches!(regs[base as usize], Value::Undefined | Value::Null) {
+                            return Err(Value::String("TypeError: Cannot destructure or access property of null or undefined".into()));
+                        }
+                        Some((dst, Value::Undefined))
+                    }
                     CallBuiltin { dst, bid: 262, base, .. } => {
                         let target = regs[base as usize].clone();
                         let key = match &regs[base as usize + 1] {
@@ -845,8 +909,11 @@ impl<'a> Oracle<'a> {
                 Ok(Some(returned)) => return Ok(returned),
                 Ok(None) => pc = next,
                 Err(exception) => {
-                    let handler = (0..meta.exc_count)
-                        .filter_map(|i| self.module.exception_handler(meta.exc_start + i as u32))
+                    let handler = self
+                        .module
+                        .function_handlers(function)
+                        .unwrap_or_default()
+                        .into_iter()
                         .find(|h| (h.try_start as usize..h.try_end as usize).contains(&pc));
                     if let Some(handler) = handler {
                         regs[handler.exc_reg as usize] = exception;

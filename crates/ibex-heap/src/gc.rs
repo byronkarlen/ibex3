@@ -40,7 +40,6 @@ impl std::error::Error for OutOfMemory {}
 /// Owned >16 KiB external allocation (strings, ArrayBuffers, large tables).
 pub struct ExternalPayload {
     pub data: Box<[u8]>,
-    pub used_len: usize,
     pub marked: bool,
     pub live: bool,
 }
@@ -68,6 +67,9 @@ pub struct Heap {
     remembered_charged_bytes: usize,
     /// External payloads tracked against the realm byte cap + O(1) slot freelist.
     pub(crate) externals: Vec<ExternalPayload>,
+    /// Single-source-of-truth used byte watermarks parallel to `externals` (exposed to C via `VmState::ept_used_lens`).
+    // @ref LLP 0020.003#2-settled-design-post-5-seat-panel — single-source ext_used_lens
+    pub(crate) ext_used_lens: Vec<u32>,
     external_free: Vec<u32>,
     external_gc_threshold: usize,
     external_gc_bytes: usize,
@@ -144,6 +146,7 @@ impl Heap {
             remembered: Vec::with_capacity(256),
             remembered_charged_bytes: 0,
             externals: Vec::new(),
+            ext_used_lens: Vec::new(),
             external_free: Vec::new(),
             external_gc_threshold: 4096,
             external_gc_bytes: (max_heap_bytes / 2).min(4 * 1024 * 1024),
@@ -469,8 +472,10 @@ impl Heap {
         let len = data.len();
         let ptr = data.as_mut_ptr();
         self.external_bytes += len;
+        let used_u32 = len.min(u32::MAX as usize) as u32;
         let id = if let Some(id) = self.external_free.pop() {
-            self.externals[id as usize] = ExternalPayload { data, used_len: len, marked: false, live: true };
+            self.externals[id as usize] = ExternalPayload { data, marked: false, live: true };
+            self.ext_used_lens[id as usize] = used_u32;
             id
         } else {
             let id = self.externals.len() as u32;
@@ -478,7 +483,8 @@ impl Heap {
                 self.external_bytes = self.external_bytes.saturating_sub(len);
                 return Err(OutOfMemory);
             }
-            self.externals.push(ExternalPayload { data, used_len: len, marked: false, live: true });
+            self.externals.push(ExternalPayload { data, marked: false, live: true });
+            self.ext_used_lens.push(used_u32);
             id
         };
         let handle = self.ept.set_gc_entry(id, ptr, len, kind);
@@ -486,26 +492,19 @@ impl Heap {
     }
 
     #[inline]
+    pub fn ext_used_lens_raw(&mut self) -> (*mut u32, u32) { (self.ext_used_lens.as_mut_ptr(), self.ext_used_lens.len() as u32) }
+    #[inline]
     pub fn set_external_used(&mut self, id: u32, used_len: usize) {
-        if let Some(ext) = self.externals.get_mut(id as usize)
-            && ext.live
-            && used_len <= ext.data.len()
-        {
-            ext.used_len = used_len;
+        if let Some(ext) = self.externals.get(id as usize) && ext.live && used_len <= ext.data.len() {
+            self.ext_used_lens[id as usize] = used_len.min(u32::MAX as usize) as u32;
         }
     }
-
     #[inline]
-    pub fn try_append_external_tail(
-        &mut self,
-        id: u32,
-        expected_used: usize,
-        add_bytes: usize,
-    ) -> Option<*mut u8> {
-        let ext = self.externals.get_mut(id as usize)?;
-        let new_used = expected_used.checked_add(add_bytes)?;
-        if ext.live && ext.used_len == expected_used && new_used <= ext.data.len() {
-            ext.used_len = new_used;
+    pub fn try_append_external_tail(&mut self, id: u32, expected_used: usize, add_bytes: usize) -> Option<*mut u8> {
+        let (idx, new_used) = (id as usize, expected_used.checked_add(add_bytes)?);
+        let ext = self.externals.get_mut(idx)?;
+        if ext.live && (self.ext_used_lens[idx] as usize) == expected_used && new_used <= ext.data.len() {
+            self.ext_used_lens[idx] = new_used.min(u32::MAX as usize) as u32;
             return Some(unsafe { ext.data.as_mut_ptr().add(expected_used) });
         }
         None
@@ -526,6 +525,7 @@ impl Heap {
         self.external_bytes = self.external_bytes.saturating_sub(ext.data.len());
         ext.live = false;
         ext.marked = false;
+        self.ext_used_lens[id as usize] = 0;
         self.ept.clear_gc_entry(id);
         self.external_free.push(id);
         Some(core::mem::replace(&mut ext.data, Box::new([])))
@@ -1067,12 +1067,13 @@ impl Heap {
                 live_count += 1;
             } else if ext.live {
                 ext.live = false;
-                ext.used_len = 0;
+                self.ext_used_lens[i] = 0;
                 ext.data = Box::new([]);
                 self.ept.clear_gc_entry(i as u32);
             }
         }
         while self.externals.last().is_some_and(|e| !e.live) { self.externals.pop(); }
+        self.ext_used_lens.truncate(self.externals.len());
         self.ept.truncate_gc(self.externals.len());
         self.external_free.clear();
         for (i, ext) in self.externals.iter().enumerate() {
@@ -1421,6 +1422,7 @@ impl Heap {
         self.ept.clear_all_gc();
         self.aux_bytes = 0;
         self.externals = externals;
+        self.ext_used_lens = self.externals.iter().map(|e| if e.live { e.data.len().min(u32::MAX as usize) as u32 } else { 0 }).collect();
         self.external_free.clear();
         let mut live_ext = 0usize;
         for (i, e) in self.externals.iter().enumerate() {

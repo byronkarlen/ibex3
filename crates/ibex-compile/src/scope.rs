@@ -34,6 +34,7 @@ pub(crate) struct GenHelpers {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AsyncHelpers {
     pub run: u16,
+    #[allow(dead_code)]
     pub executor: u16,
     pub step: u16,
     pub fulfilled: u16,
@@ -46,6 +47,7 @@ pub(crate) struct AsyncGenHelpers {
     pub ret: u16,
     pub throw: u16,
     pub run: u16,
+    #[allow(dead_code)]
     pub executor: u16,
     pub step: u16,
 }
@@ -259,7 +261,7 @@ impl<'a> Unit<'a> {
             Self::GenReturn | Self::GenThrow => Some((1, 1)),
             Self::AsyncRun => Some((1, 0)),
             Self::AsyncExecutor => Some((2, 1)),
-            Self::AsyncStep => Some((2, 5)),
+            Self::AsyncStep => Some((2, 4)),
             Self::AsyncFulfilled | Self::AsyncRejected => Some((1, 1)),
             Self::AsyncGenNext | Self::AsyncGenReturn | Self::AsyncGenThrow => Some((1, 1)),
             Self::AsyncGenRun => Some((3, 0)),

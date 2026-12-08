@@ -143,21 +143,42 @@ fn unit_span_start(unit: Unit<'_>, analysis: &Analysis<'_>) -> Option<u32> {
     }
 }
 
-/// Materialize a deduplicated, sorted `Vec<LineEntry>` from finalized IR positions and spans.
+/// Materialize a compact, deduplicated, sorted `Vec<LineEntry>` from finalized IR positions
+/// and spans, emitting locations for function entry plus throwing instructions
+/// (matching Hermes `-g1` `DebugInfoSetting::THROWING` backtrace fidelity).
 pub(crate) fn build_line_table(
     positions: &[usize],
     instructions: &[Instruction],
     spans: &[Option<u32>],
+    unit_start: Option<u32>,
     line_index: &LineIndex<'_>,
 ) -> Vec<LineEntry> {
     let mut entries: Vec<LineEntry> = Vec::new();
+    if let Some(start_off) = unit_start {
+        let (line, col) = line_index.line_col(start_off);
+        entries.push(LineEntry { pc: 0, line, col });
+    }
     for (index, instruction) in instructions.iter().enumerate() {
-        let emits_code = match instruction {
+        let keep = match instruction {
             Instruction::Label(_) => false,
-            Instruction::Bytes(b) => !b.is_empty(),
-            Instruction::Branch { .. } => true,
+            Instruction::Bytes(b) => {
+                if b.is_empty() {
+                    false
+                } else if entries.is_empty() {
+                    true
+                } else {
+                    ibex_bc::Opcode::from_u8(b[0]).is_some_and(|op| op.spec().flags.may_throw)
+                }
+            }
+            Instruction::Branch { op, .. } => {
+                if entries.is_empty() {
+                    true
+                } else {
+                    op.spec().flags.may_throw
+                }
+            }
         };
-        if !emits_code {
+        if !keep {
             continue;
         }
         let Some(offset) = spans.get(index).copied().flatten() else {

@@ -9,14 +9,16 @@ use crate::manifest::{
 use crate::opcode::Opcode;
 
 pub const IBC_MAGIC: [u8; 4] = *b"IBC0";
-pub const IBC_VERSION: u16 = 1;
+pub const IBC_VERSION: u16 = 2;
 /// Header flag indicating an optional trailing debug source/line section after the function table.
 pub const IBC_FLAG_HAS_DEBUG: u16 = 1 << 0;
-/// Header flag indicating 12-byte per-function debug entries `(start, count, func_source_file_plus_1)`.
-/// When unset with `IBC_FLAG_HAS_DEBUG`, legacy v1 8-byte `(start, count)` entries are used.
+/// Header flag indicating per-function source files inside the debug section (emitted only when
+/// at least one function's source file differs from the module-level source file).
 ///
-/// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — backward-compatible debug entry stride flag
+/// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function debug file flag
 pub const IBC_FLAG_DEBUG_FUNC_FILE: u16 = 1 << 1;
+/// Header flag indicating an optional per-function `package_str` table after overflow function metas.
+pub const IBC_FLAG_FUNC_PACKAGES: u16 = 1 << 3;
 
 /// Fixed 64-byte header at offset 0 of every `.ibc` artifact.
 #[repr(C)]
@@ -52,7 +54,38 @@ pub const FUNC_FLAG_NEEDS_ARGC: u16 = 1 << 1;
 pub const FUNC_FLAG_ASYNC: u16 = 1 << 2;
 pub const FUNC_FLAG_GENERATOR: u16 = 1 << 3;
 pub const FUNC_FLAG_HAS_SPEC_LENGTH: u16 = 1 << 4;
+/// 2-bit constructor inline-slot capacity hint in `FunctionMeta::flags` (`0=>8, 1=>12, 2=>16, 3=>24`).
+///
+/// @ref LLP 0020.002#2-settled-design-post-5-seat-panel — constructor inline-cap hint
+pub const FUNC_FLAG_CTOR_CAP_SHIFT: u16 = 5;
+pub const FUNC_FLAG_CTOR_CAP_MASK: u16 = 0b11 << 5;
 pub const FUNC_SPEC_LENGTH_SHIFT: u16 = 8;
+
+/// Decode constructor inline-slot capacity hint from `FunctionMeta::flags`.
+#[inline]
+pub const fn ctor_inline_cap_from_flags(flags: u16) -> u16 {
+    match (flags >> FUNC_FLAG_CTOR_CAP_SHIFT) & 3 {
+        1 => 12,
+        2 => 16,
+        3 => 24,
+        _ => 8,
+    }
+}
+
+/// Encode static constructor field count into the 2-bit `FUNC_FLAG_CTOR_CAP_*` field.
+#[inline]
+pub const fn encode_ctor_cap_flags(field_count: usize) -> u16 {
+    let code: u16 = if field_count > 16 {
+        3
+    } else if field_count > 12 {
+        2
+    } else if field_count > 8 {
+        1
+    } else {
+        0
+    };
+    code << FUNC_FLAG_CTOR_CAP_SHIFT
+}
 
 /// Metadata for one compiled function inside `.ibc` (32 bytes).
 #[repr(C)]
@@ -112,50 +145,8 @@ pub enum LiteralConst {
     Str(u32),
 }
 
-impl LiteralConst {
-    fn encode(&self, out: &mut Vec<u8>) {
-        match *self {
-            Self::Undefined => {
-                out.push(0);
-                out.extend_from_slice(&0u64.to_le_bytes());
-            }
-            Self::Null => {
-                out.push(1);
-                out.extend_from_slice(&0u64.to_le_bytes());
-            }
-            Self::Bool(b) => {
-                out.push(2);
-                out.extend_from_slice(&(b as u64).to_le_bytes());
-            }
-            Self::F64(n) => {
-                out.push(3);
-                out.extend_from_slice(&n.to_bits().to_le_bytes());
-            }
-            Self::Str(id) => {
-                out.push(4);
-                out.extend_from_slice(&(id as u64).to_le_bytes());
-            }
-        }
-    }
-
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 9 {
-            return None;
-        }
-        let payload = u64::from_le_bytes(bytes[1..9].try_into().ok()?);
-        match bytes[0] {
-            0 => Some(Self::Undefined),
-            1 => Some(Self::Null),
-            2 => Some(Self::Bool(payload != 0)),
-            3 => Some(Self::F64(f64::from_bits(payload))),
-            4 => Some(Self::Str(payload as u32)),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum PoolString {
+pub(crate) enum PoolString {
     Ascii(String),
     Utf16(Vec<u16>),
 }
@@ -199,17 +190,17 @@ fn decode_wtf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
 /// Fluent builder for constructing a valid `.ibc` module artifact.
 #[derive(Default)]
 pub struct ModuleBuilder {
-    strings: Vec<PoolString>,
-    string_map: std::collections::HashMap<PoolString, u32>,
+    pub(crate) strings: Vec<PoolString>,
+    pub(crate) string_map: std::collections::HashMap<PoolString, u32>,
     consts: Vec<f64>,
-    obj_tmpls: Vec<Vec<(u32, LiteralConst)>>,
-    arr_tmpls: Vec<Vec<LiteralConst>>,
-    funcs: Vec<FuncBuild>,
+    pub(crate) obj_tmpls: Vec<Vec<(u32, LiteralConst)>>,
+    pub(crate) arr_tmpls: Vec<Vec<LiteralConst>>,
+    pub(crate) funcs: Vec<FuncBuild>,
     entry_func: u32,
-    source_file: Option<u32>,
-    func_lines: Vec<Vec<LineEntry>>,
-    func_source_files: Vec<Option<u32>>,
-    func_packages: Vec<u32>,
+    pub(crate) source_file: Option<u32>,
+    pub(crate) func_lines: Vec<Vec<LineEntry>>,
+    pub(crate) func_source_files: Vec<Option<u32>>,
+    pub(crate) func_packages: Vec<u32>,
     cap_manifest: Option<CapManifest>,
 }
 
@@ -358,185 +349,98 @@ impl ModuleBuilder {
             .add_capability(package_id, cap_spec);
     }
 
+    /// Optimize whole-module pool ordering (frequency-sorted strings & deduplicated templates)
+    /// and narrow instruction/branch encodings before [`Self::finish`].
+    pub fn optimize_layout(&mut self) {
+        crate::compact::optimize_module_layout(self);
+    }
+
     pub fn finish(&self) -> Vec<u8> {
         let mut out = vec![0u8; HEADER_SIZE];
 
-        // 1. String table: directory of (u32 off, u32 byte_len, u8 is_two_byte, u8 pad[3], u32 hash)
+        // 1. Compact string table (4-byte packed dir + overflow + substring/overlap data)
         let strings_off = out.len() as u32;
-        let dir_start = out.len();
-        out.resize(dir_start + self.strings.len() * 16, 0);
-        for (i, ps) in self.strings.iter().enumerate() {
-            let data_off = out.len() as u32;
-            let byte_len: u32;
-            let is_two_byte: bool;
-            let hash: u32;
-            match ps {
-                PoolString::Ascii(s) => {
-                    is_two_byte = false;
-                    hash = fnv1a_str(s);
-                    byte_len = s.len() as u32;
-                    out.extend_from_slice(s.as_bytes());
-                }
-                PoolString::Utf16(units) => {
-                    is_two_byte = true;
-                    // Match `fnv1a_str` for valid UTF-16 strings; hash raw bytes for lone surrogates.
-                    let mut h: u32 = 0x811c_9dc5;
-                    for &u in units {
-                        for b in u.to_le_bytes() {
-                            h ^= b as u32;
-                            h = h.wrapping_mul(0x0100_0193);
-                        }
-                    }
-                    hash = h;
-                    byte_len = (units.len() * 2) as u32;
-                    for &u in units {
-                        out.extend_from_slice(&u.to_le_bytes());
-                    }
-                }
-            }
-            let entry = dir_start + i * 16;
-            out[entry..entry + 4].copy_from_slice(&data_off.to_le_bytes());
-            out[entry + 4..entry + 8].copy_from_slice(&byte_len.to_le_bytes());
-            out[entry + 8] = is_two_byte as u8;
-            out[entry + 12..entry + 16].copy_from_slice(&hash.to_le_bytes());
-        }
-        pad4(&mut out);
+        crate::pack::encode_strings(&self.strings, &mut out);
 
-        // 2. f64 constant pool (8-byte aligned)
-        pad8(&mut out);
+        // 2. f64 constant pool (8-byte aligned when non-empty)
+        if !self.consts.is_empty() {
+            pad8(&mut out);
+        }
         let consts_off = out.len() as u32;
         for &c in &self.consts {
             out.extend_from_slice(&c.to_bits().to_le_bytes());
         }
 
-        // 3. Object literal templates: [u32 offset_table[N], entries...]
-        pad4(&mut out);
+        // 3. Compact object literal templates (deduplicated keysets + tagged SLP values)
+        if !self.obj_tmpls.is_empty() {
+            pad4(&mut out);
+        }
         let obj_tmpls_off = out.len() as u32;
-        let obj_dir = out.len();
-        out.resize(obj_dir + self.obj_tmpls.len() * 4, 0);
-        for (i, tmpl) in self.obj_tmpls.iter().enumerate() {
-            let off = out.len() as u32;
-            out[obj_dir + i * 4..obj_dir + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
-            out.extend_from_slice(&(tmpl.len() as u16).to_le_bytes());
-            for (k, v) in tmpl {
-                out.extend_from_slice(&k.to_le_bytes());
-                v.encode(&mut out);
-            }
-        }
+        crate::pack::encode_obj_tmpls(&self.obj_tmpls, &mut out);
 
-        // 4. Array literal templates
-        pad4(&mut out);
+        // 4. Compact array literal templates
+        if !self.arr_tmpls.is_empty() {
+            pad4(&mut out);
+        }
         let arr_tmpls_off = out.len() as u32;
-        let arr_dir = out.len();
-        out.resize(arr_dir + self.arr_tmpls.len() * 4, 0);
-        for (i, tmpl) in self.arr_tmpls.iter().enumerate() {
-            let off = out.len() as u32;
-            out[arr_dir + i * 4..arr_dir + i * 4 + 4].copy_from_slice(&off.to_le_bytes());
-            out.extend_from_slice(&(tmpl.len() as u32).to_le_bytes());
-            for v in tmpl {
-                v.encode(&mut out);
-            }
-        }
+        crate::pack::encode_arr_tmpls(&self.arr_tmpls, &mut out);
 
-        // 5. Exception handlers table
+        // 5. Sparse varint exception handlers table
         pad4(&mut out);
         let exc_off = out.len() as u32;
-        let mut exc_starts = Vec::with_capacity(self.funcs.len());
-        let mut total_exc: u32 = 0;
-        for f in &self.funcs {
-            exc_starts.push(total_exc);
-            for h in &f.handlers {
-                out.extend_from_slice(&h.try_start.to_le_bytes());
-                out.extend_from_slice(&h.try_end.to_le_bytes());
-                out.extend_from_slice(&h.handler_pc.to_le_bytes());
-                out.extend_from_slice(&h.exc_reg.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                total_exc += 1;
-            }
-        }
+        let total_exc = crate::pack::encode_exc(&self.funcs, &mut out);
 
-        // 6. Code section
+        // 6. Code section (deduplicate byte-identical function bodies)
         let code_off = out.len() as u32;
         let mut code_offs = Vec::with_capacity(self.funcs.len());
+        let mut seen_code: std::collections::HashMap<&[u8], u32> = std::collections::HashMap::new();
         for f in &self.funcs {
-            code_offs.push((out.len() as u32) - code_off);
-            out.extend_from_slice(&f.code);
+            if !f.code.is_empty()
+                && let Some(&existing_off) = seen_code.get(f.code.as_slice())
+            {
+                code_offs.push(existing_off);
+            } else {
+                let rel = (out.len() as u32) - code_off;
+                code_offs.push(rel);
+                if !f.code.is_empty() {
+                    seen_code.insert(f.code.as_slice(), rel);
+                }
+                out.extend_from_slice(&f.code);
+            }
         }
         let code_len = (out.len() as u32) - code_off;
 
-        // 7. Function metadata table
+        // 7. Compact 12-byte function metadata table + overflow + optional packages
         pad4(&mut out);
         let funcs_off = out.len() as u32;
-        for (i, f) in self.funcs.iter().enumerate() {
-            out.extend_from_slice(&code_offs[i].to_le_bytes());
-            out.extend_from_slice(&(f.code.len() as u32).to_le_bytes());
-            out.extend_from_slice(&f.name_str.to_le_bytes());
-            out.extend_from_slice(&exc_starts[i].to_le_bytes());
-            out.extend_from_slice(&(f.handlers.len() as u16).to_le_bytes());
-            out.extend_from_slice(&f.num_regs.to_le_bytes());
-            out.extend_from_slice(&f.num_params.to_le_bytes());
-            out.extend_from_slice(&f.num_ics.to_le_bytes());
-            out.extend_from_slice(&f.num_upvalues.to_le_bytes());
-            out.extend_from_slice(&f.flags.to_le_bytes());
-            let pkg_str = self.func_packages.get(i).copied().unwrap_or(u32::MAX);
-            out.extend_from_slice(&pkg_str.to_le_bytes());
-        }
+        let has_func_packages =
+            crate::pack::encode_funcs(&self.funcs, &code_offs, &self.func_packages, &mut out);
 
-        // 8. Optional trailing debug section: [u32 source_file_str, u32 num_entries,
-        //    (u32 start, u32 count, u32 func_source_file_plus_1)[num_functions],
-        //    LineEntry[num_entries]]
+        // 8. Optional trailing compact DWARF-style delta-encoded debug section
         // @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function source_file_str in debug section
-        let has_debug = self.source_file.is_some()
-            || self.func_lines.iter().any(|lines| !lines.is_empty())
-            || self.func_source_files.iter().any(Option::is_some);
+        let (has_debug, has_func_files) = crate::pack::encode_debug(
+            self.funcs.len(),
+            self.source_file,
+            &self.func_lines,
+            &self.func_source_files,
+            &mut out,
+        );
         let has_cap_manifest = self
             .cap_manifest
             .as_ref()
             .is_some_and(|m| !m.is_empty());
-        let mut hdr_flags: u16 = if has_debug {
-            IBC_FLAG_HAS_DEBUG | IBC_FLAG_DEBUG_FUNC_FILE
-        } else {
-            0
-        };
+        let mut hdr_flags: u16 = 0;
+        if has_debug {
+            hdr_flags |= IBC_FLAG_HAS_DEBUG;
+            if has_func_files {
+                hdr_flags |= IBC_FLAG_DEBUG_FUNC_FILE;
+            }
+        }
+        if has_func_packages {
+            hdr_flags |= IBC_FLAG_FUNC_PACKAGES;
+        }
         if has_cap_manifest {
             hdr_flags |= IBC_FLAG_CAP_MANIFEST;
-        }
-        if has_debug {
-            let total_entries: u32 = self
-                .funcs
-                .len()
-                .checked_sub(0)
-                .map(|n| {
-                    (0..n)
-                        .map(|i| self.func_lines.get(i).map_or(0, Vec::len) as u32)
-                        .sum()
-                })
-                .unwrap_or(0);
-            out.extend_from_slice(&self.source_file.unwrap_or(u32::MAX).to_le_bytes());
-            out.extend_from_slice(&total_entries.to_le_bytes());
-            let mut cursor: u32 = 0;
-            for i in 0..self.funcs.len() {
-                let count = self.func_lines.get(i).map_or(0, Vec::len) as u32;
-                let fn_src = self
-                    .func_source_files
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .map_or(0, |id| id + 1);
-                out.extend_from_slice(&cursor.to_le_bytes());
-                out.extend_from_slice(&count.to_le_bytes());
-                out.extend_from_slice(&fn_src.to_le_bytes());
-                cursor += count;
-            }
-            for i in 0..self.funcs.len() {
-                if let Some(lines) = self.func_lines.get(i) {
-                    for entry in lines {
-                        out.extend_from_slice(&entry.pc.to_le_bytes());
-                        out.extend_from_slice(&entry.line.to_le_bytes());
-                        out.extend_from_slice(&entry.col.to_le_bytes());
-                    }
-                }
-            }
         }
 
         // 9. Optional trailing capability & required-profile manifest section.
@@ -730,24 +634,7 @@ pub struct StringEntry<'a> {
 
 impl<'a> ModuleView<'a> {
     pub fn function_meta(&self, id: u32) -> Option<FunctionMeta> {
-        if id >= self.header.num_functions {
-            return None;
-        }
-        let off = (self.header.funcs_off as usize) + (id as usize) * FUNC_META_SIZE;
-        let b = self.bytes.get(off..off + FUNC_META_SIZE)?;
-        Some(FunctionMeta {
-            code_off: rd_u32(b, 0),
-            code_len: rd_u32(b, 4),
-            name_str: rd_u32(b, 8),
-            exc_start: rd_u32(b, 12),
-            exc_count: rd_u16(b, 16),
-            num_regs: rd_u16(b, 18),
-            num_params: rd_u16(b, 20),
-            num_ics: rd_u16(b, 22),
-            num_upvalues: rd_u16(b, 24),
-            flags: rd_u16(b, 26),
-            package_str: rd_u32(b, 28),
-        })
+        crate::pack::decode_func_meta(self.bytes, &self.header, id)
     }
 
     pub fn function_code(&self, meta: &FunctionMeta) -> Option<&'a [u8]> {
@@ -761,21 +648,7 @@ impl<'a> ModuleView<'a> {
     }
 
     pub fn string_entry(&self, id: u32) -> Option<StringEntry<'a>> {
-        if id >= self.header.num_strings {
-            return None;
-        }
-        let off = (self.header.strings_off as usize) + (id as usize) * 16;
-        let b = self.bytes.get(off..off + 16)?;
-        let data_off = rd_u32(b, 0) as usize;
-        let byte_len = rd_u32(b, 4) as usize;
-        let is_two_byte = b[8] != 0;
-        let hash = rd_u32(b, 12);
-        let raw = self.bytes.get(data_off..data_off.checked_add(byte_len)?)?;
-        Some(StringEntry {
-            raw,
-            is_two_byte,
-            hash,
-        })
+        crate::pack::decode_string_entry(self.bytes, &self.header, id)
     }
 
     pub fn const_f64(&self, id: u16) -> Option<f64> {
@@ -788,64 +661,19 @@ impl<'a> ModuleView<'a> {
     }
 
     pub fn obj_template(&self, id: u16) -> Option<Vec<(u32, LiteralConst)>> {
-        if (id as u32) >= self.header.num_obj_tmpls {
-            return None;
-        }
-        let dir = (self.header.obj_tmpls_off as usize).checked_add((id as usize) * 4)?;
-        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4)?)?, 0) as usize;
-        let count = rd_u16(self.bytes.get(off..off.checked_add(2)?)?, 0) as usize;
-        let span = count.checked_mul(13)?;
-        let end = off.checked_add(2)?.checked_add(span)?;
-        if end > self.bytes.len() {
-            return None;
-        }
-        let mut pos = off + 2;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let key = rd_u32(self.bytes.get(pos..pos + 4)?, 0);
-            pos += 4;
-            let val = LiteralConst::decode(self.bytes.get(pos..pos + 9)?)?;
-            pos += 9;
-            out.push((key, val));
-        }
-        Some(out)
+        crate::pack::decode_obj_tmpl(self.bytes, &self.header, id)
     }
 
     pub fn arr_template(&self, id: u16) -> Option<Vec<LiteralConst>> {
-        if (id as u32) >= self.header.num_arr_tmpls {
-            return None;
-        }
-        let dir = (self.header.arr_tmpls_off as usize).checked_add((id as usize) * 4)?;
-        let off = rd_u32(self.bytes.get(dir..dir.checked_add(4)?)?, 0) as usize;
-        let count = rd_u32(self.bytes.get(off..off.checked_add(4)?)?, 0) as usize;
-        let span = count.checked_mul(9)?;
-        let end = off.checked_add(4)?.checked_add(span)?;
-        if end > self.bytes.len() {
-            return None;
-        }
-        let mut pos = off + 4;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let val = LiteralConst::decode(self.bytes.get(pos..pos + 9)?)?;
-            pos += 9;
-            out.push(val);
-        }
-        Some(out)
+        crate::pack::decode_arr_tmpl(self.bytes, &self.header, id)
     }
 
-    pub fn exception_handler(&self, idx: u32) -> Option<ExceptionHandler> {
-        if idx >= self.header.num_exc {
+    /// Decode all exception handlers registered for `func_id`.
+    pub fn function_handlers(&self, func_id: u32) -> Option<Vec<ExceptionHandler>> {
+        if func_id >= self.header.num_functions {
             return None;
         }
-        let off = (self.header.exc_off as usize) + (idx as usize) * EXC_SIZE;
-        let b = self.bytes.get(off..off + EXC_SIZE)?;
-        Some(ExceptionHandler {
-            try_start: rd_u32(b, 0),
-            try_end: rd_u32(b, 4),
-            handler_pc: rd_u32(b, 8),
-            exc_reg: rd_u16(b, 12),
-            pad: rd_u16(b, 14),
-        })
+        crate::pack::decode_func_handlers(self.bytes, &self.header, func_id)
     }
 
     /// Decode a module string entry (ASCII or UTF-16LE) into a Rust `String`.
@@ -869,8 +697,7 @@ impl<'a> ModuleView<'a> {
         if (self.header.flags & IBC_FLAG_HAS_DEBUG) == 0 {
             return None;
         }
-        let funcs_bytes = (self.header.num_functions as usize).checked_mul(FUNC_META_SIZE)?;
-        (self.header.funcs_off as usize).checked_add(funcs_bytes)
+        crate::pack::funcs_section_end(self.bytes, &self.header)
     }
 
     /// Source filename recorded in the optional debug section, if present.
@@ -884,84 +711,18 @@ impl<'a> ModuleView<'a> {
         self.string_to_rust(src_id)
     }
 
-    /// Per-function debug directory stride: 12 bytes when `IBC_FLAG_DEBUG_FUNC_FILE` is set,
-    /// or 8 bytes for legacy v1 `.ibc` modules without per-function source files.
-    #[inline]
-    pub fn func_debug_entry_size(&self) -> usize {
-        if (self.header.flags & IBC_FLAG_DEBUG_FUNC_FILE) != 0 {
-            FUNC_DEBUG_ENTRY_SIZE
-        } else {
-            LEGACY_FUNC_DEBUG_ENTRY_SIZE
-        }
-    }
-
     /// Source filename recorded for a specific function in the optional debug section,
-    /// falling back to the module-level [`Self::debug_source_file`] if unset (0) or
-    /// when reading a legacy v1 image without `IBC_FLAG_DEBUG_FUNC_FILE`.
+    /// falling back to the module-level [`Self::debug_source_file`] if unset (0).
     ///
     /// @ref LLP 0005.003#step-0--delete-syntaxnormalize-codegen-round-trip--add-per-function-file-attribution — per-function file lookup
     pub fn debug_func_source_file(&self, func_id: u32) -> Option<String> {
-        if func_id >= self.header.num_functions {
-            return None;
-        }
-        if (self.header.flags & IBC_FLAG_DEBUG_FUNC_FILE) == 0 {
-            return self.debug_source_file();
-        }
-        let off = self.debug_section_off()?;
-        let idx_off = off.checked_add(8)?;
-        let fn_idx_off =
-            idx_off.checked_add((func_id as usize).checked_mul(FUNC_DEBUG_ENTRY_SIZE)?)?;
-        let idx_bytes = self
-            .bytes
-            .get(fn_idx_off..fn_idx_off.checked_add(FUNC_DEBUG_ENTRY_SIZE)?)?;
-        let raw_src = rd_u32(idx_bytes, 8);
-        if raw_src == 0 {
-            self.debug_source_file()
-        } else {
-            self.string_to_rust(raw_src - 1)
-        }
+        crate::pack::decode_debug_func_source_file(self, func_id)
     }
 
-    /// Look up the 1-based `(line, col)` for `(func_id, pc)` via binary search over the
-    /// function's sorted `LineEntry` table (returning the greatest entry with `entry.pc <= pc`).
+    /// Look up the 1-based `(line, col)` for `(func_id, pc)` in the function's delta-encoded
+    /// debug stream (returning the greatest entry with `entry.pc <= pc`).
     pub fn lookup_line(&self, func_id: u32, pc: u32) -> Option<(u32, u32)> {
-        if func_id >= self.header.num_functions {
-            return None;
-        }
-        let off = self.debug_section_off()?;
-        let hdr = self.bytes.get(off..off.checked_add(8)?)?;
-        let num_entries = rd_u32(hdr, 4) as usize;
-        let idx_off = off.checked_add(8)?;
-        let stride = self.func_debug_entry_size();
-        let fn_idx_off = idx_off.checked_add((func_id as usize).checked_mul(stride)?)?;
-        let idx_bytes = self.bytes.get(fn_idx_off..fn_idx_off.checked_add(stride)?)?;
-        let start = rd_u32(idx_bytes, 0) as usize;
-        let count = rd_u32(idx_bytes, 4) as usize;
-        if count == 0 || start.checked_add(count)? > num_entries {
-            return None;
-        }
-        let entries_off =
-            idx_off.checked_add((self.header.num_functions as usize).checked_mul(stride)?)?;
-        let slice_off = entries_off.checked_add(start.checked_mul(LINE_ENTRY_SIZE)?)?;
-        let slice_len = count.checked_mul(LINE_ENTRY_SIZE)?;
-        let table = self.bytes.get(slice_off..slice_off.checked_add(slice_len)?)?;
-
-        let mut lo = 0usize;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let entry_pc = rd_u32(table, mid * LINE_ENTRY_SIZE);
-            if entry_pc <= pc {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 {
-            return None;
-        }
-        let best = (lo - 1) * LINE_ENTRY_SIZE;
-        Some((rd_u32(table, best + 4), rd_u32(table, best + 8)))
+        crate::pack::lookup_debug_line(self, func_id, pc)
     }
 
     /// Decode the optional trailing `.ibc` `requires` & capability manifest section, if present.

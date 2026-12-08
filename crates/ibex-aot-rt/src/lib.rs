@@ -7,6 +7,26 @@
 
 use ibex_vm::{aot_rt, slow};
 
+unsafe extern "C" {
+    fn ibex_rt_mega_get();
+    fn ibex_rt_mega_get_own();
+    fn ibex_rt_mega_put();
+    fn ibex_rt_by_val_get();
+    fn ibex_rt_by_val_put();
+    fn ibex_rt_by_val_has_own();
+    fn ibex_rt_sym_val_get();
+    fn ibex_rt_sym_val_put();
+    fn ibex_rt_obj_get_length();
+    fn ibex_rt_str_concat_fast();
+    fn ibex_rt_define_own_by_id();
+    fn ibex_aot_dispatch_interpreted_c();
+    fn ibex_aot_try_fn_call_fast();
+    fn ibex_rt_instanceof_fast();
+    fn ibex_try_call_coll_fast();
+    fn ibex_try_private_brand_get();
+    fn ibex_try_shape_keys_alloc();
+}
+
 #[repr(transparent)]
 struct Anchor(*const ());
 unsafe impl Sync for Anchor {}
@@ -58,4 +78,22 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_rt_mega_get as *const ()),
+    Anchor(ibex_rt_mega_get_own as *const ()),
+    Anchor(ibex_rt_mega_put as *const ()),
+    Anchor(ibex_rt_by_val_get as *const ()),
+    Anchor(ibex_rt_by_val_put as *const ()),
+    Anchor(ibex_rt_by_val_has_own as *const ()),
+    Anchor(ibex_rt_sym_val_get as *const ()),
+    Anchor(ibex_rt_sym_val_put as *const ()),
+    Anchor(ibex_rt_obj_get_length as *const ()),
+    Anchor(ibex_rt_str_concat_fast as *const ()),
+    Anchor(ibex_rt_define_own_by_id as *const ()),
+    Anchor(ibex_aot_dispatch_interpreted_c as *const ()),
+    Anchor(ibex_aot_try_fn_call_fast as *const ()),
+    Anchor(ibex_rt_instanceof_fast as *const ()),
+    Anchor(ibex_try_call_coll_fast as *const ()),
+    Anchor(ibex_try_private_brand_get as *const ()),
+    Anchor(ibex_try_shape_keys_alloc as *const ()),
+    Anchor(ibex_vm::ic_cache::ibex_slow_define_own_by_id as *const ()),
 ];

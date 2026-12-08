@@ -268,6 +268,7 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
         }
         let rv = scope.get(h_rhs);
         let lv = scope.get(h_lhs);
+        crate::ic_cache::record_instanceof_cache(scope.vm(), rv, inst_handler, a_has_inst);
         let res = scope.vm().call_value(inst_handler, rv, &[lv])?;
         return Ok(unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) });
     }
@@ -378,6 +379,7 @@ pub fn mark_array_length_readonly(vm: &mut Vm, arr_ptr: HeapPtr32) -> Result<(),
     };
     if let Some(desc) = scope.vm_ref().shapes.lookup(ps, a_len) {
         let new_sh = scope.vm().shapes.derive_with_updated_attr(ps, a_len, 0, 0);
+        scope.vm().sync_dict_epoch();
         let p_live = scope.get_ptr(h_props);
         unsafe {
             (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
@@ -397,6 +399,7 @@ pub fn mark_array_length_readonly(vm: &mut Vm, arr_ptr: HeapPtr32) -> Result<(),
                 .extra
         };
         let new_sh = scope.vm().shapes.derive_with_updated_attr(ps2, a_len, 0, 0);
+        scope.vm().sync_dict_epoch();
         unsafe {
             (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
                 .header
@@ -697,6 +700,7 @@ fn materialize_fn_implicits(vm: &mut Vm, fn_ptr: HeapPtr32, clear_w: bool) -> Re
                     .vm()
                     .shapes
                     .derive_with_updated_attr(ps2, atom, attrs, 0);
+                scope.vm().sync_dict_epoch();
                 unsafe {
                     (*(scope.vm_ref().heap.ptr_to_raw(p_live) as *mut ObjectCell))
                         .header
@@ -1118,6 +1122,21 @@ pub fn builtin_object_proto_to_string(vm: &mut Vm, this_val: Value) -> Result<Va
     let final_tag = if tag_v.is_string() {
         unsafe { heap_string_to_rust(&scope.vm_ref().heap, tag_v.as_ptr().unwrap()) }
     } else {
+        if builtin_tag == "Object" {
+            let o = scope.get(h_obj);
+            if let Some(p) = o.as_ptr().filter(|_| o.is_object()) {
+                let (ck, sh, proto) = unsafe {
+                    let c = &*(scope.vm_ref().heap.ptr_to_raw(p) as *const ObjectCell);
+                    (c.header.kind(), c.header.extra, c.proto)
+                };
+                if ck == Some(CellKind::Object)
+                    && (proto == scope.vm_ref().roots.intrinsics.object_proto || proto.is_null())
+                    && scope.vm_ref().shapes.lookup(sh, tag_atom).is_none()
+                {
+                    crate::ic_cache::record_plain_object_to_string_shape(scope.vm(), sh);
+                }
+            }
+        }
         builtin_tag.to_owned()
     };
     let formatted = format!("[object {final_tag}]");

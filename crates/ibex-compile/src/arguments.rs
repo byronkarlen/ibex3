@@ -20,6 +20,17 @@ impl<'a> Lower<'_, '_, 'a> {
         if !self.analysis.fns_using_arguments.contains(&self.id) {
             return Ok(());
         }
+        let mode = self
+            .analysis
+            .facts
+            .arguments_mode
+            .get(&self.id)
+            .copied()
+            .unwrap_or(crate::facts::ArgumentsMode::Full);
+        if mode == crate::facts::ArgumentsMode::LengthOnly {
+            self.needs_argc = true;
+            return Ok(());
+        }
         let mark = self.mark();
         let args_reg = self.alloc()?;
         self.needs_argc = true;
@@ -28,7 +39,9 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.emit(Opcode::NewRestArray, &[args_reg, 0]);
         }
-        self.call_builtin(args_reg, 502, &[args_reg])?;
+        if mode == crate::facts::ArgumentsMode::Full {
+            self.call_builtin(args_reg, 502, &[args_reg])?;
+        }
         self.store_synth(SynthId::FnArguments(self.id), args_reg)?;
         self.release(mark);
         Ok(())

@@ -13,15 +13,18 @@
 
 use crate::analyze::{DecodedOp, FuncAnalysis, op_use_def};
 use crate::loop_opt::canonical_f64_bits;
+use crate::math_opt::{emit_math_c_expr, plan_math_calls};
 use ibex_bc::ModuleView;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// Maximum bytecode byte length for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_CODE_LEN: u32 = 112;
+///
+/// @ref LLP 0018.000#24-4-arg-math-capable-fast_leaf-cratesibex-aotsrcfast_leafrs — raised for 4-arg Math leaves
+pub const MAX_FAST_LEAF_CODE_LEN: u32 = 160;
 
 /// Maximum decoded instruction count for a speculative fast-leaf function.
-pub const MAX_FAST_LEAF_INSTS: usize = 48;
+pub const MAX_FAST_LEAF_INSTS: usize = 64;
 
 /// Maximum virtual register count for a speculative fast-leaf function.
 pub const MAX_FAST_LEAF_REGS: u16 = 24;
@@ -84,6 +87,7 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
         | DecodedOp::Gt { .. }
         | DecodedOp::Ge { .. }
         | DecodedOp::GetById { .. }
+        | DecodedOp::GetGlobalById { .. }
         | DecodedOp::GetByVal { .. }
         | DecodedOp::GetLength { .. }
         | DecodedOp::NewObjectWithBuffer { .. }
@@ -109,23 +113,26 @@ fn is_fast_leaf_op(op: &DecodedOp, pc: usize) -> bool {
 /// never mutates pre-existing heap objects (`PutOwnBySlot` is only permitted on nursery
 /// objects freshly allocated in the same straight-line block and rolled back on bailout),
 /// so its exact deterministic fuel cost is strictly `1` (the call entry itself).
-pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
+pub fn is_fast_leaf_candidate(view: &ModuleView<'_>, fa: &FuncAnalysis) -> bool {
     if fa.has_loops
         || !fa.handlers.is_empty()
         || (fa.meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_NEEDS_ARGC)) != 0
         || fa.meta.code_len > MAX_FAST_LEAF_CODE_LEN
         || fa.insts.len() > MAX_FAST_LEAF_INSTS
         || fa.meta.num_regs > MAX_FAST_LEAF_REGS
-        || fa.meta.num_params > 3
+        || fa.meta.num_params > 4
     {
         return false;
     }
+    let math_plan = plan_math_calls(view, fa);
     let mut fresh_mask: u32 = 0;
-    for inst in &fa.insts {
+    for (inst_idx, inst) in fa.insts.iter().enumerate() {
         if fa.label_pcs.contains(&inst.pc) {
             fresh_mask = 0;
         }
-        if !is_fast_leaf_op(&inst.op, inst.pc) {
+        let is_planned_math_call = matches!(inst.op, DecodedOp::Call { .. })
+            && math_plan.by_call.contains_key(&inst_idx);
+        if !is_planned_math_call && !is_fast_leaf_op(&inst.op, inst.pc) {
             return false;
         }
         match inst.op {
@@ -167,6 +174,17 @@ pub fn is_fast_leaf_candidate(fa: &FuncAnalysis) -> bool {
     true
 }
 
+/// Returns `true` iff `fa` is a pure non-allocating `fast_leaf` (zero GC safepoints, safe to
+/// hoist inside unboxed `0018.001` loops!).
+#[inline]
+pub fn is_pure_noalloc_fast_leaf(fa: &FuncAnalysis) -> bool {
+    fa.is_fast_leaf
+        && !fa
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }))
+}
+
 /// Emit an inline pure fast truthiness check storing `0`/`1` into `out_var`, or
 /// immediately bailing from the fast leaf on unhandled tags (BigInt/Symbol).
 fn emit_fast_truthy(out: &mut String, reg: u8, out_var: &str) {
@@ -196,7 +214,7 @@ pub fn emit_fast_leaf_helper(
         .insts
         .iter()
         .any(|i| matches!(i.op, DecodedOp::NewObjectWithBuffer { .. }));
-    let always_inline = fa.meta.code_len <= 24 && !has_alloc;
+    let always_inline = fa.meta.code_len <= 80 && !has_alloc;
     let fn_attr = if always_inline {
         "static __attribute__((always_inline)) inline"
     } else {
@@ -204,11 +222,11 @@ pub fn emit_fast_leaf_helper(
     };
     let _ = writeln!(
         out,
-        "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        "{fn_attr} int {prefix}_fast_leaf_{fn_id}(VmState *vm, uint8_t *cage, uint32_t cl_off, Pic4 *ics, uint64_t this_v, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret) {{"
     );
     let _ = writeln!(
         out,
-        "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2;"
+        "    (void)vm; (void)cage; (void)cl_off; (void)ics; (void)this_v; (void)a0; (void)a1; (void)a2; (void)a3;"
     );
     if has_alloc {
         let _ = writeln!(out, "    uint32_t _fl_np0 = vm->nursery_ptr;");
@@ -221,10 +239,12 @@ pub fn emit_fast_leaf_helper(
             0 => "a0",
             1 => "a1",
             2 => "a2",
+            3 => "a3",
             _ => "ETAG_UNDEFINED",
         };
         let _ = writeln!(out, "    uint64_t r{r} = {init};");
     }
+    let math_plan = plan_math_calls(view, fa);
 
     // Intra-basic-block Same-Object GetById Shape CSE:
     // Because fast-leaf NEVER invokes a slow path, GC, or mutation, once `r{obj}` is
@@ -234,7 +254,7 @@ pub fn emit_fast_leaf_helper(
     let mut cached_objs: BTreeMap<u8, usize> = BTreeMap::new();
     let mut next_cse_id: usize = 0;
 
-    for inst in &fa.insts {
+    for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
         if fa.label_pcs.contains(&pc) {
             cached_objs.clear();
@@ -466,7 +486,7 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "    if ((r{obj} & PTAG_MASK) == PTAG_OBJECT) {{");
                 let _ = writeln!(out, "        const uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4); uint32_t _k = _m & 0xffu;");
                 let _ = writeln!(out, "        if (__builtin_expect(_k == CELL_ARRAY, 1)) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
-                let _ = writeln!(out, "        else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab == 0u || _tp != 0u) FL_BAIL(); uint32_t _am; memcpy(&_am, cage + _ab, 4); const uint8_t *_adp; memcpy(&_adp, cage + _ab + 16, sizeof(_adp)); if (_adp == NULL || (_am & FLAG_AB_RESIZABLE) != 0u) FL_BAIL(); uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
+                let _ = writeln!(out, "        else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab == 0u || _tp != 0u) FL_BAIL(); uint32_t _am, _aept; memcpy(&_am, cage + _ab, 4); memcpy(&_aept, cage + _ab + 16, 4); if (_aept == 0u || (_am & FLAG_AB_RESIZABLE) != 0u) FL_BAIL(); uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); }} else FL_BAIL();");
                 let _ = writeln!(out, "    }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
                 let _ = writeln!(out, "        uint32_t _l; memcpy(&_l, cage + (uint32_t)r{obj} + 4, 4); r{dst} = f64_to_u64((double)_l);");
                 let _ = writeln!(out, "    }} else FL_BAIL();");
@@ -505,34 +525,77 @@ pub fn emit_fast_leaf_helper(
                 let _ = writeln!(out, "      }} else FL_BAIL(); }}");
             }
 
+            DecodedOp::GetGlobalById { dst, ic, .. } => {
+                let _ = writeln!(out, "    {{ const uint8_t *_go = cage + vm->global_obj; uint32_t _gm, _gsh; memcpy(&_gm, _go, 4); memcpy(&_gsh, _go + 4, 4); uint32_t _gic = _gm >> 16;");
+                let _ = writeln!(out, "      const Pic4 *_pic = &ics[{ic}u]; int _hit = 0;");
+                let _ = writeln!(out, "      if (__builtin_expect(_pic->entries[0].shape_id == _gsh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _gic, 1)) {{");
+                let _ = writeln!(out, "          uint32_t _sv; memcpy(&_sv, _go + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+                let _ = writeln!(out, "      }} else {{");
+                let _ = writeln!(out, "          for (int _k = 0; _k < 4; _k++) {{");
+                let _ = writeln!(out, "              if (_pic->entries[_k].shape_id == _gsh) {{");
+                let _ = writeln!(out, "                  uint32_t _kd = _pic->entries[_k].kind_epoch & 0xffu;");
+                let _ = writeln!(out, "                  if (_kd == PIC_OWN_INLINE && _pic->entries[_k].slot < _gic) {{");
+                let _ = writeln!(out, "                      uint32_t _sv; memcpy(&_sv, _go + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+                let _ = writeln!(out, "                  }} else if (_kd == PIC_OWN_OVERFLOW && _gic == _pic->entries[_k].aux_u32) {{");
+                let _ = writeln!(out, "                      uint32_t _ov; memcpy(&_ov, _go + 8, 4); uint32_t _sv; memcpy(&_sv, cage + _ov + 16 + (size_t)_pic->entries[_k].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+                let _ = writeln!(out, "                  }} break;");
+                let _ = writeln!(out, "              }}");
+                let _ = writeln!(out, "          }}");
+                let _ = writeln!(out, "      }} if (!_hit) FL_BAIL(); }}");
+            }
+
             DecodedOp::GetById { dst, obj, ic, .. } => {
-                let cse_id = if let Some(&existing) = cached_objs.get(&obj) {
-                    existing
+                if math_plan.by_get.contains_key(&inst_idx) {
+                    // Verify pristine locked Math at the GetById PC (exact ES2024 evaluation order!).
+                    let _ = writeln!(
+                        out,
+                        "    if (__builtin_expect(((vm->vm_fast_flags & VM_FLAG_MATH_PRISTINE_LOCKED) == 0u) | (r{obj} != (PTAG_OBJECT | (uint64_t)vm->math_obj)), 0)) FL_BAIL();"
+                    );
+                    let _ = writeln!(out, "    r{dst} = ETAG_UNDEFINED;");
                 } else {
-                    let id = next_cse_id;
-                    next_cse_id += 1;
-                    let _ = writeln!(
-                        out,
-                        "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "    const uint8_t *_fo_{id} = cage + (uint32_t)r{obj}; uint32_t _fm_{id}; memcpy(&_fm_{id}, _fo_{id}, 4);"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "    if (__builtin_expect((_fm_{id} & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "    uint32_t _fsh_{id}; memcpy(&_fsh_{id}, _fo_{id} + 4, 4); uint32_t _fic_{id} = _fm_{id} >> 16;"
-                    );
-                    if dst != obj {
-                        cached_objs.insert(obj, id);
-                    }
-                    id
-                };
-                emit_fl_pic_load(out, dst, ic, cse_id);
+                    let cse_id = if let Some(&existing) = cached_objs.get(&obj) {
+                        existing
+                    } else {
+                        let id = next_cse_id;
+                        next_cse_id += 1;
+                        let _ = writeln!(
+                            out,
+                            "    if (__builtin_expect((r{obj} & PTAG_MASK) != PTAG_OBJECT, 0)) FL_BAIL();"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    const uint8_t *_fo_{id} = cage + (uint32_t)r{obj}; uint32_t _fm_{id}; memcpy(&_fm_{id}, _fo_{id}, 4);"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    if (__builtin_expect((_fm_{id} & 0xffu) != CELL_OBJECT, 0)) FL_BAIL();"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    uint32_t _fsh_{id}; memcpy(&_fsh_{id}, _fo_{id} + 4, 4); uint32_t _fic_{id} = _fm_{id} >> 16;"
+                        );
+                        if dst != obj {
+                            cached_objs.insert(obj, id);
+                        }
+                        id
+                    };
+                    emit_fl_pic_load(out, dst, ic, cse_id);
+                }
+            }
+
+            DecodedOp::Call { dst, base, .. } => {
+                let mc = math_plan.by_call.get(&inst_idx).expect("only planned Math calls allowed in fast_leaf");
+                let a0 = base + 2;
+                if mc.op.arity() == 2 {
+                    let a1 = base + 3;
+                    let _ = writeln!(out, "    if (__builtin_expect(!((r{a0} < FIRST_TAG_BITS) & (r{a1} < FIRST_TAG_BITS)), 0)) FL_BAIL();");
+                    let expr = emit_math_c_expr(mc.op, &format!("u64_to_f64(r{a0})"), Some(&format!("u64_to_f64(r{a1})")));
+                    let _ = writeln!(out, "    r{dst} = f64_to_u64({expr});");
+                } else {
+                    let _ = writeln!(out, "    if (__builtin_expect(r{a0} >= FIRST_TAG_BITS, 0)) FL_BAIL();");
+                    let expr = emit_math_c_expr(mc.op, &format!("u64_to_f64(r{a0})"), None);
+                    let _ = writeln!(out, "    r{dst} = f64_to_u64({expr});");
+                }
             }
 
             _ => unreachable!("unexpected op in fast_leaf helper: {:?}", inst.op),
@@ -555,10 +618,10 @@ pub fn emit_fast_leaf_helper(
 pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves: &[u32]) {
     let _ = writeln!(
         out,
-        "static __attribute__((noinline, unused)) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *out_ret) {{"
+        "static __attribute__((noinline, unused)) int {prefix}_dispatch_fast_leaf(VmState *vm, uint8_t *cage, uint32_t cfid, uint32_t cl_off, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *out_ret) {{"
     );
     if dispatch_leaves.is_empty() {
-        let _ = writeln!(out, "    (void)vm; (void)cage; (void)cfid; (void)cl_off; (void)tv; (void)a0; (void)a1; (void)a2; (void)out_ret; return 0;");
+        let _ = writeln!(out, "    (void)vm; (void)cage; (void)cfid; (void)cl_off; (void)tv; (void)a0; (void)a1; (void)a2; (void)a3; (void)out_ret; return 0;");
         let _ = writeln!(out, "}}\n");
         return;
     }
@@ -566,7 +629,7 @@ pub fn emit_fast_leaf_dispatcher(out: &mut String, prefix: &str, dispatch_leaves
     for &lid in dispatch_leaves {
         let _ = writeln!(
             out,
-            "        case {lid}u: {{ FuncExecMeta *lfm = &vm->funcs[{lid}u]; return (__builtin_expect(lfm->aot_fn == {prefix}_fn_{lid}, 1)) ? {prefix}_fast_leaf_{lid}(vm, cage, cl_off, lfm->ics, tv, a0, a1, a2, out_ret) : 0; }}"
+            "        case {lid}u: {{ FuncExecMeta *lfm = &vm->funcs[{lid}u]; return (__builtin_expect(lfm->aot_fn == {prefix}_fn_{lid}, 1)) ? {prefix}_fast_leaf_{lid}(vm, cage, cl_off, lfm->ics, tv, a0, a1, a2, a3, out_ret) : 0; }}"
         );
     }
     let _ = writeln!(out, "        default: return 0;");
@@ -671,4 +734,240 @@ fn emit_fl_pic_load(out: &mut String, dst: u8, ic: u8, cse_id: usize) {
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "          if (!_hit) FL_BAIL();");
     let _ = writeln!(out, "      }} }}");
+}
+
+/// Pre-validated TypedArray-view raw worker plan (`LLP 0019.001` §2.2).
+#[derive(Clone, Debug)]
+pub struct RawTypedLeafInfo {
+    pub fn_id: u32,
+    pub arr_param: u8,
+    pub uses_math: bool,
+    pub math_global_ics: Vec<u8>,
+}
+
+/// Recognize a pure `!has_alloc` `fast_leaf` whose sole non-numeric parameter is a read-only
+/// TypedArray / `PackedDoubles` `arr_param`, enabling a zero-boxing raw C worker.
+// @ref LLP 0019.001#2-settled-design-post-5-seat-panel — raw TypedArray leaf analysis
+pub fn analyze_raw_typed_leaf(
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+) -> Option<RawTypedLeafInfo> {
+    if !is_pure_noalloc_fast_leaf(fa)
+        || fa.meta.num_upvalues != 0
+        || fa.meta.num_params == 0
+        || fa.meta.num_params > 4
+        || fa.meta.code_len > 128
+    {
+        return None;
+    }
+    let math_plan = plan_math_calls(view, fa);
+    let mut math_this_regs = std::collections::BTreeSet::new();
+    for &cidx in math_plan.by_call.keys() {
+        if let DecodedOp::Call { base, .. } = fa.insts[cidx].op {
+            math_this_regs.insert(base + 1);
+        }
+    }
+    let mut arr_param: Option<u8> = None;
+    let mut math_global_ics = std::collections::BTreeSet::new();
+    let mut math_regs = std::collections::BTreeSet::new();
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        if let Some(mg) = math_plan.by_get.get(&idx) {
+            if !math_regs.contains(&mg.obj_reg) {
+                return None;
+            }
+            continue;
+        }
+        if math_plan.by_call.contains_key(&idx) {
+            continue;
+        }
+        match inst.op {
+            DecodedOp::LoadUndef(dst) if math_this_regs.contains(&dst) => {}
+            DecodedOp::GetGlobalById { dst, atom, ic } => {
+                if crate::math_opt::ascii_string_at(view, atom) != Some("Math") {
+                    return None;
+                }
+                math_regs.insert(dst);
+                math_global_ics.insert(ic);
+            }
+            DecodedOp::GetByVal { obj, .. } => {
+                if u16::from(obj) >= fa.meta.num_params {
+                    return None;
+                }
+                match arr_param {
+                    None => arr_param = Some(obj),
+                    Some(p) if p == obj => {}
+                    _ => return None,
+                }
+            }
+            DecodedOp::LoadZero(_)
+            | DecodedOp::LoadI8 { .. }
+            | DecodedOp::LoadI32 { .. }
+            | DecodedOp::LoadConstF64 { .. }
+            | DecodedOp::Mov { .. }
+            | DecodedOp::Add { .. }
+            | DecodedOp::AddN { .. }
+            | DecodedOp::Sub { .. }
+            | DecodedOp::SubN { .. }
+            | DecodedOp::Mul { .. }
+            | DecodedOp::MulN { .. }
+            | DecodedOp::Div { .. }
+            | DecodedOp::DivN { .. }
+            | DecodedOp::Mod { .. }
+            | DecodedOp::Neg { .. }
+            | DecodedOp::AddI8N { .. }
+            | DecodedOp::BitAndI8N { .. }
+            | DecodedOp::BitAnd { .. }
+            | DecodedOp::BitOr { .. }
+            | DecodedOp::BitXor { .. }
+            | DecodedOp::BitNot { .. }
+            | DecodedOp::Shl { .. }
+            | DecodedOp::Shr { .. }
+            | DecodedOp::UShr { .. }
+            | DecodedOp::Jmp { .. }
+            | DecodedOp::Jmp32 { .. }
+            | DecodedOp::JLess { .. }
+            | DecodedOp::JLessN { .. }
+            | DecodedOp::JLeN { .. }
+            | DecodedOp::JStrictEq { .. }
+            | DecodedOp::JStrictNeq { .. }
+            | DecodedOp::Ret(_) => {}
+            _ => return None,
+        }
+    }
+    let ap = arr_param?;
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        if math_plan.by_get.contains_key(&idx)
+            || math_plan.by_call.contains_key(&idx)
+            || matches!(inst.op, DecodedOp::GetByVal { .. } | DecodedOp::GetGlobalById { .. })
+        {
+            let (_, defs) = op_use_def(inst.op, fa.meta.num_regs);
+            if defs.contains(ap) {
+                return None;
+            }
+            if let DecodedOp::GetByVal { key, .. } = inst.op
+                && key == ap
+            {
+                return None;
+            }
+            continue;
+        }
+        let (uses, defs) = op_use_def(inst.op, fa.meta.num_regs);
+        if uses.contains(ap) || defs.contains(ap) {
+            return None;
+        }
+    }
+    Some(RawTypedLeafInfo {
+        fn_id: fa.fn_id,
+        arr_param: ap,
+        uses_math: !math_plan.by_call.is_empty(),
+        math_global_ics: math_global_ics.into_iter().collect(),
+    })
+}
+
+/// Emit `static __attribute__((always_inline)) inline int {prefix}_fast_leaf_raw_{fn_id}(...)`
+/// operating directly on pre-validated `(_tdp, _tlen, _ttk)` and unboxed `double` arguments.
+pub fn emit_raw_typed_leaf_helper(
+    out: &mut String,
+    view: &ModuleView<'_>,
+    fa: &FuncAnalysis,
+    info: &RawTypedLeafInfo,
+    prefix: &str,
+) {
+    let fn_id = fa.fn_id;
+    let nregs = fa.meta.num_regs as usize;
+    let math_plan = plan_math_calls(view, fa);
+    let _ = writeln!(
+        out,
+        "static __attribute__((always_inline)) inline int {prefix}_fast_leaf_raw_{fn_id}(const uint8_t * restrict _tdp, uint32_t _tlen, uint16_t _ttk, double _da0, double _da1, double _da2, double _da3, double *out_ret) {{"
+    );
+    let _ = writeln!(
+        out,
+        "    (void)_tdp; (void)_tlen; (void)_ttk; (void)_da0; (void)_da1; (void)_da2; (void)_da3;"
+    );
+    for r in 0..nregs {
+        if r as u8 == info.arr_param {
+            continue;
+        }
+        let init = match r {
+            0 => "_da0",
+            1 => "_da1",
+            2 => "_da2",
+            3 => "_da3",
+            _ => "0.0",
+        };
+        let _ = writeln!(out, "    double _d{r} = {init}; (void)_d{r};");
+    }
+    for (idx, inst) in fa.insts.iter().enumerate() {
+        let pc = inst.pc;
+        if fa.label_pcs.contains(&pc) {
+            let _ = writeln!(out, "L_rl_pc_{pc}: ;");
+        }
+        if math_plan.by_get.contains_key(&idx)
+            || matches!(inst.op, DecodedOp::GetGlobalById { .. } | DecodedOp::LoadUndef(_))
+        {
+            continue;
+        }
+        if let Some(mc) = math_plan.by_call.get(&idx) {
+            if let DecodedOp::Call { dst, base, .. } = inst.op {
+                let a0 = base + 2;
+                let a1 = if mc.op.arity() == 2 {
+                    Some(format!("_d{}", base + 3))
+                } else {
+                    None
+                };
+                let expr = emit_math_c_expr(mc.op, &format!("_d{a0}"), a1.as_deref());
+                let _ = writeln!(out, "    _d{dst} = {expr};");
+            }
+            continue;
+        }
+        match inst.op {
+            DecodedOp::GetByVal { dst, key, .. } => {
+                let _ = writeln!(
+                    out,
+                    "    {{ double _kd = _d{key}; int32_t _si = (_kd >= 0.0 && _kd <= 2147483647.0) ? (int32_t)_kd : -1;"
+                );
+                let _ = writeln!(
+                    out,
+                    "      if (__builtin_expect(_si < 0 || (double)_si != _kd || (uint32_t)_si >= _tlen, 0)) return 0;"
+                );
+                let _ = writeln!(out, "      uint32_t _ix = (uint32_t)_si;");
+                let _ = writeln!(out, "      if (__builtin_expect(_ttk == 8u || _ttk == 255u, 1)) {{ memcpy(&_d{dst}, _tdp + (size_t)_ix * 8u, 8); }}");
+                let _ = writeln!(out, "      else if (_ttk == 0u || _ttk == 2u) {{ _d{dst} = (double)_tdp[_ix]; }}");
+                let _ = writeln!(out, "      else if (_ttk == 5u) {{ int32_t _iv; memcpy(&_iv, _tdp + (size_t)_ix * 4u, 4); _d{dst} = (double)_iv; }}");
+                let _ = writeln!(out, "      else if (_ttk == 6u) {{ uint32_t _uv; memcpy(&_uv, _tdp + (size_t)_ix * 4u, 4); _d{dst} = (double)_uv; }}");
+                let _ = writeln!(out, "      else {{ uint16_t _uv; memcpy(&_uv, _tdp + (size_t)_ix * 2u, 2); _d{dst} = (double)_uv; }} }}");
+            }
+            DecodedOp::LoadZero(d) => { let _ = writeln!(out, "    _d{d} = 0.0;"); }
+            DecodedOp::LoadI8 { dst, imm } => { let _ = writeln!(out, "    _d{dst} = {:.1};", imm as f64); }
+            DecodedOp::LoadI32 { dst, imm } => { let _ = writeln!(out, "    _d{dst} = (double)({imm});"); }
+            DecodedOp::LoadConstF64 { dst, idx: ci } => {
+                let bits = canonical_f64_bits(view.const_f64(ci).unwrap_or(f64::NAN));
+                let _ = writeln!(out, "    _d{dst} = u64_to_f64(UINT64_C(0x{bits:016x}));");
+            }
+            DecodedOp::Mov { dst, src } => { let _ = writeln!(out, "    _d{dst} = _d{src};"); }
+            DecodedOp::Add { dst, a, b } | DecodedOp::AddN { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = _d{a} + _d{b};"); }
+            DecodedOp::Sub { dst, a, b } | DecodedOp::SubN { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = _d{a} - _d{b};"); }
+            DecodedOp::Mul { dst, a, b } | DecodedOp::MulN { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = _d{a} * _d{b};"); }
+            DecodedOp::Div { dst, a, b } | DecodedOp::DivN { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = _d{a} / _d{b};"); }
+            DecodedOp::Mod { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = fmod(_d{a}, _d{b});"); }
+            DecodedOp::Neg { dst, src } => { let _ = writeln!(out, "    _d{dst} = -_d{src};"); }
+            DecodedOp::AddI8N { dst, src, imm } => { let _ = writeln!(out, "    _d{dst} = _d{src} + (double)({imm});"); }
+            DecodedOp::BitAndI8N { dst, src, imm } => { let _ = writeln!(out, "    _d{dst} = (double)(js_to_i32(_d{src}) & ({imm}));"); }
+            DecodedOp::BitAnd { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(js_to_i32(_d{a}) & js_to_i32(_d{b}));"); }
+            DecodedOp::BitOr { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(js_to_i32(_d{a}) | js_to_i32(_d{b}));"); }
+            DecodedOp::BitXor { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(js_to_i32(_d{a}) ^ js_to_i32(_d{b}));"); }
+            DecodedOp::BitNot { dst, src } => { let _ = writeln!(out, "    _d{dst} = (double)(~js_to_i32(_d{src}));"); }
+            DecodedOp::Shl { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(int32_t)((uint32_t)js_to_i32(_d{a}) << ((uint32_t)js_to_i32(_d{b}) & 31u));"); }
+            DecodedOp::Shr { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(js_to_i32(_d{a}) >> ((uint32_t)js_to_i32(_d{b}) & 31u));"); }
+            DecodedOp::UShr { dst, a, b } => { let _ = writeln!(out, "    _d{dst} = (double)(((uint32_t)js_to_i32(_d{a})) >> ((uint32_t)js_to_i32(_d{b}) & 31u));"); }
+            DecodedOp::Jmp { target } | DecodedOp::Jmp32 { target } => { let _ = writeln!(out, "    goto L_rl_pc_{target};"); }
+            DecodedOp::JLess { a, b, target } | DecodedOp::JLessN { a, b, target } => { let _ = writeln!(out, "    if (_d{a} < _d{b}) goto L_rl_pc_{target};"); }
+            DecodedOp::JLeN { a, b, target } => { let _ = writeln!(out, "    if (_d{a} <= _d{b}) goto L_rl_pc_{target};"); }
+            DecodedOp::JStrictEq { a, b, target } => { let _ = writeln!(out, "    if (_d{a} == _d{b}) goto L_rl_pc_{target};"); }
+            DecodedOp::JStrictNeq { a, b, target } => { let _ = writeln!(out, "    if (_d{a} != _d{b}) goto L_rl_pc_{target};"); }
+            DecodedOp::Ret(r) => { let _ = writeln!(out, "    *out_ret = _d{r}; return 1;"); }
+            _ => unreachable!("unexpected op in raw_typed_leaf: {:?}", inst.op),
+        }
+    }
+    let _ = writeln!(out, "    return 0;\n}}\n");
 }

@@ -319,16 +319,16 @@ int ibex_try_call_coll_fast(
         const uint8_t *tgt = cage + (uint32_t)slow_this;
         uint32_t tmeta; memcpy(&tmeta, tgt, 4);
         uint32_t tk = tmeta & 0xffu;
-        uint32_t ikind = 255u, ep = 0u, iproto = 0u;
-        if (bid == 283u && tk == CELL_ARRAY) { ikind = 0u; iproto = vm->iter_protos[0]; }
-        else if (bid == 217u && tk == CELL_MAP) { ikind = 4u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 218u && tk == CELL_MAP) { ikind = 5u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 219u && tk == CELL_MAP) { ikind = 6u; iproto = vm->iter_protos[1]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
-        else if (bid == 226u && tk == CELL_SET) { ikind = 7u; iproto = vm->iter_protos[2]; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        uint32_t ikind = 255u, ep = 0u, iproto = 0u, ishift = 0u;
+        if (bid == 283u && tk == CELL_ARRAY) { ikind = 0u; iproto = vm->iter_protos[0]; ishift = 0u; }
+        else if (bid == 217u && tk == CELL_MAP) { ikind = 4u; iproto = vm->iter_protos[1]; ishift = 1u; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == 218u && tk == CELL_MAP) { ikind = 5u; iproto = vm->iter_protos[1]; ishift = 1u; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == 219u && tk == CELL_MAP) { ikind = 6u; iproto = vm->iter_protos[1]; ishift = 1u; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
+        else if (bid == 226u && tk == CELL_SET) { ikind = 7u; iproto = vm->iter_protos[2]; ishift = 2u; memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu; }
         if (ikind != 255u && iproto != 0u) {
             uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 32u;
             uint8_t *io = cage + off;
-            uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
+            uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)(vm->iter_obj_shape + ishift) << 32);
             uint64_t w1 = ((uint64_t)iproto) << 32;
             uint32_t s0 = (uint32_t)slow_this, s1 = STAG_SMI, s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
             uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
@@ -345,7 +345,7 @@ int ibex_try_call_coll_fast(
         uint8_t *it = cage + (uint32_t)slow_this;
         uint64_t ihdr; memcpy(&ihdr, it, 8);
         if (__builtin_expect(((uint32_t)ihdr & 0xffu) == CELL_OBJECT
-            && (uint32_t)(ihdr >> 32) == vm->iter_obj_shape, 1)) {
+            && ((uint32_t)(ihdr >> 32) - vm->iter_obj_shape) <= 3u, 1)) {
             uint32_t *isl = (uint32_t *)(it + 16);
             uint32_t kind_sv = isl[2];
             if ((kind_sv & 7u) == STAG_SMI) {

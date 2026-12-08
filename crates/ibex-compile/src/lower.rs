@@ -268,6 +268,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             },
             _ => None,
         };
+        self.ir.set_unit_start(unit_start);
         self.ir.set_span(unit_start);
         let mark = self.mark();
         let mut owned_synths: Vec<(SynthId, u8)> =
@@ -400,12 +401,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 self.emit(Opcode::RetUndef, &[]);
             }
         }
-        let (code, handlers, lines) =
-            self.ir
-                .finish(self.local_top, self.num_params, &mut self.max_regs, line_index)?;
+        let (code, handlers, lines) = self.ir.finish(
+            self.local_top,
+            self.num_params,
+            &mut self.max_regs,
+            line_index,
+        )?;
         let fn_flags = crate::class_scope::compute_fn_flags(
             unit,
-            self.analysis.ctor_class.contains_key(&self.id),
+            self.analysis,
+            self.id,
             self.needs_argc,
         );
         Ok((
@@ -466,9 +471,13 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn atom(&mut self, name: &str) -> Result<u16> {
-        u16::try_from(self.module.intern_string(name)).map_err(|_| {
+        let id = u16::try_from(self.module.intern_string(name)).map_err(|_| {
             CompileError::new(format!("property atom {name:?} exceeds 16-bit string id"))
-        })
+        })?;
+        if name == "length" {
+            self.pools.length_atom = Some(id);
+        }
+        Ok(id)
     }
 
     pub fn try_ic(&mut self) -> Option<u8> {
@@ -528,6 +537,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub fn get_key(&mut self, dst: u8, obj: u8, key: &Key) -> Result<()> {
         match *key {
             Key::Register(key) => self.emit(Opcode::GetByVal, &[dst, obj, key]),
+            Key::Id(atom) if self.pools.length_atom == Some(atom) => {
+                // @ref LLP 0021.000#2-settled-design-post-5-seat-panel — route all Key::Id("length") reads through GetLength
+                self.emit(Opcode::GetLength, &[dst, obj]);
+            }
             Key::Id(atom) => {
                 if let Some(ic) = self.try_ic() {
                     let [a, b] = atom.to_le_bytes();
@@ -568,6 +581,16 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub fn put_id(&mut self, obj: u8, name: &str, value: u8) -> Result<()> {
         let key = Key::Id(self.atom(name)?);
         self.put_key(obj, &key, value)
+    }
+
+    pub fn define_own_id(&mut self, obj: u8, name: &str, value: u8) -> Result<bool> {
+        let atom = self.atom(name)?;
+        if let Some(ic) = self.try_ic() {
+            let [a, b] = atom.to_le_bytes();
+            self.emit(Opcode::DefineOwnById, &[obj, value, a, b, ic]);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn cell(&self, symbol: SymbolId) -> Result<u8> {

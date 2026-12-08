@@ -27,6 +27,8 @@ pub struct ProfilerConfig {
     pub record_cpu: bool,
     /// Enable deterministic `.folded` fuel recording (default: `true`).
     pub record_fuel: bool,
+    /// Record direct JS->JS monomorphic `(caller_fn, call_end_pc) -> callee_fn` edges (`LLP 0022`).
+    pub record_calls: bool,
 }
 
 impl Default for ProfilerConfig {
@@ -35,6 +37,7 @@ impl Default for ProfilerConfig {
             sample_interval_us: 100,
             record_cpu: true,
             record_fuel: true,
+            record_calls: false,
         }
     }
 }
@@ -116,6 +119,8 @@ pub struct Profiler {
     /// `endTime = sum(intervals.duration_us)`) during serialization.
     intervals: Vec<SampleInterval>,
     fuel_stacks: BTreeMap<String, u64>,
+    /// Observed `(caller_fn_id, call_end_pc) -> Some((callee_fn_id, hits))` (or `None` if polymorphic).
+    call_targets: BTreeMap<(u32, u32), Option<(u32, u64)>>,
     finalized: bool,
 }
 
@@ -147,6 +152,7 @@ impl Profiler {
             nodes: vec![root],
             intervals: Vec::with_capacity(256),
             fuel_stacks: BTreeMap::new(),
+            call_targets: BTreeMap::new(),
             finalized: false,
         }
     }
@@ -161,8 +167,7 @@ impl Profiler {
     /// If another custom [`ProfilerSink`] is attached, leaves it intact and returns `None`.
     pub fn detach(vm: &mut Vm) -> Option<Self> {
         let is_self = vm
-            .profiler
-            .as_deref()
+            .profiler()
             .is_some_and(|s| s.as_any().is::<Self>());
         if !is_self {
             return None;
@@ -193,6 +198,17 @@ impl Profiler {
             })
             .map(|n| n.total_self_ns)
             .sum()
+    }
+
+    /// Write monomorphic same-module `(caller_fn, call_end_pc) -> (callee_fn, hits)` PGO lines (`LLP 0022`).
+    pub fn write_pgo_call_feedback(&self, writer: &mut impl Write) -> io::Result<()> {
+        let mut w = BufWriter::new(writer);
+        for (&(caller_fn, caller_pc), target) in &self.call_targets {
+            if let Some((callee_fn, hits)) = *target {
+                writeln!(w, "call {caller_fn} {caller_pc} {callee_fn} {hits}")?;
+            }
+        }
+        w.flush()
     }
 
     /// Stream deterministic fuel stacks in standard collapsed flamegraph (`.folded`) format.
@@ -360,6 +376,29 @@ impl Profiler {
     fn build_current_stack(&mut self, vm: &Vm) -> Vec<CallFrameKey> {
         let mut raw_buf = core::mem::take(&mut self.raw_stack_buf);
         vm.capture_raw_stack(&mut raw_buf);
+        if self.config.record_calls && raw_buf.len() >= 2 {
+            for k in 0..(raw_buf.len() - 1) {
+                let caller = raw_buf[k];
+                let callee = raw_buf[k + 1];
+                if caller.mod_id == 0
+                    && callee.mod_id == 0
+                    && !self.native_stack.iter().any(|n| n.js_depth == k + 1)
+                {
+                    let key = (caller.fn_id, caller.pc);
+                    match self.call_targets.get_mut(&key) {
+                        None => {
+                            self.call_targets.insert(key, Some((callee.fn_id, 1)));
+                        }
+                        Some(Some((prev_id, hits))) if *prev_id == callee.fn_id => {
+                            *hits = hits.saturating_add(1);
+                        }
+                        Some(slot) => {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+        }
         let mut keys = Vec::with_capacity(raw_buf.len() + self.native_stack.len());
         let mut nat_idx = 0usize;
         for (depth, &raw) in raw_buf.iter().enumerate() {

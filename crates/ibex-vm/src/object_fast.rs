@@ -210,6 +210,9 @@ pub(crate) fn fast_object_keys_values_entries(
         return Ok(None);
     }
     if n == 0 {
+        if mode == 0 {
+            crate::ic_cache::record_shape_keys_cache(vm, cur_sh, &[]);
+        }
         let arr = alloc_array(vm, 0, ElementsKind::PackedValues)
             .map_err(|_| vm.make_range_error("out of memory"))?;
         return Ok(Some(Value::from_object(arr)));
@@ -221,6 +224,11 @@ pub(crate) fn fast_object_keys_values_entries(
                 vm.get_atom_str_cell(atom)
                     .map_err(|_| vm.make_range_error("oom"))?;
             }
+        }
+        if n <= 16 {
+            let keys_copy: Vec<(u32, u32)> =
+                vm.shapes.get(cur_sh).enum_cache.as_ref().unwrap().str_keys.to_vec();
+            crate::ic_cache::record_shape_keys_cache(vm, cur_sh, &keys_copy);
         }
         let arr = alloc_array(vm, n, ElementsKind::PackedValues)
             .map_err(|_| vm.make_range_error("out of memory"))?;
@@ -456,10 +464,40 @@ pub(crate) fn fast_object_assign_object(
                         vm.heap.write_barrier_sv(ov_ptr, sv);
                     }
                 }
+                if prop_count <= 24 {
+                    let keys_copy: Vec<(u32, u32)> =
+                        vm.shapes.get(src_sh).enum_cache.as_ref().unwrap().str_keys.to_vec();
+                    crate::ic_cache::record_shape_assign_cache(vm, src_sh, prop_count, &keys_copy);
+                }
                 return Ok(true);
             }
         }
     }
+    let orig_tgt_sh = if all_default && n_sym == 0 && n_str > 0 && n_str <= 12 && tgt_val.is_object() {
+        let tgt_ptr = tgt_val.as_ptr().unwrap();
+        let tgt_hdr = unsafe { *(vm.heap.ptr_to_raw(tgt_ptr) as *const CellHeader) };
+        let src_ov_null = unsafe { (*(vm.heap.ptr_to_raw(src_ptr) as *const ObjectCell)).overflow.is_null() };
+        if src_ov_null
+            && tgt_hdr.kind() == Some(CellKind::Object)
+            && !tgt_hdr.is_frozen_cell()
+            && !vm.shapes.is_dict(tgt_hdr.extra)
+            && !vm.shapes.is_proto(tgt_hdr.extra)
+        {
+            let (tp, tov) = unsafe {
+                let c = &*(vm.heap.ptr_to_raw(tgt_ptr) as *const ObjectCell);
+                (c.proto, c.overflow.is_null())
+            };
+            if tov && (tp == vm.roots.intrinsics.object_proto || tp.is_null()) && is_obj_proto_assign_clean(vm) {
+                tgt_hdr.extra
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     let src_has_acc = vm.shapes.has_accessor(src_sh);
     for k in 0..(n_str + n_sym) {
         let (atom, slot) = {
@@ -486,6 +524,17 @@ pub(crate) fn fast_object_assign_object(
         };
         let tgt_live = vm.root_at(tgt_root);
         put_prop_with_ic(vm, tgt_live, atom, val, None)?;
+    }
+    if orig_tgt_sh != 0 {
+        let tgt_live = vm.root_at(tgt_root).as_ptr().unwrap();
+        let (dst_sh, dst_ov_null) = unsafe {
+            let c = &*(vm.heap.ptr_to_raw(tgt_live) as *const ObjectCell);
+            (c.header.extra, c.overflow.is_null())
+        };
+        if dst_ov_null && !vm.shapes.is_dict(dst_sh) {
+            let keys_copy: Vec<(u32, u32)> = vm.shapes.get(src_sh).enum_cache.as_ref().unwrap().str_keys.to_vec();
+            crate::ic_cache::record_assign_trans_cache(vm, orig_tgt_sh, src_sh, dst_sh, &keys_copy);
+        }
     }
     Ok(true)
 }

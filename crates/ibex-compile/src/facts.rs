@@ -13,15 +13,29 @@ use crate::{
     scope::{Analysis, Unit},
 };
 
+/// Proven usage tier for an implicit `arguments` binding (`LLP 0020.002`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ArgumentsMode {
+    Full,
+    NumericIndexOnly,
+    LengthOnly,
+}
+
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub by_value: HashSet<SymbolId>,
     pub arrow_this: Vec<bool>,
     pub inline: HashMap<SymbolId, u16>,
+    /// For non-hoisted inlinable bindings (`const`/`let` arrows or function expressions),
+    /// `(owner_fn_id, decl_end_span)` restricting inlining to same-function call sites after init.
+    ///
+    /// @ref LLP 0022 — safe static leaf function inlining
+    pub inline_after: HashMap<SymbolId, (u16, u32)>,
     pub callables: HashMap<SymbolId, u16>,
     pub methods: HashMap<(SymbolId, String), u16>,
     pub returns: Vec<Option<&'a Expression<'a>>>,
     pub arrays: HashSet<SymbolId>,
+    pub arguments_mode: HashMap<u16, ArgumentsMode>,
     escaped_arrays: HashSet<SymbolId>,
     array_mutations: HashMap<SymbolId, Vec<(Span, u16)>>,
     pub dynamic_globals: bool,
@@ -117,22 +131,77 @@ impl<'a> Facts<'a> {
         facts
             .callables
             .retain(|symbol, _| declarations.get(symbol) == Some(&1));
-        for (&symbol, &id) in &facts.callables {
-            if analysis.scoping.symbol_scope_id(symbol) != analysis.scoping.root_scope_id() {
-                continue;
+        // Track unconditionally hoisted FunctionDeclarations (Program/FunctionBody/Export parent)
+        // and unconditionally executed top-level/body-level const/let arrow/function declarators.
+        let mut hoisted_fn_decls = HashSet::<SymbolId>::new();
+        let mut init_after = HashMap::<SymbolId, (u16, u32)>::new();
+        for node in nodes.iter() {
+            match node.kind() {
+                AstKind::Function(f) if f.r#type == FunctionType::FunctionDeclaration => {
+                    if let Some(sym) = f.id.as_ref().and_then(|b| b.symbol_id.get())
+                        && matches!(
+                            nodes.parent_kind(node.id()),
+                            AstKind::Program(_)
+                                | AstKind::FunctionBody(_)
+                                | AstKind::ExportNamedDeclaration(_)
+                                | AstKind::ExportDefaultDeclaration(_)
+                        )
+                    {
+                        hoisted_fn_decls.insert(sym);
+                    }
+                }
+                AstKind::VariableDeclarator(d) => {
+                    if let BindingPattern::BindingIdentifier(id) = &d.id
+                        && let Some(sym) = id.symbol_id.get()
+                        && matches!(
+                            d.init.as_ref(),
+                            Some(
+                                Expression::FunctionExpression(_)
+                                    | Expression::ArrowFunctionExpression(_)
+                            )
+                        )
+                    {
+                        let decl_node = nodes.parent_node(node.id());
+                        if matches!(
+                            nodes.parent_kind(decl_node.id()),
+                            AstKind::Program(_)
+                                | AstKind::FunctionBody(_)
+                                | AstKind::ExportNamedDeclaration(_)
+                        ) {
+                            let owner = analysis.owner(decl_node.scope_id());
+                            init_after.insert(sym, (owner, d.span.end));
+                        }
+                    }
+                }
+                _ => {}
             }
-            let Unit::Function(f) = analysis.functions[id as usize] else {
+        }
+        let allow_math = !facts.dynamic_globals;
+        for (&symbol, &id) in &facts.callables {
+            let is_hoisted = hoisted_fn_decls.contains(&symbol);
+            let after = if is_hoisted {
+                None
+            } else if let Some(&pair) = init_after.get(&symbol) {
+                Some(pair)
+            } else {
                 continue;
             };
-            if f.r#type != FunctionType::FunctionDeclaration
-                || f.params.rest.is_some()
-                || f.r#async
-                || f.generator
-            {
-                continue;
-            }
-            let params = f
-                .params
+            let (params_node, body_stmts) = match analysis.functions[id as usize] {
+                Unit::Function(f)
+                    if f.params.rest.is_none() && !f.r#async && !f.generator =>
+                {
+                    (&f.params, f.body.as_ref().map(|b| b.statements.as_slice()))
+                }
+                Unit::Arrow(f) if f.params.rest.is_none() && !f.r#async => (
+                    &f.params,
+                    match &f.body {
+                        ArrowFunctionBody::FunctionBody(b) => Some(b.statements.as_slice()),
+                        _ => None,
+                    },
+                ),
+                _ => continue,
+            };
+            let params = params_node
                 .items
                 .iter()
                 .map(|p| {
@@ -145,15 +214,27 @@ impl<'a> Facts<'a> {
                     id.symbol_id.get()
                 })
                 .collect::<Option<HashSet<_>>>();
-            if let (Some(params), Some(body)) = (params, facts.returns[id as usize])
-                && leaf_cost(body, analysis, &params).is_some_and(|cost| cost <= 24)
-            {
-                facts.inline.insert(symbol, id);
+            if let Some(params) = params {
+                let eligible = if let Some(body) = facts.returns[id as usize] {
+                    leaf_expr_cost(body, analysis, &params, allow_math)
+                        .is_some_and(|cost| cost <= 36)
+                } else {
+                    body_stmts.is_some_and(|stmts| {
+                        can_inline_leaf_stmts(stmts, analysis, &params, allow_math)
+                    })
+                };
+                if eligible {
+                    facts.inline.insert(symbol, id);
+                    if let Some(pair) = after {
+                        facts.inline_after.insert(symbol, pair);
+                    }
+                }
             }
         }
         facts.immutable_captures(analysis, nodes, &declarations);
         facts.array_facts(analysis, nodes, &declarations);
         facts.wrapped_callables(analysis, nodes, &declarations);
+        facts.arguments_facts(analysis, nodes, &declarations);
         facts
     }
 
@@ -558,7 +639,7 @@ impl<'a> Facts<'a> {
                         })
                         .collect::<HashSet<_>>();
                     if self.returns[*function as usize]
-                        .is_some_and(|body| leaf_cost(body, analysis, &params).is_some())
+                        .is_some_and(|body| leaf_expr_cost(body, analysis, &params, false).is_some())
                     {
                         self.methods.insert((symbol, key), *function);
                     }
@@ -678,15 +759,36 @@ fn single_return<'a>(unit: Unit<'a>) -> Option<&'a Expression<'a>> {
     r.argument.as_ref()
 }
 
-fn leaf_cost(
+fn leaf_chain_cost(
+    el: &ChainElement<'_>,
+    analysis: &Analysis<'_>,
+    allowed: &HashSet<SymbolId>,
+    allow_math: bool,
+) -> Option<usize> {
+    Some(match el {
+        ChainElement::StaticMemberExpression(m) => {
+            1 + leaf_expr_cost(&m.object, analysis, allowed, allow_math)?
+        }
+        ChainElement::ComputedMemberExpression(m) => {
+            1 + leaf_expr_cost(&m.object, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&m.expression, analysis, allowed, allow_math)?
+        }
+        _ => return None,
+    })
+}
+
+fn leaf_expr_cost(
     e: &Expression<'_>,
     analysis: &Analysis<'_>,
-    params: &HashSet<SymbolId>,
+    allowed: &HashSet<SymbolId>,
+    allow_math: bool,
 ) -> Option<usize> {
     Some(match e.without_parentheses() {
         Expression::Identifier(id)
             if id.name != "arguments"
-                && analysis.symbol(id).is_some_and(|s| params.contains(&s)) =>
+                && (analysis.symbol(id).is_some_and(|s| allowed.contains(&s))
+                    || (analysis.symbol(id).is_none()
+                        && matches!(id.name.as_str(), "undefined" | "Infinity" | "NaN"))) =>
         {
             1
         }
@@ -694,17 +796,384 @@ fn leaf_cost(
         | Expression::BooleanLiteral(_)
         | Expression::NullLiteral(_)
         | Expression::StringLiteral(_) => 1,
+        Expression::BinaryExpression(e) if e.operator == BinaryOperator::Instanceof => {
+            let rhs_cost = match e.right.without_parentheses() {
+                Expression::Identifier(id)
+                    if analysis.symbol(id).is_none()
+                        && matches!(
+                            id.name.as_str(),
+                            "Promise"
+                                | "Array"
+                                | "Error"
+                                | "TypeError"
+                                | "RangeError"
+                                | "RegExp"
+                                | "Map"
+                                | "Set"
+                                | "Date"
+                                | "Uint8Array"
+                                | "ArrayBuffer"
+                        ) =>
+                {
+                    1
+                }
+                rhs => leaf_expr_cost(rhs, analysis, allowed, allow_math)?,
+            };
+            1 + leaf_expr_cost(&e.left, analysis, allowed, allow_math)? + rhs_cost
+        }
         Expression::BinaryExpression(e) if e.operator.as_str() != "**" => {
-            1 + leaf_cost(&e.left, analysis, params)? + leaf_cost(&e.right, analysis, params)?
+            1 + leaf_expr_cost(&e.left, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&e.right, analysis, allowed, allow_math)?
         }
         Expression::UnaryExpression(e) if e.operator.as_str() != "delete" => {
-            1 + leaf_cost(&e.argument, analysis, params)?
+            1 + leaf_expr_cost(&e.argument, analysis, allowed, allow_math)?
         }
-        Expression::StaticMemberExpression(e) => 1 + leaf_cost(&e.object, analysis, params)?,
+        Expression::StaticMemberExpression(e) => {
+            1 + leaf_expr_cost(&e.object, analysis, allowed, allow_math)?
+        }
         Expression::ComputedMemberExpression(e) => {
-            1 + leaf_cost(&e.object, analysis, params)?
-                + leaf_cost(&e.expression, analysis, params)?
+            1 + leaf_expr_cost(&e.object, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&e.expression, analysis, allowed, allow_math)?
+        }
+        Expression::ChainExpression(e) => {
+            1 + leaf_chain_cost(&e.expression, analysis, allowed, allow_math)?
+        }
+        Expression::ConditionalExpression(e) => {
+            1 + leaf_expr_cost(&e.test, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&e.consequent, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&e.alternate, analysis, allowed, allow_math)?
+        }
+        Expression::LogicalExpression(e) => {
+            1 + leaf_expr_cost(&e.left, analysis, allowed, allow_math)?
+                + leaf_expr_cost(&e.right, analysis, allowed, allow_math)?
+        }
+        Expression::CallExpression(c) if allow_math && c.arguments.len() <= 2 => {
+            let Expression::StaticMemberExpression(m) = c.callee.without_parentheses() else {
+                return None;
+            };
+            let Expression::Identifier(obj) = m.object.without_parentheses() else {
+                return None;
+            };
+            let ok_builtin = analysis.symbol(obj).is_none()
+                && ((obj.name == "Math"
+                    && matches!(
+                        m.property.name.as_str(),
+                        "min"
+                            | "max"
+                            | "abs"
+                            | "floor"
+                            | "ceil"
+                            | "round"
+                            | "trunc"
+                            | "sqrt"
+                            | "imul"
+                            | "clz32"
+                            | "fround"
+                            | "sign"
+                    ))
+                    || (obj.name == "Array"
+                        && m.property.name == "isArray"
+                        && c.arguments.len() == 1));
+            if !ok_builtin {
+                return None;
+            }
+            let mut cost = 2usize;
+            for arg in &c.arguments {
+                let expr = arg.as_expression()?;
+                cost += leaf_expr_cost(expr, analysis, allowed, allow_math)?;
+            }
+            cost
         }
         _ => return None,
     })
+}
+
+pub(crate) fn extract_single_return<'a>(stmt: &'a Statement<'a>) -> Option<&'a Expression<'a>> {
+    match stmt {
+        Statement::ReturnStatement(r) => r.argument.as_ref(),
+        Statement::BlockStatement(b) => {
+            let [Statement::ReturnStatement(r)] = b.body.as_slice() else {
+                return None;
+            };
+            r.argument.as_ref()
+        }
+        _ => None,
+    }
+}
+
+fn can_inline_leaf_stmts(
+    stmts: &[Statement<'_>],
+    analysis: &Analysis<'_>,
+    params: &HashSet<SymbolId>,
+    allow_math: bool,
+) -> bool {
+    if stmts.is_empty() || stmts.len() > 8 {
+        return false;
+    }
+    if !matches!(stmts.last(), Some(Statement::ReturnStatement(r)) if r.argument.is_some()) {
+        return false;
+    }
+    let mut allowed = params.clone();
+    let mut total_cost = 0usize;
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_last = idx + 1 == stmts.len();
+        match stmt {
+            Statement::VariableDeclaration(decl) if !is_last => {
+                if !matches!(
+                    decl.kind,
+                    VariableDeclarationKind::Const
+                        | VariableDeclarationKind::Let
+                        | VariableDeclarationKind::Var
+                ) {
+                    return false;
+                }
+                for d in &decl.declarations {
+                    let BindingPattern::BindingIdentifier(id) = &d.id else {
+                        return false;
+                    };
+                    let (Some(sym), Some(init)) = (id.symbol_id.get(), &d.init) else {
+                        return false;
+                    };
+                    if analysis.is_cell(sym)
+                        || analysis.captured.contains(&sym)
+                        || !analysis.writes.get(&sym).is_none_or(|w| w.is_empty())
+                    {
+                        return false;
+                    }
+                    let Some(c) = leaf_expr_cost(init, analysis, &allowed, allow_math) else {
+                        return false;
+                    };
+                    total_cost += c + 1;
+                    allowed.insert(sym);
+                }
+            }
+            Statement::IfStatement(ifs) if !is_last => {
+                let Some(ct) = leaf_expr_cost(&ifs.test, analysis, &allowed, allow_math) else {
+                    return false;
+                };
+                let Some(cr_expr) = extract_single_return(&ifs.consequent) else {
+                    return false;
+                };
+                let Some(cr) = leaf_expr_cost(cr_expr, analysis, &allowed, allow_math) else {
+                    return false;
+                };
+                total_cost += ct + cr + 2;
+                if let Some(alt) = &ifs.alternate {
+                    let Some(ar_expr) = extract_single_return(alt) else {
+                        return false;
+                    };
+                    let Some(ar) = leaf_expr_cost(ar_expr, analysis, &allowed, allow_math) else {
+                        return false;
+                    };
+                    total_cost += ar + 1;
+                }
+            }
+            Statement::ReturnStatement(ret) if is_last => {
+                let Some(arg) = &ret.argument else {
+                    return false;
+                };
+                let Some(c) = leaf_expr_cost(arg, analysis, &allowed, allow_math) else {
+                    return false;
+                };
+                total_cost += c + 1;
+            }
+            _ => return false,
+        }
+        if total_cost > 48 {
+            return false;
+        }
+    }
+    true
+}
+
+impl<'a> Facts<'a> {
+    /// Classify every `arguments`-using function as `LengthOnly`, `NumericIndexOnly`, or `Full`.
+    ///
+    /// @ref LLP 0020.002#2-settled-design-post-5-seat-panel — LoadArgCount & untagged numeric arguments
+    fn arguments_facts(
+        &mut self,
+        analysis: &Analysis<'a>,
+        nodes: &AstNodes<'a>,
+        declarations: &HashMap<SymbolId, usize>,
+    ) {
+        if analysis.fns_using_arguments.is_empty() {
+            return;
+        }
+        // Collect local non-captured numeric variables (initialized to numeric/length exprs and
+        // only updated by numeric ops like `i++` / `i += 1`) to prove `arguments[i + 2]` is numeric.
+        let mut numeric_locals: HashSet<SymbolId> = HashSet::new();
+        for node in nodes.iter() {
+            let AstKind::VariableDeclarator(d) = node.kind() else {
+                continue;
+            };
+            let BindingPattern::BindingIdentifier(id) = &d.id else {
+                continue;
+            };
+            let (Some(sym), Some(init)) = (id.symbol_id.get(), &d.init) else {
+                continue;
+            };
+            if analysis.captured.contains(&sym)
+                || declarations.get(&sym) != Some(&1)
+                || !analysis.owners.contains_key(&sym)
+            {
+                continue;
+            }
+            if !is_always_numeric_expr(init, analysis, &numeric_locals) {
+                continue;
+            }
+            let all_writes_numeric = analysis.scoping.get_resolved_references(sym).all(|r| {
+                if !r.is_write() {
+                    return true;
+                }
+                let rnode = nodes.get_node(r.node_id());
+                let parent = nodes.parent_node(rnode.id());
+                match parent.kind() {
+                    AstKind::UpdateExpression(_) => true,
+                    AstKind::AssignmentExpression(a) if a.left.span() == rnode.kind().span() => {
+                        match a.operator {
+                            AssignmentOperator::Subtraction
+                            | AssignmentOperator::Multiplication
+                            | AssignmentOperator::Division
+                            | AssignmentOperator::Remainder
+                            | AssignmentOperator::BitwiseOR
+                            | AssignmentOperator::BitwiseAnd
+                            | AssignmentOperator::BitwiseXOR
+                            | AssignmentOperator::ShiftLeft
+                            | AssignmentOperator::ShiftRight
+                            | AssignmentOperator::ShiftRightZeroFill => true,
+                            AssignmentOperator::Addition | AssignmentOperator::Assign => {
+                                is_always_numeric_expr(&a.right, analysis, &numeric_locals)
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            });
+            if all_writes_numeric {
+                numeric_locals.insert(sym);
+            }
+        }
+
+        // Start every eligible non-captured, non-resumable function at `LengthOnly` and downgrade.
+        for &fn_id in &analysis.fns_using_arguments {
+            let synth = crate::scope::SynthId::FnArguments(fn_id);
+            let eligible = !analysis.is_synth_cell(synth)
+                && matches!(
+                    analysis.functions[fn_id as usize],
+                    Unit::Function(f) if !f.r#async && !f.generator
+                );
+            self.arguments_mode.insert(
+                fn_id,
+                if eligible {
+                    ArgumentsMode::LengthOnly
+                } else {
+                    ArgumentsMode::Full
+                },
+            );
+        }
+
+        for node in nodes.iter() {
+            let AstKind::IdentifierReference(id) = node.kind() else {
+                continue;
+            };
+            if id.name != "arguments" || analysis.symbol(id).is_some() {
+                continue;
+            }
+            let Some(fn_scope) = analysis.scoping.scope_ancestors(node.scope_id()).find(|&s| {
+                analysis.scoping.scope_flags(s).is_function()
+                    && !analysis.scoping.scope_flags(s).is_arrow()
+            }) else {
+                continue;
+            };
+            let Some(&target_fn) = analysis.function_ids.get(&fn_scope) else {
+                continue;
+            };
+            let Some(mode) = self.arguments_mode.get_mut(&target_fn) else {
+                continue;
+            };
+            if *mode == ArgumentsMode::Full {
+                continue;
+            }
+            if analysis.owner(node.scope_id()) != target_fn
+                || id
+                    .reference_id
+                    .get()
+                    .is_some_and(|r| analysis.scoping.get_reference(r).is_write())
+            {
+                *mode = ArgumentsMode::Full;
+                continue;
+            }
+            let parent = nodes.parent_node(node.id());
+            let gp = nodes.parent_kind(parent.id());
+            let mutated_member = matches!(
+                gp,
+                AstKind::AssignmentExpression(a) if a.left.span() == parent.kind().span()
+            ) || matches!(
+                gp,
+                AstKind::UpdateExpression(u) if u.argument.span() == parent.kind().span()
+            ) || matches!(
+                gp,
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete
+            ) || matches!(gp, AstKind::ForInStatement(_) | AstKind::ForOfStatement(_));
+            if mutated_member {
+                *mode = ArgumentsMode::Full;
+                continue;
+            }
+            match parent.kind() {
+                AstKind::StaticMemberExpression(m)
+                    if !m.optional && m.object.span() == id.span && m.property.name == "length" => {}
+                AstKind::ComputedMemberExpression(m)
+                    if !m.optional
+                        && m.object.span() == id.span
+                        && is_always_numeric_expr(&m.expression, analysis, &numeric_locals) =>
+                {
+                    if *mode == ArgumentsMode::LengthOnly {
+                        *mode = ArgumentsMode::NumericIndexOnly;
+                    }
+                }
+                _ => {
+                    *mode = ArgumentsMode::Full;
+                }
+            }
+        }
+    }
+}
+
+fn is_always_numeric_expr(
+    expr: &Expression<'_>,
+    analysis: &Analysis<'_>,
+    numeric_locals: &HashSet<SymbolId>,
+) -> bool {
+    match expr.without_parentheses() {
+        Expression::NumericLiteral(_) => true,
+        Expression::Identifier(id) => analysis
+            .symbol(id)
+            .is_some_and(|s| numeric_locals.contains(&s)),
+        Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+            matches!(&m.object, Expression::Identifier(id) if id.name == "arguments" && analysis.symbol(id).is_none())
+        }
+        Expression::UnaryExpression(u) => matches!(
+            u.operator,
+            UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus | UnaryOperator::BitwiseNot
+        ),
+        Expression::BinaryExpression(b) => match b.operator {
+            BinaryOperator::Subtraction
+            | BinaryOperator::Multiplication
+            | BinaryOperator::Division
+            | BinaryOperator::Remainder
+            | BinaryOperator::BitwiseOR
+            | BinaryOperator::BitwiseAnd
+            | BinaryOperator::BitwiseXOR
+            | BinaryOperator::ShiftLeft
+            | BinaryOperator::ShiftRight
+            | BinaryOperator::ShiftRightZeroFill => true,
+            BinaryOperator::Addition => {
+                is_always_numeric_expr(&b.left, analysis, numeric_locals)
+                    && is_always_numeric_expr(&b.right, analysis, numeric_locals)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }

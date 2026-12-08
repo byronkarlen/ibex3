@@ -48,30 +48,23 @@ fn def_prop_attrs(
     enumerable: bool,
     configurable: bool,
 ) -> Result<(), OutOfMemory> {
-    let saved = vm.push_root(Value::from_object(target));
-    let r_val = vm.push_root(val);
-    let op = vm.roots.intrinsics.object_proto;
-    let desc = alloc_object_with_proto(vm, op, 4)?;
-    let r_desc = vm.push_root(Value::from_object(desc));
-    let a_val = vm.roots.atoms.intern("value");
-    let a_w = vm.roots.atoms.intern("writable");
-    let a_e = vm.roots.atoms.intern("enumerable");
-    let a_c = vm.roots.atoms.intern("configurable");
-    let v_live = vm.root_at(r_val);
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_val, v_live)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_w, Value::from_bool(writable))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_e, Value::from_bool(enumerable))?;
-    put_own_prop_unchecked(vm, vm.root_at(r_desc).as_ptr().unwrap(), a_c, Value::from_bool(configurable))?;
-    let key_v = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
-        Value::from_symbol(sym)
+    // @ref LLP 0019.003#2-settled-design-post-5-seat-panel — avoid descriptor alloc in intrinsics.rs
+    let atom = if let Some(sym) = crate::collections::parse_symbol_prop_key(name) {
+        vm.roots.atoms.intern_symbol(sym)
     } else {
-        Value::from_string(vm.alloc_ascii(name.as_bytes())?)
+        vm.roots.atoms.intern(name)
     };
-    let t_live = vm.root_at(saved);
-    let d_live = vm.root_at(r_desc);
-    let _ = crate::descriptor::builtin_define_property(vm, t_live, key_v, d_live);
-    vm.pop_roots(saved);
-    Ok(())
+    let mut attrs = 0u8;
+    if writable {
+        attrs |= crate::shape::PROP_WRITABLE;
+    }
+    if enumerable {
+        attrs |= crate::shape::PROP_ENUMERABLE;
+    }
+    if configurable {
+        attrs |= crate::shape::PROP_CONFIGURABLE;
+    }
+    crate::object::put_own_prop_with_attrs(vm, target, atom, val, attrs)
 }
 
 /// Bootstrap all realm prototypes, constructors, and capability-free `globalThis`.
@@ -131,7 +124,14 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.roots.intrinsics.date_proto = alloc_object_with_proto(vm, op, 8)?;
 
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.global_obj = alloc_object_with_proto(vm, op, 64)?;
+    let gptr = alloc_object_with_proto(vm, op, 64)?;
+    let gshape = vm
+        .shapes
+        .new_root_shape_with_reserved(0, crate::shape::SHAPE_FLAG_GLOBAL);
+    unsafe {
+        (*(vm.heap.ptr_to_raw(gptr) as *mut ibex_heap::CellHeader)).extra = gshape;
+    }
+    vm.roots.intrinsics.global_obj = gptr;
 
     // Object.prototype & Object
     def_method(vm, vm.roots.intrinsics.object_proto, "hasOwnProperty", BuiltinId::ObjectProtoHasOwn)?;
@@ -286,6 +286,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let iter_sym_key = crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
     let a_vals = vm.roots.atoms.intern("values");
     let arr_vals = crate::object::get_prop_by_atom(vm, Value::from_object(vm.roots.intrinsics.array_proto), a_vals);
+    vm.roots.intrinsics.array_values_fn = arr_vals.as_ptr().unwrap_or(HeapPtr32::NULL);
     let ap = vm.roots.intrinsics.array_proto;
     def_non_enum_val(vm, ap, &iter_sym_key, arr_vals)?;
     vm.roots.intrinsics.array_ctor = alloc_native_fn(vm, BuiltinId::ArrayCtor as u32, "Array", 0)?;

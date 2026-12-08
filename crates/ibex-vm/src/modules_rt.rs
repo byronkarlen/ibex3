@@ -187,6 +187,23 @@ pub struct LoadedModule {
     pub declared_caps: HashSet<(String, String)>,
 }
 
+/// Pre-normalize `meta.name_str` to a `mod_strings` index (or `FN_NAME_EMPTY` for
+/// anonymous/synthetic names) so C `PIC_FN_NAME` matches `descriptor::fn_implicit_prop` bit-for-bit.
+///
+/// @ref LLP 0021.000#2-settled-design-post-5-seat-panel — pre-normalized name_str_id
+pub(crate) fn normalized_fn_name_id(view: &ibex_bc::ModuleView<'_>, name_str: u32) -> u32 {
+    if name_str == u32::MAX {
+        return crate::abi::FN_NAME_EMPTY;
+    }
+    match view.string_to_rust(name_str) {
+        Some(s) if matches!(s.as_str(), "<anonymous>" | "<arrow>" | "<ctor>" | "<class>") => {
+            crate::abi::FN_NAME_EMPTY
+        }
+        Some(_) => name_str,
+        None => crate::abi::FN_NAME_EMPTY,
+    }
+}
+
 impl LoadedModule {
     /// O(1) view over an already header-verified module (avoids O(N) re-verification on every lookup).
     #[inline]
@@ -342,6 +359,7 @@ impl Vm {
             }
             let mut ics = vec![Pic4::default(); (meta.num_ics as usize).max(1)].into_boxed_slice();
             let ics_ptr = ics.as_mut_ptr();
+            let name_str_id = normalized_fn_name_id(&view, meta.name_str);
             funcs.push(FuncExecMeta {
                 code: core::ptr::null(),
                 ics: ics_ptr,
@@ -353,7 +371,7 @@ impl Vm {
                 num_ics: meta.num_ics,
                 flags: meta.flags,
                 pad0: 0,
-                pad1: 0,
+                name_str_id,
             });
             func_metas.push(meta);
             ics_storage.push(ics);
@@ -637,9 +655,12 @@ impl Vm {
     ) -> Option<ExceptionHandler> {
         let m = self.modules.get(mod_id as usize)?;
         let meta = m.func_metas.get(fn_id as usize)?;
+        if meta.exc_count == 0 {
+            return None;
+        }
         let view = m.view();
-        (0..meta.exc_count)
-            .filter_map(|i| view.exception_handler(meta.exc_start + (i as u32)))
+        view.function_handlers(fn_id)?
+            .into_iter()
             .find(|h| pc >= h.try_start && pc < h.try_end)
     }
 }

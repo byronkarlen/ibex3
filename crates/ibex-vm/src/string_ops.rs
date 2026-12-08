@@ -1161,6 +1161,9 @@ pub fn string_concat_values(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Ou
         return Ok(a);
     }
     let total_units = (len_a as usize).saturating_add(len_b as usize);
+    if total_units > crate::string::MAX_STRING_LEN {
+        return Err(OutOfMemory);
+    }
     let out_two_byte = tb_a || tb_b;
     let total_bytes = if out_two_byte {
         total_units.saturating_mul(2)

@@ -35,6 +35,13 @@ pub(crate) const BUILTIN_CALL_SUPER: u16 = 412;
 pub(crate) const BUILTIN_CALL_SUPER_SPREAD: u16 = 413;
 pub(crate) const BUILTIN_CALL_ARGC: u16 = 414;
 pub(crate) const BUILTIN_HARDEN_EXPORT_GRAPH: u16 = 570;
+pub(crate) const BUILTIN_ITER_OPEN: u16 = 575;
+pub(crate) const BUILTIN_ITER_STEP: u16 = 576;
+pub(crate) const BUILTIN_ITER_CLOSE: u16 = 577;
+pub(crate) const BUILTIN_ITER_CLOSE_SUPPRESS: u16 = 578;
+pub(crate) const BUILTIN_ITER_REST: u16 = 579;
+pub(crate) const BUILTIN_DEFINE_PROP_FAST: u16 = 580;
+pub(crate) const BUILTIN_CHECK_NOT_NULLISH: u16 = 581;
 
 impl<'a> Lower<'_, '_, 'a> {
     /// Emit `Opcode::CallBuiltin` directly to an internal VM builtin ID (bypassing `globalThis`).
@@ -42,6 +49,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let [lo, hi] = bid.to_le_bytes();
         if args.is_empty() {
             self.emit(Opcode::CallBuiltin, &[dst, lo, hi, 0, 0]);
+        } else if (args[0] as usize) + args.len() <= 255
+            && args.windows(2).all(|w| w[1] == w[0].wrapping_add(1))
+        {
+            self.emit(Opcode::CallBuiltin, &[dst, lo, hi, args[0], args.len() as u8]);
         } else {
             let mark = self.mark();
             let base = self.alloc_n(args.len())?;
@@ -65,6 +76,15 @@ impl<'a> Lower<'_, '_, 'a> {
         self.release(mark);
         Ok(())
     }
+    /// Throw `TypeError` if `val` is `null` or `undefined` via fast internal `CheckNotNullish` (`581`).
+    pub(crate) fn check_not_nullish(&mut self, val: u8) -> Result<()> {
+        let mark = self.mark();
+        let ign = self.alloc()?;
+        self.call_builtin(ign, BUILTIN_CHECK_NOT_NULLISH, &[val])?;
+        self.release(mark);
+        Ok(())
+    }
+
     /// Emit `if (is_object_or_fn(val)) goto is_obj` without clobbering `val`.
     pub(crate) fn branch_is_object_or_fn(
         &mut self,
@@ -116,8 +136,9 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Define a property descriptor via internal `ObjectDefineProp` (immune to `globalThis.Object` tampering).
-    fn define_class_prop(
+    /// Define a property descriptor via internal `DefinePropFast` (zero JS descriptor allocation,
+    /// immune to `globalThis.Object` tampering).
+    pub(crate) fn define_class_prop(
         &mut self,
         target: u8,
         key: u8,
@@ -127,34 +148,23 @@ impl<'a> Lower<'_, '_, 'a> {
         writable: Option<bool>,
     ) -> Result<()> {
         let mark = self.mark();
-        let desc = self.alloc()?;
-        self.emit(Opcode::NewObject, &[desc, 4]);
-        self.put_id(desc, field_name, value)?;
-        let flag = self.alloc()?;
-        self.emit(
-            if enumerable {
-                Opcode::LoadTrue
-            } else {
-                Opcode::LoadFalse
-            },
-            &[flag],
-        );
-        self.put_id(desc, "enumerable", flag)?;
-        self.emit(Opcode::LoadTrue, &[flag]);
-        self.put_id(desc, "configurable", flag)?;
-        if let Some(w) = writable {
-            self.emit(
-                if w {
-                    Opcode::LoadTrue
-                } else {
-                    Opcode::LoadFalse
-                },
-                &[flag],
-            );
-            self.put_id(desc, "writable", flag)?;
+        let mut mask: i8 = 2; // configurable = true
+        if enumerable {
+            mask |= 1;
         }
+        match field_name {
+            "get" => mask |= 8,
+            "set" => mask |= 16,
+            _ => {
+                if writable == Some(true) {
+                    mask |= 4;
+                }
+            }
+        }
+        let flags = self.alloc()?;
+        self.emit(Opcode::LoadI8, &[flags, mask as u8]);
         let ign = self.alloc()?;
-        self.call_builtin(ign, BUILTIN_OBJECT_DEFINE_PROP, &[target, key, desc])?;
+        self.call_builtin(ign, BUILTIN_DEFINE_PROP_FAST, &[target, key, value, flags])?;
         self.release(mark);
         Ok(())
     }
@@ -526,18 +536,17 @@ impl<'a> Lower<'_, '_, 'a> {
             if let PropertyKey::PrivateIdentifier(id) = &field.key {
                 let rec = priv_rec.unwrap();
                 self.put_id(rec, id.name.as_str(), val)?;
+            } else if let Some(&key_slot) = computed_slots.get(&elem_idx) {
+                let k = self.alloc()?;
+                self.load_synth(k, SynthId::ClassComputedKey(class_id, key_slot))?;
+                self.define_class_prop(this_reg, k, "value", val, true, Some(true))?;
             } else {
-                let key_reg = if let Some(&key_slot) = computed_slots.get(&elem_idx) {
-                    let k = self.alloc()?;
-                    self.load_synth(k, SynthId::ClassComputedKey(class_id, key_slot))?;
-                    k
-                } else {
-                    let name = static_key(&field.key).unwrap();
+                let name = static_key(&field.key).unwrap();
+                if !self.define_own_id(this_reg, &name, val)? {
                     let k = self.alloc()?;
                     self.string(k, &name);
-                    k
-                };
-                self.define_class_prop(this_reg, key_reg, "value", val, true, Some(true))?;
+                    self.define_class_prop(this_reg, k, "value", val, true, Some(true))?;
+                }
             }
             self.release(mark);
         }

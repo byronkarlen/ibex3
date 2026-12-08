@@ -481,6 +481,17 @@ pub enum BuiltinId {
     ForInKeys = 568,
     StringSubstr = 569,
     HardenExportGraph = 570,
+    AsyncAllocPromise = 571,
+    AsyncResolveTryFast = 572,
+    AsyncReject = 573,
+    AsyncAwaitTryFast = 574,
+    IterOpen = 575,
+    IterStep = 576,
+    IterClose = 577,
+    IterCloseSuppress = 578,
+    IterRest = 579,
+    DefinePropFast = 580,
+    CheckNotNullish = 581,
 }
 
 impl BuiltinId {
@@ -941,6 +952,17 @@ impl BuiltinId {
             568 => Self::ForInKeys,
             569 => Self::StringSubstr,
             570 => Self::HardenExportGraph,
+            571 => Self::AsyncAllocPromise,
+            572 => Self::AsyncResolveTryFast,
+            573 => Self::AsyncReject,
+            574 => Self::AsyncAwaitTryFast,
+            575 => Self::IterOpen,
+            576 => Self::IterStep,
+            577 => Self::IterClose,
+            578 => Self::IterCloseSuppress,
+            579 => Self::IterRest,
+            580 => Self::DefinePropFast,
+            581 => Self::CheckNotNullish,
             _ => Self::Noop,
         }
     }

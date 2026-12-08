@@ -12,12 +12,24 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — GNU C11 AOT codegen
 //! @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 
-use crate::analyze::{DecodedOp, FuncAnalysis, RegSet};
-use crate::emit_ic::{
-    GetByIdCsePlan, emit_array_push, emit_get_by_id, emit_get_by_val, emit_get_global_by_id,
-    emit_put_by_id, emit_put_by_val, emit_put_global_by_id, plan_get_by_id_cse,
+use crate::alloc_opt::{
+    ForwardVal, emit_dead_concat_len_fast, emit_fused_arr_init_fast_arm, emit_fused_concat3_fast,
+    emit_fused_obj_init_fast_arm, plan_alloc_opts,
 };
+use crate::analyze::{DecodedOp, FuncAnalysis, RegSet};
+use crate::direct_num::emit_direct_num_entry_guard;
+use crate::emit_ic::{
+    GetByIdCsePlan, emit_array_push, emit_call_builtin, emit_get_by_id, emit_get_by_val,
+    emit_get_global_by_id, emit_get_length, emit_new_array, emit_new_array_buf, emit_new_object,
+    emit_new_object_buf, emit_put_by_id, emit_put_by_val, emit_put_global_by_id,
+    plan_get_by_id_cse,
+};
+use crate::loop_emit_cfg::emit_cfg_unboxed_loop;
 use crate::loop_opt::{canonical_f64_bits, emit_counted_loop};
+use crate::math_opt::{MathCallPlan, emit_math_c_expr, plan_math_calls};
+use crate::pgo_feedback::{
+    PgoFeedback, emit_aot_call_dispatch, emit_pgo_compact_mono_fl_try, emit_pgo_mono_fast_leaf_try,
+};
 use ibex_bc::ModuleView;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -57,11 +69,16 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) fa: &'a FuncAnalysis,
     pub(crate) prefix: &'a str,
     pub(crate) fast_leaves: &'a [u32],
+    pub(crate) dispatch_leaves: &'a [u32],
+    pub(crate) compiled_mask: &'a [bool],
+    pub(crate) feedback: Option<&'a PgoFeedback>,
     pub(crate) has_dispatch_leaves: bool,
     pub(crate) frame_backed: bool,
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
     pub(crate) cse: GetByIdCsePlan,
+    pub(crate) math_plan: MathCallPlan,
+    pub(crate) direct_fresh_closures: std::collections::BTreeMap<usize, u32>,
 }
 
 impl EmitCtx<'_> {
@@ -169,25 +186,70 @@ impl EmitCtx<'_> {
     }
 }
 
+/// Two-tier AOT classification (`LLP 0020.001`):
+/// - `Tier::Full` (`true`): compute/loop/leaf kernels and tiny hot helpers stay scalar-promoted
+///   at `-O3` with inline fast paths (zero regression on LLP 0018/0019 benchmarks).
+/// - `Tier::Compact` (`false`): medium/large general JS functions emit frame-backed
+///   `__attribute__((minsize))` code calling shared OOL helpers (`2.5x-4x` smaller `.text`).
+///
+/// @ref LLP 0020.001#2-settled-design-post-5-seat-panel — two-tier Full vs Compact AOT
+#[inline]
+pub(crate) fn is_full_tier(fa: &FuncAnalysis) -> bool {
+    let has_specialized_opt = !fa.cfg_loops.is_empty()
+        || !fa.counted_loops.is_empty()
+        || fa.direct_num.is_some()
+        || fa.is_fast_leaf;
+    (has_specialized_opt && fa.meta.code_len <= 1536)
+        || (fa.meta.code_len <= 384 && fa.meta.num_regs <= 16 && fa.label_pcs.len() <= 24)
+        || (fa.has_loops && fa.meta.code_len <= 512 && fa.meta.num_regs <= 24 && fa.label_pcs.len() <= 24)
+}
+
+/// Single source of truth for whether `emit_function` keeps virtual registers in `fp->regs`
+/// instead of scalar C locals (also consumed by `alloc_opt` so `forwarded_reads` stays GC- and
+/// `emit_clear_dead`-sound).
+#[inline]
+pub(crate) fn is_frame_backed(fa: &FuncAnalysis) -> bool {
+    !is_full_tier(fa)
+        || (fa.meta.num_regs as usize) > SCALAR_PROMOTE_MAX_REGS
+        || fa.label_pcs.len() > 64
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn emit_function(
     out: &mut String,
     view: &ModuleView<'_>,
     fa: &FuncAnalysis,
     prefix: &str,
     fast_leaves: &[u32],
+    dispatch_leaves: &[u32],
+    pure_fast_leaves: &[u32],
+    raw_typed_leaves: &[crate::fast_leaf::RawTypedLeafInfo],
     has_dispatch_leaves: bool,
+    force_full_tier: bool,
+    compiled_mask: &[bool],
+    feedback: Option<&PgoFeedback>,
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
+    let can_promote_full = force_full_tier
+        && nregs <= SCALAR_PROMOTE_MAX_REGS
+        && fa.meta.code_len <= 2048
+        && fa.label_pcs.len() <= 64;
+    let full_tier = is_full_tier(fa) || can_promote_full;
     let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
-    let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
+    let fn_attr = match (is_cold, full_tier, fa.has_loops) {
+        (true, false, _) => "__attribute__((cold, minsize)) ",
+        (true, true, _) => "__attribute__((cold)) ",
+        (false, false, false) => "__attribute__((minsize)) ",
+        _ => "",
+    };
     let _ = writeln!(
         out,
-        "static {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        "static {fn_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
     );
 
-    let frame_backed = nregs > SCALAR_PROMOTE_MAX_REGS || fa.label_pcs.len() > 64;
+    let frame_backed = if can_promote_full { false } else { is_frame_backed(fa) };
     let use_ool_helpers = frame_backed || fa.meta.code_len > 2048;
     if use_ool_helpers {
         let _ = writeln!(out, "#define unpack_sv {prefix}_ool_unpack_sv");
@@ -235,9 +297,11 @@ pub fn emit_function(
     if fa.needs_budget {
         let _ = writeln!(out, "#define SAVE_BUDGET() do {{ vm->fuel_budget_left = budget; }} while (0)");
         let _ = writeln!(out, "#define RELOAD_BUDGET() do {{ budget = vm->fuel_budget_left; }} while (0)");
+        let _ = writeln!(out, "#define BUDGET_PTR() (&budget)");
     } else {
         let _ = writeln!(out, "#define SAVE_BUDGET() do {{}} while (0)");
         let _ = writeln!(out, "#define RELOAD_BUDGET() do {{}} while (0)");
+        let _ = writeln!(out, "#define BUDGET_PTR() ((uint32_t *)NULL)");
     }
     if has_handlers {
         let _ = writeln!(out, "#define AOT_THROW_AT(pc_u32) do {{ throw_pc = (pc_u32); goto L_aot_throw; }} while (0)");
@@ -245,38 +309,127 @@ pub fn emit_function(
         let _ = writeln!(out, "#define AOT_THROW_AT(pc_u32) do {{ (void)(pc_u32); SAVE_BUDGET(); return DISPATCH_THROW; }} while (0)");
     }
 
-    let compact_ics = fa.label_pcs.len() > 24
-        || fa.meta.code_len > 2048
-        || (!fa.has_loops && view.header.num_functions > 32);
-    let cse = plan_get_by_id_cse(fa, compact_ics);
+    let compact_ics = if can_promote_full {
+        false
+    } else {
+        !full_tier
+            || fa.label_pcs.len() > 24
+            || fa.meta.code_len > 2048
+            || (!fa.has_loops && view.header.num_functions > 32)
+    };
+    let inline_mono_get_id = !compact_ics;
+    let cse = plan_get_by_id_cse(fa, compact_ics, inline_mono_get_id, feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
             out,
             "    uint8_t *_cse_o_{s} = NULL; uint64_t _cse_hdr_{s} = 0u;"
         );
     }
+    let math_plan = plan_math_calls(view, fa);
+    for s in 0..math_plan.num_slots {
+        let _ = writeln!(out, "    int _math_ok_{s} = 0;");
+    }
 
+    let alloc_plan = plan_alloc_opts(view, fa);
     let ctx = EmitCtx {
         view,
         fa,
         prefix,
         fast_leaves,
+        dispatch_leaves,
+        compiled_mask,
+        feedback,
         has_dispatch_leaves,
         frame_backed,
         use_ool_helpers,
         compact_ics,
         cse,
+        math_plan,
+        direct_fresh_closures: alloc_plan.direct_fresh_closures.clone(),
     };
 
-    for (inst_idx, inst) in fa.insts.iter().enumerate() {
+    if let Some(ref dnp) = fa.direct_num {
+        emit_direct_num_entry_guard(out, fa, dnp, prefix);
+    }
+
+    let mut inst_idx = 0usize;
+    while inst_idx < fa.insts.len() {
+        let inst = &fa.insts[inst_idx];
         let pc = inst.pc;
         if fa.label_pcs.contains(&pc) {
             let _ = writeln!(out, "L_pc_{pc}: ;");
         }
         if let Some(cl) = fa.counted_loops.get(&pc) {
             emit_counted_loop(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix);
+        } else if let Some(cfl) = fa.cfg_loops.get(&pc) {
+            let start_len = out.len();
+            emit_cfg_unboxed_loop(
+                out,
+                view,
+                fa,
+                cfl,
+                pure_fast_leaves,
+                raw_typed_leaves,
+                nregs,
+                frame_backed,
+                prefix,
+            );
+            if out[start_len..].contains(&format!("goto L_pc_{pc}_gen;")) {
+                let _ = writeln!(out, "L_pc_{pc}_gen: ;");
+            }
+        }
+        if let Some(fused) = alloc_plan.fused_inits.get(&inst_idx) {
+            emit_fused_obj_init_fast_arm(out, view, fa, fused);
+            for j in fused.start_idx..fused.end_idx {
+                let ji = &fa.insts[j];
+                emit_inst(out, &ctx, j, ji.pc, ji.len, &ji.op);
+            }
+            let _ = writeln!(out, "      }} }}");
+            inst_idx = fused.end_idx;
+            continue;
+        }
+        if let Some(fused) = alloc_plan.fused_arr_inits.get(&inst_idx) {
+            emit_fused_arr_init_fast_arm(out, view, fa, fused);
+            for j in fused.start_idx..fused.end_idx {
+                let ji = &fa.insts[j];
+                emit_inst(out, &ctx, j, ji.pc, ji.len, &ji.op);
+            }
+            let _ = writeln!(out, "      }} }}");
+            inst_idx = fused.end_idx;
+            continue;
+        }
+        if let Some(&dcl) = alloc_plan.dead_concat_lens.get(&inst_idx) {
+            emit_dead_concat_len_fast(out, dcl);
+            emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+            let nxt = &fa.insts[inst_idx + 1];
+            emit_inst(out, &ctx, inst_idx + 1, nxt.pc, nxt.len, &nxt.op);
+            let _ = writeln!(out, "      }} }}");
+            inst_idx += 2;
+            continue;
+        }
+        if let Some(&fc3) = alloc_plan.fused_concats.get(&inst_idx) {
+            emit_fused_concat3_fast(out, fc3);
+            emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+            let nxt = &fa.insts[inst_idx + 1];
+            emit_inst(out, &ctx, inst_idx + 1, nxt.pc, nxt.len, &nxt.op);
+            let _ = writeln!(out, "      }} }}");
+            inst_idx += 2;
+            continue;
+        }
+        if let Some(&(dst, fv)) = alloc_plan.forwarded_reads.get(&inst_idx) {
+            match fv {
+                ForwardVal::ConstBits(bits) => {
+                    let _ = writeln!(out, "    r{dst} = UINT64_C(0x{bits:016x});");
+                }
+                ForwardVal::Reg(src) => {
+                    let _ = writeln!(out, "    r{dst} = r{src};");
+                }
+            }
+            inst_idx += 1;
+            continue;
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
+        inst_idx += 1;
     }
 
     // Shared local exception handler dispatcher (only emitted when function has handlers).
@@ -319,6 +472,7 @@ pub fn emit_function(
 
     let _ = writeln!(out, "#undef SAVE_BUDGET");
     let _ = writeln!(out, "#undef RELOAD_BUDGET");
+    let _ = writeln!(out, "#undef BUDGET_PTR");
     let _ = writeln!(out, "#undef AOT_THROW_AT");
     if use_ool_helpers {
         let _ = writeln!(out, "#undef unpack_sv");
@@ -394,30 +548,16 @@ fn emit_inst(
         DecodedOp::LoadThis(dst) => {
             let _ = writeln!(out, "    r{dst} = fp->this_val;");
         }
+        DecodedOp::LoadArgCount(dst) => {
+            let _ = writeln!(out, "    r{dst} = f64_to_u64((double)fp->argc);");
+        }
 
         DecodedOp::Add { dst, a, b } => {
             let _ = writeln!(out, "    if (__builtin_expect((r{a} < FIRST_TAG_BITS) & (r{b} < FIRST_TAG_BITS), 1)) {{");
             let _ = writeln!(out, "        r{dst} = f64_to_u64(u64_to_f64(r{a}) + u64_to_f64(r{b}));");
             let _ = writeln!(out, "    }} else {{");
-            let _ = writeln!(out, "        int _done = 0;");
-            let _ = writeln!(out, "        if (((r{a} & PTAG_MASK) == PTAG_STRING) & ((r{b} & PTAG_MASK) == PTAG_STRING) & !vm->gc_stress) {{");
-            let _ = writeln!(out, "            uint8_t *_pa = cage + (uint32_t)r{a}, *_pb = cage + (uint32_t)r{b};");
-            let _ = writeln!(out, "            uint32_t _ma, _mb; memcpy(&_ma, _pa, 4); memcpy(&_mb, _pb, 4);");
-            let _ = writeln!(out, "            if ((_ma & 0x05ffu) == CELL_STRING_INLINE && (_mb & 0x05ffu) == CELL_STRING_INLINE) {{");
-            let _ = writeln!(out, "                uint32_t _la, _lb; memcpy(&_la, _pa + 12, 4); memcpy(&_lb, _pb + 12, 4);");
-            let _ = writeln!(out, "                uint32_t _tot = _la + _lb, _sz = (16u + _tot + 7u) & ~7u;");
-            let _ = writeln!(out, "                if (_tot <= 64u && vm->nursery_ptr + _sz <= vm->nursery_end) {{");
-            let _ = writeln!(out, "                    uint32_t _off = vm->nursery_ptr; vm->nursery_ptr = _off + _sz;");
-            let _ = writeln!(out, "                    uint8_t *_d = cage + _off;");
-            let _ = writeln!(out, "                    uint64_t _h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)_tot << 32), _h1 = (uint64_t)_tot << 32;");
-            let _ = writeln!(out, "                    memcpy(_d, &_h0, 8); memcpy(_d + 8, &_h1, 8);");
-            let _ = writeln!(out, "                    if (_la > 0u) memcpy(_d + 16, _pa + 16, _la);");
-            let _ = writeln!(out, "                    if (_lb > 0u) memcpy(_d + 16 + _la, _pb + 16, _lb);");
-            let _ = writeln!(out, "                    r{dst} = PTAG_STRING | (uint64_t)_off; _done = 1;");
-            let _ = writeln!(out, "                }}");
-            let _ = writeln!(out, "            }}");
-            let _ = writeln!(out, "        }}");
-            let _ = write!(out, "        if (!_done) {{ ");
+            let _ = writeln!(out, "        uint64_t _cat = ETAG_UNDEFINED;");
+            let _ = write!(out, "        if (__builtin_expect(ibex_rt_str_concat_fast(vm, cage, r{a}, r{b}, &_cat), 1)) {{ r{dst} = _cat; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_add(vm, r{a}, r{b});"), &format!("r{dst} = _r;"));
             let _ = writeln!(out, " }}");
             let _ = writeln!(out, "    }}");
@@ -541,93 +681,41 @@ fn emit_inst(
             let _ = writeln!(out, " goto L_pc_{target}; }} }}");
         }
 
-        DecodedOp::NewObject { dst, cap } => {
-            let c = cap.max(4) as u32;
-            let sz = (16 + c * 4 + 7) & !7;
-            let _ = writeln!(out, "    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + {sz}u <= vm->nursery_end, 1)) {{");
-            let _ = writeln!(out, "        uint32_t _off = vm->nursery_ptr; vm->nursery_ptr = _off + {sz}u;");
-            let _ = writeln!(out, "        uint8_t *_p = cage + _off;");
-            let _ = writeln!(out, "        uint32_t _m = CELL_OBJECT | ({c}u << 16), _sh = vm->empty_shape_id, _z = 0u, _pr = vm->object_proto;");
-            let _ = writeln!(out, "        memcpy(_p, &_m, 4); memcpy(_p + 4, &_sh, 4); memcpy(_p + 8, &_z, 4); memcpy(_p + 12, &_pr, 4);");
-            let _ = writeln!(out, "        uint32_t _emp = SV_EMPTY;");
-            let _ = writeln!(out, "        for (uint32_t _i = 0; _i < {c}u; _i++) memcpy(_p + 16 + (size_t)_i * 4u, &_emp, 4);");
-            let _ = writeln!(out, "        r{dst} = PTAG_OBJECT | (uint64_t)_off;");
-            let _ = write!(out, "    }} else {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_object(vm, {c}u);"), &format!("r{dst} = _r;"));
+        DecodedOp::NewObject { dst, cap } => emit_new_object(out, ctx, inst_idx, pc, dst, cap, live_after),
+        DecodedOp::NewObjectWithBuffer { dst, tid } => emit_new_object_buf(out, ctx, inst_idx, pc, dst, tid, live_after),
+        DecodedOp::GetById { dst, obj, atom, ic } => {
+            if let Some(mg) = ctx.math_plan.by_get.get(&inst_idx) {
+                let s = mg.slot;
+                let or = mg.obj_reg;
+                let _ = writeln!(
+                    out,
+                    "    _math_ok_{s} = ((vm->vm_fast_flags & VM_FLAG_MATH_PRISTINE_LOCKED) != 0u) & (r{or} == (PTAG_OBJECT | (uint64_t)vm->math_obj));"
+                );
+                if mg.elide_get {
+                    let _ = writeln!(out, "    if (__builtin_expect(!_math_ok_{s}, 0)) {{");
+                    emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
+                    let _ = writeln!(out, "    }} else {{ r{dst} = ETAG_UNDEFINED; }}");
+                } else {
+                    emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
+                }
+            } else {
+                emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after);
+            }
+        }
+        DecodedOp::PutById { obj, val, atom, ic } => emit_put_by_id(out, ctx, inst_idx, pc, obj, val, atom, ic, live_after),
+        DecodedOp::DefineOwnById { obj, val, atom, ic } => {
+            let _ = write!(out, "    if (__builtin_expect(!ibex_rt_define_own_by_id(vm, cage, r{obj}, r{val}, &ics[{ic}u]), 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_define_own_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]);"), "");
             let _ = writeln!(out, " }}");
         }
-        DecodedOp::NewObjectWithBuffer { dst, tid } => {
-            let _ = writeln!(out, "    {{ ObjTmplEntry *_te = &vm->obj_tmpls[{tid}u];");
-            let _ = writeln!(out, "      if (__builtin_expect(!vm->gc_stress && _te->ready && vm->nursery_ptr + _te->alloc_bytes <= vm->nursery_end, 1)) {{");
-            let _ = writeln!(out, "          uint32_t _off = vm->nursery_ptr; vm->nursery_ptr = _off + _te->alloc_bytes;");
-            let _ = writeln!(out, "          uint8_t *_p = cage + _off; uint16_t _ic = _te->inline_cap;");
-            let _ = writeln!(out, "          uint32_t _m = CELL_OBJECT | ((uint32_t)_ic << 16), _z = 0u, _pr = vm->object_proto;");
-            let _ = writeln!(out, "          memcpy(_p, &_m, 4); memcpy(_p + 4, &_te->shape_id, 4); memcpy(_p + 8, &_z, 4); memcpy(_p + 12, &_pr, 4);");
-            let _ = writeln!(out, "          copy_slots_fast(_p + 16, _te->slots, _ic);");
-            let _ = writeln!(out, "          r{dst} = PTAG_OBJECT | (uint64_t)_off;");
-            let _ = write!(out, "      }} else {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_object_buf(vm, {tid}u);"), &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }} }}");
-        }
-        DecodedOp::GetById { dst, obj, atom, ic } => emit_get_by_id(out, ctx, inst_idx, pc, len, dst, obj, atom, ic, live_after),
-        DecodedOp::PutById { obj, val, atom, ic } => emit_put_by_id(out, ctx, inst_idx, pc, obj, val, atom, ic, live_after),
         DecodedOp::GetGlobalById { dst, atom, ic } => emit_get_global_by_id(out, ctx, inst_idx, pc, dst, atom, ic, live_after),
         DecodedOp::PutGlobalById { val, atom, ic } => emit_put_global_by_id(out, ctx, inst_idx, pc, val, atom, ic, live_after),
         DecodedOp::GetByVal { dst, obj, key } => emit_get_by_val(out, ctx, inst_idx, pc, dst, obj, key, live_after),
         DecodedOp::PutByVal { obj, key, val } => emit_put_by_val(out, ctx, inst_idx, pc, obj, key, val, live_after),
-        DecodedOp::NewArray { dst, cap } => {
-            let c = (cap as u32).max(4);
-            let da_sz = (16 + c * 8 + 7) & !7;
-            let tot_sz = da_sz + 24;
-            if c <= 64 {
-                let _ = writeln!(out, "    if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + {tot_sz}u <= vm->nursery_end, 1)) {{");
-                let _ = writeln!(out, "        uint32_t _da_off = vm->nursery_ptr, _ar_off = _da_off + {da_sz}u; vm->nursery_ptr = _ar_off + 24u;");
-                let _ = writeln!(out, "        uint8_t *_da = cage + _da_off, *_ar = cage + _ar_off;");
-                let _ = writeln!(out, "        uint64_t _dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t){c}u << 32), _dw1 = 0u;");
-                let _ = writeln!(out, "        memcpy(_da, &_dw0, 8); memcpy(_da + 8, &_dw1, 8);");
-                let _ = writeln!(out, "        uint64_t _aw0 = (uint64_t)CELL_ARRAY, _aw1 = (uint64_t)vm->array_proto | ((uint64_t)_da_off << 32), _aw2 = (uint64_t)vm->empty_shape_id << 32;");
-                let _ = writeln!(out, "        memcpy(_ar, &_aw0, 8); memcpy(_ar + 8, &_aw1, 8); memcpy(_ar + 16, &_aw2, 8);");
-                let _ = writeln!(out, "        r{dst} = PTAG_OBJECT | (uint64_t)_ar_off;");
-                let _ = write!(out, "    }} else {{ ");
-                ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_array(vm, {c}u);"), &format!("r{dst} = _r;"));
-                let _ = writeln!(out, " }}");
-            } else {
-                let _ = write!(out, "    {{ ");
-                ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_array(vm, {c}u);"), &format!("r{dst} = _r;"));
-                let _ = writeln!(out, " }}");
-            }
-        }
-        DecodedOp::NewArrayWithBuffer { dst, tid } => {
-            let _ = writeln!(out, "    {{ ArrTmplEntry *_ae = &vm->arr_tmpls[{tid}u];");
-            let _ = writeln!(out, "      if (__builtin_expect(!vm->gc_stress && _ae->ready == 1u && vm->nursery_ptr + _ae->da_bytes + 24u <= vm->nursery_end, 1)) {{");
-            let _ = writeln!(out, "          uint32_t _da_off = vm->nursery_ptr, _ar_off = _da_off + _ae->da_bytes; vm->nursery_ptr = _ar_off + 24u;");
-            let _ = writeln!(out, "          uint8_t *_da = cage + _da_off, *_ar = cage + _ar_off;");
-            let _ = writeln!(out, "          uint32_t _cnt = _ae->elem_count;");
-            let _ = writeln!(out, "          uint64_t _dw0 = (uint64_t)CELL_DOUBLE_ARRAY | ((uint64_t)_ae->cap << 32), _dw1 = (uint64_t)_cnt;");
-            let _ = writeln!(out, "          memcpy(_da, &_dw0, 8); memcpy(_da + 8, &_dw1, 8);");
-            let _ = writeln!(out, "          if (_cnt > 0u) memcpy(_da + 16, _ae->doubles, (size_t)_cnt * 8u);");
-            let _ = writeln!(out, "          uint64_t _aw0 = (uint64_t)CELL_ARRAY | ((uint64_t)_cnt << 32), _aw1 = (uint64_t)vm->array_proto | ((uint64_t)_da_off << 32), _aw2 = (uint64_t)vm->empty_shape_id << 32;");
-            let _ = writeln!(out, "          memcpy(_ar, &_aw0, 8); memcpy(_ar + 8, &_aw1, 8); memcpy(_ar + 16, &_aw2, 8);");
-            let _ = writeln!(out, "          r{dst} = PTAG_OBJECT | (uint64_t)_ar_off;");
-            let _ = write!(out, "      }} else {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_new_array_buf(vm, {tid}u);"), &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }} }}");
-        }
+        DecodedOp::NewArray { dst, cap } => emit_new_array(out, ctx, inst_idx, pc, dst, cap, live_after),
+        DecodedOp::NewArrayWithBuffer { dst, tid } => emit_new_array_buf(out, ctx, inst_idx, pc, dst, tid, live_after),
         DecodedOp::ArrayPush { arr, val } => emit_array_push(out, ctx, inst_idx, pc, arr, val, live_after),
-        DecodedOp::GetLength { dst, obj } => {
-            let _ = writeln!(out, "    {{ int _done = 0;");
-            let _ = writeln!(out, "      if ((r{obj} & PTAG_MASK) == PTAG_OBJECT) {{");
-            let _ = writeln!(out, "          uint8_t *_o = cage + (uint32_t)r{obj}; uint32_t _m; memcpy(&_m, _o, 4); uint32_t _k = _m & 0xffu;");
-            let _ = writeln!(out, "          if (_k == CELL_ARRAY) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1; }}");
-            let _ = writeln!(out, "          else if (_k == CELL_TYPED_ARRAY && (_m & FLAG_TA_AUTO_LEN) == 0u) {{ uint32_t _ab, _tp; memcpy(&_ab, _o + 8, 4); memcpy(&_tp, _o + 32, 4); if (_ab != 0u && _tp == 0u) {{ uint32_t _am, _aept; memcpy(&_am, cage + _ab, 4); memcpy(&_aept, cage + _ab + 16, 4); if (_aept != 0u && (_am & FLAG_AB_RESIZABLE) == 0u) {{ uint32_t _l; memcpy(&_l, _o + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1; }} }} }}");
-            let _ = writeln!(out, "          else if (_k == CELL_OBJECT) {{ uint32_t _sh; memcpy(&_sh, _o + 4, 4); uint32_t _sl = 0xffffffffu; if (_sh != 0u) {{ if (vm->obj_len_shapes[0] == _sh) _sl = vm->obj_len_slots[0]; else if (vm->obj_len_shapes[1] == _sh) _sl = vm->obj_len_slots[1]; else if (vm->obj_len_shapes[2] == _sh) _sl = vm->obj_len_slots[2]; else if (vm->obj_len_shapes[3] == _sh) _sl = vm->obj_len_slots[3]; if (_sl < (_m >> 16)) {{ uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_sl * 4u, 4); r{dst} = unpack_sv(cage, _sv); _done = 1; }} }} }}");
-            let _ = writeln!(out, "      }} else if ((r{obj} & PTAG_MASK) == PTAG_STRING) {{");
-            let _ = writeln!(out, "          uint32_t _l; memcpy(&_l, cage + (uint32_t)r{obj} + 4, 4); r{dst} = f64_to_u64((double)_l); _done = 1;");
-            let _ = writeln!(out, "      }}");
-            let _ = write!(out, "      if (__builtin_expect(!_done, 0)) {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint64_t _r = ibex_slow_get_length(vm, r{obj});"), &format!("r{dst} = _r;"));
-            let _ = writeln!(out, " }} }}");
-        }
+        DecodedOp::GetLength { dst, obj } => emit_get_length(out, ctx, inst_idx, pc, dst, obj, live_after),
         DecodedOp::PutOwnBySlot { obj, slot, val } => {
             let _ = writeln!(out, "    {{ int _done = 0;");
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
@@ -727,7 +815,40 @@ fn emit_inst(
             }
         }
         DecodedOp::Call { dst, base, argc } => {
-            emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after)
+            if let Some(mc) = ctx.math_plan.by_call.get(&inst_idx) {
+                let s = mc.slot;
+                let a0 = base + 2;
+                let (cond, expr) = if mc.op.arity() == 2 {
+                    let a1 = base + 3;
+                    (
+                        format!("_math_ok_{s} && (r{a0} < FIRST_TAG_BITS) & (r{a1} < FIRST_TAG_BITS)"),
+                        emit_math_c_expr(mc.op, &format!("u64_to_f64(r{a0})"), Some(&format!("u64_to_f64(r{a1})"))),
+                    )
+                } else {
+                    (
+                        format!("_math_ok_{s} && (r{a0} < FIRST_TAG_BITS)"),
+                        emit_math_c_expr(mc.op, &format!("u64_to_f64(r{a0})"), None),
+                    )
+                };
+                let _ = writeln!(out, "    if (__builtin_expect({cond}, 1)) {{ r{dst} = f64_to_u64({expr}); }} else {{");
+                if mc.elide_get {
+                    // Cold fallback (e.g. Math.abs("123")): materialize pristine Math.<m> into r{base}.
+                    let _ = write!(out, "        if (_math_ok_{s}) {{ ");
+                    ctx.slow_assign(
+                        out,
+                        inst_idx,
+                        pc,
+                        live_in,
+                        &format!("uint64_t _mf = ibex_slow_get_by_id(vm, PTAG_OBJECT | (uint64_t)vm->math_obj, {}u, &ics[{}u]);", mc.atom, mc.ic),
+                        &format!("r{base} = _mf;"),
+                    );
+                    let _ = writeln!(out, " }}");
+                }
+                emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
+                let _ = writeln!(out, "    }}");
+            } else {
+                emit_call(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
+            }
         }
         DecodedOp::Construct { dst, base, argc } => {
             let prefix = ctx.prefix;
@@ -755,71 +876,7 @@ fn emit_inst(
             let _ = writeln!(out, " r{dst} = _cret; }}");
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
-            if bid == 550 && argc == 2 {
-                let b1 = base + 1;
-                let _ = write!(
-                    out,
-                    "    {{ if (__builtin_expect((r{base} < FIRST_TAG_BITS) & (r{b1} < FIRST_TAG_BITS), 1)) {{ r{dst} = f64_to_u64(u64_to_f64(r{base}) + u64_to_f64(r{b1})); }} else {{ "
-                );
-                ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 550u, &fp->regs[{base}u], 2u); budget = vm->fuel_budget_left; ");
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if bid == 549 && argc >= 1 {
-                let _ = write!(
-                    out,
-                    "    {{ if (__builtin_expect((r{base} & PTAG_MASK) != PTAG_OBJECT, 1)) {{ r{dst} = r{base}; }} else {{ "
-                );
-                ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 549u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if bid == 408 && argc >= 1 {
-                let b1_check = if argc >= 2 {
-                    format!(" || (r{} == ETAG_TRUE && (_am >> 16) > 1u)", base + 1)
-                } else {
-                    String::new()
-                };
-                let _ = writeln!(out, "    {{ int _done = 0;");
-                let _ = writeln!(out, "      if ((r{base} & PTAG_MASK) != PTAG_OBJECT) {{ r{dst} = ETAG_FALSE; _done = 1; }}");
-                let _ = writeln!(out, "      else {{ const uint8_t *_ap = cage + (uint32_t)r{base}; uint32_t _am, _apr, _apo; memcpy(&_am, _ap, 4); memcpy(&_apr, _ap + 8, 4); memcpy(&_apo, _ap + 16, 4);");
-                let _ = writeln!(out, "        if ((_am & 0xffu) != CELL_ARRAY || _apr != vm->array_proto || _apo != 0u{b1_check}) {{ r{dst} = ETAG_FALSE; _done = 1; }}");
-                let _ = writeln!(out, "        else if (__builtin_expect(vm->fast_array_valid_epoch == vm->proto_epoch, 1)) {{ r{dst} = ETAG_TRUE; _done = 1; }} }}");
-                let _ = write!(out, "      if (__builtin_expect(!_done, 0)) {{ ");
-                ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 408u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if bid == 409 && argc == 1 {
-                let _ = writeln!(out, "    {{ uint64_t _nr = ETAG_UNDEFINED; uint64_t _ia = r{base};");
-                let _ = writeln!(out, "      if (__builtin_expect(ibex_try_call_native_fast(vm, cage, 409u, ETAG_UNDEFINED, &_ia, 1u, &_nr), 1)) {{ r{dst} = _nr; }}");
-                let _ = write!(out, "      else {{ ");
-                ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 409u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if bid == 415 {
-                // Builtin 415 (CallSuperForward) reads incoming arguments directly from
-                // fp->regs[0..fp->argc]; do NOT clear dead slots before invoking it.
-                let _ = write!(out, "    {{ ");
-                if !ctx.frame_backed {
-                    for r in live_in.iter() {
-                        let _ = write!(out, "fp->regs[{r}] = r{r}; ");
-                    }
-                }
-                let _ = write!(
-                    out,
-                    "vm->fp = fp; vm->cur_ip = fm->code + {pc}u; SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 415u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; "
-                );
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }}");
-            } else {
-                let _ = write!(out, "    {{ ");
-                ctx.spill(out, live_in, pc);
-                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
-                ctx.check_slow(out, inst_idx, pc, live_after);
-                let _ = writeln!(out, " r{dst} = _r; }}");
-            }
+            emit_call_builtin(out, ctx, inst_idx, pc, dst, bid, base, argc, live_in, live_after);
         }
         DecodedOp::NewClosure1 { dst, fn_id, uv } => {
             let _ = writeln!(out, "    {{ uint32_t _sv;");
@@ -888,9 +945,9 @@ fn emit_inst(
             }
         }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
-            let _ = write!(out, "    {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), &format!("r{dst} = ETAG_BOOL | _r;"));
-            let _ = writeln!(out, " }}");
+            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(!ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 0)) {{ ");
+            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_ir = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), "");
+            let _ = writeln!(out, " }} r{dst} = ETAG_BOOL | _ir; }}");
         }
         DecodedOp::In { dst, key, obj } => {
             let _ = write!(out, "    {{ ");
@@ -999,20 +1056,38 @@ fn emit_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let this_r = base + 1;
-    if ctx.compact_ics && argc <= 3 {
+    if ctx.compact_ics {
         let _ = writeln!(out, "    {{ uint64_t _cv = r{base}, _tv = r{this_r}, _cret = ETAG_UNDEFINED;");
-        if argc > 0 {
+        let mono_fl = ctx.feedback.and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len)).filter(|tid| argc <= 4 && ctx.dispatch_leaves.contains(tid));
+        if let Some(tid) = mono_fl {
+            let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
+            let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
+            let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
+            let a3 = if argc >= 4 { format!("r{}", base + 5) } else { "ETAG_UNDEFINED".to_owned() };
+            emit_pgo_compact_mono_fl_try(out, prefix, tid, &a0, &a1, &a2, &a3);
+        }
+        let arg_ptr = if argc == 0 {
+            let _ = write!(out, "      ");
+            ctx.spill(out, live_after, pc);
+            "NULL"
+        } else if argc <= 3 {
             let vals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
             let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
-        }
-        let _ = write!(out, "      ");
-        ctx.spill(out, live_after, pc);
-        let arg_ptr = if argc == 0 { "NULL" } else { "_ca" };
-        let _ = writeln!(out, "\n      int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {arg_ptr}, {argc}u, {dst}u, &_cret);");
+            let _ = write!(out, "      ");
+            ctx.spill(out, live_after, pc);
+            "_ca"
+        } else {
+            let _ = write!(out, "      ");
+            ctx.spill(out, live_in, pc);
+            ""
+        };
+        let ptr_expr = if arg_ptr.is_empty() { format!("&fp->regs[{base}u + 2u]") } else { arg_ptr.to_owned() };
+        let _ = writeln!(out, "\n      int32_t _cst = {prefix}_compact_call(vm, fp, fm, {pc}u, {post_pc}u, _cv, _tv, {ptr_expr}, {argc}u, {dst}u, &_cret);");
         let _ = writeln!(out, "      if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
         let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
         let _ = write!(out, "      ");
         ctx.reload(out, live_after);
+        if mono_fl.is_some() { let _ = writeln!(out, " }}"); }
         let _ = writeln!(out, " r{dst} = _cret; }}");
         return;
     }
@@ -1023,28 +1098,36 @@ fn emit_call(
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let use_inline_fl = !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 3;
-    let use_dispatch_fl = !use_inline_fl && ctx.has_dispatch_leaves && argc <= 3;
-    if use_inline_fl || use_dispatch_fl {
+    let mono_target = ctx.feedback.and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len));
+    let mono_fl = mono_target.filter(|tid| argc <= 4 && ctx.dispatch_leaves.contains(tid));
+    let mono_aot = mono_target.filter(|&tid| ctx.compiled_mask.get(tid as usize).copied().unwrap_or(false));
+    let use_inline_fl = mono_fl.is_none() && !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES && argc <= 4;
+    let use_dispatch_fl = mono_fl.is_none() && !use_inline_fl && ctx.has_dispatch_leaves && argc <= 4;
+    if mono_fl.is_some() || use_inline_fl || use_dispatch_fl {
         let a0 = if argc >= 1 { format!("r{}", base + 2) } else { "ETAG_UNDEFINED".to_owned() };
         let a1 = if argc >= 2 { format!("r{}", base + 3) } else { "ETAG_UNDEFINED".to_owned() };
         let a2 = if argc >= 3 { format!("r{}", base + 4) } else { "ETAG_UNDEFINED".to_owned() };
-        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
-        let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
-        if use_inline_fl {
-            let _ = writeln!(out, "                  switch (_cfid) {{");
-            for &lid in fast_leaves {
-                let _ = writeln!(
-                    out,
-                    "                      case {lid}u: {{ FuncExecMeta *_lfm = &vm->funcs[{lid}u]; if (__builtin_expect(_lfm->aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, _lfm->ics, r{this_r}, {a0}, {a1}, {a2}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }} }} break;"
-                );
-            }
-            let _ = writeln!(out, "                      default: break;");
-            let _ = writeln!(out, "                  }}");
+        let a3 = if argc >= 4 { format!("r{}", base + 5) } else { "ETAG_UNDEFINED".to_owned() };
+        if let Some(tid) = mono_fl {
+            emit_pgo_mono_fast_leaf_try(out, prefix, tid, &format!("r{this_r}"), &a0, &a1, &a2, &a3, dst);
         } else {
-            let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, r{this_r}, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
+            let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
+            if use_inline_fl {
+                let _ = writeln!(out, "                  switch (_cfid) {{");
+                for &lid in fast_leaves {
+                    let _ = writeln!(
+                        out,
+                        "                      case {lid}u: {{ FuncExecMeta *_lfm = &vm->funcs[{lid}u]; if (__builtin_expect(_lfm->aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, _lfm->ics, r{this_r}, {a0}, {a1}, {a2}, {a3}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }} }} break;"
+                    );
+                }
+                let _ = writeln!(out, "                      default: break;");
+                let _ = writeln!(out, "                  }}");
+            } else {
+                let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, r{this_r}, {a0}, {a1}, {a2}, {a3}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            }
+            let _ = writeln!(out, "              }}");
         }
-        let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
@@ -1094,9 +1177,8 @@ fn emit_call(
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
-    let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
+              let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
+    emit_aot_call_dispatch(out, prefix, mono_aot);
     let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
     let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
     let _ = writeln!(out, "              if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
@@ -1105,21 +1187,32 @@ fn emit_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if use_inline_fl || use_dispatch_fl {
+    if mono_fl.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
+    let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
+    let _ = writeln!(out, "              uint32_t _nbid = (uint32_t)(_cw0 >> 32);");
+    let _ = writeln!(out, "              if (__builtin_expect((_nbid == 131u || _nbid == 132u) && (r{this_r} & PTAG_MASK) == PTAG_OBJECT, 0)) {{");
+    let _ = write!(out, "                  ");
+    ctx.spill(out, live_in, pc);
+    let _ = writeln!(out, " SAVE_BUDGET(); uint64_t _cret = ETAG_UNDEFINED;");
+    let _ = writeln!(out, "                  int32_t _fst = ibex_aot_try_fn_call_fast(vm, fp, fm->code + {post_pc}u, fm->ics, {dst}u, fp->regs[{this_r}u], &fp->regs[{base}u + 2u], {argc}u, _nbid == 132u, &_cret);");
+    let _ = writeln!(out, "                  if (_fst >= 0) {{ if (__builtin_expect(_fst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET; budget = vm->fuel_budget_left; if (__builtin_expect(_fst != DISPATCH_OK, 0)) {{ if (_fst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _fst; }} ");
+    ctx.reload(out, live_after);
+    let _ = writeln!(out, " r{dst} = _cret; _called = 1; }}");
     if argc <= 3 {
-        let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
-        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "              }} else {{");
+        let _ = writeln!(out, "                  uint64_t _nret = ETAG_UNDEFINED;");
         if argc == 0 {
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            let _ = writeln!(out, "                  if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, NULL, 0u, BUDGET_PTR(), &_nret)) {{ r{dst} = _nret; _called = 1; }}");
         } else {
             let nvals: Vec<String> = (0..argc).map(|i| format!("r{}", (base as usize) + 2 + (i as usize))).collect();
-            let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), r{this_r}, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            let _ = writeln!(out, "                  uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
+            let _ = writeln!(out, "                  if (ibex_try_call_native_fast(vm, cage, _nbid, r{this_r}, _na, {argc}u, BUDGET_PTR(), &_nret)) {{ r{dst} = _nret; _called = 1; }}");
         }
     }
+    let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
@@ -1153,6 +1246,13 @@ fn emit_direct_call(
     let argc = args.len();
     if ctx.compact_ics && argc <= 3 {
         let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
+        let mono_fl = ctx.feedback.and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len)).filter(|tid| ctx.dispatch_leaves.contains(tid));
+        if let Some(tid) = mono_fl {
+            let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+            let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+            let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+            emit_pgo_compact_mono_fl_try(out, prefix, tid, &a0, &a1, &a2, "ETAG_UNDEFINED");
+        }
         if argc > 0 {
             let vals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
             let _ = writeln!(out, "      uint64_t _ca[{argc}] = {{ {} }};", vals.join(", "));
@@ -1165,38 +1265,60 @@ fn emit_direct_call(
         let _ = writeln!(out, "      RELOAD_BUDGET(); if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
         let _ = write!(out, "      ");
         ctx.reload(out, live_after);
+        if mono_fl.is_some() { let _ = writeln!(out, " }}"); }
         let _ = writeln!(out, " r{dst} = _cret; }}");
         return;
     }
     let _ = writeln!(out, "    {{ int _called = 0; uint64_t _cv = {callee_expr}, _tv = {this_expr};");
+    if let Some(&fl_id) = ctx.direct_fresh_closures.get(&inst_idx)
+        && fast_leaves.contains(&fl_id)
+    {
+        let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let a3 = args.get(3).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        let _ = writeln!(out, "      if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
+        let _ = writeln!(out, "          uint64_t _fl_ret = ETAG_UNDEFINED; FuncExecMeta *_lfm = &vm->funcs[{fl_id}u];");
+        let _ = writeln!(out, "          if (__builtin_expect(_lfm->aot_fn == {prefix}_fn_{fl_id} && {prefix}_fast_leaf_{fl_id}(vm, cage, (uint32_t)_cv, _lfm->ics, _tv, {a0}, {a1}, {a2}, {a3}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+        let _ = writeln!(out, "      }}");
+        let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
+    }
     let _ = writeln!(out, "      if (__builtin_expect((_cv & PTAG_MASK) == PTAG_OBJECT, 1)) {{");
     let _ = writeln!(out, "          uint8_t *_cl = cage + (uint32_t)_cv; uint64_t _cw0; memcpy(&_cw0, _cl, 8);");
     let _ = writeln!(out, "          if (__builtin_expect(((uint32_t)_cw0 & 0xffu) == CELL_CLOSURE, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cl_mod; memcpy(&_cl_mod, _cl + 20, 4);");
     let _ = writeln!(out, "              if (__builtin_expect(_cl_mod == vm->cur_module_id, 1)) {{");
     let _ = writeln!(out, "              uint32_t _cfid = (uint32_t)(_cw0 >> 32);");
-    let use_inline_fl = !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES;
-    let use_dispatch_fl = !use_inline_fl && ctx.has_dispatch_leaves;
-    if use_inline_fl || use_dispatch_fl {
+    let mono_target = ctx.feedback.and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len));
+    let mono_fl = mono_target.filter(|tid| args.len() <= 4 && ctx.dispatch_leaves.contains(tid));
+    let mono_aot = mono_target.filter(|&tid| ctx.compiled_mask.get(tid as usize).copied().unwrap_or(false));
+    let use_inline_fl = mono_fl.is_none() && !fast_leaves.is_empty() && fast_leaves.len() <= crate::fast_leaf::MAX_INLINE_FAST_LEAVES;
+    let use_dispatch_fl = mono_fl.is_none() && !use_inline_fl && ctx.has_dispatch_leaves;
+    if mono_fl.is_some() || use_inline_fl || use_dispatch_fl {
         let a0 = args.first().map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a1 = args.get(1).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
         let a2 = args.get(2).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
-        let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
-        let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
-        if use_inline_fl {
-            let _ = writeln!(out, "                  switch (_cfid) {{");
-            for &lid in fast_leaves {
-                let _ = writeln!(
-                    out,
-                    "                      case {lid}u: {{ FuncExecMeta *_lfm = &vm->funcs[{lid}u]; if (__builtin_expect(_lfm->aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, _lfm->ics, _tv, {a0}, {a1}, {a2}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }} }} break;"
-                );
-            }
-            let _ = writeln!(out, "                      default: break;");
-            let _ = writeln!(out, "                  }}");
+        let a3 = args.get(3).map(|r| format!("r{r}")).unwrap_or_else(|| "ETAG_UNDEFINED".to_owned());
+        if let Some(tid) = mono_fl {
+            emit_pgo_mono_fast_leaf_try(out, prefix, tid, "_tv", &a0, &a1, &a2, &a3, dst);
         } else {
-            let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, _tv, {a0}, {a1}, {a2}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            let _ = writeln!(out, "              if (__builtin_expect((budget > 1u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{");
+            let _ = writeln!(out, "                  uint64_t _fl_ret = ETAG_UNDEFINED;");
+            if use_inline_fl {
+                let _ = writeln!(out, "                  switch (_cfid) {{");
+                for &lid in fast_leaves {
+                    let _ = writeln!(
+                        out,
+                        "                      case {lid}u: {{ FuncExecMeta *_lfm = &vm->funcs[{lid}u]; if (__builtin_expect(_lfm->aot_fn == {prefix}_fn_{lid} && {prefix}_fast_leaf_{lid}(vm, cage, (uint32_t)_cv, _lfm->ics, _tv, {a0}, {a1}, {a2}, {a3}, &_fl_ret), 1)) {{ --budget; r{dst} = _fl_ret; _called = 1; }} }} break;"
+                    );
+                }
+                let _ = writeln!(out, "                      default: break;");
+                let _ = writeln!(out, "                  }}");
+            } else {
+                let _ = writeln!(out, "                  if ({prefix}_dispatch_fast_leaf(vm, cage, _cfid, (uint32_t)_cv, _tv, {a0}, {a1}, {a2}, {a3}, &_fl_ret)) {{ --budget; r{dst} = _fl_ret; _called = 1; }}");
+            }
+            let _ = writeln!(out, "              }}");
         }
-        let _ = writeln!(out, "              }}");
         let _ = writeln!(out, "              if (__builtin_expect(!_called, 0)) {{");
     }
     let _ = writeln!(out, "              FuncExecMeta *_cfm = &vm->funcs[_cfid];");
@@ -1238,9 +1360,8 @@ fn emit_direct_call(
     let _ = writeln!(out, "                  }}");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "              vm->fp = _nxt; vm->fuel_budget_left = budget;");
-    let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
-    let _ = writeln!(out, "              if (__builtin_expect(_cfm->aot_fn != NULL, 1)) {{ vm->aot_depth++; _cst = _cfm->aot_fn(vm, _nxt, &_cret); vm->aot_depth--; }}");
-    let _ = writeln!(out, "              else {{ _cst = ibex_aot_dispatch_interpreted(vm, _nxt, _cfid, &_cret); }}");
+              let _ = writeln!(out, "              uint64_t _cret = ETAG_UNDEFINED; int32_t _cst;");
+    emit_aot_call_dispatch(out, prefix, mono_aot);
     let _ = writeln!(out, "              if (__builtin_expect(_cst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET;");
     let _ = writeln!(out, "              budget = vm->fuel_budget_left; vm->fp = fp;");
     let _ = writeln!(out, "              if (__builtin_expect(_cst != DISPATCH_OK, 0)) {{ if (_cst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _cst; }}");
@@ -1249,23 +1370,45 @@ fn emit_direct_call(
     out.push('\n');
     let _ = writeln!(out, "              r{dst} = _cret; _called = 1;");
     let _ = writeln!(out, "              }}");
-    if use_inline_fl || use_dispatch_fl {
+    if mono_fl.is_some() || use_inline_fl || use_dispatch_fl {
         let _ = writeln!(out, "              }}");
     }
     let _ = writeln!(out, "              }}");
+    let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
+    let _ = writeln!(out, "              uint32_t _nbid = (uint32_t)(_cw0 >> 32);");
+    let _ = writeln!(out, "              if (__builtin_expect((_nbid == 131u || _nbid == 132u) && (_tv & PTAG_MASK) == PTAG_OBJECT, 0)) {{");
+    let _ = write!(out, "                  ");
+    ctx.spill(out, live_in, pc);
+    let _ = writeln!(out, " SAVE_BUDGET(); uint64_t _cret = ETAG_UNDEFINED;");
+    if argc == 0 {
+        let _ = writeln!(out, "                  int32_t _fst = ibex_aot_try_fn_call_fast(vm, fp, fm->code + {post_pc}u, fm->ics, {dst}u, _tv, NULL, 0u, _nbid == 132u, &_cret);");
+    } else {
+        let vals: Vec<String> = args.iter().map(|r| format!("fp->regs[{r}]")).collect();
+        let _ = writeln!(out, "                  uint64_t _fa[{argc}] = {{ {} }};", vals.join(", "));
+        let _ = writeln!(out, "                  int32_t _fst = ibex_aot_try_fn_call_fast(vm, fp, fm->code + {post_pc}u, fm->ics, {dst}u, _tv, _fa, {argc}u, _nbid == 132u, &_cret);");
+    }
+    let _ = writeln!(out, "                  if (_fst >= 0) {{ if (__builtin_expect(_fst == DISPATCH_BUDGET, 0)) return DISPATCH_BUDGET; budget = vm->fuel_budget_left; if (__builtin_expect(_fst != DISPATCH_OK, 0)) {{ if (_fst == DISPATCH_THROW) {{ AOT_THROW_AT({pc}u); }} SAVE_BUDGET(); return _fst; }} ");
+    ctx.reload(out, live_after);
+    let _ = writeln!(out, " r{dst} = _cret; _called = 1; }}");
     if argc <= 3 {
-        let _ = writeln!(out, "          }} else if (((uint32_t)_cw0 & 0xffu) == CELL_NATIVE_FN) {{");
-        let _ = writeln!(out, "              uint64_t _nret = ETAG_UNDEFINED;");
+        let _ = writeln!(out, "              }} else {{");
+        let _ = writeln!(out, "                  uint64_t _nret = ETAG_UNDEFINED;");
         if argc == 0 {
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, NULL, 0u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            let _ = writeln!(out, "                  if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, NULL, 0u, BUDGET_PTR(), &_nret)) {{ r{dst} = _nret; _called = 1; }}");
         } else {
             let nvals: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
-            let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
-            let _ = writeln!(out, "              if (ibex_try_call_native_fast(vm, cage, (uint32_t)(_cw0 >> 32), _tv, _na, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }}");
+            let _ = writeln!(out, "                  uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
+            let _ = writeln!(out, "                  if (ibex_try_call_native_fast(vm, cage, _nbid, _tv, _na, {argc}u, BUDGET_PTR(), &_nret)) {{ r{dst} = _nret; _called = 1; }}");
         }
     }
+    let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }}");
     let _ = writeln!(out, "      }}");
+    if let Some(&fl_id) = ctx.direct_fresh_closures.get(&inst_idx)
+        && fast_leaves.contains(&fl_id)
+    {
+        let _ = writeln!(out, "      }}");
+    }
     let _ = writeln!(out, "      if (__builtin_expect(!_called, 0)) {{");
     let _ = write!(out, "          ");
     ctx.spill(out, live_in, pc);

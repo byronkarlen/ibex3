@@ -7,7 +7,8 @@
 //!
 //! @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — reachability-graph native lockdown
 
-use crate::abi::{ByValEntry, Pic4};
+use crate::abi::{Pic4, VM_FLAG_FAST_DIRECT_OK, VM_FLAG_MATH_PRISTINE_LOCKED};
+use crate::builtins::BuiltinId;
 use crate::object::read_own_slot;
 use crate::shape::PROP_ACCESSOR;
 use crate::vm::Vm;
@@ -393,10 +394,9 @@ impl Vm {
                 fn_ics.fill(Pic4::default());
             }
         }
-        self.by_val_get.fill(ByValEntry::default());
-        self.by_val_put.fill(ByValEntry::default());
-        self.mega_get.fill(crate::abi::MegaGetEntry::default());
-        self.priv_brand_cache.fill(crate::abi::PrivBrandEntry::default());
+        self.clear_all_ephemeral_caches();
+        self.has_nursery_proto_pic = false;
+        self.state.array_proto_clean_epoch = 0;
         self.state.ctor_proto_shapes = [0; 4];
         self.state.ctor_proto_slots = [0; 4];
     }
@@ -478,6 +478,7 @@ impl Vm {
         self.invalidate_all_pics();
         self.shapes.bump_proto_epoch();
         self.locked_down = true;
+        self.math_pristine_locked = self.verify_math_pristine();
         self.sync_state_from_heap();
     }
 
@@ -552,6 +553,126 @@ impl Vm {
         self.invalidate_all_pics();
         self.shapes.bump_proto_epoch();
         self.locked_down = true;
+        self.math_pristine_locked = self.verify_math_pristine();
         self.sync_state_from_heap();
+    }
+
+    /// Inspect `Math` after intrinsic lockdown/restoration and return `true` iff `Math` is frozen
+    /// with an immutable prototype and all 15 AOT-inlinable `Math.*` properties are own
+    /// non-accessor data properties holding exact native `NativeFnCell`s with matching `BuiltinId`s.
+    ///
+    /// @ref LLP 0018.003#21-verified-pristine-lockdown-math-devirtualization-vmstatevm_fast_flags--gc-rooted-vmstatemath_obj — verify pristine locked Math
+    pub fn verify_math_pristine(&self) -> bool {
+        if !self.locked_down {
+            return false;
+        }
+        let math_ptr = self.roots.intrinsics.math_obj;
+        if math_ptr.is_null() {
+            return false;
+        }
+        let raw = self.heap.ptr_to_raw(math_ptr);
+        let hdr = unsafe { *(raw as *const CellHeader) };
+        if hdr.kind() != Some(CellKind::Object) {
+            return false;
+        }
+        let required_flags = FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
+        if (hdr.meta & required_flags) != required_flags {
+            return false;
+        }
+        let shape_id = hdr.extra;
+        const METHODS: &[(&str, BuiltinId)] = &[
+            ("abs", BuiltinId::MathAbs),
+            ("sqrt", BuiltinId::MathSqrt),
+            ("floor", BuiltinId::MathFloor),
+            ("ceil", BuiltinId::MathCeil),
+            ("trunc", BuiltinId::MathTrunc),
+            ("round", BuiltinId::MathRound),
+            ("min", BuiltinId::MathMin),
+            ("max", BuiltinId::MathMax),
+            ("exp", BuiltinId::MathExp),
+            ("cos", BuiltinId::MathCos),
+            ("sin", BuiltinId::MathSin),
+            ("log", BuiltinId::MathLog),
+            ("imul", BuiltinId::MathImul),
+            ("clz32", BuiltinId::MathClz32),
+            ("fround", BuiltinId::MathFround),
+        ];
+        for &(name, expected_id) in METHODS {
+            let Some(&atom) = self.roots.atoms.by_name.get(name) else {
+                return false;
+            };
+            let Some(desc) = self.shapes.lookup(shape_id, atom) else {
+                return false;
+            };
+            if (desc.attrs
+                & (PROP_ACCESSOR
+                    | crate::shape::PROP_WRITABLE
+                    | crate::shape::PROP_CONFIGURABLE))
+                != 0
+            {
+                return false;
+            }
+            let val = read_own_slot(self, math_ptr, desc.slot);
+            if !val.is_object() {
+                return false;
+            }
+            let Some(fn_ptr) = val.as_ptr() else {
+                return false;
+            };
+            let fn_hdr = unsafe { *(self.heap.ptr_to_raw(fn_ptr) as *const CellHeader) };
+            if fn_hdr.kind() != Some(CellKind::NativeFn) || fn_hdr.extra != expected_id as u32 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Recompute `VmState::vm_fast_flags` from current runtime lockdown, fuel, deadline, interrupt,
+    /// and profiler state.
+    ///
+    /// @ref LLP 0018.000#21-4-way-safe-gate-vm_flag_fast_direct_ok-in-vmstatevm_fast_flags — refresh VmState::vm_fast_flags
+    #[inline(always)]
+    pub(crate) fn refresh_fast_flags(&mut self) {
+        let mut flags = 0u32;
+        if self.locked_down && self.math_pristine_locked {
+            flags |= VM_FLAG_MATH_PRISTINE_LOCKED;
+        }
+        if self.state.fuel_remaining_u64 == u64::MAX
+            && self.deadline.is_none()
+            && self.interrupt_handle.is_none()
+            && !self.profiler_attached
+            && self.profiler.is_none()
+        {
+            flags |= VM_FLAG_FAST_DIRECT_OK;
+        }
+        self.state.vm_fast_flags = flags;
+    }
+
+    /// Copy GC-rooted intrinsic pointers into `VmState` and refresh `vm_fast_flags`.
+    #[inline(always)]
+    pub(crate) fn sync_intrinsics_and_flags(&mut self) {
+        self.state.global_obj = self.roots.intrinsics.global_obj;
+        self.state.object_proto = self.roots.intrinsics.object_proto;
+        self.state.array_proto = self.roots.intrinsics.array_proto;
+        self.state.function_proto = self.roots.intrinsics.function_proto;
+        self.state.map_proto = self.roots.intrinsics.map_proto;
+        self.state.set_proto = self.roots.intrinsics.set_proto;
+        self.state.regexp_proto = self.roots.intrinsics.regexp_proto;
+        self.state.promise_proto = self.roots.intrinsics.promise_proto;
+        self.state.array_buffer_proto = self.roots.intrinsics.array_buffer_proto;
+        self.state.weakmap_proto = self.roots.intrinsics.weakmap_proto;
+        self.state.iter_protos = [
+            self.roots.intrinsics.array_iter_proto,
+            self.roots.intrinsics.map_iter_proto,
+            self.roots.intrinsics.set_iter_proto,
+        ];
+        self.state.empty_str = self.roots.empty_str;
+        self.state.math_obj = self.roots.intrinsics.math_obj;
+        self.state.array_values_fn = self.roots.intrinsics.array_values_fn;
+        self.state.atom_cells = self.roots.atoms.cells.as_ptr();
+        self.state.atom_cells_len = self.roots.atoms.cells.len() as u32;
+        self.state.dict_epoch = self.shapes.dict_epoch;
+        self.state.dict_absent_epoch = self.shapes.dict_absent_epoch;
+        self.refresh_fast_flags();
     }
 }

@@ -845,6 +845,30 @@ pub fn call_builtin(
         BuiltinId::HardenExportGraph => {
             crate::lockdown::builtin_harden_export_graph(vm, args)
         }
+        BuiltinId::AsyncAllocPromise => crate::async_fast::builtin_async_alloc_promise(vm),
+        BuiltinId::AsyncResolveTryFast => crate::async_fast::builtin_async_resolve_try_fast(
+            vm,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+            args.get(1).copied().unwrap_or(Value::UNDEFINED),
+        ),
+        BuiltinId::AsyncReject => crate::async_fast::builtin_async_reject(
+            vm,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+            args.get(1).copied().unwrap_or(Value::UNDEFINED),
+        ),
+        BuiltinId::IterOpen => crate::compact_builtins::builtin_iter_open(vm, args),
+        BuiltinId::IterStep => crate::compact_builtins::builtin_iter_step(vm, args),
+        BuiltinId::IterClose => crate::compact_builtins::builtin_iter_close(vm, args, false),
+        BuiltinId::IterCloseSuppress => crate::compact_builtins::builtin_iter_close(vm, args, true),
+        BuiltinId::IterRest => crate::compact_builtins::builtin_iter_rest(vm, args),
+        BuiltinId::DefinePropFast => crate::compact_builtins::builtin_define_prop_fast(vm, args),
+        BuiltinId::CheckNotNullish => crate::compact_builtins::builtin_check_not_nullish(vm, args),
+        BuiltinId::AsyncAwaitTryFast => crate::async_fast::builtin_async_await_try_fast(
+            vm,
+            args.first().copied().unwrap_or(Value::UNDEFINED),
+            args.get(1).copied().unwrap_or(Value::UNDEFINED),
+            args.get(2).copied().unwrap_or(Value::UNDEFINED),
+        ),
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }

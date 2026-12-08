@@ -72,7 +72,12 @@ function detectEngines() {
   }
   if (bunBin && existsSync(bunBin)) {
     engines.bun = { bin: bunBin };
-    engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    // @ref LLP 0018.004#23-benchmark-hygiene-benchrunmjs — separate bun-compile vs feature-probed bun-aot
+    engines['bun-compile'] = { bin: bunBin, compiler: bunBin };
+    const bunHelp = spawnSync(bunBin, ['build', '--help'], { encoding: 'utf8' });
+    if (bunHelp.status === 0 && /(^|\s)--aot(\s|$)/.test(bunHelp.stdout + bunHelp.stderr)) {
+      engines['bun-aot'] = { bin: bunBin, compiler: bunBin };
+    }
   }
   if (nodeBin && existsSync(nodeBin)) {
     engines.node = { bin: nodeBin };
@@ -243,7 +248,10 @@ function main() {
         artifactBytes = statSync(ibcFile).size;
       } else if (eng === 'ibex3-aot') {
         const aotBin = join(workDir, `${w.id}.ibex3-aot`);
-        const c = spawnSync(e.compiler, ['--aot', jsFile, '-o', aotBin], { encoding: 'utf8' });
+        const c = spawnSync(e.compiler, ['--aot', jsFile, '-o', aotBin], {
+          encoding: 'utf8',
+          env: { ...process.env, IBEX_AOT_RT_LIB: process.env.IBEX_AOT_RT_LIB || resolve('target/release/libibex_aot_rt.a') },
+        });
         if (c.status !== 0) throw new Error(`ibex3c --aot failed on ${w.id}: ${c.stderr}`);
         runCmd = aotBin;
         runArgs = [];
@@ -255,10 +263,17 @@ function main() {
         runCmd = shBin;
         runArgs = [];
         artifactBytes = statSync(shBin).size;
-      } else if (eng === 'bun-aot') {
-        const bunOut = join(workDir, `${w.id}.bun-aot`);
+      } else if (eng === 'bun-compile') {
+        const bunOut = join(workDir, `${w.id}.bun-compile`);
         const c = spawnSync(e.compiler, ['build', '--compile', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
         if (c.status !== 0) throw new Error(`bun build --compile failed on ${w.id}: ${c.stderr}`);
+        runCmd = bunOut;
+        runArgs = [];
+        artifactBytes = statSync(bunOut).size;
+      } else if (eng === 'bun-aot') {
+        const bunOut = join(workDir, `${w.id}.bun-aot`);
+        const c = spawnSync(e.compiler, ['build', '--compile', '--aot', jsFile, '--outfile', bunOut], { encoding: 'utf8' });
+        if (c.status !== 0) throw new Error(`bun build --compile --aot failed on ${w.id}: ${c.stderr}`);
         runCmd = bunOut;
         runArgs = [];
         artifactBytes = statSync(bunOut).size;

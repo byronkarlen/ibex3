@@ -35,6 +35,7 @@ impl Vm {
         self.restore_unlimited_after_drain = false;
         self.state.fuel_remaining_u64 = budget;
         self.state.fuel_remaining = budget.min(u32::MAX as u64) as u32;
+        self.refresh_fast_flags();
     }
 
     /// Install or clear an optional wall-clock preemption deadline.
@@ -47,6 +48,7 @@ impl Vm {
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
         self.timed_out = false;
+        self.refresh_fast_flags();
     }
 
     #[inline]
@@ -316,6 +318,7 @@ impl Vm {
 
     #[inline]
     pub(crate) fn take_fuel_slice(&mut self) -> u32 {
+        self.refresh_fast_flags();
         self.overdraw_slice_active = false;
         if self.check_deadline() || self.check_interrupt_abort() {
             self.state.fuel_slice_granted = 0;

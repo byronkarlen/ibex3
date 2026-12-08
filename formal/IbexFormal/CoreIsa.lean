@@ -902,14 +902,19 @@ theorem evalStep_safe (st : CoreState) (hvalid : StateValid st) :
       hreg_lt _ (by simp [decodedRegs, Opcode.regPattern])
     simp only [readReg_ok st.regs _ hr]
     exact thrown_safe _
-  | loadStr | loadGlobal | typeOf
-  | newObject | newObjectWithBuffer | getById | putById
+  | loadArgCount | loadStr | loadGlobal | typeOf
+  | newObject | newObjectWithBuffer | getById | putById | defineOwnById
   | getGlobalById | putGlobalById | getByVal | putByVal
   | newArray | newArrayWithBuffer | arrayPush | getLength
   | putOwnBySlot | newObjectWithProto | deleteById | deleteByVal
   | setClosureUpval | getUpval | newCell | loadCell | storeCell
   | construct | callBuiltin | newClosure1 | call0 | call1 | call2 | call3 | callProp0 | newRestArray
-  | instanceOf | inOp =>
+  | instanceOf | inOp
+  | loadOne | loadI16 | loadStr8 | loadStr16
+  | jmp8 | jtrue8 | jfalse8 | jless8 | jlessN8 | jleN8 | jstrictEq8 | jstrictNeq8 | incAndJLessN8
+  | getById8 | putById8 | getGlobalById8 | putGlobalById8 | defineOwnById8 | callProp0_8
+  | newObjectWithBuffer8 | newArrayWithBuffer8 | newArray8
+  | newClosure0 | newClosure0_8 | newClosure8 | newClosure1_8 =>
     exact nonOobError_safe _ (by simp [EvalError.isOobOrFetch])
 
 /-- Multi-step OOB and fetch-fault freedom for any valid verified state. -/

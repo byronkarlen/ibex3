@@ -36,6 +36,9 @@ pub struct SlowStats {
     pub add_str_str: u64,
     pub add_str_other: u64,
     pub add_other: u64,
+    pub gval_cats: HashMap<&'static str, u64>,
+    pub pval_cats: HashMap<&'static str, u64>,
+    pub glen_cats: HashMap<&'static str, u64>,
 }
 
 impl SlowStats {
@@ -120,6 +123,80 @@ impl SlowStats {
         }
     }
 
+    #[inline]
+    pub fn record_cat(map: &mut HashMap<&'static str, u64>, detail: bool, cat: &'static str) {
+        if detail {
+            *map.entry(cat).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_get_length_vm(vm: &mut crate::vm::Vm, obj: Value) {
+        vm.slow_stats.get_length += 1;
+        if !vm.slow_stats.detail {
+            return;
+        }
+        let cat = if obj.is_object() {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(obj.as_ptr().unwrap()) as *const CellHeader) };
+            match hdr.kind() {
+                Some(CellKind::Object) if vm.shapes.is_dict(hdr.extra) => "obj_dict",
+                Some(CellKind::Object) => "obj_shape",
+                Some(CellKind::Array) => "array",
+                Some(CellKind::TypedArray) => "typed_array",
+                Some(CellKind::Closure) => "closure",
+                Some(CellKind::NativeFn) => "native_fn",
+                Some(CellKind::Proxy) => "proxy",
+                _ => "other_obj",
+            }
+        } else if obj.is_string() {
+            "string"
+        } else if obj.is_undefined() {
+            "undef"
+        } else {
+            "prim"
+        };
+        *vm.slow_stats.glen_cats.entry(cat).or_insert(0) += 1;
+    }
+
+    pub fn record_by_val_vm(vm: &mut crate::vm::Vm, is_put: bool, obj: Value, key: Value) {
+        if is_put {
+            vm.slow_stats.put_by_val += 1;
+        } else {
+            vm.slow_stats.get_by_val += 1;
+        }
+        if !vm.slow_stats.detail {
+            return;
+        }
+        let cat = if obj.is_string() {
+            if key.is_number() { "str[num]" } else { "str[other]" }
+        } else if obj.is_object() {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(obj.as_ptr().unwrap()) as *const CellHeader) };
+            match hdr.kind() {
+                Some(CellKind::Object) => {
+                    let is_d = vm.shapes.is_dict(hdr.extra);
+                    if key.is_string() {
+                        if is_d { "dict[str]" } else { "obj[str]" }
+                    } else if key.is_number() {
+                        if is_d { "dict[num]" } else { "obj[num]" }
+                    } else if key.is_symbol() {
+                        "obj[sym]"
+                    } else {
+                        "obj[other]"
+                    }
+                }
+                Some(CellKind::Array) => {
+                    if key.is_number() { "arr[num]" } else if key.is_string() { "arr[str]" } else { "arr[other]" }
+                }
+                Some(CellKind::TypedArray) => "ta[k]",
+                Some(CellKind::Proxy) => "proxy[k]",
+                _ => "other_obj[k]",
+            }
+        } else {
+            "prim[k]"
+        };
+        let map = if is_put { &mut vm.slow_stats.pval_cats } else { &mut vm.slow_stats.gval_cats };
+        *map.entry(cat).or_insert(0) += 1;
+    }
+
     pub fn format_detail(&self, atom_names: &[String]) -> String {
         if !self.detail {
             return String::new();
@@ -178,6 +255,21 @@ impl SlowStats {
         };
         top_atoms(&self.get_id_atoms, "top_slow_get_id", &mut out);
         top_atoms(&self.put_id_atoms, "top_slow_put_id", &mut out);
+        let top_cats = |map: &HashMap<&'static str, u64>, label: &str, out: &mut String| {
+            if map.is_empty() {
+                return;
+            }
+            let mut pairs: Vec<(&'static str, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let _ = write!(out, "  {label}:");
+            for (k, cnt) in pairs.into_iter().take(10) {
+                let _ = write!(out, " {k}={cnt}");
+            }
+            out.push('\n');
+        };
+        top_cats(&self.gval_cats, "gval_cats", &mut out);
+        top_cats(&self.pval_cats, "pval_cats", &mut out);
+        top_cats(&self.glen_cats, "glen_cats", &mut out);
         out
     }
 }

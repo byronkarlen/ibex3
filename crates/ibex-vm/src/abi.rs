@@ -24,6 +24,12 @@ pub const PIC_TA_BYTE_OFFSET: u32 = 13;
 pub const PIC_TA_BUFFER: u32 = 14;
 pub const PIC_AB_BYTE_LEN: u32 = 15;
 pub const PIC_ARRAY_LEN_PUT: u32 = 16;
+pub const PIC_ADD_OVERFLOW: u32 = 17;
+pub const PIC_DICT_INLINE: u32 = 18;
+pub const PIC_DICT_OVERFLOW: u32 = 19;
+pub const PIC_FN_NAME: u32 = 20;
+/// Own/proto absent property on a dictionary shape (stamped with `dict_absent_epoch`; `LLP 0022`).
+pub const PIC_DICT_ABSENT: u32 = 21;
 
 /// Synthetic PIC shape IDs for non-`ObjectCell` prototype method caches (must match `dispatch_abi.h`).
 pub const SYNTH_SHAPE_STRING: u32 = 0xFFFF_FF01;
@@ -36,6 +42,12 @@ pub const SYNTH_SHAPE_PROMISE: u32 = 0xFFFF_FF07;
 pub const SYNTH_SHAPE_TYPED_ARRAY: u32 = 0xFFFF_FF08;
 pub const SYNTH_SHAPE_ARRAY_BUFFER: u32 = 0xFFFF_FF09;
 pub const SYNTH_SHAPE_WEAKMAP: u32 = 0xFFFF_FF0A;
+pub const SYNTH_SHAPE_NUMBER: u32 = 0xFFFF_FF0B;
+/// Bit 31 set on a `fn.props` shape ID (`< 0x7FFF_FF00`) to cache `Function.prototype` hits/absences
+/// without colliding with ordinary `Object.create(null)` shapes (`LLP 0021.000`).
+pub const FN_PROPS_SHAPE_BIT: u32 = 0x8000_0000;
+/// Sentinel `FuncExecMeta::name_str_id` meaning normalized empty `""` function name (`LLP 0021.000`).
+pub const FN_NAME_EMPTY: u32 = u32::MAX - 1;
 
 /// Single polymorphic inline cache entry (16 bytes).
 #[repr(C)]
@@ -65,16 +77,37 @@ pub struct Pic4 {
     pub entries: [PicEntry; 4],
 }
 
-/// Direct-mapped dynamic `obj[str_key]` cache entry (16 bytes).
+/// 2-way set-associative content-hashed dynamic `obj[str_key]` cache entry (24 bytes).
+///
+/// @ref LLP 0020.000#2-settled-design-post-5-seat-panel — content-hashed 2-way ByValEntry
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ByValEntry {
     pub shape_id: u32,
+    /// Non-zero local content hash (`fnv1a | 1`); `0` = empty slot.
+    pub key_hash: u32,
+    /// Cached `HeapPtr32` of string key (cleared on every minor/major GC).
     pub key_str: u32,
-    /// Low 24 bits = inline slot index; upper 8 bits = `PIC_OWN_INLINE` (1) or `PIC_ADD_INLINE` (5).
-    pub slot_kind: u32,
-    /// For `PIC_ADD_INLINE`: target `shape_id`.
-    pub new_shape_id: u32,
+    /// For `PIC_ADD_*`: target `shape_id`. For `PIC_OWN_OVERFLOW`: `inline_cap`.
+    pub aux_u32: u32,
+    /// Inline slot, overflow index (`PIC_OWN_OVERFLOW`), or `(inline_cap << 16) | ov_idx` (`PIC_ADD_OVERFLOW`).
+    pub slot: u32,
+    /// Low 8 bits = `PIC_*` kind; upper 24 bits = `proto_epoch`.
+    pub kind_epoch: u32,
+}
+
+/// 16-byte direct-mapped `ObjectCell.length` cache entry (256 entries, evicting).
+///
+/// @ref LLP 0020.000#2-settled-design-post-5-seat-panel — 256-entry evicting ObjLenEntry
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ObjLenEntry {
+    pub shape_id: u32,
+    /// For `PIC_OWN_OVERFLOW`: `inline_cap`; `0` otherwise.
+    pub aux_u32: u32,
+    pub slot: u32,
+    /// Low 8 bits = `PIC_OWN_INLINE` / `PIC_OWN_OVERFLOW` / `PIC_ABSENT`; upper 24 bits = `proto_epoch`.
+    pub kind_epoch: u32,
 }
 
 /// 24-byte megamorphic `GetById` cache entry (cleared on GC / proto_epoch bump).
@@ -105,8 +138,78 @@ pub struct RegExpFastEntry {
 /// @ref LLP 0004#settled-decisions-post-blind-panel — IbexAotFn calling convention
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
+/// 24-byte 2-way Symbol / integer-keyed `ByVal` cache entry (`LLP 0021.000`).
+/// Keyed by `(shape_id, key_id)` where `key_id < 0x8000_0000` is a `SymbolId` and
+/// `key_id >= 0x8000_0000` is `0x8000_0000 | u31_index`. Pure integers — survives minor GC!
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SymValEntry {
+    pub shape_id: u32,
+    pub key_id: u32,
+    pub aux_u32: u32,
+    pub slot: u32,
+    pub kind_epoch: u32,
+    pub pad: u32,
+}
+
+/// 72-byte direct-mapped GC-immune `Object.keys` atom-ID cache entry (`LLP 0021.001`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ShapeKeysEntry {
+    pub shape_id: u32,
+    pub count: u16,
+    pub pad: u16,
+    pub atoms: [u32; 16],
+}
+
+/// 8-byte direct-mapped lockdown-safe `Object.assign` metadata entry (`LLP 0021.001`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct ShapeAssignEntry {
+    pub shape_id: u32,
+    pub slot_count: u16,
+    pub flags: u16,
+}
+
+/// 40-byte direct-mapped 2-shape transition entry for non-empty `Object.assign` (`LLP 0022`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AssignTransEntry {
+    pub tgt_sh: u32,
+    pub src_sh: u32,
+    pub dst_sh: u32,
+    pub count: u16,
+    pub max_tgt_slot: u8,
+    pub max_src_slot: u8,
+    pub src_slots: [u8; 12],
+    pub tgt_slots: [u8; 12],
+}
+
+/// 16-byte direct-mapped shape-keyed `instanceof` metadata entry (`LLP 0022`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct InstanceOfEntry {
+    pub rhs_props_shape: u32,
+    pub proto_epoch: u32,
+    pub proto_slot: u16,
+    pub flags: u16,
+    pub pad: u32,
+}
+
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 2;
+pub const IBEX_AOT_ABI_VERSION: u32 = 6;
+
+/// `VmState::vm_fast_flags` bit 0: `Math` is frozen, immutable-proto, and all 15 inlined `Math.*`
+/// properties were verified as own non-accessor native functions with exact `BuiltinId`s.
+///
+/// @ref LLP 0018.003#21-verified-pristine-lockdown-math-devirtualization-vmstatevm_fast_flags--gc-rooted-vmstatemath_obj — pristine Math lockdown flag
+pub const VM_FLAG_MATH_PRISTINE_LOCKED: u32 = 1 << 0;
+
+/// `VmState::vm_fast_flags` bit 1: unlimited fuel, no deadline, no `InterruptHandle`, and no
+/// attached `ProfilerSink` — safe for zero-frame pure numeric direct recursion.
+///
+/// @ref LLP 0018.000#21-4-way-safe-gate-vm_flag_fast_direct_ok-in-vmstatevm_fast_flags — 4-way zero-frame gate
+pub const VM_FLAG_FAST_DIRECT_OK: u32 = 1 << 1;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -129,7 +232,8 @@ pub struct FuncExecMeta {
     pub num_ics: u16,
     pub flags: u16,
     pub pad0: u16,
-    pub pad1: u32,
+    /// Pre-normalized function `.name` module string ID (`u32::MAX` = unpopulated, `u32::MAX - 1` = `""`).
+    pub name_str_id: u32,
 }
 
 impl Default for FuncExecMeta {
@@ -145,7 +249,7 @@ impl Default for FuncExecMeta {
             num_ics: 0,
             flags: 0,
             pad0: 0,
-            pad1: 0,
+            name_str_id: u32::MAX,
         }
     }
 }
@@ -403,14 +507,54 @@ pub struct VmState {
     pub weakmap_proto: HeapPtr32,
     pub empty_str: HeapPtr32,
     pub null_proto_shape_id: u32,
-    pub pad2: u32,
-    pub obj_len_shapes: [u32; 4],
-    pub obj_len_slots: [u32; 4],
+    /// Packed runtime fast-path capability flags (`VM_FLAG_*`).
+    pub vm_fast_flags: u32,
+    /// 256-entry direct-mapped `ObjectCell.length` cache (`LLP 0020.000`).
+    pub obj_len_cache: *mut ObjLenEntry,
+    /// 2-way 2048-entry megamorphic `PutById` cache (`LLP 0020.000`).
+    pub mega_put: *mut MegaGetEntry,
+    /// Single-source external payload used byte watermarks (`LLP 0020.003`).
+    pub ept_used_lens: *mut u32,
+    pub ept_used_len_count: u32,
+    /// Cached `proto_epoch` where `Array.prototype` & `Object.prototype` have no indexed keys or accessors.
+    pub array_proto_clean_epoch: u32,
     /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
     pub ept_entries: *const ibex_heap::EptEntry,
     pub arena_ept_entries: *const ibex_heap::EptEntry,
     pub ept_len: u32,
     pub arena_ept_len: u32,
+    /// GC-relocated `Math` intrinsic object pointer for locked pristine `Math.*` AOT inlining.
+    pub math_obj: HeapPtr32,
+    /// Monotonic dictionary-shape mutation epoch (`LLP 0021.000`).
+    pub dict_epoch: u32,
+    /// 2-way 1,024-entry Symbol/i32 `GetByVal` cache (`LLP 0021.000`).
+    pub sym_val_get: *mut SymValEntry,
+    /// 2-way 512-entry Symbol/i32 `PutByVal` cache (`LLP 0021.000`).
+    pub sym_val_put: *mut SymValEntry,
+    /// 256-entry GC-immune `Object.keys` atom-ID cache (`LLP 0021.001`).
+    pub shape_keys_cache: *const ShapeKeysEntry,
+    /// 256-entry lockdown-safe `Object.assign` metadata cache (`LLP 0021.001`).
+    pub shape_assign_cache: *const ShapeAssignEntry,
+    /// Pointer into GC-traced `vm.roots.atoms.cells` (`LLP 0021.001`).
+    pub atom_cells: *const HeapPtr32,
+    pub atom_cells_len: u32,
+    /// Well-known `Symbol.iterator` numeric ID (`LLP 0021.000`).
+    pub sym_iterator_id: u32,
+    /// GC-rooted `Array.prototype.values` native function (`LLP 0021.000`).
+    pub array_values_fn: HeapPtr32,
+    /// Cached `proto_epoch` where `Object.prototype` has null proto and no accessors (`LLP 0021.001`).
+    pub obj_proto_assign_clean_epoch: u32,
+    /// Cached `proto_epoch` where `Array.prototype.constructor === Array` and `Array[Symbol.species]` is unmodified.
+    pub array_species_clean_epoch: u32,
+    /// Monotonic epoch bumped on any dictionary key addition or `proto_epoch` bump (`LLP 0022`).
+    pub dict_absent_epoch: u32,
+    /// 64-entry 2-shape transition cache for non-empty `Object.assign` (`LLP 0022`).
+    pub assign_trans_cache: *const AssignTransEntry,
+    /// Cached `proto_epoch` where `Object.prototype` has no enumerable own properties (`ForInKeys`).
+    pub obj_proto_enum_clean_epoch: u32,
+    pub pad5: u32,
+    /// 16-entry shape-keyed `instanceof` metadata cache (`LLP 0022`).
+    pub instanceof_cache: *const InstanceOfEntry,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -460,10 +604,16 @@ impl Drop for StateBox {
 const _: () = {
     assert!(core::mem::size_of::<PicEntry>() == 16);
     assert!(core::mem::size_of::<Pic4>() == 64);
-    assert!(core::mem::size_of::<ByValEntry>() == 16);
+    assert!(core::mem::size_of::<ByValEntry>() == 24);
+    assert!(core::mem::size_of::<ObjLenEntry>() == 16);
     assert!(core::mem::size_of::<MegaGetEntry>() == 24);
     assert!(core::mem::size_of::<RegExpFastEntry>() == 24);
     assert!(core::mem::size_of::<PrivBrandEntry>() == 16);
+    assert!(core::mem::size_of::<SymValEntry>() == 24);
+    assert!(core::mem::size_of::<ShapeKeysEntry>() == 72);
+    assert!(core::mem::size_of::<ShapeAssignEntry>() == 8);
+    assert!(core::mem::size_of::<AssignTransEntry>() == 40);
+    assert!(core::mem::size_of::<InstanceOfEntry>() == 16);
     #[cfg(target_pointer_width = "64")]
     {
         assert!(core::mem::size_of::<FuncExecMeta>() == 48);
@@ -473,5 +623,9 @@ const _: () = {
         assert!(core::mem::size_of::<CallFrame>() == 64);
         assert!(core::mem::offset_of!(VmState, aot_depth) == 292);
         assert!(core::mem::offset_of!(VmState, cur_module_id) == 296);
+        assert!(core::mem::offset_of!(VmState, vm_fast_flags) == 468);
+        assert!(core::mem::offset_of!(VmState, math_obj) == 528);
+        assert!(core::mem::offset_of!(VmState, sym_val_get) == 536);
+        assert!(core::mem::size_of::<VmState>() == 624);
     }
 };

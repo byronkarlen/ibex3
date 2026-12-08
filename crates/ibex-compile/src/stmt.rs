@@ -118,34 +118,51 @@ impl<'a> Lower<'_, '_, 'a> {
             Statement::FunctionDeclaration(_) => {}
             Statement::BlockStatement(block) => self.block(block)?,
             Statement::ReturnStatement(r) => {
-                let value = if let Some(e) = &r.argument {
-                    self.expr(e)?
+                if let Some(e) = &r.argument {
+                    let value = self.expr(e)?;
+                    if self.id == 0 && self.analysis.is_cjs {
+                        self.emit_cjs_export_bridge()?;
+                    }
+                    self.abrupt(Abrupt::Return, Some(value))?;
+                } else if self.finalizers.is_empty()
+                    && !self.analysis.is_derived_ctor(self.id)
+                    && !self.is_resumable()
+                {
+                    if self.id == 0 && self.analysis.is_cjs {
+                        self.emit_cjs_export_bridge()?;
+                    }
+                    self.emit(Opcode::RetUndef, &[]);
                 } else {
                     let value = self.alloc()?;
                     self.emit(Opcode::LoadUndef, &[value]);
-                    value
-                };
-                if self.id == 0 && self.analysis.is_cjs {
-                    self.emit_cjs_export_bridge()?;
+                    if self.id == 0 && self.analysis.is_cjs {
+                        self.emit_cjs_export_bridge()?;
+                    }
+                    self.abrupt(Abrupt::Return, Some(value))?;
                 }
-                self.abrupt(Abrupt::Return, Some(value))?;
             }
             Statement::ThrowStatement(t) => {
                 let value = self.expr(&t.argument)?;
                 self.emit(Opcode::Throw, &[value]);
             }
             Statement::IfStatement(e) => {
-                let otherwise = self.ir.label();
-                let end = self.ir.label();
-                self.branch_condition(&e.test, otherwise, false)?;
-                self.release(mark);
-                self.stmt(&e.consequent)?;
-                self.ir.jump(end);
-                self.ir.bind(otherwise);
                 if let Some(alternate) = &e.alternate {
+                    let otherwise = self.ir.label();
+                    let end = self.ir.label();
+                    self.branch_condition(&e.test, otherwise, false)?;
+                    self.release(mark);
+                    self.stmt(&e.consequent)?;
+                    self.ir.jump(end);
+                    self.ir.bind(otherwise);
                     self.stmt(alternate)?;
+                    self.ir.bind(end);
+                } else {
+                    let end = self.ir.label();
+                    self.branch_condition(&e.test, end, false)?;
+                    self.release(mark);
+                    self.stmt(&e.consequent)?;
+                    self.ir.bind(end);
                 }
-                self.ir.bind(end);
             }
             Statement::WhileStatement(e) => self.while_loop(&e.test, &e.body, false)?,
             Statement::DoWhileStatement(e) => self.while_loop(&e.test, &e.body, true)?,
@@ -657,12 +674,9 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::LoadTrue, &[done]);
             self.ir.jump(init_done);
             self.ir.bind(init_slow);
-            let init_mark = self.mark();
-            let (it_r, nx_r, dn_r) = self.open_iterator(iterable)?;
-            self.mov(iterator, it_r);
-            self.mov(next, nx_r);
-            self.mov(done, dn_r);
-            self.release(init_mark);
+            self.call_builtin(iterator, crate::class::BUILTIN_ITER_OPEN, &[iterable])?;
+            self.get_id(next, iterator, "next")?;
+            self.emit(Opcode::LoadFalse, &[done]);
             self.ir.bind(init_done);
             (Some((is_fast, idx, one)), iterator, next, done)
         } else {
@@ -734,29 +748,22 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::AddN, &[idx, idx, one]);
             self.ir.jump(bind_body);
             self.ir.bind(slow_step);
-            let t_flag = self.alloc()?;
-            self.emit(Opcode::LoadTrue, &[t_flag]);
-            self.mov(done, t_flag);
+            self.emit(Opcode::LoadTrue, &[done]);
             let result = self.alloc()?;
-            self.call_registers(result, next, Some(iterator), &[])?;
-            self.require_object(result, "Iterator result is not an object")?;
-            let is_done = self.alloc()?;
-            self.get_id(is_done, result, "done")?;
-            self.ir.branch(Opcode::JTrue, &[is_done], normal);
+            self.call_builtin(result, crate::class::BUILTIN_ITER_STEP, &[iterator, next])?;
+            self.ir.branch(Opcode::JFalse, &[result], normal);
             self.get_id(value, result, "value")?;
-            let f_flag = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_flag]);
-            self.mov(done, f_flag);
+            self.emit(Opcode::LoadFalse, &[done]);
             self.ir.bind(bind_body);
         } else {
             // Mark done = true while calling next() and reading .done / .value;
             // errors there must NOT invoke IteratorClose.
-            let t_flag = self.alloc()?;
-            self.emit(Opcode::LoadTrue, &[t_flag]);
             if let Some((_, _, done_s)) = spilled_iter {
+                let t_flag = self.alloc()?;
+                self.emit(Opcode::LoadTrue, &[t_flag]);
                 self.store_spill(done_s, t_flag)?;
             } else {
-                self.mov(done, t_flag);
+                self.emit(Opcode::LoadTrue, &[done]);
             }
             let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
                 let i = self.alloc()?;
@@ -768,20 +775,17 @@ impl<'a> Lower<'_, '_, 'a> {
                 (iterator, next)
             };
             let result = self.alloc()?;
-            self.call_registers(result, cur_next, Some(cur_iter), &[])?;
-            self.require_object(result, "Iterator result is not an object")?;
-            let is_done = self.alloc()?;
-            self.get_id(is_done, result, "done")?;
-            self.ir.branch(Opcode::JTrue, &[is_done], normal);
+            self.call_builtin(result, crate::class::BUILTIN_ITER_STEP, &[cur_iter, cur_next])?;
+            self.ir.branch(Opcode::JFalse, &[result], normal);
             self.get_id(value, result, "value")?;
 
             // From here on, iterator is open; abrupt exit in binding or body must close it.
-            let f_flag = self.alloc()?;
-            self.emit(Opcode::LoadFalse, &[f_flag]);
             if let Some((_, _, done_s)) = spilled_iter {
+                let f_flag = self.alloc()?;
+                self.emit(Opcode::LoadFalse, &[f_flag]);
                 self.store_spill(done_s, f_flag)?;
             } else {
-                self.mov(done, f_flag);
+                self.emit(Opcode::LoadFalse, &[done]);
             }
         }
         match &statement.left {

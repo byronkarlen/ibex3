@@ -39,7 +39,7 @@ pub fn restore_snapshot_with_caps(
 
     // 1. Intrinsics
     let intr_len = r.u32()? as usize;
-    if intr_len != 86 {
+    if intr_len != 87 {
         return Err(VmError::Verify("invalid IBS0 intrinsics table".into()));
     }
     let mut intr_vec = Vec::with_capacity(intr_len);
@@ -156,6 +156,8 @@ pub fn restore_snapshot_with_caps(
     let shapes = ShapeTable {
         shapes: shapes_vec,
         proto_epoch,
+        dict_epoch: 1,
+        dict_absent_epoch: 1,
         frozen_empty_shape,
         mutation_epoch: 0,
         approx_bytes: 0,
@@ -176,10 +178,8 @@ pub fn restore_snapshot_with_caps(
         } else {
             Box::new([])
         };
-        let used_len = data.len();
         externals.push(ExternalPayload {
             data,
-            used_len,
             marked: live,
             live,
         });
@@ -366,6 +366,7 @@ pub fn restore_snapshot_with_caps(
         .map_err(|_| VmError::OutOfMemory)?;
 
     vm.locked_down = locked_down;
+    vm.math_pristine_locked = false;
     vm.rng_state = rng_state;
     vm.roots.intrinsics = intrinsics;
     vm.roots.host_slots = host_slots;
@@ -812,6 +813,13 @@ fn validate_snapshot_roots(
             "intrinsics.typeof_strs",
         )?;
     }
+    validate_ptr_kind(
+        cells,
+        HeapPtr32::new(intr_all[86]),
+        true,
+        is_object_family,
+        "intrinsics.array_values_fn",
+    )?;
     validate_ptr_kind(
         cells,
         host_slots,

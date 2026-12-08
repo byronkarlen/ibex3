@@ -188,7 +188,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.clone_loop_cells(statement)?;
         let labels = std::mem::take(&mut self.pending_labels);
         let end = self.ir.label();
-        if let Some((counter, limit, known_number, inclusive_limit)) = self.fusion(statement) {
+        if let Some((counter, limit, known_number, inclusive_limit)) = self.fusion(statement)
+            && (known_number || Self::is_small_loop_body(&statement.body))
+        {
             let mut hoisted = None;
             if let Expression::StaticMemberExpression(length) = limit
                 && let Expression::Identifier(array) = &length.object
@@ -238,6 +240,40 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    /// Only duplicate a `!known_number` `for`-loop body (`fused_loop` + `generic_for` fallback)
+    /// when the body is compact enough that bytecode bloat stays negligible.
+    fn is_small_loop_body(body: &Statement<'_>) -> bool {
+        fn count_stmts(s: &Statement<'_>, budget: &mut usize) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            match s {
+                Statement::EmptyStatement(_) => true,
+                Statement::BlockStatement(b) => b.body.iter().all(|st| count_stmts(st, budget)),
+                Statement::IfStatement(i) => {
+                    *budget -= 1;
+                    count_stmts(&i.consequent, budget)
+                        && i.alternate.as_ref().is_none_or(|a| count_stmts(a, budget))
+                }
+                Statement::ForStatement(_)
+                | Statement::ForInStatement(_)
+                | Statement::ForOfStatement(_)
+                | Statement::WhileStatement(_)
+                | Statement::DoWhileStatement(_)
+                | Statement::SwitchStatement(_)
+                | Statement::TryStatement(_)
+                | Statement::ClassDeclaration(_)
+                | Statement::FunctionDeclaration(_) => false,
+                _ => {
+                    *budget -= 1;
+                    true
+                }
+            }
+        }
+        let mut budget = 10;
+        count_stmts(body, &mut budget)
+    }
+
     fn collect_const_globals(&self, statement: &Statement<'a>) -> Vec<(SymbolId, String)> {
         let mut out: Vec<(SymbolId, String)> = Vec::new();
         if self.id == 0 || self.analysis.facts.dynamic_globals {
@@ -260,6 +296,156 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         out
+    }
+
+    // @ref LLP 0019.000#2-settled-design-post-5-seat-panel — hoist unmutated const captured cells
+    fn collect_const_cells(&self, statement: &Statement<'a>) -> Vec<(SymbolId, String)> {
+        let mut out: Vec<(SymbolId, String)> = Vec::new();
+        let uvs = &self.analysis.upvalues[self.id as usize];
+        if self.next_reg >= 200 || uvs.is_empty() {
+            return out;
+        }
+        let span = statement.span();
+        let mut candidates: Vec<SymbolId> = uvs.clone();
+        candidates.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
+        for sym in candidates {
+            if out.len() >= 4 {
+                break;
+            }
+            if self.locals.contains_key(&sym)
+                || self.bindings.contains_key(&sym)
+                || self.frame_spill.binding_slot(sym).is_some()
+                || self.analysis.resumable_boxed_lets.contains(&sym)
+                || !self.analysis.is_cell(sym)
+                || self.is_array_boxed(sym)
+                || !self.analysis.scoping.symbol_flags(sym).is_const_variable()
+                || self.analysis.owners.get(&sym) == Some(&self.id)
+                || !self.analysis.writes.get(&sym).is_none_or(|w| w.is_empty())
+            {
+                continue;
+            }
+            let used_in_body = self.analysis.all_refs.get(&sym).is_some_and(|refs| {
+                refs.iter()
+                    .any(|r| r.start >= span.start && r.end <= span.end)
+            });
+            if !used_in_body {
+                continue;
+            }
+            if !self.analysis.needs_tdz(sym) || self.stmt_unconditionally_reads_first(statement, sym)
+            {
+                let name = self.analysis.scoping.symbol_name(sym).to_string();
+                out.push((sym, name));
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff `target` is guaranteed to be read unconditionally before any branch,
+    /// call, throw, or side effect when executing `stmt` (preserving exact TDZ error ordering).
+    fn stmt_unconditionally_reads_first(&self, stmt: &Statement<'a>, target: SymbolId) -> bool {
+        match stmt {
+            Statement::BlockStatement(b) => b
+                .body
+                .first()
+                .is_some_and(|s| self.stmt_unconditionally_reads_first(s, target)),
+            Statement::ExpressionStatement(e) => {
+                self.expr_unconditionally_reads_first(&e.expression, target) == Some(true)
+            }
+            Statement::VariableDeclaration(d) => d
+                .declarations
+                .first()
+                .and_then(|decl| decl.init.as_ref())
+                .is_some_and(|init| self.expr_unconditionally_reads_first(init, target) == Some(true)),
+            _ => false,
+        }
+    }
+
+    /// Three-valued pure left-to-right evaluator:
+    /// - `Some(true)`: `target` is unconditionally read before any side effect / throw.
+    /// - `Some(false)`: expression completed with zero side effects / throws and did not read `target`.
+    /// - `None`: reached a branch, call, member access, or potentially-throwing op first.
+    fn expr_unconditionally_reads_first(
+        &self,
+        expr: &Expression<'a>,
+        target: SymbolId,
+    ) -> Option<bool> {
+        match expr.without_parentheses() {
+            Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::StringLiteral(_) => Some(false),
+            Expression::Identifier(id) => {
+                let sym = self.analysis.symbol(id)?;
+                if sym == target {
+                    return Some(true);
+                }
+                if (self.locals.contains_key(&sym) || self.bindings.contains_key(&sym))
+                    && !self.analysis.needs_tdz(sym)
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Expression::AssignmentExpression(a) => {
+                match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        let sym = self.analysis.symbol(id)?;
+                        if !(self.locals.contains_key(&sym) || self.bindings.contains_key(&sym))
+                            || self.analysis.needs_tdz(sym)
+                        {
+                            return None;
+                        }
+                        self.expr_unconditionally_reads_first(&a.right, target)
+                    }
+                    _ => None,
+                }
+            }
+            Expression::CallExpression(c) => {
+                if self.expr_unconditionally_reads_first(&c.callee, target)? {
+                    return Some(true);
+                }
+                for arg in &c.arguments {
+                    let arg_e = arg.as_expression()?;
+                    if self.expr_unconditionally_reads_first(arg_e, target)? {
+                        return Some(true);
+                    }
+                }
+                None
+            }
+            Expression::StaticMemberExpression(m) => {
+                if self.expr_unconditionally_reads_first(&m.object, target)? {
+                    return Some(true);
+                }
+                None
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if self.expr_unconditionally_reads_first(&m.object, target)? {
+                    return Some(true);
+                }
+                if self.expr_unconditionally_reads_first(&m.expression, target)? {
+                    return Some(true);
+                }
+                None
+            }
+            Expression::BinaryExpression(b) => {
+                if self.expr_unconditionally_reads_first(&b.left, target)? {
+                    return Some(true);
+                }
+                if self.expr_unconditionally_reads_first(&b.right, target)? {
+                    return Some(true);
+                }
+                // After both operands evaluate, the binary op itself (e.g. ToPrimitive) may throw.
+                None
+            }
+            Expression::UnaryExpression(u) if u.operator.as_str() != "delete" => {
+                if self.expr_unconditionally_reads_first(&u.argument, target)? {
+                    return Some(true);
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     fn is_unrollable_pure_expr(&self, expr: &Expression<'a>) -> bool {
@@ -362,24 +548,27 @@ impl<'a> Lower<'_, '_, 'a> {
         let body = self.ir.label();
         let step = self.ir.label();
         let hoist_globals = self.collect_const_globals(&statement.body);
+        let hoist_cells = self.collect_const_cells(&statement.body);
         let unroll4 = labels.is_empty() && self.can_unroll_4x(statement, limit_expr);
+        let has_preheader = !hoist_globals.is_empty() || !hoist_cells.is_empty() || unroll4;
         self.ir.branch(
             Opcode::JLessN,
             &[counter, limit],
-            if hoist_globals.is_empty() && !unroll4 {
-                body
-            } else {
-                preheader
-            },
+            if has_preheader { preheader } else { body },
         );
         self.ir.jump(end);
         let mark = self.mark();
-        let mut saved_bindings = Vec::with_capacity(hoist_globals.len());
-        if !hoist_globals.is_empty() || unroll4 {
+        let mut saved_bindings = Vec::with_capacity(hoist_globals.len() + hoist_cells.len());
+        if has_preheader {
             self.ir.bind(preheader);
             for (symbol, name) in hoist_globals {
                 let reg = self.alloc()?;
                 self.get_global(reg, &name)?;
+                saved_bindings.push((symbol, self.bindings.insert(symbol, reg)));
+            }
+            for (symbol, name) in hoist_cells {
+                let reg = self.alloc()?;
+                self.load_binding(reg, Some(symbol), &name)?;
                 saved_bindings.push((symbol, self.bindings.insert(symbol, reg)));
             }
         }

@@ -1318,74 +1318,103 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    /// Compile the shared `async` Promise driver helpers (`AsyncRun`, `AsyncExecutor`, `AsyncStep`, `AsyncFulfilled`, `AsyncRejected`).
+    /// Compile the shared `async` Promise driver helpers using non-reentrant leaf builtins (`LLP 0020.004`).
+    ///
+    /// @ref LLP 0020.004#2-settled-design-post-5-seat-panel — non-reentrant leaf-builtin async trampoline
     pub(crate) fn compile_async_helper(&mut self, unit: Unit<'a>) -> Result<()> {
+        const BUILTIN_ASYNC_ALLOC_PROMISE: u16 = 571;
+        const BUILTIN_ASYNC_RESOLVE_TRY_FAST: u16 = 572;
+        const BUILTIN_ASYNC_REJECT: u16 = 573;
+        const BUILTIN_ASYNC_AWAIT_TRY_FAST: u16 = 574;
         let helpers = self.analysis.async_helpers.unwrap();
         match unit {
             Unit::AsyncRun => {
-                // fn(driver: r0) -> new Promise(executor_capturing(driver))
-                let executor = self.alloc()?;
-                let [a, b] = (self.fn_base + helpers.executor).to_le_bytes();
-                self.emit(Opcode::NewClosure1, &[executor, a, b, 0]);
-                let base = self.alloc_n(3)?;
-                self.get_global(base, "Promise")?;
-                self.emit(Opcode::LoadUndef, &[base + 1]);
-                self.mov(base + 2, executor);
-                let res = self.alloc()?;
-                self.emit(Opcode::Construct, &[res, base, 1]);
-                self.emit(Opcode::Ret, &[res]);
-            }
-            Unit::AsyncExecutor => {
-                // fn(resolve: r0, reject: r1), upval[0] = driver
-                let driver = self.alloc()?;
-                self.emit(Opcode::GetUpval, &[driver, 0]);
-                let step_cell = self.alloc()?;
+                // fn(driver: r0) -> Promise (synchronous completion allocates 0 helper closures!)
+                let promise = self.alloc()?;
+                self.call_builtin(promise, BUILTIN_ASYNC_ALLOC_PROMISE, &[])?;
+                let try_start = self.ir.label();
+                let try_end = self.ir.label();
+                let caught = self.ir.label();
+                let suspended = self.ir.label();
+                let ret_p = self.ir.label();
+                let exc = self.alloc()?;
+                let ign = self.alloc()?;
+
+                self.ir.bind(try_start);
                 let undef = self.alloc()?;
                 self.emit(Opcode::LoadUndef, &[undef]);
-                self.emit(Opcode::NewCell, &[step_cell, undef]);
+                let zero = self.alloc()?;
+                self.emit(Opcode::LoadZero, &[zero]);
+                let result = self.alloc()?;
+                self.emit(Opcode::Call2, &[result, 0, undef, zero]);
+                let done = self.alloc()?;
+                self.get_id(done, result, "done")?;
+                let val = self.alloc()?;
+                self.get_id(val, result, "value")?;
+                self.ir.branch(Opcode::JFalse, &[done], suspended);
+                self.call_builtin(ign, BUILTIN_ASYNC_RESOLVE_TRY_FAST, &[promise, val])?;
+                self.emit(Opcode::Ret, &[promise]);
 
+                self.ir.bind(suspended);
+                let step_cell = self.alloc()?;
+                self.emit(Opcode::NewCell, &[step_cell, undef]);
                 let fulfilled = self.alloc()?;
                 let [a, b] = (self.fn_base + helpers.fulfilled).to_le_bytes();
                 self.emit(Opcode::NewClosure1, &[fulfilled, a, b, step_cell]);
-
                 let rejected = self.alloc()?;
                 let [a, b] = (self.fn_base + helpers.rejected).to_le_bytes();
                 self.emit(Opcode::NewClosure1, &[rejected, a, b, step_cell]);
-
                 let step = self.alloc()?;
                 let [a, b] = (self.fn_base + helpers.step).to_le_bytes();
-                self.emit(Opcode::NewClosure, &[step, a, b, 5]);
-                self.emit(Opcode::SetClosureUpval, &[step, 0, driver]);
-                self.emit(Opcode::SetClosureUpval, &[step, 1, 0]); // resolve
-                self.emit(Opcode::SetClosureUpval, &[step, 2, 1]); // reject
-                self.emit(Opcode::SetClosureUpval, &[step, 3, fulfilled]);
-                self.emit(Opcode::SetClosureUpval, &[step, 4, rejected]);
+                self.emit(Opcode::NewClosure, &[step, a, b, 4]);
+                self.emit(Opcode::SetClosureUpval, &[step, 0, 0]); // driver
+                self.emit(Opcode::SetClosureUpval, &[step, 1, promise]);
+                self.emit(Opcode::SetClosureUpval, &[step, 2, fulfilled]);
+                self.emit(Opcode::SetClosureUpval, &[step, 3, rejected]);
                 self.emit(Opcode::StoreCell, &[step_cell, step]);
 
-                let zero = self.alloc()?;
-                self.emit(Opcode::LoadZero, &[zero]);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call2, &[ign, step, zero, undef]);
+                let ok = self.alloc()?;
+                self.call_builtin(ok, BUILTIN_ASYNC_AWAIT_TRY_FAST, &[val, fulfilled, rejected])?;
+                self.ir.branch(Opcode::JTrue, &[ok], ret_p);
+                let p_ctor = self.alloc()?;
+                self.get_global(p_ctor, "Promise")?;
+                let p_resolve = self.alloc()?;
+                self.get_id(p_resolve, p_ctor, "resolve")?;
+                let wrapped = self.alloc()?;
+                self.call_registers(wrapped, p_resolve, Some(p_ctor), &[val])?;
+                let then_fn = self.alloc()?;
+                self.get_id(then_fn, wrapped, "then")?;
+                self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
+                self.ir.bind(ret_p);
+                self.emit(Opcode::Ret, &[promise]);
+                self.ir.bind(try_end);
+
+                self.ir.bind(caught);
+                self.ir.handler(try_start, try_end, caught, exc);
+                self.call_builtin(ign, BUILTIN_ASYNC_REJECT, &[promise, exc])?;
+                self.emit(Opcode::Ret, &[promise]);
+            }
+            Unit::AsyncExecutor => {
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncStep => {
-                // fn(mode: r0, val: r1), upvals: 0=driver, 1=resolve, 2=reject, 3=fulfilled, 4=rejected
+                // fn(mode: r0, val: r1), upvals: 0=driver, 1=promise, 2=fulfilled, 3=rejected
                 let driver = self.alloc()?;
-                let resolve = self.alloc()?;
-                let reject = self.alloc()?;
+                let promise = self.alloc()?;
                 let fulfilled = self.alloc()?;
                 let rejected = self.alloc()?;
                 self.emit(Opcode::GetUpval, &[driver, 0]);
-                self.emit(Opcode::GetUpval, &[resolve, 1]);
-                self.emit(Opcode::GetUpval, &[reject, 2]);
-                self.emit(Opcode::GetUpval, &[fulfilled, 3]);
-                self.emit(Opcode::GetUpval, &[rejected, 4]);
+                self.emit(Opcode::GetUpval, &[promise, 1]);
+                self.emit(Opcode::GetUpval, &[fulfilled, 2]);
+                self.emit(Opcode::GetUpval, &[rejected, 3]);
 
                 let try_start = self.ir.label();
                 let try_end = self.ir.label();
                 let caught = self.ir.label();
                 let not_done = self.ir.label();
+                let done_ret = self.ir.label();
                 let exc = self.alloc()?;
+                let ign = self.alloc()?;
 
                 self.ir.bind(try_start);
                 let result = self.alloc()?;
@@ -1395,26 +1424,29 @@ impl<'a> Lower<'_, '_, 'a> {
                 let val = self.alloc()?;
                 self.get_id(val, result, "value")?;
                 self.ir.branch(Opcode::JFalse, &[done], not_done);
-                let ign = self.alloc()?;
-                self.emit(Opcode::Call1, &[ign, resolve, val]);
+                self.call_builtin(ign, BUILTIN_ASYNC_RESOLVE_TRY_FAST, &[promise, val])?;
                 self.emit(Opcode::RetUndef, &[]);
 
                 self.ir.bind(not_done);
-                let promise = self.alloc()?;
-                self.get_global(promise, "Promise")?;
+                let ok = self.alloc()?;
+                self.call_builtin(ok, BUILTIN_ASYNC_AWAIT_TRY_FAST, &[val, fulfilled, rejected])?;
+                self.ir.branch(Opcode::JTrue, &[ok], done_ret);
+                let p_ctor = self.alloc()?;
+                self.get_global(p_ctor, "Promise")?;
                 let p_resolve = self.alloc()?;
-                self.get_id(p_resolve, promise, "resolve")?;
+                self.get_id(p_resolve, p_ctor, "resolve")?;
                 let wrapped = self.alloc()?;
-                self.call_registers(wrapped, p_resolve, Some(promise), &[val])?;
+                self.call_registers(wrapped, p_resolve, Some(p_ctor), &[val])?;
                 let then_fn = self.alloc()?;
                 self.get_id(then_fn, wrapped, "then")?;
                 self.call_registers(ign, then_fn, Some(wrapped), &[fulfilled, rejected])?;
+                self.ir.bind(done_ret);
                 self.emit(Opcode::RetUndef, &[]);
                 self.ir.bind(try_end);
 
                 self.ir.bind(caught);
                 self.ir.handler(try_start, try_end, caught, exc);
-                self.emit(Opcode::Call1, &[ign, reject, exc]);
+                self.call_builtin(ign, BUILTIN_ASYNC_REJECT, &[promise, exc])?;
                 self.emit(Opcode::RetUndef, &[]);
             }
             Unit::AsyncFulfilled => {
