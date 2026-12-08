@@ -14,6 +14,13 @@ impl<'a> FnCEmitter<'a> {
     /// and writes `*out_result` ONLY upon `IBX_OK`.
     pub(crate) fn emit_export_wrapper(&mut self, fueled: bool) {
         let f = self.func;
+        let has_pod = f
+            .params
+            .iter()
+            .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)));
+        if !has_pod {
+            self.out.push_str("IBX_C_EXPORT ");
+        }
         if fueled {
             emit_flat_fueled_export_sig(f, &self.module.types, &self.opts.symbol_prefix, self.out);
         } else {

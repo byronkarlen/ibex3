@@ -352,17 +352,99 @@ pub(crate) fn run_six_arms_assert_identical(tag: &str, src: &str, arm6_runner_js
     s_five
 }
 
+/// Arm 7 (`LLP 0020.012 §6`): compile exported kernels to freestanding `.wasm` + `.wasm.mjs`
+/// and assert bit-identical stdout against Arms 1–6 (runs whenever a wasm32 clang toolchain is available).
+pub(crate) fn run_seven_arms_assert_identical(
+    tag: &str,
+    src: &str,
+    arm6_runner_js: &str,
+    wasm_runner_js: &str,
+) -> String {
+    let s_six = run_six_arms_assert_identical(tag, src, arm6_runner_js);
+    if crate::WasmToolchain::probe().is_none() {
+        eprintln!("[skip] Arm 7 wasm32 toolchain not found for {tag}");
+        return s_six;
+    }
+    let checked = check_and_certify(tag, src, false)
+        .unwrap_or_else(|d| panic!("{tag} check failed:\n{}", crate::format_diagnostics_human(&d)));
+    let tmp_dir = std::env::temp_dir().join(format!("ibx_arm7_{}_{}", std::process::id(), tag));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir arm7");
+    let wasm_path = tmp_dir.join("kernel.wasm");
+    crate::compile_wasm_module(&checked.module, &wasm_path, &crate::WasmEmitOptions::default())
+        .unwrap_or_else(|e| panic!("{tag} Arm 7 wasm compile failed: {e}"));
+    std::fs::write(tmp_dir.join("run_wasm.mjs"), wasm_runner_js).expect("write arm7 runner");
+    let out_wasm = Command::new("node")
+        .current_dir(&tmp_dir)
+        .arg("run_wasm.mjs")
+        .output()
+        .expect("run arm7 node");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out_wasm.status.success(),
+        "{tag} Arm 7 `.wasm` runner failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out_wasm.stderr),
+        String::from_utf8_lossy(&out_wasm.stdout)
+    );
+    let s_wasm = String::from_utf8_lossy(&out_wasm.stdout).trim().to_owned();
+    assert_eq!(
+        s_six, s_wasm,
+        "{tag}: Arms 1-6 ({s_six}) != Arm 7 freestanding `.wasm` ({s_wasm})!"
+    );
+    s_six
+}
+
 #[test]
 fn four_arm_differential_fuzzer_shipping_o3_ubsan_node_and_ibc() {
     let kernels_per_batch = std::env::var("IBX_FUZZ_CASES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(24);
+    let has_wasm = crate::WasmToolchain::probe().is_some();
     for batch in 0..2u64 {
         let seed = 0x9E37_79B9_7F4A_7C15u64.wrapping_add(batch * 0x1234_5678_9ABC_DEF1);
         let src = generate_random_module(seed, kernels_per_batch);
         let ans = run_four_arms_assert_identical(&format!("batch_{batch}"), &src);
         assert!(ans.starts_with("OK "), "unexpected output: {ans}");
+        if has_wasm {
+            let checked = check_and_certify(&format!("fuzz_w_{batch}.ibx.ts"), &src, false)
+                .expect("check fuzz wasm");
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("ibx_fuzz_arm7_{}_{}", std::process::id(), batch));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("mkdir fuzz arm7");
+            let wasm_path = tmp_dir.join("fuzz.wasm");
+            crate::compile_wasm_module(
+                &checked.module,
+                &wasm_path,
+                &crate::WasmEmitOptions::default(),
+            )
+            .expect("compile fuzz wasm");
+            let mut drv = String::from(
+                "import { instantiate } from './fuzz.wasm.mjs';\nconst m = await instantiate(new URL('./fuzz.wasm', import.meta.url));\nconst n = 32;\nconst inp = new Float64Array(n);\nconst ints = new Int32Array(n);\nconst out = new Float64Array(n);\nfor (let i = 0; i < n; i++) { inp[i] = (i - 16) * 0.75; ints[i] = (i * 1000003 - 5000000) | 0; }\nlet h = 0;\n",
+            );
+            for k in 0..kernels_per_batch {
+                let _ = writeln!(drv, "h = (Math.imul(h, 31) + m.fuzz_{k}(inp, ints, out, h)) | 0;");
+            }
+            drv.push_str("console.log('OK ' + h);\n");
+            std::fs::write(tmp_dir.join("run.mjs"), drv).unwrap();
+            let out_w = Command::new("node")
+                .current_dir(&tmp_dir)
+                .arg("run.mjs")
+                .output()
+                .expect("run fuzz arm7");
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            assert!(
+                out_w.status.success(),
+                "fuzz batch {batch} Arm 7 failed: {}",
+                String::from_utf8_lossy(&out_w.stderr)
+            );
+            assert_eq!(
+                ans,
+                String::from_utf8_lossy(&out_w.stdout).trim(),
+                "fuzz batch {batch} Arm 7 `.wasm` diverged from Arms 1-5!"
+            );
+        }
     }
 }
 

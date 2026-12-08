@@ -284,9 +284,19 @@ fn emit_fn_prototypes(
     }
     for f in &module.functions {
         if f.exported {
+            let has_pod = f
+                .params
+                .iter()
+                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_)));
+            if !has_pod {
+                out.push_str("IBX_C_EXPORT ");
+            }
             emit_flat_export_sig(f, &module.types, &opts.symbol_prefix, false, out);
             out.push_str(";\n");
             if !opts.emit_main {
+                if !has_pod {
+                    out.push_str("IBX_C_EXPORT ");
+                }
                 emit_flat_fueled_export_sig(f, &module.types, &opts.symbol_prefix, out);
                 out.push_str(";\n");
             }

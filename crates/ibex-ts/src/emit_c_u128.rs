@@ -156,15 +156,20 @@ pub(crate) fn pow10_big(exp: usize) -> BigUInt {
 pub(crate) const IBX_UMUL128_H: &str = r#"#ifndef IBX_UMUL128_DEFINED
 #define IBX_UMUL128_DEFINED
 IBX_INLINE void ibx_umul128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
-    uint64_t a0 = (uint32_t)a, a1 = a >> 32;
-    uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    uint64_t a0 = a & UINT64_C(0xffffffff), a1 = a >> 32;
+    uint64_t b0 = b & UINT64_C(0xffffffff), b1 = b >> 32;
     uint64_t p00 = a0 * b0;
     uint64_t p01 = a0 * b1;
     uint64_t p10 = a1 * b0;
     uint64_t p11 = a1 * b1;
-    uint64_t mid1 = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
-    *lo = (p00 & UINT64_C(0xffffffff)) | (mid1 << 32);
-    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid1 >> 32);
+#ifdef __wasm32__
+    /* Prevent LLVM wasm32 DAGCombiner from re-synthesizing a libcall to __multi3. */
+    __asm__("" : "+r"(p00));
+#endif
+    uint64_t t1 = p10 + (p00 >> 32);
+    uint64_t t2 = (t1 & UINT64_C(0xffffffff)) + p01;
+    *lo = (p00 & UINT64_C(0xffffffff)) | (t2 << 32);
+    *hi = p11 + (t1 >> 32) + (t2 >> 32);
 }
 IBX_INLINE int32_t ibx_clz64(uint64_t x) {
     if (x == 0u) return 64;

@@ -55,6 +55,8 @@ pub mod emit_rs;
 mod emit_rs_types;
 pub mod emit_seam;
 pub mod emit_swift;
+pub mod emit_wasm;
+pub mod emit_wasm_js;
 pub mod falsify;
 pub mod ir;
 pub mod module_link;
@@ -101,6 +103,11 @@ pub use emit_kt::{emit_jni_c, emit_kt, emit_proguard};
 pub use emit_rs::{emit_dts, emit_rs, module_content_hash, module_content_hash_v2};
 pub use emit_seam::{SeamEmitOptions, emit_seam_js, emit_seam_js_with_meta, emit_seam_rs, emit_seam_rs_with_opts};
 pub use emit_swift::{emit_modulemap, emit_swift};
+pub use emit_wasm::{
+    WasmBuildOutput, WasmEmitOptions, WasmToolchain, WasmTranscendentals, compile_wasm_module,
+    emit_wasm_c, prepare_wasm_module, scan_wasm_transcendentals,
+};
+pub use emit_wasm_js::{emit_wasm_dts, emit_wasm_mjs};
 pub use falsify::{FalsifyFinding, FalsifyOptions, FalsifyReport, FindingKind, falsify_module};
 pub use repair_packet::{
     LineFacts, PatchAnchor, RepairClass, RepairPacket, RepairPatch, format_facts_at_file_line,
@@ -288,3 +295,5 @@ mod v012_parse_f64_tests;
 mod v012_simd_tests;
 #[cfg(test)]
 mod v012_link_tests;
+#[cfg(test)]
+mod v012_wasm_tests;

@@ -9,14 +9,15 @@ use std::process::ExitCode;
 
 use ibex_ts::{
     CEmitOptions, ContractMode, Diagnostic, FalsifyOptions, JsEmitOptions, ModuleTheoremLock,
-    SelfAuditOptions, Severity, analyze_spec_strength, apply_diagnostic_fixes,
+    SelfAuditOptions, Severity, WasmEmitOptions, analyze_spec_strength, apply_diagnostic_fixes,
     bundle_output_paths, check_and_certify_path, check_and_certify_path_with_entry_src,
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
-    check_theorem_lock, compile_c_to_binary, compile_to_ibc, emit_bundle_with_package, emit_c,
-    emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt, emit_modulemap, emit_proguard, emit_rs,
-    emit_seam_rs, emit_swift, falsify_module, format_diagnostics_human, format_diagnostics_json,
-    format_facts_at_file_line, format_facts_at_file_line_json, format_repair_packets_json,
-    ibex_ts_prelude, sanitize_c_stem, self_audit_module,
+    check_theorem_lock, compile_c_to_binary, compile_to_ibc, compile_wasm_module,
+    emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
+    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, falsify_module,
+    format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
+    format_facts_at_file_line_json, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
+    self_audit_module,
 };
 
 #[derive(Clone, Debug)]
@@ -97,6 +98,7 @@ enum Target {
     Native,
     Js,
     Ibc,
+    Wasm,
 }
 
 /// Detect whether `args` invokes Ibex TS mode (`--ibx`, `--ibx-prelude`, or an `*.ibx.ts` input).
@@ -149,6 +151,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut diagnostics_json = false;
     let mut fast_build = false;
     let mut ubsan = false;
+    let mut wasm_simd = false;
     let mut no_main = false;
     let mut runner = false;
     let mut show_prelude = false;
@@ -245,6 +248,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--diagnostics-json" => diagnostics_json = true,
             "--fast" => fast_build = true,
             "--ubsan" => ubsan = true,
+            "--simd" => wasm_simd = true,
             "--no-main" => no_main = true,
             "--runner" => runner = true,
             "--fix" => {
@@ -258,16 +262,17 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             "--target" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
-                    return fail_early(2, "--target requires native|js|ibc".into());
+                    return fail_early(2, "--target requires native|js|ibc|wasm".into());
                 };
                 target = match v {
                     "native" | "c" => Some(Target::Native),
                     "js" | "mjs" => Some(Target::Js),
                     "ibc" => Some(Target::Ibc),
+                    "wasm" => Some(Target::Wasm),
                     other => {
                         return fail_early(
                             2,
-                            format!("unknown target `{other}` (expected native|js|ibc)"),
+                            format!("unknown target `{other}` (expected native|js|ibc|wasm)"),
                         );
                     }
                 };
@@ -386,7 +391,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -437,6 +442,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         target.unwrap_or_else(|| match out_path.extension().and_then(|e| e.to_str()) {
             Some("js" | "mjs") => Target::Js,
             Some("ibc") => Target::Ibc,
+            Some("wasm") => Target::Wasm,
             _ => Target::Native,
         })
     });
@@ -1103,6 +1109,21 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                     }
                     return ExitCode::from(1);
                 }
+            }
+        }
+        Target::Wasm => {
+            let wasm_opts = WasmEmitOptions {
+                contracts: contracts_mode,
+                enable_simd: if wasm_simd { Some(true) } else { None },
+                symbol_prefix: eff_prefix.clone(),
+            };
+            if let Err(e) = compile_wasm_module(&checked.module, &out_path, &wasm_opts) {
+                if json_stdout_active {
+                    emit_cli_json_error(&mut json_parts, &top_diags, &e);
+                } else {
+                    eprintln!("ibex3c --ibx: {e}");
+                }
+                return ExitCode::from(1);
             }
         }
     }
