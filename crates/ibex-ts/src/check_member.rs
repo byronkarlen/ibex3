@@ -390,6 +390,11 @@ impl Checker {
             return err_expr(span);
         }
 
+        // Resolve compile-time SROA `ViewBundle<T>` field access (`st.pool` or `st.sub.keys`, `LLP 0020.021 §2.3`).
+        if let Some(bundle_expr) = self.try_resolve_bundle_member_expr(m, ctx) {
+            return bundle_expr;
+        }
+
         // Recognize zero-copy `row.field` on bindable `SlabView` row cursor (`const row = slab.at(i)` / `slab[i]`)!
         if let Expression::Identifier(id) = &m.object
             && let Some(sym) = self.interner.get(id.name.as_str())

@@ -1094,4 +1094,23 @@ function _buildStructView(buf, layout, packed) {
 }
 export function openStructView(buf, layout) { return _buildStructView(buf, layout, false); }
 export function openPackedStructView(buf, layout) { return _buildStructView(buf, layout, true); }
+function _openTypedArena(buf, Ctor, name) {
+  if (!(buf instanceof Ctor)) _trap(name + ": expected " + Ctor.name);
+  return { buf, cursor: 0 };
+}
+export function openU8Arena(buf) { return _openTypedArena(buf, Uint8Array, "openU8Arena"); }
+export function openI32Arena(buf) { return _openTypedArena(buf, Int32Array, "openI32Arena"); }
+export function openU32Arena(buf) { return _openTypedArena(buf, Uint32Array, "openU32Arena"); }
+export function openF64Arena(buf) { return _openTypedArena(buf, Float64Array, "openF64Arena"); }
+export function arenaAlloc(arena, count) {
+  if (!arena || !arena.buf) _trap("arenaAlloc: invalid arena handle");
+  const n = count | 0;
+  if (n < 0 || arena.cursor + n > arena.buf.length) _trap("arenaAlloc: scratch buffer capacity exceeded");
+  const start = arena.cursor;
+  const end = start + n;
+  arena.cursor = end;
+  const slice = arena.buf.subarray(start, end);
+  slice.fill(0);
+  return slice;
+}
 "#;

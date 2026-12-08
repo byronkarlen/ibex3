@@ -295,6 +295,7 @@ impl Checker {
             range: None,
             brand: None,
             is_capture: false,
+            arena_origin: None,
         });
 
         let mut params = vec![buf_lid];
@@ -323,6 +324,7 @@ impl Checker {
                     range: None,
                     brand: None,
                     is_capture: false,
+                    arena_origin: None,
                 });
             }
             params.push(s_lid);
@@ -485,6 +487,7 @@ impl Checker {
             is_synthetic_cb: false,
             is_comptime_only: false,
             max_out_specs: Vec::new(),
+            bundle_params: Vec::new(),
             source_template_sym: None,
             span,
         });
@@ -574,6 +577,7 @@ impl Checker {
                 range: None,
                 brand: None,
                 is_capture: false,
+                arena_origin: None,
             });
             lid
         };

@@ -161,7 +161,7 @@ pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
 }
 
 /// Linear combination `sum(c_v * x_v) + constant`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LinForm {
     pub coeffs: BTreeMap<usize, i128>,
     pub constant: i128,
@@ -226,6 +226,9 @@ pub(crate) fn eval_lin_form(
         ExprKind::RangedCheck { expr, .. } => eval_lin_form(expr, store, state, vmap),
         ExprKind::Local(l) => {
             let &v = vmap.local_var.get(l)?;
+            if let Some(eq_form) = store.equalities.get(&v) {
+                return Some(eq_form.clone());
+            }
             let mut coeffs = BTreeMap::new();
             coeffs.insert(v, 1);
             Some(LinForm { coeffs, constant: 0 })
@@ -436,6 +439,9 @@ pub struct ProdGuard {
 pub struct LinFactStore {
     pub facts: Vec<LinIneq>,
     pub prod_guards: Vec<ProdGuard>,
+    /// Exact non-wrapping linear equalities `var == LinForm` (collapsed transitively across
+    /// straight-line SSA bindings such as sequential `arenaAlloc` cursors, `LLP 0020.021 §3.2`).
+    pub equalities: BTreeMap<usize, LinForm>,
 }
 
 impl LinFactStore {
@@ -452,6 +458,8 @@ impl LinFactStore {
         self.facts.retain(|f| !f.coeffs.contains_key(&var));
         self.prod_guards
             .retain(|g| g.len_var != var && g.rows_var != var && g.cols_var != var);
+        self.equalities
+            .retain(|&k, f| k != var && !f.coeffs.contains_key(&var));
     }
 
     pub fn kill_vars(&mut self, vars: &BTreeSet<usize>) {
@@ -460,6 +468,8 @@ impl LinFactStore {
         self.prod_guards.retain(|g| {
             !vars.contains(&g.len_var) && !vars.contains(&g.rows_var) && !vars.contains(&g.cols_var)
         });
+        self.equalities
+            .retain(|k, f| !vars.contains(k) && !f.coeffs.keys().any(|v| vars.contains(v)));
     }
 
     /// Sound join at merge points: normalize each inequality by `gcd(|coeffs|)` and retain
@@ -504,6 +514,12 @@ impl LinFactStore {
                 });
             }
         }
+        let mut equalities = BTreeMap::new();
+        for (k, f1) in &self.equalities {
+            if other.equalities.get(k) == Some(f1) {
+                equalities.insert(*k, f1.clone());
+            }
+        }
         Self {
             facts: joined,
             prod_guards: self
@@ -512,6 +528,7 @@ impl LinFactStore {
                 .filter(|g| other.prod_guards.contains(g))
                 .copied()
                 .collect(),
+            equalities,
         }
     }
 

@@ -114,8 +114,8 @@ impl IbxTrapCode {
     }
 }
 
-/// Normative Exact 3 / `ibex-vm` seam ABI version (`LLP 0020.004`).
-pub const IBX_SEAM_ABI_VERSION: u32 = 2;
+/// Normative Exact 3 / `ibex-vm` seam ABI version (`LLP 0020.023`).
+pub const IBX_SEAM_ABI_VERSION: u32 = 3;
 
 /// Emitter version string folded into cryptographic bundle hashes (`LLP 0020.004`, `LLP 0020.005`, `LLP 0020.006`).
 pub const IBX_EMITTER_VERSION: &str = "ibex-ts-0.13.0";
@@ -390,8 +390,10 @@ pub fn check_embeddable_module(module: &Module, report: &CertReport) -> Result<(
                 f.name
             ));
         }
-        if !matches!(f.ret_ty, Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64)
-            && !f.ret_ty.is_flat_pod_struct(&module.types)
+        if !matches!(
+            f.ret_ty,
+            Ty::Void | Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64
+        ) && !f.ret_ty.is_flat_pod_struct(&module.types)
         {
             return Err(format!(
                 "IBX1021: exported function `{}` must return a scalar, flat POD struct, or void in embeddable library mode",

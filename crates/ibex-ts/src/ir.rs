@@ -35,6 +35,8 @@ pub struct CertReq {
     pub max_stack_bytes: Option<u32>,
     /// Forbid transitive ambient I/O (`console.log` / `print`, `IBX2022`, `LLP 0020.015`).
     pub no_io: bool,
+    /// Per-step boundedness for `function*` state machines (`LLP 0020.022 §3.2`).
+    pub step_bounded: bool,
 }
 
 impl CertReq {
@@ -54,6 +56,7 @@ impl CertReq {
             || self.recursion_free
             || self.max_stack_bytes.is_some()
             || self.no_io
+            || self.step_bounded
     }
 
     pub fn merge_from(&mut self, other: Self) {
@@ -77,6 +80,7 @@ impl CertReq {
             (None, None) => None,
         };
         self.no_io |= other.no_io;
+        self.step_bounded |= other.step_bounded;
     }
 }
 
@@ -117,6 +121,9 @@ pub struct LocalDecl {
     pub brand: Option<SymId>,
     /// `true` when this parameter was lambda-lifted from an outer lexical scope (`LLP 0020.009 M1.3`).
     pub is_capture: bool,
+    /// If carved from a typed `BumpArena`, records `(parent_buf_local, straight_line_site_id)`
+    /// for parent-rooted pairwise disjointness in `certify_alias` (`LLP 0020.021 §3.3`).
+    pub arena_origin: Option<(LocalId, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +157,43 @@ pub enum MaxOutTerm {
         param_ty: Ty,
         coeff: u64,
     },
+}
+
+/// Flattened buffer field belonging to an exported `ViewBundle<T>` parameter (`LLP 0020.021 §2`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleFieldMeta {
+    pub path: Vec<String>,
+    pub flat_param_idx: usize,
+    pub ty: Ty,
+    pub mode: ParamMode,
+}
+
+/// Exported `ViewBundle<T>` parameter metadata for C11/Rust/JS/Wasm/Seam/spec-lock (`LLP 0020.021 §2.3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BundleParamMeta {
+    pub name: String,
+    pub type_name: String,
+    pub logical_param_idx: usize,
+    pub flat_start: usize,
+    pub flat_len: usize,
+    pub fields: Vec<BundleFieldMeta>,
+}
+
+/// Compiled `function*` state-machine wrapper metadata (`LLP 0020.022 §2.1`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GenSmMeta {
+    pub name: String,
+    pub exported: bool,
+    pub frame_bytes: u32,
+    pub start_fn: String,
+    pub next_fn: String,
+    pub step_struct: StructId,
+    pub yield_ty: Ty,
+    pub ret_ty: Ty,
+    pub next_ty: Ty,
+    pub env_param_names: Vec<String>,
+    pub scalar_param_names: Vec<String>,
+    pub orig_param_order: Vec<(String, bool)>,
 }
 
 /// Canonical affine capacity bound declared by `maxOut(out, expr)` (`LLP 0020.019 §3.3`).
@@ -199,6 +243,8 @@ pub struct Function {
     pub is_comptime_only: bool,
     /// Certified affine output-buffer capacity contracts declared via `maxOut(out, expr)` (`LLP 0020.019 §3.3`).
     pub max_out_specs: Vec<MaxOutSpec>,
+    /// Exported `ViewBundle<T>` parameter metadata (`LLP 0020.021 §2.3`).
+    pub bundle_params: Vec<BundleParamMeta>,
     /// Source template symbol for monomorphized clones (used by `--spec-lock` and `RepairPacket`).
     pub source_template_sym: Option<SymId>,
     pub span: u32,
@@ -230,6 +276,8 @@ pub struct Module {
     pub functions: Vec<Function>,
     /// Canonical pre-monomorph theorem surfaces for HOF and generic function templates.
     pub template_specs: Vec<TemplateSpecSurface>,
+    /// Compiled `function*` state machines for JS/SEAM generator shim emission (`LLP 0020.022`).
+    pub gen_sms: Vec<GenSmMeta>,
 }
 
 impl Module {

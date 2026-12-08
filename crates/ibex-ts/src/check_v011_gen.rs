@@ -239,6 +239,7 @@ impl Checker {
                     globals: std::mem::take(&mut self.globals),
                     functions: Vec::new(),
                     template_specs: Vec::new(),
+                    gen_sms: Vec::new(),
                 };
                 let surface =
                     crate::spec_guard::snapshot_template_spec(&skolem_fn, &tmp_mod, &self.diags);
@@ -776,6 +777,7 @@ impl Checker {
             is_synthetic_cb: false,
             is_comptime_only: false,
             max_out_specs: Vec::new(),
+            bundle_params: Vec::new(),
             source_template_sym: Some(def.sym),
             span: def.decl_span,
         });

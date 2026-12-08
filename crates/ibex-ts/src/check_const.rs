@@ -484,3 +484,30 @@ pub(crate) fn unwrap_as_const_object<'a>(expr: &'a Expression<'a>) -> Option<&'a
         None
     }
 }
+
+pub(crate) fn extract_const_i32_expr(expr: &Expression<'_>) -> Option<i32> {
+    match expr {
+        Expression::NumericLiteral(n)
+            if n.value.fract() == 0.0
+                && n.value >= i32::MIN as f64
+                && n.value <= i32::MAX as f64 =>
+        {
+            Some(n.value as i32)
+        }
+        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
+            if let Expression::NumericLiteral(n) = &u.argument {
+                let v = -n.value;
+                if v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 {
+                    return Some(v as i32);
+                }
+            }
+            None
+        }
+        Expression::ParenthesizedExpression(p) => extract_const_i32_expr(&p.expression),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_integer_literal(expr: &Expression<'_>) -> bool {
+    extract_const_i32_expr(expr).is_some()
+}

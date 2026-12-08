@@ -8,6 +8,22 @@ use crate::ir::*;
 use crate::certify_effects::{AliasScanCtx, collect_spec_calls_stmts};
 use crate::types::{FnId, Ty};
 
+/// Owning parent root of a straight-line typed `BumpArena` slice (`LLP 0020.021 §3.3`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum ArenaParent {
+    Param(LocalId),
+    Fresh(LocalId),
+}
+
+impl ArenaParent {
+    pub(crate) const fn as_root(self) -> BufRoot {
+        match self {
+            Self::Param(p) => BufRoot::Param(p),
+            Self::Fresh(f) => BufRoot::Fresh(f),
+        }
+    }
+}
+
 /// Origin of a buffer binding for interprocedural exclusivity propagation (`LLP 0020.005` G6).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum BufRoot {
@@ -16,6 +32,13 @@ pub(crate) enum BufRoot {
     ConstGlobal(GlobalId),
     MutGlobal(GlobalId),
     ConstTable,
+    /// Straight-line slice carved from a typed `BumpArena` (disjoint across distinct `site`s
+    /// on the same `parent`, inheriting `parent`'s exclusivity against all other buffers).
+    ArenaSlice {
+        parent: ArenaParent,
+        slice_lid: LocalId,
+        site: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -185,15 +208,29 @@ impl RootSet {
         // A mutable global `let G` may alias a parameter `p` when the function can receive a
         // mutable global in its parameters (directly, transitively, or as an uncalled helper).
         if param_may_alias_mglob {
-            let has_param_a = self.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
-            let has_param_b = other.roots.iter().any(|r| matches!(r, BufRoot::Param(_)));
+            let has_param_a = self.roots.iter().any(|r| {
+                matches!(r, BufRoot::Param(_) | BufRoot::ArenaSlice { parent: ArenaParent::Param(_), .. })
+            });
+            let has_param_b = other.roots.iter().any(|r| {
+                matches!(r, BufRoot::Param(_) | BufRoot::ArenaSlice { parent: ArenaParent::Param(_), .. })
+            });
             let has_mglob_a = self.roots.iter().any(|r| matches!(r, BufRoot::MutGlobal(_)));
             let has_mglob_b = other.roots.iter().any(|r| matches!(r, BufRoot::MutGlobal(_)));
             if (has_param_a && has_mglob_b) || (has_param_b && has_mglob_a) {
                 return true;
             }
         }
-        self.roots.iter().any(|r| other.roots.contains(r))
+        self.roots.iter().any(|&a| {
+            other.roots.iter().any(|&b| match (a, b) {
+                (
+                    BufRoot::ArenaSlice { parent: pa, site: sa, .. },
+                    BufRoot::ArenaSlice { parent: pb, site: sb, .. },
+                ) => pa == pb && sa == sb,
+                (BufRoot::ArenaSlice { parent: pa, .. }, other_r)
+                | (other_r, BufRoot::ArenaSlice { parent: pa, .. }) => pa.as_root() == other_r,
+                _ => a == b,
+            })
+        })
     }
 }
 
@@ -295,7 +332,8 @@ fn collect_ret_roots_stmts(
                 }
                 for &r in &rs.roots {
                     match r {
-                        BufRoot::Param(p) => {
+                        BufRoot::Param(p)
+                        | BufRoot::ArenaSlice { parent: ArenaParent::Param(p), .. } => {
                             if let Some(p_idx) = func.params.iter().position(|&x| x == p) {
                                 out.ret_params.insert(p_idx);
                                 if func.locals[p.0 as usize].is_readonly {
@@ -306,7 +344,8 @@ fn collect_ret_roots_stmts(
                                 out.fixed.readonly = true;
                             }
                         }
-                        BufRoot::Fresh(_) => out.ret_fresh = true,
+                        BufRoot::Fresh(_)
+                        | BufRoot::ArenaSlice { parent: ArenaParent::Fresh(_), .. } => out.ret_fresh = true,
                         BufRoot::ConstGlobal(_) | BufRoot::ConstTable => {
                             out.fixed.roots.insert(r);
                             out.fixed.readonly = true;
@@ -584,7 +623,10 @@ pub(crate) fn analyze_module_aliasing_and_effects(
                     rs.unknown
                         || rs.roots.iter().any(|r| match r {
                             BufRoot::MutGlobal(_) => true,
-                            BufRoot::Param(_) => may_recv_mglob[caller_idx],
+                            BufRoot::Param(_)
+                            | BufRoot::ArenaSlice { parent: ArenaParent::Param(_), .. } => {
+                                may_recv_mglob[caller_idx]
+                            }
                             _ => false,
                         })
                 });
@@ -1053,6 +1095,22 @@ pub(crate) fn roots_disjoint_in_caller(
         return false;
     };
     match (a, b) {
+        (
+            BufRoot::ArenaSlice { parent: pa, site: sa, .. },
+            BufRoot::ArenaSlice { parent: pb, site: sb, .. },
+        ) => {
+            if pa == pb {
+                sa != sb
+            } else {
+                roots_disjoint_in_caller(Some(pa.as_root()), Some(pb.as_root()), caller_disjoint)
+            }
+        }
+        (BufRoot::ArenaSlice { parent: pa, .. }, other) => {
+            roots_disjoint_in_caller(Some(pa.as_root()), Some(other), caller_disjoint)
+        }
+        (other, BufRoot::ArenaSlice { parent: pb, .. }) => {
+            roots_disjoint_in_caller(Some(other), Some(pb.as_root()), caller_disjoint)
+        }
         (BufRoot::Param(pa), BufRoot::Param(pb)) if pa != pb => {
             let p = if pa < pb { (pa, pb) } else { (pb, pa) };
             caller_disjoint.contains(&p)
@@ -1281,7 +1339,28 @@ fn collect_roots_stmts(
             Stmt::Let { local, init, .. } => {
                 let decl = &func.locals[local.0 as usize];
                 if decl.ty.is_buffer() {
-                    let mut rs = if matches!(
+                    let mut rs = if let Some((parent_lid, site)) = decl.arena_origin {
+                        let parent_rs = roots.get(&parent_lid).cloned().unwrap_or_else(|| RootSet::unknown_ro(true));
+                        match parent_rs.unique_root() {
+                            Some(BufRoot::Param(p)) => RootSet::single(
+                                BufRoot::ArenaSlice {
+                                    parent: ArenaParent::Param(p),
+                                    slice_lid: *local,
+                                    site,
+                                },
+                                false,
+                            ),
+                            Some(BufRoot::Fresh(f)) => RootSet::single(
+                                BufRoot::ArenaSlice {
+                                    parent: ArenaParent::Fresh(f),
+                                    slice_lid: *local,
+                                    site,
+                                },
+                                false,
+                            ),
+                            _ => RootSet::unknown_ro(false),
+                        }
+                    } else if matches!(
                         init.kind,
                         ExprKind::NewTypedArray { .. } | ExprKind::NewValueArray { .. }
                     ) {

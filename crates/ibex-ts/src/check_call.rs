@@ -545,6 +545,16 @@ impl Checker {
             return v02;
         }
 
+        if matches!(cname, "openU8Arena" | "openI32Arena" | "openU32Arena" | "openF64Arena" | "arenaAlloc") {
+            self.diags.error(
+                "IBX1162",
+                span,
+                format!("`{cname}(...)` must be bound directly in a `const` declaration"),
+                "Typed `BumpArena` handles and carved slices must be bound directly in straight-line `const` statements (`LLP 0020.021 §3.3`).",
+                format!("Write `const x = {cname}(...);`."),
+            );
+            return err_expr(span);
+        }
         // Direct call to a compile-time function parameter `cmp(a, b)` (monomorphized before certify).
         if let Some(sym) = self.interner.get(cname)
             && let Some(lid) = ctx.lookup(sym)
@@ -617,6 +627,17 @@ impl Checker {
             return err_expr(span);
         };
         let sig = self.fn_sigs[fn_id.0 as usize].clone();
+        if let Some(flat_args) = self.check_fn_call_with_bundles(&sig, c, ctx) {
+            return Expr::branded(
+                sig.ret_ty,
+                span,
+                ExprKind::Call {
+                    callee: fn_id,
+                    args: flat_args,
+                },
+                sig.ret_brand,
+            );
+        }
         if c.arguments.len() != sig.params.len() {
             self.diags.error(
                 "IBX1010",

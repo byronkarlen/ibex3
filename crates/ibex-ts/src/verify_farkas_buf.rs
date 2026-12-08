@@ -115,6 +115,66 @@ pub(crate) fn prove_farkas_buf_json_str(
     prove_farkas_buf_scaled(store, dbm, buf, offset, src, 6, 2, vmap)
 }
 
+/// Prove `0 <= start <= end <= base.length` for `.subarray(start, end)` / `arenaAlloc`
+/// using Farkas linear-combination certificates (`LLP 0020.021 §3.2`).
+pub(crate) fn prove_farkas_subarray_bounds(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    base: &Expr,
+    start: &Expr,
+    end: &Expr,
+    vmap: &FnVarMap,
+) -> Option<(String, Option<FarkasCert>)> {
+    if dbm.is_bottom() {
+        return Some(("unreachable".to_owned(), None));
+    }
+    let bref = match base.kind {
+        ExprKind::Local(l) => BufRef::Local(l),
+        ExprKind::Global(g) => BufRef::Global(g),
+        _ => return None,
+    };
+    let &len_v = vmap.len_var.get(&bref)?;
+    let sf = eval_lin_form(start, store, dbm, vmap)?;
+    let ef = eval_lin_form(end, store, dbm, vmap)?;
+
+    // 1. `start >= 0` (`-start <= 0`)
+    let start_nonneg = eval_interval(start, dbm, vmap).is_some_and(|(lo, _)| lo >= 0)
+        || sf
+            .checked_scale(-1)
+            .and_then(|neg| {
+                let rhs = neg.constant.checked_neg()?;
+                prove_farkas(store, dbm, &LinIneq::from_terms(neg.coeffs, rhs))
+            })
+            .is_some();
+    if !start_nonneg {
+        return None;
+    }
+
+    // 2. `start <= end` (`start - end <= 0`)
+    let start_le_end = matches!(
+        (eval_interval(start, dbm, vmap), eval_interval(end, dbm, vmap)),
+        (Some((_, sh)), Some((el, _))) if sh <= el
+    ) || sf
+        .checked_add(&ef, -1)
+        .and_then(|diff| {
+            let rhs = diff.constant.checked_neg()?;
+            prove_farkas(store, dbm, &LinIneq::from_terms(diff.coeffs, rhs))
+        })
+        .is_some();
+    if !start_le_end {
+        return None;
+    }
+
+    // 3. `end <= base.length` (`end - base.length <= 0`)
+    let mut hi_c = ef.coeffs.clone();
+    let e_len = hi_c.entry(len_v).or_insert(0);
+    *e_len = e_len.checked_sub(1)?;
+    let hi_goal = LinIneq::from_terms(hi_c, ef.constant.checked_neg()?);
+    let cert = prove_farkas(store, dbm, &hi_goal)?;
+    let desc = cert.format_human(&vmap.names);
+    Some((desc, Some(cert)))
+}
+
 /// Apply precise post-call DBM + `LinFactStore` bounds for `dst = writeBytes/writeI32Dec/writeF64Dec(...)`
 /// (handles both fresh `let next = ...` and self-updating `pos = write*(out, pos, ...)`!).
 #[allow(clippy::too_many_arguments)]
@@ -226,6 +286,9 @@ pub(crate) fn apply_buf_format_assign(
             facts
                 .prod_guards
                 .retain(|g| g.len_var != dv && g.rows_var != dv && g.cols_var != dv);
+            facts
+                .equalities
+                .retain(|&k, f| k != dv && !f.coeffs.contains_key(&dv));
         } else {
             state.forget(dv);
             facts.kill_var(dv);
@@ -339,6 +402,9 @@ pub(crate) fn apply_buf_format_assign(
                 }
             }
             facts.facts = next_facts;
+            facts
+                .equalities
+                .retain(|&k, f| k != dv && !f.coeffs.contains_key(&dv));
             if let Some(oh) = off_hi
                 && let Some(rhs) = oh.checked_add(min_extra)
             {

@@ -448,7 +448,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 "Remove buffer writes, mutable global accesses, and printing from `pure` functions.",
             );
         }
-        if fn_req.total && recursive_fns[i] {
+        if (fn_req.total || fn_req.step_bounded) && recursive_fns[i] {
             diags.error(
                 "IBX2007",
                 func.span,
@@ -581,7 +581,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 "Use a canonical counted `for` loop or add relational bounds / `requires(...)`.",
             );
         }
-        if func.req.total && !recursive_fns[i] && (trans_unproved_while[i] || trans_rec[i]) {
+        if (func.req.total || func.req.step_bounded) && !recursive_fns[i] && (trans_unproved_while[i] || trans_rec[i]) {
             diags.error(
                 "IBX2007",
                 func.span,
@@ -1080,7 +1080,10 @@ fn certify_counted_for(
     let body_touches_global_va = crate::verify_v010::stmts_touch_global_va(&cf.body)
         || pushed_bufs.iter().any(|b| match b {
             BufRef::Global(_) => true,
-            BufRef::Local(l) => matches!(fn_roots.get(l), Some(BufRoot::Param(_))),
+            BufRef::Local(l) => matches!(
+                fn_roots.get(l),
+                Some(BufRoot::Param(_) | BufRoot::ArenaSlice { parent: crate::certify_alias::ArenaParent::Param(_), .. })
+            ),
         });
     // Disable unproved T0 hoisting when `cf.step.abs() > 1` so strided loops (`i += 4`) never
     // emit speculative `step == 1` pre-loop guards (`LLP 0020.013 §4.2`); Tier-1 DBM discharges them.

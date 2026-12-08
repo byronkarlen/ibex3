@@ -1210,6 +1210,24 @@ declare function openPackedStructView<Row>(
   buf: Uint8Array | In<Uint8Array> | InOut<Uint8Array> | Out<Uint8Array> | Bytes,
   layout: readonly StructViewLayoutEntry[],
 ): StructView<Row>;
+
+/** Compile-time SROA-flattened disjoint buffer bundle (`LLP 0020.021 §2`). */
+type ViewBundle<T extends Record<string, unknown>> = Readonly<T>;
+
+/** Typed single-element zero-TBAA bump arenas (`LLP 0020.021 §3`). */
+interface U8Arena { readonly __ibx_arena?: "u8"; }
+interface I32Arena { readonly __ibx_arena?: "i32"; }
+interface U32Arena { readonly __ibx_arena?: "u32"; }
+interface F64Arena { readonly __ibx_arena?: "f64"; }
+declare function openU8Arena(buf: Out<Uint8Array> | InOut<Uint8Array>): U8Arena;
+declare function openI32Arena(buf: Out<Int32Array> | InOut<Int32Array>): I32Arena;
+declare function openU32Arena(buf: Out<Uint32Array> | InOut<Uint32Array>): U32Arena;
+declare function openF64Arena(buf: Out<Float64Array> | InOut<Float64Array>): F64Arena;
+declare function arenaAlloc(arena: U8Arena, count: IntIndex): InOut<Uint8Array>;
+declare function arenaAlloc(arena: I32Arena, count: IntIndex): InOut<Int32Array>;
+declare function arenaAlloc(arena: U32Arena, count: IntIndex): InOut<Uint32Array>;
+declare function arenaAlloc(arena: F64Arena, count: IntIndex): InOut<Float64Array>;
+
 declare function subview<T extends Float64Array | Float32Array | BigInt64Array | BigUint64Array | Int32Array | Uint32Array | Int16Array | Uint16Array | Int8Array | Uint8Array | Bytes | OutBuffer<number | bigint>>(buf: T, start: IntIndex, end: IntIndex): T;
 
 type CertProperty =
@@ -1231,7 +1249,8 @@ type CertProperty =
   | "max-stack"
   | `max-stack(${number})`
   | "realtime-audio"
-  | "rollback-deterministic";
+  | "rollback-deterministic"
+  | "step-bounded";
 
 /** Executable valid-TS specification & certification intrinsics (checked in --contracts=check, erased in release). */
 declare function certify(...properties: CertProperty[]): void;

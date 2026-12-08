@@ -1083,6 +1083,12 @@ const PRELUDE_PURE_TYPES: &[&str] = &[
     "u8x16",
     "SlabFieldSpec",
     "CertProperty",
+    "ViewBundle",
+    "U8Arena",
+    "I32Arena",
+    "U32Arena",
+    "F64Arena",
+    "Generator",
 ];
 
 /// Names exported as BOTH types (`IBEX_TS_PRELUDE_DTS`) AND runtime values (`IBEX_TS_PRELUDE_JS`).
@@ -1153,6 +1159,11 @@ const PRELUDE_VALUE_EXPORTS: &[&str] = &[
     "openSlab",
     "openStructView",
     "openPackedStructView",
+    "openU8Arena",
+    "openI32Arena",
+    "openU32Arena",
+    "openF64Arena",
+    "arenaAlloc",
     "subview",
     "strSlice",
     "strEq",

@@ -689,6 +689,11 @@ impl<'a> ScopeRewriter<'a> {
                 self.ty_scopes.pop();
             }
             Expression::FunctionExpression(f) => self.visit_fn_sig_and_body(f),
+            Expression::YieldExpression(y) => {
+                if let Some(arg) = &y.argument {
+                    self.visit_expr(arg);
+                }
+            }
             Expression::TSAsExpression(e) => {
                 self.visit_expr(&e.expression);
                 self.visit_ts_type(&e.type_annotation);

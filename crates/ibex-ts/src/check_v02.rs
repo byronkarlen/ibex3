@@ -1252,6 +1252,7 @@ impl Checker {
             is_synthetic_cb: true,
             is_comptime_only: false,
             max_out_specs: Vec::new(),
+            bundle_params: Vec::new(),
             source_template_sym: None,
             span,
         });

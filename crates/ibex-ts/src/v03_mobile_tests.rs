@@ -886,7 +886,7 @@ export function writeAt(buf: Float64Array, idx: i32, val: f64): f64 {
     let seam_rs = std::fs::read_to_string(&m.seam_rs_path).unwrap();
     assert!(seam_rs.contains("vm.make_range_error(&msg)"));
     assert!(seam_rs.contains("fn ibx_fueled_seam_trap_writeAt("));
-    assert!(seam_rs.contains("SEAM_ABI_VERSION: u32 = 2u32"));
+    assert!(seam_rs.contains("SEAM_ABI_VERSION: u32 = 3u32"));
     assert!(!seam_rs.contains("vm.call_value"));
     assert!(!seam_rs.contains("exit(1)"));
     assert!(Path::new(&m.h_path).is_file());

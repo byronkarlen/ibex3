@@ -260,18 +260,27 @@ pub(crate) fn emit_dts_v09(module: &Module) -> String {
         }
         out.push_str("}\n\n");
     }
+    crate::emit_view_bundle::emit_dts_bundle_interfaces(module, false, &mut out);
     for f in &module.functions {
         if !f.exported {
             continue;
         }
         let _ = write!(out, "export declare function {}(", f.name);
-        for (idx, &pid) in f.params.iter().enumerate() {
+        let slots = crate::emit_view_bundle::logical_param_slots(f);
+        for (idx, slot) in slots.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
-            let p = &f.locals[pid.0 as usize];
-            let pty = dts_ty_annotated(module, p.ty, p.brand, p.range);
-            let _ = write!(out, "{}: {pty}", p.name);
+            match slot {
+                crate::emit_view_bundle::LogicalParamSlot::Single(flat_idx) => {
+                    let p = &f.locals[f.params[*flat_idx].0 as usize];
+                    let pty = dts_ty_annotated(module, p.ty, p.brand, p.range);
+                    let _ = write!(out, "{}: {pty}", p.name);
+                }
+                crate::emit_view_bundle::LogicalParamSlot::Bundle(bp) => {
+                    let _ = write!(out, "{}: {}", bp.name, bp.type_name);
+                }
+            }
         }
         let rty = dts_ty_annotated(module, f.ret_ty, f.ret_brand, f.ret_range);
         let _ = writeln!(out, "): {rty};");
@@ -296,6 +305,7 @@ pub(crate) fn emit_dts_v09(module: &Module) -> String {
             let _ = writeln!(out, "export declare function {helper}({}): number;", params.join(", "));
         }
     }
+    crate::emit_gen_sm::emit_dts_gen_sm_decls(module, &mut out);
     out
 }
 

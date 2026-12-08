@@ -540,16 +540,23 @@ impl<'a> FnVerifier<'a> {
         if let Some(&dv) = self.vmap.local_var.get(&local) {
             self.facts.kill_var(dv);
             if let Some(form) = rhs_lin
-                && form.coeffs.len() >= 2
+                && !form.coeffs.is_empty()
                 && !form.coeffs.contains_key(&dv)
             {
-                let mut pos = form.coeffs.clone();
-                pos.insert(dv, -1);
-                self.facts.add_fact(LinIneq::from_terms(pos, -form.constant));
-                let mut neg: std::collections::BTreeMap<usize, i128> =
-                    form.coeffs.iter().map(|(&k, &v)| (k, -v)).collect();
-                neg.insert(dv, 1);
-                self.facts.add_fact(LinIneq::from_terms(neg, form.constant));
+                if form.coeffs.len() <= 8 {
+                    self.facts.equalities.insert(dv, form.clone());
+                }
+                if form.coeffs.len() >= 2
+                    || form.coeffs.values().any(|&c| c != 1 && c != -1)
+                {
+                    let mut pos = form.coeffs.clone();
+                    pos.insert(dv, -1);
+                    self.facts.add_fact(LinIneq::from_terms(pos, -form.constant));
+                    let mut neg: std::collections::BTreeMap<usize, i128> =
+                        form.coeffs.iter().map(|(&k, &v)| (k, -v)).collect();
+                    neg.insert(dv, 1);
+                    self.facts.add_fact(LinIneq::from_terms(neg, form.constant));
+                }
             }
         }
         for (&(sl, _), &fv) in &self.vmap.struct_field_var {
@@ -825,6 +832,24 @@ impl<'a> FnVerifier<'a> {
                         state.add_range(dv, 0, crate::verify_dbm::I32_MAX_128 / s128);
                         self.facts.add_fact(LinIneq::from_terms([(dv, s128), (lv, -1)], 0));
                     }
+                    // Relational remainder bound: `left >= 0 && right >= 1 => 0 <= imod(left, right) <= right - 1`.
+                    if let ExprKind::IntDiv {
+                        op: IntDivOp::CheckedImod | IntDivOp::CheckedUmod | IntDivOp::CheckedI53Mod,
+                        left,
+                        right,
+                        ..
+                    } = &init.kind
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && eval_interval(left, &pre_state, self.vmap).is_some_and(|(ll, _)| ll >= 0)
+                        && eval_interval(right, &pre_state, self.vmap).is_some_and(|(rl, _)| rl >= 1)
+                        && let Some(rlin) = eval_lin_expr(right, &pre_state, self.vmap)
+                        && rlin.var != 0
+                        && rlin.var != dv
+                    {
+                        state.add_diff(dv, rlin.var, rlin.off - 1);
+                        self.facts
+                            .add_fact(LinIneq::from_terms([(dv, 1), (rlin.var, -1)], rlin.off - 1));
+                    }
                 }
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()
                     && !matches!(init.kind, ExprKind::RangedCheck { lo, hi, .. } if (lo, hi) == range)
@@ -894,6 +919,24 @@ impl<'a> FnVerifier<'a> {
                         let s128 = stride as i128;
                         state.add_range(dv, 0, crate::verify_dbm::I32_MAX_128 / s128);
                         self.facts.add_fact(LinIneq::from_terms([(dv, s128), (lv, -1)], 0));
+                    }
+                    // Relational remainder bound: `left >= 0 && right >= 1 => 0 <= imod(left, right) <= right - 1`.
+                    if let ExprKind::IntDiv {
+                        op: IntDivOp::CheckedImod | IntDivOp::CheckedUmod | IntDivOp::CheckedI53Mod,
+                        left,
+                        right,
+                        ..
+                    } = &value.kind
+                        && let Some(&dv) = self.vmap.local_var.get(local)
+                        && eval_interval(left, &pre_state, self.vmap).is_some_and(|(ll, _)| ll >= 0)
+                        && eval_interval(right, &pre_state, self.vmap).is_some_and(|(rl, _)| rl >= 1)
+                        && let Some(rlin) = eval_lin_expr(right, &pre_state, self.vmap)
+                        && rlin.var != 0
+                        && rlin.var != dv
+                    {
+                        state.add_diff(dv, rlin.var, rlin.off - 1);
+                        self.facts
+                            .add_fact(LinIneq::from_terms([(dv, 1), (rlin.var, -1)], rlin.off - 1));
                     }
                 }
                 if let Some(range) = self.local_ranges.get(local.0 as usize).copied().flatten()

@@ -39,6 +39,9 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
 
     for g in &module.globals {
         let kw = if g.is_const { "const" } else { "let" };
+        if g.exported && opts.esm_exports {
+            body.push_str("export ");
+        }
         let _ = write!(body, "{kw} {} = ", g.name);
         let dummy_fn = empty_js_fn();
         let mut e = JsEmitter {
@@ -67,7 +70,8 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
 
     for func in &module.functions {
         let is_rec = recursive_fns.get(func.id.0 as usize).copied().unwrap_or(false);
-        if func.exported && opts.esm_exports {
+        let has_bundle_wrapper = func.exported && !func.bundle_params.is_empty();
+        if func.exported && opts.esm_exports && !has_bundle_wrapper {
             body.push_str("export ");
         }
         if func.exported
@@ -78,7 +82,12 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
         {
             used.open_slab = true;
         }
-        let _ = write!(body, "function {}(", func.name);
+        let emit_name = if has_bundle_wrapper {
+            format!("__ibx_core_{}", func.name)
+        } else {
+            func.name.clone()
+        };
+        let _ = write!(body, "function {emit_name}(");
         for (i, &pid) in func.params.iter().enumerate() {
             if i > 0 {
                 body.push_str(", ");
@@ -154,6 +163,31 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             e.emit_fn_contract_ensures(None);
         }
         body.push_str("}\n\n");
+        if has_bundle_wrapper {
+            let mut unpack_body = String::new();
+            let (logical_names, flat_vars) = crate::emit_view_bundle::emit_js_single_snapshot_unpack(
+                func,
+                false,
+                "  ",
+                &mut unpack_body,
+            );
+            if opts.esm_exports {
+                body.push_str("export ");
+            }
+            let _ = writeln!(body, "function {}({}) {{", func.name, logical_names.join(", "));
+            body.push_str(&unpack_body);
+            if matches!(func.ret_ty, Ty::Void | Ty::Error) {
+                let _ = writeln!(body, "  __ibx_core_{}({});", func.name, flat_vars.join(", "));
+            } else {
+                let _ = writeln!(
+                    body,
+                    "  return __ibx_core_{}({});",
+                    func.name,
+                    flat_vars.join(", ")
+                );
+            }
+            body.push_str("}\n\n");
+        }
         if func.exported {
             for spec in &func.max_out_specs {
                 let helper = if func.max_out_specs.len() == 1 {
@@ -201,6 +235,7 @@ pub fn emit_js(module: &Module, opts: &JsEmitOptions) -> String {
             }
         }
     }
+    crate::emit_gen_sm::emit_js_gen_sm_wrappers(module, opts.esm_exports, &mut body);
 
     let mut out = String::with_capacity(body.len() + 1024);
     out.push_str("\"use strict\";\n");
@@ -680,7 +715,12 @@ impl<'a> JsEmitter<'a> {
                 self.out.push(')');
             }
             ExprKind::Call { callee, args } => {
-                let _ = write!(self.out, "{}(", self.module.func(*callee).name);
+                let target = self.module.func(*callee);
+                if target.exported && !target.bundle_params.is_empty() {
+                    let _ = write!(self.out, "__ibx_core_{}(", target.name);
+                } else {
+                    let _ = write!(self.out, "{}(", target.name);
+                }
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");

@@ -124,6 +124,26 @@ impl Checker {
                     );
                     return;
                 };
+                if ctx.lookup_bundle(sym).is_some() {
+                    self.diags.error(
+                        "IBX1160",
+                        id.span.start,
+                        format!("Cannot reassign `ViewBundle` binding `{}`", id.name),
+                        "`ViewBundle<T>` handles are compile-time SROA views and cannot be rebound (`LLP 0020.021 §2.2`).",
+                        "Mutate elements inside the bundle's writable views instead of reassigning the bundle.",
+                    );
+                    return;
+                }
+                if ctx.lookup_arena(sym).is_some() {
+                    self.diags.error(
+                        "IBX1162",
+                        id.span.start,
+                        format!("Cannot reassign `BumpArena` handle `{}`", id.name),
+                        "`BumpArena` handles are non-escaping compile-time cursor bindings (`LLP 0020.021 §3.3`).",
+                        "Carve slices using `arenaAlloc(...)` without reassigning the arena handle.",
+                    );
+                    return;
+                }
                 let Some((binding, lhs_ty, is_const)) = self.lookup_binding(sym, ctx) else {
                     if self.capture_env.as_ref().is_some_and(|ce| ce.outer_locals.contains_key(&sym)) {
                         self.diags.error(
@@ -309,6 +329,16 @@ impl Checker {
             }
             AssignmentTarget::StaticMemberExpression(m) => {
                 if self.try_check_struct_view_assign_stmt(m, compound_op, &a.right, a.span.start, ctx, out) {
+                    return;
+                }
+                if self.try_resolve_bundle_member_expr(m, ctx).is_some() {
+                    self.diags.error(
+                        "IBX1160",
+                        m.span.start,
+                        format!("Cannot reassign `readonly` field `.{}` of `ViewBundle<T>`", m.property.name),
+                        "`ViewBundle<T>` field bindings are strictly immutable (`LLP 0020.021 §2.2`).",
+                        "Mutate elements inside the view (e.g. `st.keys[i] = v`) rather than reassigning `st.keys`.",
+                    );
                     return;
                 }
                 self.diags.error(

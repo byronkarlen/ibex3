@@ -138,12 +138,23 @@ impl Checker {
                     }
                     if let Some((binding, ty, _)) = self.lookup_binding(sym, ctx) {
                         return match binding {
-                            Binding::Local(lid) => Expr::branded(
-                                ty,
-                                span,
-                                ExprKind::Local(lid),
-                                ctx.local_brands.get(&lid).copied(),
-                            ),
+                            Binding::Local(lid) => {
+                                if ctx.arena_owned_bufs.contains(&lid) && !ctx.in_spec {
+                                    self.diags.error(
+                                        "IBX1162",
+                                        span,
+                                        format!("Buffer `{name}` is exclusively owned by a `BumpArena` and cannot be accessed directly"),
+                                        "Direct reads, writes, or subviews on an arena's backing buffer would alias carved arena slices (`LLP 0020.021 §3.3`).",
+                                        "Access scratch memory strictly through slices returned by `arenaAlloc(...)`.",
+                                    );
+                                }
+                                Expr::branded(
+                                    ty,
+                                    span,
+                                    ExprKind::Local(lid),
+                                    ctx.local_brands.get(&lid).copied(),
+                                )
+                            }
                             Binding::Global(gid) => {
                                 let g = &self.globals[gid.0 as usize];
                                 let gb = self.global_brands.get(&gid).copied();
@@ -164,6 +175,26 @@ impl Checker {
                                 Expr::branded(ty, span, ExprKind::Global(gid), gb)
                             }
                         };
+                    }
+                    if ctx.lookup_bundle(sym).is_some() {
+                        self.diags.error(
+                            "IBX1160",
+                            span,
+                            format!("`ViewBundle` binding `{name}` cannot escape as a standalone value"),
+                            "`ViewBundle<T>` values are non-escaping compile-time buffer groups (`LLP 0020.021 §2.2`).",
+                            format!("Access a leaf field (`{name}.field`) or pass `{name}` directly to a callee taking the bundle."),
+                        );
+                        return err_expr(span);
+                    }
+                    if ctx.lookup_arena(sym).is_some() {
+                        self.diags.error(
+                            "IBX1162",
+                            span,
+                            format!("`BumpArena` handle `{name}` cannot escape as a standalone value"),
+                            "Arena handles are non-escaping local cursor bindings (`LLP 0020.021 §3.3`).",
+                            format!("Pass `{name}` only as the first argument to `arenaAlloc({name}, count)`."),
+                        );
+                        return err_expr(span);
                     }
                     if ctx.lookup_struct_view(sym).is_some() {
                         self.diags.error(

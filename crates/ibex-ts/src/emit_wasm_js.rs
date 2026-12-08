@@ -111,6 +111,11 @@ pub fn emit_wasm_mjs(module: &Module, prefix: &str, trans: WasmTranscendentals) 
     for name in &export_names {
         let _ = writeln!(out, "    {name},");
     }
+    for gm in &module.gen_sms {
+        if gm.exported {
+            let _ = writeln!(out, "    {}_FRAME_BYTES: {},", gm.name, gm.frame_bytes);
+        }
+    }
     out.push_str("  };\n}\n\n");
     out.push_str("export async function instantiate(source, opts = {}) {\n");
     out.push_str("  const wasmMod = await __ibxLoadWasmModule(source);\n");
@@ -156,6 +161,7 @@ pub fn emit_wasm_dts(module: &Module) -> String {
         }
         out.push_str("}\n\n");
     }
+    crate::emit_view_bundle::emit_dts_bundle_interfaces(module, true, &mut out);
 
     out.push_str("export interface WasmInstantiateOptions {\n  readonly maxMemoryPages?: number;\n}\n\n");
     out.push_str("export interface WasmViewHandle<T extends ArrayBufferView> {\n  readonly ptr: number;\n  readonly len: number;\n  readonly byteLength: number;\n  readonly ctor: new (buf: ArrayBuffer, off: number, len: number) => T;\n  view: T;\n}\n\n");
@@ -171,12 +177,16 @@ pub fn emit_wasm_dts(module: &Module) -> String {
         if !f.exported {
             continue;
         }
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|&pid| {
-                let p = &f.locals[pid.0 as usize];
-                format!("{}: {}", p.name, dts_ty(p.ty, &module.types))
+        let params: Vec<String> = crate::emit_view_bundle::logical_param_slots(f)
+            .into_iter()
+            .map(|slot| match slot {
+                crate::emit_view_bundle::LogicalParamSlot::Single(idx) => {
+                    let p = &f.locals[f.params[idx].0 as usize];
+                    format!("{}: {}", p.name, dts_ty(p.ty, &module.types))
+                }
+                crate::emit_view_bundle::LogicalParamSlot::Bundle(bp) => {
+                    format!("{}: {}", bp.name, bp.type_name)
+                }
             })
             .collect();
         let ret = dts_ty(f.ret_ty, &module.types);
@@ -206,6 +216,11 @@ pub fn emit_wasm_dts(module: &Module) -> String {
                 })
                 .collect();
             let _ = writeln!(out, "  {helper}({}): number;", mparams.join(", "));
+        }
+    }
+    for gm in &module.gen_sms {
+        if gm.exported {
+            let _ = writeln!(out, "  readonly {}_FRAME_BYTES: number;", gm.name);
         }
     }
     out.push_str("}\n\n");
@@ -256,12 +271,24 @@ fn emit_js_fn_wrapper(
         f.name.clone()
     };
     let wasm_sym = wasm_export_symbol(f, prefix, fueled);
-    let mut js_params: Vec<String> = (0..f.params.len()).map(|i| format!("a{i}")).collect();
+    let mut unpack_body = String::new();
+    let mut js_params: Vec<String> = if f.bundle_params.is_empty() {
+        (0..f.params.len()).map(|i| format!("a{i}")).collect()
+    } else {
+        let (logical_names, _) = crate::emit_view_bundle::emit_js_single_snapshot_unpack(
+            f,
+            true,
+            "    ",
+            &mut unpack_body,
+        );
+        logical_names
+    };
     if fueled {
         js_params.push("fuel".to_owned());
     }
     let _ = writeln!(out, "  function {fn_name}({}) {{", js_params.join(", "));
     out.push_str("    assertNotPoisoned();\n");
+    out.push_str(&unpack_body);
 
     // 1. Validate arguments & extract buffer views BEFORE scratch allocation or copying.
     let mut buf_entries: Vec<(usize, bool)> = Vec::new();

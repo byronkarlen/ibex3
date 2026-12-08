@@ -95,6 +95,8 @@ pub(crate) struct FnSig {
     pub params: Vec<(String, SymId, Ty, ParamMode, u32)>,
     pub param_brands: Vec<Option<SymId>>,
     pub param_ranges: Vec<Option<(i128, i128)>>,
+    pub logical_params: Vec<crate::check_view_bundle::LogicalParam>,
+    pub bundle_params: Vec<BundleParamMeta>,
     pub ret_ty: Ty,
     pub ret_brand: Option<SymId>,
     pub ret_range: Option<(i128, i128)>,
@@ -123,6 +125,9 @@ pub(crate) struct FnCtx {
     pub struct_views: Vec<HashMap<SymId, crate::check_struct_view::StructViewBinding>>,
     pub struct_view_layouts: Vec<HashMap<SymId, Vec<crate::check_struct_view::StructViewLayoutEntry>>>,
     pub string_keys: Vec<HashMap<SymId, Vec<Vec<u8>>>>,
+    pub bundle_locals: Vec<HashMap<SymId, crate::check_view_bundle::LocalBundleBinding>>,
+    pub arenas: Vec<HashMap<SymId, crate::check_arena::ArenaBinding>>,
+    pub arena_owned_bufs: HashSet<LocalId>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub local_brands: HashMap<LocalId, SymId>,
@@ -148,6 +153,9 @@ impl FnCtx {
             struct_views: vec![HashMap::default()],
             struct_view_layouts: vec![HashMap::default()],
             string_keys: vec![HashMap::default()],
+            bundle_locals: vec![HashMap::default()],
+            arenas: vec![HashMap::default()],
+            arena_owned_bufs: HashSet::default(),
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             local_brands: HashMap::default(),
@@ -171,6 +179,8 @@ impl FnCtx {
         self.struct_views.push(HashMap::default());
         self.struct_view_layouts.push(HashMap::default());
         self.string_keys.push(HashMap::default());
+        self.bundle_locals.push(HashMap::default());
+        self.arenas.push(HashMap::default());
     }
 
     pub fn pop_scope(&mut self) {
@@ -180,6 +190,8 @@ impl FnCtx {
         self.struct_views.pop();
         self.struct_view_layouts.pop();
         self.string_keys.pop();
+        self.bundle_locals.pop();
+        self.arenas.pop();
     }
 
     pub fn lookup_struct_view(&self, sym: SymId) -> Option<&crate::check_struct_view::StructViewBinding> {
@@ -258,6 +270,7 @@ impl FnCtx {
             range: None,
             brand: None,
             is_capture: false,
+            arena_origin: None,
         });
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(sym, id);
@@ -344,6 +357,11 @@ pub(crate) struct Checker {
     pub in_skolem_check: bool,
     /// On-demand builtin `ParseF64Result` struct ID (`LLP 0020.011`).
     pub parse_f64_result_struct: Option<StructId>,
+    /// Registered `type X = ViewBundle<{ ... }>` definitions (`LLP 0020.021`).
+    pub view_bundles: HashMap<SymId, crate::check_view_bundle::ViewBundleDef>,
+    pub pending_view_bundle_syms: HashSet<SymId>,
+    /// Lowered zero-alloc `function*` state-machine metadata (`LLP 0020.022`).
+    pub gen_sms: Vec<GenSmMeta>,
     /// True only when `src` was emitted by `module_link` (`LLP 0020.010 §4.1`).
     pub allow_mangled_imports: bool,
 }
@@ -405,6 +423,9 @@ impl Checker {
             generic_template_specs: Vec::new(),
             in_skolem_check: false,
             parse_f64_result_struct: None,
+            view_bundles: HashMap::default(),
+            pending_view_bundle_syms: HashSet::default(),
+            gen_sms: Vec::new(),
             allow_mangled_imports,
         }
     }
@@ -506,10 +527,30 @@ impl Checker {
         let mut pending_unions: Vec<(UnionId, &'a [TSType<'a>])> = Vec::new();
         let mut pending_aliases: Vec<(SymId, &'a TSType<'a>, u32)> = Vec::new();
         let mut pending_generic_types: Vec<(SymId, &'a TSTypeAliasDeclaration<'a>)> = Vec::new();
+        let mut pending_view_bundles: Vec<(SymId, String, &'a [TSSignature<'a>], u32)> = Vec::new();
         let mut top_fns: Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)> = Vec::new();
         let mut top_vars: Vec<(&'a VariableDeclaration<'a>, bool)> = Vec::new();
 
         for stmt in &program.body {
+            if let Statement::TSTypeAliasDeclaration(alias) = stmt
+                && let Some(members) = crate::check_view_bundle::unwrap_view_bundle_literal(&alias.type_annotation)
+            {
+                let n = alias.id.name.to_string();
+                let s = self.interner.intern(&n);
+                self.pending_view_bundle_syms.insert(s);
+                pending_view_bundles.push((s, n, members, alias.span.start));
+                continue;
+            }
+            if let Statement::ExportDeclaration(exp) = stmt
+                && let Declaration::TSTypeAliasDeclaration(alias) = &exp.declaration
+                && let Some(members) = crate::check_view_bundle::unwrap_view_bundle_literal(&alias.type_annotation)
+            {
+                let n = alias.id.name.to_string();
+                let s = self.interner.intern(&n);
+                self.pending_view_bundle_syms.insert(s);
+                pending_view_bundles.push((s, n, members, alias.span.start));
+                continue;
+            }
             self.collect_top_decl(
                 stmt,
                 false,
@@ -563,18 +604,31 @@ impl Checker {
                 format!("Store child nodes in a `ValueArray<{name}>` and reference children by `i32` pool index instead of direct self-recursion."),
             );
         }
+        self.resolve_pending_view_bundles(&pending_view_bundles);
 
-        // Pass 3: Collect concrete function signatures and register generic function templates (`M2.1`).
-        let mut concrete_fns: Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)> = Vec::new();
+        // Pass 3: Collect concrete function signatures, generic templates (`M2.1`), and `function*` plans (`LLP 0020.022`).
+        let mut concrete_fns: Vec<(usize, &'a oxc_ast::ast::Function<'a>)> = Vec::new();
+        let mut raw_gen_fns: Vec<(&'a oxc_ast::ast::Function<'a>, bool, u32)> = Vec::new();
         for (f, exported, decl_span) in top_fns {
             if f.type_parameters
                 .as_ref()
                 .is_some_and(|tp| !tp.params.is_empty())
             {
                 self.register_generic_fn(f, exported, decl_span);
+            } else if f.generator && !f.r#async {
+                raw_gen_fns.push((f, exported, decl_span));
             } else {
+                let sig_idx = self.fn_sigs.len();
                 self.collect_fn_sig(f, exported, decl_span);
-                concrete_fns.push((f, exported, decl_span));
+                if self.fn_sigs.len() > sig_idx {
+                    concrete_fns.push((sig_idx, f));
+                }
+            }
+        }
+        let mut pending_gen_sms = Vec::with_capacity(raw_gen_fns.len());
+        for (f, exported, decl_span) in raw_gen_fns {
+            if let Some(plan) = self.prepare_gen_sm(f, exported, decl_span) {
+                pending_gen_sms.push(plan);
             }
         }
 
@@ -587,16 +641,18 @@ impl Checker {
         // every generic function template (runs even if uncalled, snapshots `--spec-lock` surface).
         self.check_generic_fn_templates();
 
-        // Pass 5: Check and lower concrete function bodies (demanding generic specializations on call).
+        // Pass 5: Check and lower concrete function bodies & zero-alloc `function*` state machines.
         let mut functions = Vec::with_capacity(self.fn_sigs.len());
-        for (idx, (f, _, _)) in concrete_fns.iter().enumerate() {
-            if idx < self.fn_sigs.len() {
-                let sig = self.fn_sigs[idx].clone();
-                let func = self.check_fn_body(sig, f);
-                functions.push(func);
-            }
+        for (sig_idx, f) in concrete_fns {
+            let sig = self.fn_sigs[sig_idx].clone();
+            let func = self.check_fn_body(sig, f);
+            functions.push(func);
+        }
+        for plan in &pending_gen_sms {
+            self.lower_gen_sm(plan, &mut functions);
         }
         functions.extend(std::mem::take(&mut self.synthetic_fns));
+        functions.sort_by_key(|f| f.id.0);
 
         let mut module = Module {
             filename: self.filename.clone(),
@@ -605,6 +661,7 @@ impl Checker {
             globals: std::mem::take(&mut self.globals),
             functions,
             template_specs: std::mem::take(&mut self.generic_template_specs),
+            gen_sms: std::mem::take(&mut self.gen_sms),
         };
         crate::monomorph::monomorphize_module(&mut module, &self.diags);
         crate::comptime_eval::eval_comptime_tables(&mut module, &mut self.diags);
@@ -913,6 +970,8 @@ impl Checker {
         let mut params = Vec::with_capacity(f.params.items.len());
         let mut param_brands = Vec::with_capacity(f.params.items.len());
         let mut param_ranges = Vec::with_capacity(f.params.items.len());
+        let mut logical_params = Vec::with_capacity(f.params.items.len());
+        let mut bundle_params = Vec::new();
         if f.params.rest.is_some() {
             self.diags.error(
                 "IBX1005",
@@ -935,6 +994,21 @@ impl Checker {
             };
             let pname = pid.name.to_string();
             let psym = self.interner.intern(&pname);
+            if let Some(ann) = &p.type_annotation
+                && self.try_expand_bundle_param_in_sig(
+                    &pname,
+                    p.span.start,
+                    &ann.type_annotation,
+                    logical_params.len(),
+                    &mut params,
+                    &mut param_brands,
+                    &mut param_ranges,
+                    &mut logical_params,
+                    &mut bundle_params,
+                )
+            {
+                continue;
+            }
             let (pty, pmode, pbrand, prange) = match &p.type_annotation {
                 Some(ann) => {
                     let ty = self.resolve_type(&ann.type_annotation);
@@ -993,6 +1067,7 @@ impl Checker {
                     "Pass a flat scalar-only POD struct, `TypedArray`, or `SlabView<Row>` instead of nested structs, unions, or `ValueArray<T>` across exports.",
                 );
             }
+            logical_params.push(crate::check_view_bundle::LogicalParam::Single(params.len()));
             params.push((pname, psym, pty, pmode, p.span.start));
             param_brands.push(pbrand);
             param_ranges.push(prange);
@@ -1066,6 +1141,8 @@ impl Checker {
             params,
             param_brands,
             param_ranges,
+            logical_params,
+            bundle_params,
             ret_ty,
             ret_brand,
             ret_range,
@@ -1318,6 +1395,7 @@ impl Checker {
             }
             param_ids.push(lid);
         }
+        self.bind_bundle_params_in_ctx(&sig, &param_ids, &mut ctx);
         let mut body = Vec::new();
         let mut body_open_brace_end = sig.span;
         if let Some(fb) = &f.body {
@@ -1360,6 +1438,7 @@ impl Checker {
             is_synthetic_cb: false,
             is_comptime_only: false,
             max_out_specs: ctx.max_out_specs,
+            bundle_params: sig.bundle_params,
             source_template_sym: None,
             span: sig.span,
         }
@@ -1413,27 +1492,4 @@ impl Checker {
 
 }
 
-pub(crate) fn extract_const_i32_expr(expr: &Expression<'_>) -> Option<i32> {
-    match expr {
-        Expression::NumericLiteral(n)
-            if n.value.fract() == 0.0 && n.value >= i32::MIN as f64 && n.value <= i32::MAX as f64 =>
-        {
-            Some(n.value as i32)
-        }
-        Expression::UnaryExpression(u) if u.operator == UnaryOperator::UnaryNegation => {
-            if let Expression::NumericLiteral(n) = &u.argument {
-                let v = -n.value;
-                if v.fract() == 0.0 && v >= i32::MIN as f64 && v <= i32::MAX as f64 {
-                    return Some(v as i32);
-                }
-            }
-            None
-        }
-        Expression::ParenthesizedExpression(p) => extract_const_i32_expr(&p.expression),
-        _ => None,
-    }
-}
-
-pub(crate) fn is_integer_literal(expr: &Expression<'_>) -> bool {
-    extract_const_i32_expr(expr).is_some()
-}
+pub(crate) use crate::check_const::{extract_const_i32_expr, is_integer_literal};

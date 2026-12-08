@@ -24,6 +24,11 @@ use std::fmt::Write as _;
 use crate::emit_c::c_fueled_fn_symbol;
 use crate::emit_js::{JsEmitOptions, emit_js};
 use crate::emit_rs::module_content_hash_v2;
+use crate::emit_seam_v3::{
+    SEAM_UTF8_HELPER_JS, SEAM_V3_HELPERS_RS, collect_seam_impl_exports, emit_seam_extract_pod_param,
+    emit_seam_js_export_fn, emit_seam_pod_structs, emit_seam_return_pod_struct, seam_ffi_val_ty,
+    seam_fn_allowed,
+};
 use crate::ir::Module;
 use crate::trap::{IBX_EMITTER_VERSION, IBX_SEAM_ABI_VERSION, sanitize_c_stem};
 use crate::types::{TaKind, Ty};
@@ -80,16 +85,18 @@ pub fn emit_seam_rs_with_opts(module: &Module, opts: &SeamEmitOptions<'_>) -> St
     out.push_str("use core::ffi::{CStr, c_char, c_void};\n");
     out.push_str("use ibex_heap::{\n");
     out.push_str("    ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO,\n");
-    out.push_str("    FLAG_REMEMBERED, NativeFnCell, ObjectCell, TypedArrayCell, TypedArrayKind,\n");
+    out.push_str("    FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG, FLAG_REMEMBERED, NativeFnCell, ObjectCell,\n");
+    out.push_str("    TypedArrayCell, TypedArrayKind,\n");
     out.push_str("};\n");
     out.push_str("use ibex_seam::as_ascii_str;\n");
     out.push_str("use ibex_value::{HeapPtr32, Value};\n");
-    out.push_str("use ibex_vm::Vm;\n");
+    out.push_str("use ibex_vm::bigint::{BigIntVal, alloc_bigint, read_bigint};\n");
     out.push_str("use ibex_vm::builtins::BuiltinId;\n");
-    out.push_str("use ibex_vm::descriptor::read_accessor_pair;\n");
-    out.push_str("use ibex_vm::object::read_own_slot;\n");
+    out.push_str("use ibex_vm::descriptor::{freeze_object, read_accessor_pair};\n");
+    out.push_str("use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked, put_own_prop_with_attrs, read_own_slot};\n");
     out.push_str("use ibex_vm::shape::PROP_ACCESSOR;\n");
     out.push_str("use ibex_vm::typed_array::is_typed_array_detached;\n");
+    out.push_str("use ibex_vm::{Vm, alloc_external_native_fn, register_external_native};\n");
     out.push_str("use std::time::Instant;\n\n");
 
     let _ = writeln!(out, "pub const LEAF_STEM: &str = \"{stem}\";");
@@ -161,16 +168,14 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
 "#,
     );
 
+    emit_seam_pod_structs(&exports, &module.types, &mut out);
+
     if let Some(lib) = opts.link_lib {
         let _ = writeln!(out, "#[link(name = \"{lib}\", kind = \"static\")]");
     }
     out.push_str("unsafe extern \"C\" {\n");
     for f in &exports {
-        if matches!(f.ret_ty, Ty::Struct(_) | Ty::I64 | Ty::U64)
-            || f.params
-                .iter()
-                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_) | Ty::I64 | Ty::U64))
-        {
+        if !seam_fn_allowed(f, &module.types) {
             continue;
         }
         let sym = c_fueled_fn_symbol(f, prefix);
@@ -188,11 +193,18 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                 Ty::U32 => {
                     let _ = writeln!(out, "        p_{idx}: u32,");
                 }
-                Ty::I53 => {
+                Ty::I53 | Ty::I64 => {
                     let _ = writeln!(out, "        p_{idx}: i64,");
+                }
+                Ty::U64 => {
+                    let _ = writeln!(out, "        p_{idx}: u64,");
                 }
                 Ty::F64 => {
                     let _ = writeln!(out, "        p_{idx}: f64,");
+                }
+                Ty::Struct(sid) => {
+                    let rty = seam_ffi_val_ty(Ty::Struct(sid), &module.types);
+                    let _ = writeln!(out, "        p_{idx}: {rty},");
                 }
                 Ty::TypedArray(k) => {
                     let elem = k.rust_elem();
@@ -208,14 +220,13 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     let _ = writeln!(out, "        p_{idx}_ptr: *const u8,");
                     let _ = writeln!(out, "        p_{idx}_len: u32,");
                 }
-                _ => {
-                    let _ = writeln!(out, "        p_{idx}: i32,");
-                }
+                _ => unreachable!("checked by seam_fn_allowed"),
             }
         }
         out.push_str("        ibx_budget: *mut IbxBudget,\n");
         if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-            let _ = writeln!(out, "        out_result: *mut {},", ffi_ret(f.ret_ty));
+            let rty = seam_ffi_val_ty(f.ret_ty, &module.types);
+            let _ = writeln!(out, "        out_result: *mut {rty},");
         }
         out.push_str("        out_trap_msg: *mut *const c_char,\n");
         out.push_str("    ) -> u32;\n");
@@ -223,6 +234,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
     out.push_str("}\n\n");
 
     out.push_str(SEAM_HELPERS_RS);
+    out.push_str(SEAM_V3_HELPERS_RS);
 
     out.push_str(
         "pub fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> Result<Value, Value> {\n",
@@ -239,10 +251,10 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         let n = f.params.len();
         let sym = c_fueled_fn_symbol(f, prefix);
         let has_ret = !matches!(f.ret_ty, Ty::Void | Ty::Error);
-        let has_buffers = f.params.iter().any(|&pid| {
+        let needs_lockdown = f.params.iter().any(|&pid| {
             matches!(
                 f.locals[pid.0 as usize].ty,
-                Ty::TypedArray(_) | Ty::BytesView | Ty::StrSlice | Ty::SlabView(_)
+                Ty::TypedArray(_) | Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) | Ty::Struct(_)
             )
         });
         let _ = writeln!(out, "        {op_idx} => {{");
@@ -256,22 +268,18 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
         );
         out.push_str("            }\n");
         out.push_str("            let decline = args[0];\n");
-        if matches!(f.ret_ty, Ty::Struct(_) | Ty::I64 | Ty::U64)
-            || f.params
-                .iter()
-                .any(|&pid| matches!(f.locals[pid.0 as usize].ty, Ty::Struct(_) | Ty::I64 | Ty::U64))
-        {
+        if !seam_fn_allowed(f, &module.types) {
             out.push_str("            return Ok(decline);\n        }\n");
             continue;
         }
 
-        if has_buffers {
+        if needs_lockdown {
             out.push_str("            if !vm.locked_down {\n");
             out.push_str("                return Ok(decline);\n");
             out.push_str("            }\n");
         }
 
-        // Phase 1: Validate scalars + resolve & verify pristine intrinsic prototypes (O(1)).
+        // Phase 1: Validate scalars, flat POD structs, & pristine intrinsic prototypes (O(1)).
         let mut buf_infos: Vec<(usize, &'static str, usize, bool)> = Vec::new();
         for (p_idx, &pid) in f.params.iter().enumerate() {
             let p = &f.locals[pid.0 as usize];
@@ -303,11 +311,26 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                         "            let Some(p_{p_idx}) = extract_exact_i53(args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
                     );
                 }
+                Ty::I64 => {
+                    let _ = writeln!(
+                        out,
+                        "            let Some(p_{p_idx}) = extract_exact_i64(vm, args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
+                    );
+                }
+                Ty::U64 => {
+                    let _ = writeln!(
+                        out,
+                        "            let Some(p_{p_idx}) = extract_exact_u64(vm, args[{a_idx}]) else {{\n                return Ok(decline);\n            }};"
+                    );
+                }
                 Ty::F64 => {
                     let _ = writeln!(
                         out,
                         "            let Some(p_{p_idx}) = args[{a_idx}].as_f64() else {{\n                return Ok(decline);\n            }};"
                     );
+                }
+                Ty::Struct(sid) => {
+                    emit_seam_extract_pod_param(p_idx, a_idx, sid, &module.types, &mut out);
                 }
                 Ty::TypedArray(k) => {
                     let kind_expr = ta_kind_rust(k);
@@ -325,9 +348,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     );
                     buf_infos.push((p_idx, "TypedArrayKind::Uint8", 1, false));
                 }
-                _ => {
-                    let _ = writeln!(out, "            let p_{p_idx}: i32 = 0;");
-                }
+                _ => unreachable!("checked by seam_fn_allowed"),
             }
         }
 
@@ -404,7 +425,7 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
             let p = &f.locals[pid.0 as usize];
             let is_written = f.written_params.get(p_idx).copied().unwrap_or(false);
             match p.ty {
-                Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
+                Ty::Bool | Ty::I32 | Ty::U32 | Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64 | Ty::Struct(_) => {
                     call_args.push(format!("p_{p_idx}"));
                 }
                 Ty::TypedArray(k) => {
@@ -420,16 +441,18 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     call_args.push(format!("raw_{p_idx} as *const u8"));
                     call_args.push(format!("p_{p_idx}_len"));
                 }
-                _ => {
-                    call_args.push(format!("p_{p_idx}"));
-                }
+                _ => unreachable!("checked by seam_fn_allowed"),
             }
         }
         call_args.push("budget_ptr".to_owned());
         if has_ret {
-            let rty = ffi_ret(f.ret_ty);
-            let zero = if f.ret_ty == Ty::F64 { "0.0" } else { "0" };
-            let _ = writeln!(out, "            let mut out_res: {rty} = {zero};");
+            let rty = seam_ffi_val_ty(f.ret_ty, &module.types);
+            if matches!(f.ret_ty, Ty::Struct(_)) {
+                let _ = writeln!(out, "            let mut out_res: {rty} = {rty}::default();");
+            } else {
+                let zero = if f.ret_ty == Ty::F64 { "0.0" } else { "0" };
+                let _ = writeln!(out, "            let mut out_res: {rty} = {zero};");
+            }
             call_args.push("&mut out_res".to_owned());
         }
         out.push_str("            let mut trap_msg: *const c_char = core::ptr::null();\n");
@@ -464,7 +487,14 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
             Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => {
                 out.push_str("            Ok(Value::from_f64(out_res as f64))\n")
             }
-            _ => out.push_str("            Ok(Value::UNDEFINED)\n"),
+            Ty::I64 => out.push_str(
+                "            alloc_bigint(vm, &BigIntVal::from_i64(out_res)).map_err(|_| Value::UNDEFINED)\n",
+            ),
+            Ty::U64 => out.push_str(
+                "            alloc_bigint(vm, &BigIntVal::from_u64(out_res)).map_err(|_| Value::UNDEFINED)\n",
+            ),
+            Ty::Struct(sid) => emit_seam_return_pod_struct(sid, &module.types, &mut out),
+            _ => unreachable!("checked by seam_fn_allowed"),
         }
         out.push_str("        }\n");
     }
@@ -523,12 +553,13 @@ pub fn emit_seam_js_with_meta(
         out.push_str(line);
         out.push('\n');
     }
+    let impl_exports = collect_seam_impl_exports(module);
     out.push_str("  return { ");
-    for (i, f) in exports.iter().enumerate() {
+    for (i, ename) in impl_exports.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&f.name);
+        out.push_str(ename);
     }
     out.push_str(" };\n})();\n");
     let _ = writeln!(out, "const __IBX_HASH = \"{hash_hex}\";");
@@ -541,24 +572,21 @@ pub fn emit_seam_js_with_meta(
         "const __ibxFns = __ibxNs !== undefined && __ibxNs !== null && typeof __ibxNs === \"object\" && __ibxNs.hash === __IBX_HASH && __ibxNs.fns !== undefined && __ibxNs.fns !== null && typeof __ibxNs.fns === \"object\" ? __ibxNs.fns : undefined;\n",
     );
     let exp = if esm_exports { "export " } else { "" };
+    let mut needs_utf8_helper = false;
+    let mut exports_body = String::new();
     for f in &exports {
-        let params: Vec<String> = f
-            .params
-            .iter()
-            .map(|&pid| f.locals[pid.0 as usize].name.clone())
-            .collect();
-        let plist = params.join(", ");
-        let comma = if params.is_empty() { "" } else { ", " };
-        let name = &f.name;
-        let _ = writeln!(
-            out,
-            "const __ibx_raw_{name} = __ibxFns && typeof __ibxFns.{name} === \"function\" ? __ibxFns.{name} : undefined;"
-        );
-        let _ = writeln!(
-            out,
-            "{exp}const {name} = __ibx_raw_{name} ? function {name}({plist}) {{ const __r = __ibx_raw_{name}(__IBX_DECLINE{comma}{plist}); return __r === __IBX_DECLINE ? __ibxImpl.{name}({plist}) : __r; }} : __ibxImpl.{name};"
-        );
+        emit_seam_js_export_fn(f, exp, &mut needs_utf8_helper, &mut exports_body);
     }
+    if needs_utf8_helper {
+        out.push_str(SEAM_UTF8_HELPER_JS);
+    }
+    out.push_str(&exports_body);
+    for gm in &module.gen_sms {
+        if gm.exported {
+            let _ = writeln!(out, "{exp}const {}_FRAME_BYTES = {};", gm.name, gm.frame_bytes);
+        }
+    }
+    crate::emit_gen_sm::emit_js_gen_sm_wrappers(module, esm_exports, &mut out);
     out
 }
 
@@ -574,18 +602,6 @@ fn ta_kind_rust(k: TaKind) -> &'static str {
         TaKind::U16 => "TypedArrayKind::Uint16",
         TaKind::I8 => "TypedArrayKind::Int8",
         TaKind::U8 => "TypedArrayKind::Uint8",
-    }
-}
-
-fn ffi_ret(ty: Ty) -> &'static str {
-    match ty {
-        Ty::Void | Ty::Error => "()",
-        Ty::Bool => "u8",
-        Ty::I32 => "i32",
-        Ty::U32 => "u32",
-        Ty::I53 => "i64",
-        Ty::F64 => "f64",
-        _ => "()",
     }
 }
 
@@ -875,33 +891,40 @@ fn extract_ta_raw(
     let ta = unsafe { &*(raw as *const TypedArrayCell) };
     if !ta.props.is_null()
         || ta.proto != expected_proto
-        || ta.buffer.is_null()
         || is_typed_array_detached(vm, ta)
     {
         return None;
     }
-    let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
-    let ab_hdr = unsafe { *(ab_raw as *const CellHeader) };
-    if ab_hdr.kind() != Some(CellKind::ArrayBuffer) {
-        return None;
-    }
-    let allowed_ab = if writable {
-        AB_WRITE_ALLOWED_FLAGS
-    } else {
-        AB_READ_ALLOWED_FLAGS
-    };
-    if (ab_hdr.flags() & !allowed_ab) != 0 {
-        return None;
-    }
-    let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
-    if !ab.props.is_null() {
-        return None;
-    }
-    let ab_len = ab.header.extra as usize;
     let start = ta.byte_offset as usize;
     let byte_len = ta.byte_len as usize;
     let end = start.checked_add(byte_len)?;
-    if end > ab_len || !byte_len.is_multiple_of(elem_size) {
+    let ept_handle = if !ta.buffer.is_null() {
+        let ab_raw = vm.heap.ptr_to_raw(ta.buffer);
+        let ab_hdr = unsafe { *(ab_raw as *const CellHeader) };
+        if ab_hdr.kind() != Some(CellKind::ArrayBuffer) {
+            return None;
+        }
+        let allowed_ab = if writable {
+            AB_WRITE_ALLOWED_FLAGS
+        } else {
+            AB_READ_ALLOWED_FLAGS
+        };
+        if (ab_hdr.flags() & !allowed_ab) != 0 {
+            return None;
+        }
+        let ab = unsafe { &*(ab_raw as *const ArrayBufferCell) };
+        if !ab.props.is_null() || ab.ept_handle != ta.ept_handle {
+            return None;
+        }
+        let ab_len = ab.header.extra as usize;
+        if end > ab_len {
+            return None;
+        }
+        ab.ept_handle
+    } else {
+        ta.ept_handle
+    };
+    if !byte_len.is_multiple_of(elem_size) {
         return None;
     }
     let elem_len = byte_len / elem_size;
@@ -914,10 +937,16 @@ fn extract_ta_raw(
     if byte_len == 0 {
         return Some((empty_dummy as *mut u8, 0, 0, 0));
     }
-    if ab.data_ptr.is_null() {
+    let (base_ptr, backing_len) = if writable {
+        vm.heap.ept.resolve_buffer_rw(ept_handle)?
+    } else {
+        let (p, l) = vm.heap.ept.resolve_buffer_ro(ept_handle)?;
+        (p as *mut u8, l)
+    };
+    if base_ptr.is_null() || end > backing_len {
         return None;
     }
-    let data_ptr = unsafe { ab.data_ptr.add(start) };
+    let data_ptr = unsafe { base_ptr.add(start) };
     if elem_size > 1 && !(data_ptr as usize).is_multiple_of(elem_size) {
         return None;
     }

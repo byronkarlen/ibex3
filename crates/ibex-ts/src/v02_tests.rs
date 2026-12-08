@@ -577,7 +577,7 @@ console.log(`${s1}:${o1[0]}:${o1[3]}`);
     assert!(seam_rs_text.contains("pub const LEAF_STEM: &str = \"score_items\";"));
     assert!(seam_rs_text.contains("ibx_budget_refill"));
     assert!(seam_rs_text.contains("MODULE_CONTENT_HASH"));
-    assert!(seam_rs_text.contains("SEAM_ABI_VERSION: u32 = 2u32"));
+    assert!(seam_rs_text.contains("SEAM_ABI_VERSION: u32 = 3u32"));
     assert!(seam_rs_text.contains("SOURCE_SHA256"));
     assert!(!seam_rs_text.contains("vm.call_value"));
 

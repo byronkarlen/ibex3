@@ -144,6 +144,7 @@ pub fn emit_rs(module: &Module, prefix: &str, link_lib: Option<&str>) -> String 
         "pub const MODULE_CONTENT_HASH_LO: u32 = 0x{:08x}u32;\n",
         (hash & 0xffff_ffff) as u32
     );
+    crate::emit_gen_sm::emit_rs_gen_sm_constants(module, &mut out);
 
     // Emit TrapCode (no Ok variant, #[non_exhaustive]) & TrapError (core::error::Error + Copy).
     out.push_str("#[non_exhaustive]\n#[derive(Copy, Clone, Debug, PartialEq, Eq)]\n#[repr(u32)]\npub enum TrapCode {\n");
@@ -579,6 +580,13 @@ pub fn open_ibsl_view(bytes: &[u8], expected_stride: u32) -> Result<IbxSlab<'_>,
         out.push_str("}\n\n");
         emit_rs_max_out_helpers(f, &mut out);
     }
+    crate::emit_view_bundle::emit_rs_bundle_structs_and_wrappers(
+        module,
+        rust_safe_param_ty,
+        rust_safe_ret_ty,
+        rust_brand_alias,
+        &mut out,
+    );
     if needs_slab {
         out.push_str("impl AsRef<[u8]> for IbxSlab<'_> {\n    fn as_ref(&self) -> &[u8] {\n        self.0\n    }\n}\n");
     }

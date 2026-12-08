@@ -56,6 +56,7 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
     let _ = writeln!(out, "#define {upper}_IBX_ABI_VERSION 2u");
     let _ = writeln!(out, "#define {upper}_CONTENT_HASH UINT64_C(0x{hash:016x})");
     let _ = writeln!(out, "#define {upper}_IBX_OK 0u");
+    crate::emit_gen_sm::emit_c_gen_sm_constants(module, &upper, &mut out);
     for code in IbxTrapCode::ALL_TRAPS {
         let _ = writeln!(
             out,
@@ -118,6 +119,7 @@ pub fn emit_h_named(module: &Module, stem: &str, prefix: &str) -> String {
             emit_c_max_out_helpers(f, prefix, &mut out);
         }
     }
+    crate::emit_view_bundle::emit_c_bundle_structs_and_wrappers(module, &upper, prefix, &mut out);
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n\n");
     out.push_str("#undef IBX_NULLABLE\n#undef IBX_NONNULL\n");
     let _ = writeln!(out, "#endif /* IBX_MOD_{upper}_H */");

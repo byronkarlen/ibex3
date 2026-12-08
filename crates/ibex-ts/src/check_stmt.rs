@@ -97,6 +97,36 @@ impl Checker {
                             ) {
                                 continue;
                             }
+                            // Compile-time SROA `ViewBundle<T>` & typed `BumpArena` (`LLP 0020.021`).
+                            if self.try_match_local_view_bundle_decl(
+                                sym,
+                                &name,
+                                is_const,
+                                d.type_annotation.as_deref(),
+                                init_ast,
+                                d.span.start,
+                                ctx,
+                                out,
+                            ) || self.try_match_open_arena(
+                                sym,
+                                &name,
+                                is_const,
+                                init_ast,
+                                d.span.start,
+                                ctx,
+                                out,
+                            ) || self.try_match_arena_alloc(
+                                sym,
+                                &name,
+                                is_const,
+                                d.type_annotation.as_deref(),
+                                init_ast,
+                                d.span.start,
+                                ctx,
+                                out,
+                            ) {
+                                continue;
+                            }
                             let declared = d
                                 .type_annotation
                                 .as_ref()
@@ -230,6 +260,7 @@ impl Checker {
 
                 let mut then_body = Vec::new();
                 let saved_before_then = ctx.narrowed.clone();
+                let arena_snap = ctx.snapshot_arenas();
                 ctx.push_scope();
                 if let Some((lid, uid, tag, sid, is_eq)) = narrow {
                     if is_eq {
@@ -244,6 +275,7 @@ impl Checker {
 
                 let mut else_body = Vec::new();
                 if let Some(alt) = &ifs.alternate {
+                    ctx.restore_arena_cursors_for_else(&arena_snap);
                     ctx.push_scope();
                     if let Some((lid, uid, tag, sid, is_eq)) = narrow {
                         if !is_eq {
@@ -265,6 +297,7 @@ impl Checker {
                         ctx.narrowed.insert(lid, (uid, otag, osid));
                     }
                 }
+                ctx.finalize_arenas_after_if(&arena_snap);
                 invalidate_reassigned_narrowed(&then_body, &mut ctx.narrowed);
                 invalidate_reassigned_narrowed(&else_body, &mut ctx.narrowed);
                 let then_braced = matches!(ifs.consequent, Statement::BlockStatement(_));

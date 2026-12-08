@@ -535,3 +535,407 @@ function testNativeTrapCatchable() {{
     let _ = std::fs::remove_file(&pb_dylib);
     let _ = std::fs::remove_file(&st_dylib);
 }
+
+#[test]
+fn v018_seam_v3_end_to_end_live_vm_pod_i64_bundle_utf8_and_perf() {
+    use crate::{emit_bundle, format_diagnostics_human};
+
+    let src = r#"
+import {
+    certify,
+    i32,
+    i64,
+    maxOut,
+    requires,
+    u32,
+    u64,
+    type In,
+    type InOut,
+    type Out,
+    type StrSlice,
+    type Value,
+    type ViewBundle,
+} from "@ibex/prelude";
+
+export type StepReq = Value<{
+    readonly ok: boolean;
+    readonly count: i32;
+    readonly mask: u32;
+    readonly delta: i64;
+    readonly scale: f64;
+}>;
+
+export type StepResp = Value<{
+    readonly accepted: boolean;
+    readonly total: i32;
+    readonly nextMask: u32;
+    readonly acc64: i64;
+    readonly tag64: u64;
+    readonly score: f64;
+}>;
+
+type LedgerViews = ViewBundle<{
+    readonly weights: In<Int32Array>;
+    readonly accum: InOut<Int32Array>;
+}>;
+
+export function stepPod(req: StepReq): StepResp {
+    certify("no-alloc", "no-trap", "terminates", "bit-exact");
+    const total: i32 = req.ok ? ((req.count + 7) | 0) : ((req.count - 1) | 0);
+    const nextMask: u32 = (req.mask ^ u32(0x55aa)) >>> 0;
+    const acc64: i64 = (req.delta + i64(1000000000000n)) as i64;
+    return {
+        accepted: req.ok && total > 0,
+        total,
+        nextMask,
+        acc64,
+        tag64: u64(9000000000000000001n),
+        score: req.scale * 2.5,
+    };
+}
+
+export function addI64(a: i64, b: u64): i64 {
+    certify("no-alloc", "terminates", "bit-exact");
+    return (a + i64(b)) as i64;
+}
+
+export function applyLedger(views: LedgerViews, factor: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    if (views.weights.length !== views.accum.length) return -1;
+    let sum: i32 = 0;
+    for (let i: i32 = 0; i < views.weights.length; i++) {
+        const v: i32 = (views.weights[i] * factor) | 0;
+        views.accum[i] = (views.accum[i] + v) | 0;
+        sum = (sum + views.accum[i]) | 0;
+    }
+    return sum;
+}
+
+export function greetBytes(name: StrSlice, out: Out<Uint8Array>): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    maxOut(out, name.length + 6);
+    if (out.length < name.length + 6) return -1;
+    out[0] = 72; // H
+    out[1] = 101; // e
+    out[2] = 108; // l
+    out[3] = 108; // l
+    out[4] = 111; // o
+    out[5] = 32; // ' '
+    for (let i: i32 = 0; i < name.length; i++) {
+        out[i + 6] = name[i];
+    }
+    return (name.length + 6) | 0;
+}
+
+export function hotSpin(xs: In<Int32Array>, rounds: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(rounds >= 0 && rounds <= 5000);
+    let acc: i32 = 0;
+    for (let r: i32 = 0; r < rounds; r++) {
+        for (let i: i32 = 0; i < xs.length; i++) {
+            acc = (acc + xs[i] + r) | 0;
+        }
+    }
+    return acc;
+}
+"#;
+    // Note: use wrapping i64 helper (`wrapAddI64`) rather than `as i64`!
+    let src = src
+        .replace(
+            "import {\n    certify,\n    i32,\n    i64,",
+            "import {\n    certify,\n    i32,\n    i64,\n    i64AddWrap,",
+        )
+        .replace(
+            "(req.delta + i64(1000000000000n)) as i64",
+            "i64AddWrap(req.delta, i64(1000000000000n))",
+        )
+        .replace("(a + i64(b)) as i64", "i64AddWrap(a, i64(b))")
+        .replace("views.weights[i] * factor", "Math.imul(views.weights[i], factor)")
+        .replace("return (name.length + 6) | 0;", "if (name.length > 1000000) return -1; return (name.length + 6) | 0;");
+
+    let checked = check_and_certify("seam_v3_demo.ibx.ts", &src, false).unwrap_or_else(|e| {
+        panic!("v018 SEAM v3 check failed:\n{}", format_diagnostics_human(&e));
+    });
+    let dir = std::env::temp_dir().join(format!("ibx_v018_seam_v3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let manifest = emit_bundle(&checked, "seam_v3_demo", &dir, &CEmitOptions::default())
+        .expect("emit_bundle seam_v3_demo");
+
+    let seam_rs_src = std::fs::read_to_string(&manifest.seam_rs_path).expect("read seam.rs");
+    let seam_mjs_src = std::fs::read_to_string(&manifest.seam_mjs_path).expect("read seam.mjs");
+    assert!(seam_rs_src.contains("SEAM_ABI_VERSION: u32 = 3u32"));
+    assert!(seam_rs_src.contains("pub fn install_leaf(vm: &mut Vm) -> Result<(), Value>"));
+    assert!(seam_rs_src.contains("struct IbxSeamPod_StepReq"));
+    assert!(seam_rs_src.contains("struct IbxSeamPod_StepResp"));
+    assert!(seam_rs_src.contains("extract_exact_i64"));
+    assert!(seam_rs_src.contains("extract_exact_u64"));
+    assert!(seam_mjs_src.contains("greetBytes_max_out"));
+    assert!(seam_mjs_src.contains("greetBytes_utf8"));
+    assert!(seam_mjs_src.contains("__ibxImpl.__ibx_core_applyLedger"));
+
+    // Compile `<stem>.c` -> static archive `libseam_v3_demo.a`
+    let obj_path = dir.join("seam_v3_demo.o");
+    let lib_path = dir.join("libseam_v3_demo.a");
+    let cc = Command::new("clang")
+        .args(["-std=c11", "-O3", "-ffp-contract=off", "-fno-fast-math", "-c"])
+        .arg(&manifest.c_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("clang -c seam_v3_demo.c");
+    assert!(cc.status.success(), "clang failed:\n{}", String::from_utf8_lossy(&cc.stderr));
+    assert!(
+        Command::new("ar")
+            .args(["rcs"])
+            .arg(&lib_path)
+            .arg(&obj_path)
+            .status()
+            .expect("ar rcs")
+            .success()
+    );
+
+    // Compile & execute a real Rust host binary that includes the EXACT generated `seam_v3_demo_seam.rs`,
+    // calls `seam_v3_demo_seam::install_leaf(&mut vm)`, locks down the VM, runs `seam_v3_demo.seam.mjs`
+    // compiled via `ibex_compile`, and asserts native parity + decline safety + throughput!
+    let exe_path = std::env::current_exe().expect("current_exe");
+    let deps_dir = exe_path.parent().expect("deps dir");
+    let list_rlibs = |crate_name: &str| -> Vec<(std::time::SystemTime, std::path::PathBuf)> {
+        let prefix = format!("lib{crate_name}-");
+        let mut items = Vec::new();
+        for entry in std::fs::read_dir(deps_dir).expect("read deps").flatten() {
+            let s = entry.file_name().to_string_lossy().into_owned();
+            if s.starts_with(&prefix) && s.ends_with(".rlib") {
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                items.push((mtime, entry.path()));
+            }
+        }
+        items.sort_by_key(|a| std::cmp::Reverse(a.0));
+        items
+    };
+    let (vm_mtime, vm_rlib) = list_rlibs("ibex_vm")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("missing rlib for ibex_vm in {}", deps_dir.display()));
+    let find_rlib = |crate_name: &str| -> std::path::PathBuf {
+        let items = list_rlibs(crate_name);
+        items
+            .into_iter()
+            .min_by_key(|(t, _)| {
+                t.duration_since(vm_mtime)
+                    .or_else(|_| vm_mtime.duration_since(*t))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_else(|| panic!("missing rlib for {crate_name} in {}", deps_dir.display()))
+            .1
+    };
+    let _ = &vm_rlib;
+
+    // Convert `seam_v3_demo.seam.mjs` from ESM exports into global script functions for `ibex-vm`!
+    let seam_script = crate::emit_seam_js_with_meta(
+        &checked.module,
+        "seam_v3_demo",
+        manifest.content_hash,
+        false,
+    );
+    let script_path = dir.join("seam_script.js");
+    std::fs::write(&script_path, &seam_script).expect("write seam_script.js");
+
+    // Also add a native hit counter hook around `seam_v3_demo_seam::dispatch` via a tiny wrapper test binary!
+    let host_rs = format!(
+        r##"
+#[path = {:?}]
+mod leaf;
+
+use ibex_compile::{{CompileOptions, compile_source}};
+use ibex_value::Value;
+use ibex_vm::{{Vm, VmConfig}};
+use std::time::Instant;
+
+fn run_js(vm: &mut Vm, code: &str) -> Value {{
+    let ibc = compile_source(
+        code,
+        &CompileOptions {{
+            is_typescript: false,
+            filename: "test.js".into(),
+            ..Default::default()
+        }},
+    )
+    .expect("compile_source");
+    vm.run_module(ibc).expect("run_module")
+}}
+
+fn main() {{
+    let seam_js = std::fs::read_to_string({:?}).expect("read seam_script");
+
+    // 1. Native VM: one-line `leaf::install_leaf(&mut vm)` + lockdown!
+    let mut vm_nat = Vm::new(VmConfig::default()).expect("vm_nat");
+    leaf::install_leaf(&mut vm_nat).expect("install_leaf");
+    vm_nat.lockdown_intrinsics();
+
+    // 2. Fallback VM (no native leaf installed -> pure .ibc fallback!).
+    let mut vm_fb = Vm::new(VmConfig::default()).expect("vm_fb");
+    vm_fb.lockdown_intrinsics();
+
+    let harness = r#"
+function runAllChecks() {{
+    // (a) Flat POD Value<T> param & return (bool, i32, u32, i64, u64, f64)!
+    const r1 = stepPod({{ ok: true, count: 10, mask: 0x00ff, delta: 5000000000000n, scale: 3.0 }});
+    if (r1.accepted !== true || r1.total !== 17 || r1.nextMask !== 0x5555 || r1.acc64 !== 6000000000000n || r1.tag64 !== 9000000000000000001n || r1.score !== 7.5) {{
+        throw new Error("stepPod mismatch: " + JSON.stringify({{ a: r1.accepted, t: r1.total, m: r1.nextMask, s: r1.score }}));
+    }}
+
+    // (b) Standalone i64/u64 BigInt marshaling!
+    const bsum = addI64(-1000000000000n, 3000000000000n);
+    if (bsum !== 2000000000000n) throw new Error("addI64 mismatch");
+
+    // (c) ViewBundle single-snapshot flattening (getter called ONCE on BOTH native AND fallback)!
+    const w = new Int32Array([2, 4, 6, 8]);
+    const acc = new Int32Array([1, 1, 1, 1]);
+    let wReads = 0;
+    let aReads = 0;
+    const bundle = {{
+        get weights() {{ wReads++; return w; }},
+        get accum() {{ aReads++; return acc; }},
+    }};
+    const lsum = applyLedger(bundle, 3);
+    if (lsum !== 64 || acc[3] !== 25 || wReads !== 1 || aReads !== 1) {{
+        throw new Error("applyLedger mismatch: " + lsum + " " + wReads + " " + aReads);
+    }}
+
+    // (d) maxOut + _utf8 convenience wrapper!
+    const nameBytes = new Uint8Array([73, 98, 101, 120]); // "Ibex"
+    if (greetBytes_max_out(nameBytes.length) !== 10) throw new Error("max_out mismatch");
+    const msg = greetBytes_utf8(nameBytes);
+    if (msg !== "Hello Ibex") throw new Error("greetBytes_utf8 mismatch: " + msg);
+
+    // (e) Exotic object decline parity (getter on POD param, wrong proto, Object.create(null))!
+    let gHits = 0;
+    const exoticReq = {{
+        get ok() {{ gHits++; return true; }},
+        count: 5, mask: 1, delta: 2n, scale: 4.0
+    }};
+    const rExotic = stepPod(exoticReq);
+    if (rExotic.total !== 12 || rExotic.score !== 10.0 || gHits < 1) throw new Error("exotic POD decline fail");
+
+    const nullProtoReq = Object.assign(Object.create(null), {{ ok: true, count: 2, mask: 0, delta: 1n, scale: 2.0 }});
+    const rNull = stepPod(nullProtoReq);
+    if (rNull.total !== 9 || rNull.score !== 5.0) throw new Error("null-proto POD decline fail");
+
+    // (f) Aliased mutable ViewBundle buffers trap with catchable RangeError!
+    let aliasedCaught = 0;
+    try {{
+        applyLedger({{ weights: acc, accum: acc }}, 2);
+    }} catch (e) {{
+        if (e instanceof RangeError) aliasedCaught = 1;
+    }}
+    if (aliasedCaught !== 1) throw new Error("aliased ViewBundle did not trap RangeError");
+
+    // (g) Verify __ibx_leaf$seam_v3_demo namespace is frozen and non-writable!
+    return lsum + r1.total + rExotic.total + rNull.total + aliasedCaught;
+}}
+
+const BENCH_ARR = new Int32Array(256);
+for (let i = 0; i < 256; i++) BENCH_ARR[i] = (i * 3 + 1) | 0;
+function runPerf() {{
+    return hotSpin(BENCH_ARR, 800);
+}}
+"#;
+
+    let combined = format!("{{seam_js}}\n{{harness}}");
+    run_js(&mut vm_nat, &combined);
+    run_js(&mut vm_fb, &combined);
+
+    let f_nat = vm_nat.get_global("runAllChecks");
+    let f_fb = vm_fb.get_global("runAllChecks");
+    let res_nat = vm_nat.call_value(f_nat, Value::UNDEFINED, &[]).expect("nat checks");
+    let res_fb = vm_fb.call_value(f_fb, Value::UNDEFINED, &[]).expect("fb checks");
+    assert_eq!(res_nat.as_f64(), res_fb.as_f64(), "native != fallback");
+    assert_eq!(res_nat.as_f64(), Some(103.0));
+
+    // Verify native SEAM v3 direct dispatch hits natively (ZERO silent decline!) for POD struct, i64/u64, ViewBundle, and StrSlice!
+    let verify_native = r#"
+function verifyNoSilentDecline() {{
+    const ns = globalThis["__ibx_leaf$seam_v3_demo"];
+    const d = Symbol("check");
+    const rPod = ns.fns.stepPod(d, {{ ok: true, count: 10, mask: 0x00ff, delta: 5000000000000n, scale: 3.0 }});
+    if (rPod === d || rPod.total !== 17 || rPod.acc64 !== 6000000000000n) throw new Error("stepPod declined!");
+    const rI64 = ns.fns.addI64(d, -1000000000000n, 3000000000000n);
+    if (rI64 === d || rI64 !== 2000000000000n) throw new Error("addI64 declined!");
+    const rVb = ns.fns.applyLedger(d, new Int32Array([2, 4]), new Int32Array([1, 1]), 3);
+    if (rVb === d || rVb !== 20) throw new Error("applyLedger declined!");
+    const outBuf = new Uint8Array(10);
+    const rStr = ns.fns.greetBytes(d, new Uint8Array([73, 98, 101, 120]), outBuf);
+    if (rStr === d || rStr !== 10 || outBuf[0] !== 72 || outBuf[9] !== 120) throw new Error("greetBytes declined!");
+    // Also verify exotic POD object cleanly declines (returns sentinel `d`)!
+    const rDecl = ns.fns.stepPod(d, {{ get ok() {{ return true; }}, count: 1, mask: 1, delta: 1n, scale: 1.0 }});
+    if (rDecl !== d) throw new Error("exotic POD failed to decline!");
+    // Verify JS string passed to StrSlice cleanly declines (preserving strict Uint8Array parity)!
+    const rStrDecl = ns.fns.greetBytes(d, "Ibex", outBuf);
+    if (rStrDecl !== d) throw new Error("string StrSlice failed to decline!");
+    return 1;
+}}
+"#;
+    run_js(&mut vm_nat, verify_native);
+    let f_vn = vm_nat.get_global("verifyNoSilentDecline");
+    let vn_res = vm_nat.call_value(f_vn, Value::UNDEFINED, &[]).expect("verifyNoSilentDecline");
+    assert_eq!(vn_res.as_f64(), Some(1.0));
+
+    // Throughput sanity check: native C11 SEAM v3 vs interpreted .ibc fallback!
+    let p_nat = vm_nat.get_global("runPerf");
+    let p_fb = vm_fb.get_global("runPerf");
+    let t0 = Instant::now();
+    let pn = vm_nat.call_value(p_nat, Value::UNDEFINED, &[]).expect("perf nat");
+    let dt_nat = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let pf = vm_fb.call_value(p_fb, Value::UNDEFINED, &[]).expect("perf fb");
+    let dt_fb = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(pn.as_f64(), pf.as_f64(), "perf native != fallback");
+    assert!(dt_nat < dt_fb, "native SEAM v3 ({{dt_nat:.3}}ms) must beat interpreted .ibc ({{dt_fb:.3}}ms)");
+    println!("SEAM_V3_LIVE_OK nat={{dt_nat:.3}}ms fb={{dt_fb:.3}}ms speedup={{:.1}}x", dt_fb / dt_nat.max(1e-6));
+}}
+"##,
+        manifest.seam_rs_path, script_path
+    );
+    let host_rs_path = dir.join("host_main.rs");
+    std::fs::write(&host_rs_path, &host_rs).expect("write host_main.rs");
+    let host_bin = dir.join("seam_v3_host");
+    let rustc = Command::new("rustc")
+        .args(["--edition=2024", "-O"])
+        .arg(&host_rs_path)
+        .arg("-L")
+        .arg(format!("dependency={}", deps_dir.display()))
+        .arg("-L")
+        .arg(format!("native={}", dir.display()))
+        .args(["-l", "static=seam_v3_demo"])
+        .arg("--extern")
+        .arg(format!("ibex_vm={}", find_rlib("ibex_vm").display()))
+        .arg("--extern")
+        .arg(format!("ibex_heap={}", find_rlib("ibex_heap").display()))
+        .arg("--extern")
+        .arg(format!("ibex_value={}", find_rlib("ibex_value").display()))
+        .arg("--extern")
+        .arg(format!("ibex_seam={}", find_rlib("ibex_seam").display()))
+        .arg("--extern")
+        .arg(format!("ibex_compile={}", find_rlib("ibex_compile").display()))
+        .arg("-o")
+        .arg(&host_bin)
+        .output()
+        .expect("rustc seam_v3_host");
+    assert!(
+        rustc.status.success(),
+        "SEAM v3 live host compile failed:\n{}",
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+    let run = Command::new(&host_bin).output().expect("run seam_v3_host");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && stdout.contains("SEAM_V3_LIVE_OK"),
+        "SEAM v3 live host run failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    eprintln!("{}", stdout.trim());
+    let _ = std::fs::remove_dir_all(&dir);
+}

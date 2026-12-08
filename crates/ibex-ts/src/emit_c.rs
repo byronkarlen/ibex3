@@ -343,6 +343,7 @@ fn emit_fn_prototypes(
             is_synthetic_cb: false,
             is_comptime_only: false,
             max_out_specs: Vec::new(),
+            bundle_params: Vec::new(),
             source_template_sym: None,
             span: 0,
         };

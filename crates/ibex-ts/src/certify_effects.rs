@@ -122,6 +122,16 @@ impl<'a> AliasScanCtx<'a> {
                         aliased = true;
                     }
                 }
+                BufRoot::ArenaSlice { parent, slice_lid, .. } => {
+                    if let crate::certify_alias::ArenaParent::Param(p) = parent
+                        && let Some(p_idx) = self.func.params.iter().position(|&x| x == p)
+                    {
+                        self.written_params[p_idx] = true;
+                    }
+                    if direct_local != Some(slice_lid) && !is_single_subview {
+                        aliased = true;
+                    }
+                }
                 BufRoot::ConstGlobal(_) | BufRoot::ConstTable => {
                     if !rs.readonly {
                         self.alias_write_spans.push((span, "IBX1040"));
@@ -149,7 +159,7 @@ impl<'a> AliasScanCtx<'a> {
                 for (arg_idx, a) in args.iter().enumerate() {
                     let rs = expr_buf_roots(a, self.func, self.global_roots, self.roots, self.mutated, self.ret_summaries);
                     for &r in &rs.roots {
-                        if let BufRoot::Param(p) = r
+                        if let BufRoot::Param(p) | BufRoot::ArenaSlice { parent: crate::certify_alias::ArenaParent::Param(p), .. } = r
                             && let Some(p_idx) = self.func.params.iter().position(|&x| x == p)
                         {
                             self.param_forwards.push((p_idx, *callee, arg_idx));

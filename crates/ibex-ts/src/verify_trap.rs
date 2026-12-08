@@ -1003,8 +1003,16 @@ fn is_param_buf(e: &Expr, func: &Function, fn_roots: &BTreeMap<LocalId, BufRoot>
                 return d.param_mode != ParamMode::In;
             }
             match fn_roots.get(l) {
-                Some(BufRoot::Fresh(_) | BufRoot::ConstTable | BufRoot::ConstGlobal(_)) => false,
-                Some(BufRoot::Param(p)) => func.locals[p.0 as usize].param_mode != ParamMode::In,
+                Some(
+                    BufRoot::Fresh(_)
+                    | BufRoot::ConstTable
+                    | BufRoot::ConstGlobal(_)
+                    | BufRoot::ArenaSlice { parent: crate::certify_alias::ArenaParent::Fresh(_), .. },
+                ) => false,
+                Some(
+                    BufRoot::Param(p)
+                    | BufRoot::ArenaSlice { parent: crate::certify_alias::ArenaParent::Param(p), .. },
+                ) => func.locals[p.0 as usize].param_mode != ParamMode::In,
                 Some(BufRoot::MutGlobal(_)) | None => true,
             }
         }

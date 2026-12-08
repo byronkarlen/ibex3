@@ -363,6 +363,26 @@ impl Checker {
                         );
                         Ty::Error
                     }
+                    "ViewBundle" => {
+                        self.diags.error(
+                            "IBX1160",
+                            r.span.start,
+                            "`ViewBundle<T>` cannot be used as a return type, struct field, or standalone value type",
+                            "`ViewBundle<T>` is a non-escaping compile-time buffer group allowed only in `type` aliases, function parameters, and `const` bindings (`LLP 0020.021 §2.2`).",
+                            "Declare `type MyBundle = ViewBundle<{ ... }>` and pass it as a function parameter.",
+                        );
+                        Ty::Error
+                    }
+                    "U8Arena" | "I32Arena" | "U32Arena" | "F64Arena" => {
+                        self.diags.error(
+                            "IBX1162",
+                            r.span.start,
+                            format!("`{name}` arena handle cannot escape into parameters, fields, or return types"),
+                            "Typed `BumpArena` handles are non-escaping local cursor bindings (`LLP 0020.021 §3.3`).",
+                            "Pass the underlying scratch `TypedArray` (or `ViewBundle`) and call `open*Arena(...)` inside the function.",
+                        );
+                        Ty::Error
+                    }
                     "ParseF64Result" => Ty::Struct(self.ensure_parse_f64_result_struct()),
                     "ValueArray" | "SlabView" => {
                         let Some(arg) = r.type_arguments.as_ref().and_then(|a| a.params.first()) else {
@@ -436,6 +456,16 @@ impl Checker {
                             }
                             if let Some(&aliased) = self.type_aliases.get(&sym) {
                                 return aliased;
+                            }
+                            if self.view_bundles.contains_key(&sym) {
+                                self.diags.error(
+                                    "IBX1160",
+                                    r.span.start,
+                                    format!("`ViewBundle` `{name}` cannot be used as a return type, struct field, global, or element type"),
+                                    "`ViewBundle<T>` values are non-escaping compile-time buffer groups (`LLP 0020.021 §2.2`).",
+                                    format!("Use `{name}` only as a function parameter or `const` local bundle binding."),
+                                );
+                                return Ty::Error;
                             }
                         }
                         self.diags.error(

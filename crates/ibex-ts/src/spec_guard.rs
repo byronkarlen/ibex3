@@ -99,6 +99,7 @@ pub(crate) fn snapshot_template_spec(
     if let Some(b) = f.ret_brand {
         let _ = write!(sig, "@{}", module.interner.resolve(b));
     }
+    crate::emit_view_bundle::append_bundle_lock_sig(f, &mut sig);
     let facets = req_facets_list(f.req);
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
@@ -184,6 +185,7 @@ impl ModuleTheoremLock {
             if let Some(b) = f.ret_brand {
                 let _ = write!(sig, "@{}", checked.module.interner.resolve(b));
             }
+            crate::emit_view_bundle::append_bundle_lock_sig(f, &mut sig);
 
             let facets = req_facets_list(f.req);
             let mut requires = Vec::new();
@@ -511,6 +513,7 @@ fn req_facets_list(r: CertReq) -> Vec<String> {
         (r.no_vm_boundary, "no-vm-boundary"),
         (r.no_mutable_global, "no-mutable-global"),
         (r.total, "total"),
+        (r.step_bounded, "step-bounded"),
         (r.pure, "pure"),
         (r.bit_exact, "bit-exact"),
         (r.trap_atomic, "trap-atomic"),

@@ -60,36 +60,55 @@ impl Checker {
             );
             return;
         }
-        let Some(Expression::Identifier(out_id)) = c.arguments[0].as_expression() else {
-            self.diags.error(
-                "IBX1153",
-                c.arguments[0].span().start,
-                "`maxOut` first argument must be a writable `Uint8Array` parameter identifier",
-                "`maxOut` binds an output buffer parameter's required length for FFI sizing helpers.",
-                "Pass the `Out<Uint8Array>` or `InOut<Uint8Array>` parameter name directly.",
-            );
-            return;
-        };
-        let out_name = out_id.name.as_str().to_owned();
-        let Some(out_sym) = self.interner.get(&out_name) else {
-            self.diags.error(
-                "IBX1153",
-                out_id.span.start,
-                format!("Unknown buffer parameter `{out_name}` in `maxOut`"),
-                "`maxOut` first argument must be a parameter of this function.",
-                "Pass a writable `Uint8Array` parameter.",
-            );
-            return;
-        };
-        let Some(out_lid) = ctx.lookup(out_sym) else {
-            self.diags.error(
-                "IBX1153",
-                out_id.span.start,
-                format!("`{out_name}` in `maxOut` is not a function parameter"),
-                "`maxOut` first argument must be a parameter of this function.",
-                "Pass a writable `Uint8Array` parameter.",
-            );
-            return;
+        let (out_lid, out_name, out_span) = match c.arguments[0].as_expression() {
+            Some(Expression::Identifier(out_id)) => {
+                let nm = out_id.name.as_str().to_owned();
+                let Some(out_sym) = self.interner.get(&nm) else {
+                    self.diags.error(
+                        "IBX1153",
+                        out_id.span.start,
+                        format!("Unknown buffer parameter `{nm}` in `maxOut`"),
+                        "`maxOut` first argument must be a parameter of this function.",
+                        "Pass a writable `Uint8Array` parameter.",
+                    );
+                    return;
+                };
+                let Some(lid) = ctx.lookup(out_sym) else {
+                    self.diags.error(
+                        "IBX1153",
+                        out_id.span.start,
+                        format!("`{nm}` in `maxOut` is not a function parameter"),
+                        "`maxOut` first argument must be a parameter of this function.",
+                        "Pass a writable `Uint8Array` parameter.",
+                    );
+                    return;
+                };
+                (lid, nm, out_id.span.start)
+            }
+            Some(Expression::StaticMemberExpression(m)) => {
+                let Some(Expr { kind: ExprKind::Local(lid), .. }) = self.try_resolve_bundle_member_expr(m, ctx) else {
+                    self.diags.error(
+                        "IBX1153",
+                        m.span.start,
+                        "`maxOut` first argument must be a writable `Uint8Array` parameter or `ViewBundle` field",
+                        "`maxOut` binds an output buffer parameter's required length for FFI sizing helpers.",
+                        "Pass the `Out<Uint8Array>` parameter or `bundle.out` field directly.",
+                    );
+                    return;
+                };
+                let nm = ctx.local(lid).name.clone();
+                (lid, nm, m.span.start)
+            }
+            _ => {
+                self.diags.error(
+                    "IBX1153",
+                    c.arguments[0].span().start,
+                    "`maxOut` first argument must be a writable `Uint8Array` parameter identifier",
+                    "`maxOut` binds an output buffer parameter's required length for FFI sizing helpers.",
+                    "Pass the `Out<Uint8Array>` or `InOut<Uint8Array>` parameter name directly.",
+                );
+                return;
+            }
         };
         let out_decl = &ctx.locals[out_lid.0 as usize];
         if !out_decl.is_param
@@ -98,7 +117,7 @@ impl Checker {
         {
             self.diags.error(
                 "IBX1153",
-                out_id.span.start,
+                out_span,
                 format!("`maxOut` target `{out_name}` must be an `Out<Uint8Array>` or `InOut<Uint8Array>` parameter"),
                 "Output capacity sizing applies only to writable byte-buffer parameters (`LLP 0020.019 §3.3`).",
                 format!("Declare `{out_name}: Out<Uint8Array>` or `InOut<Uint8Array>`."),
@@ -176,11 +195,11 @@ impl Checker {
 
         let len_raw = Expr::unbranded(
             Ty::I32,
-            out_id.span.start,
+            out_span,
             ExprKind::LengthGet {
                 buf: Box::new(Expr::unbranded(
                     Ty::TypedArray(TaKind::U8),
-                    out_id.span.start,
+                    out_span,
                     ExprKind::Local(out_lid),
                 )),
             },
@@ -190,7 +209,7 @@ impl Checker {
         } else {
             Expr::unbranded(
                 bound_expr.ty,
-                out_id.span.start,
+                out_span,
                 ExprKind::Cast {
                     to: bound_expr.ty,
                     arg: Box::new(len_raw),
@@ -1211,6 +1230,7 @@ pub(crate) fn apply_cert_token(req: &mut CertReq, tok: &str) -> bool {
             req.no_io = true;
             req.total = true;
         }
+        "step-bounded" => req.step_bounded = true,
         _ => {
             if let Some(inner) = tok
                 .strip_prefix("max-stack(")

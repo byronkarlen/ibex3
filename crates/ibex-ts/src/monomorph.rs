@@ -289,6 +289,7 @@ impl<'a> RewriteCtx<'a> {
                             range: cm.range,
                             brand: cm.brand,
                             is_capture: true,
+                            arena_origin: None,
                         });
                         concrete_params.push(lid);
                         cap_lids.push(lid);

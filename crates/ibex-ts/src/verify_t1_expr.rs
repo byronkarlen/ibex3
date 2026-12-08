@@ -753,6 +753,32 @@ impl<'a> FnVerifier<'a> {
                             "subarray slice",
                             &reason,
                         );
+                    } else if let Some((reason, cert)) =
+                        crate::verify_farkas_buf::prove_farkas_subarray_bounds(
+                            &self.facts,
+                            state,
+                            base,
+                            start,
+                            end,
+                            self.vmap,
+                        )
+                    {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation(
+                            "subarray-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "subarray slice",
+                            &seed,
+                        );
                     } else {
                         self.push_obligation(
                             "subarray-bounds",
