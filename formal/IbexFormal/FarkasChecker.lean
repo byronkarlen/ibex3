@@ -10,8 +10,6 @@
   @ref LLP 0020.005#5-multi-tier-proof-architecture--tcb-closure — Lean 4 proof-carrying certificate checker
 -/
 
-import Std.Tactic.BVDecide
-
 namespace IbexFormal.Farkas
 
 /-- Sparse linear inequality `∑ (c * env v) ≤ rhs`. -/
@@ -281,7 +279,24 @@ theorem tnum_and_sound (a b va ma vb mb : UInt32)
     let v := va &&& vb
     let mu := ((va ||| ma) &&& (vb ||| mb)) &&& ~~~v
     ((a &&& b) &&& ~~~mu) = v := by
-  bv_decide
+  dsimp only
+  apply UInt32.eq_of_toBitVec_eq
+  ext i hi
+  have ha' := congrArg (fun x => x.toBitVec[i]) ha
+  have hb' := congrArg (fun x => x.toBitVec[i]) hb
+  have hia := congrArg (fun x => x.toBitVec[i]) hinv_a
+  have hib := congrArg (fun x => x.toBitVec[i]) hinv_b
+  simp only [UInt32.toBitVec_and, UInt32.toBitVec_or, UInt32.toBitVec_not,
+    BitVec.getElem_and, BitVec.getElem_or, BitVec.getElem_not,
+    UInt32.toBitVec_ofNat, BitVec.getElem_zero] at ha' hb' hia hib ⊢
+  revert ha' hb' hia hib
+  generalize a.toBitVec[i] = ba
+  generalize b.toBitVec[i] = bb
+  generalize va.toBitVec[i] = bva
+  generalize ma.toBitVec[i] = bma
+  generalize vb.toBitVec[i] = bvb
+  generalize mb.toBitVec[i] = bmb
+  cases ba <;> cases bb <;> cases bva <;> cases bma <;> cases bvb <;> cases bmb <;> decide
 
 /-- **Write-Discipline Conservation (`@ibx:only(bal, transfer)`):**
     Debiting `amt` from `bal[i]` and crediting `amt` to `bal[j]` preserves total mathematical sum! -/

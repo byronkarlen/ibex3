@@ -1,11 +1,13 @@
 /-
-  Automated Lean 4 axiom audit for ibex3 (LLP 0002 / LLP 0015).
+  Automated Lean 4 axiom audit for ibex3 (LLP 0002 / LLP 0015 / LLP 0015.001).
   Run via `cd formal && lake env lean CheckAxioms.lean`.
-  Output must contain ZERO `sorryAx` and ZERO custom axioms (only Lean standard
-  axioms `propext`, `Classical.choice`, `Quot.sound`, `Lean.ofReduceBool`,
-  `Lean.trustCompiler`).
+  Output must contain ZERO `sorryAx`, ZERO native/compiler-trust axioms
+  (`bv_decide`, `native_decide`, `Lean.ofReduceBool`, `Lean.trustCompiler`),
+  and ZERO custom axioms — strictly Lean's three standard kernel axioms
+  (`propext`, `Classical.choice`, `Quot.sound`) only.
 
   @ref LLP 0015#6-phased-execution-plan — Lean 4 axiom audit
+  @ref LLP 0015.001#2-settled-scope-1b--bounded-repair--tcb-shrink-100150-loc — pure 3-axiom boundary
 -/
 
 import IbexFormal

@@ -5,7 +5,7 @@
 //! Zero runtime dependencies: under normal `rustc` builds `cfg(verus_keep_ghost)` is
 //! unset and every `verus_spec` attribute evaporates, leaving pure `#[inline(always)]`
 //! Rust. Under `verus`, the exact same compiled function bodies are verified directly
-//! against their contracts with zero mirror duplication and zero `assume`/`external_body`.
+//! against their contracts with zero mirror duplication and zero trust waivers.
 //!
 //! @ref LLP 0015#41-t1b-in-cage-attacker-sandbox-model-primary-host-boundary — single-source EPT core
 //! @ref LLP 0007.001#12-design-fail-closed-ept_kind_buffer_ro--strict-read-only-buffers — fail-closed read-only buffer kind

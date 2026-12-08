@@ -38,6 +38,12 @@
       "unsat_theorems": 5,
       "expected_theorems": 5
     },
+    "z3_qf_bv": {
+      "status": "passed",
+      "file": "formal/z3/ibex_ts_arith.smt2",
+      "unsat_theorems": 8,
+      "expected_theorems": 8
+    },
     "verus": {
       "status": "passed",
       "entry": "formal/verus/lib.rs",

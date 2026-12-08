@@ -6,7 +6,7 @@
 //! Zero runtime dependencies: under normal `rustc` builds `cfg(verus_keep_ghost)` is unset
 //! and every `verus_spec` evaporates into pure `#[inline(always)]` Rust. Under `verus`,
 //! the exact same compiled function bodies are verified directly with zero mirror copies
-//! and zero `assume`/`external_body`.
+//! and zero trust waivers.
 //!
 //! @ref LLP 0015#6-phased-execution-plan — single-source PackagePolicy core
 //! @ref LLP 0013#5-concrete-ibex3-gaps-closed-under-this-rfc — relative-path package confinement

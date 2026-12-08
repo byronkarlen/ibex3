@@ -2,7 +2,7 @@
 //!
 //! Single-source types, constants, and transition/authorization functions are shared directly
 //! between production `ibex-vm` and the Verus proof suite (`formal/verus/cap_table_proofs.rs`)
-//! via `#[path]`, with zero Cargo dependencies and zero `assume`/`external_body`.
+//! via `#[path]`, with zero Cargo dependencies and zero trust waivers.
 //!
 //! @ref LLP 0006.005#3-unforgeable-attenuated-revocable-hostcap--generational-captable — generational CapTable core
 //! @ref LLP 0015#6-phased-execution-plan — single-source Verus CapTableCore state machine

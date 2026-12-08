@@ -5,7 +5,7 @@
 //! Zero runtime dependencies: under normal `rustc` builds `cfg(verus_keep_ghost)` is unset
 //! and every `verus_spec` evaporates into pure `#[inline(always)] pub const fn` Rust. Under
 //! `verus`, the exact same compiled function bodies are verified directly against their
-//! bit-level specifications with zero mirror copies and zero `assume`/`external_body`.
+//! bit-level specifications with zero mirror copies and zero trust waivers.
 //!
 //! @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — single-source value bit layout
 //! @ref LLP 0015#6-phased-execution-plan — Verus ibex-value single-source core

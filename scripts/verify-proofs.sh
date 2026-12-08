@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Offline-reproducible formal proof verifier & VERIFICATION.json generator for ibex3 (LLP 0015).
+# Offline-reproducible formal proof verifier & VERIFICATION.json generator for ibex3 (LLP 0015 / LLP 0015.001).
 #
 # Runs completely offline (zero network access):
-#   1. Lean 4 (`lake build` + `CheckAxioms.lean` strict axiom allowlist, 0 `sorryAx`)
-#   2. Z3 QF_FPBV IEEE-754 Float64 bit-vector proof (`formal/z3/ieee754_value.smt2`)
-#   3. Verus comment-stripped zero-cheat audit + `verus formal/verus/lib.rs` (>= 270 verified)
-#   4. CBMC bounded model checking directly over `crates/ibex-vm/src/dispatch_abi.h` (`scripts/verify-cbmc.sh`)
+#   1. Lean 4 (`lake build` + `CheckAxioms.lean` strict 3-axiom allowlist: propext, Classical.choice, Quot.sound)
+#   2. Z3 SMT-LIB2 proofs + per-block non-vacuity (`ieee754_value.smt2` QF_FPBV + `ibex_ts_arith.smt2` QF_BV)
+#   3. Verus default-deny zero-waiver audit (recursive `formal/verus/` + 5 shared cores) + `verus formal/verus/lib.rs`
+#   4. CBMC literal-vacuity audit + bounded model checking directly over `crates/ibex-vm/src/dispatch_abi.h`
 #   5. Emits `VERIFICATION.json` with measured counts, exact Git SHA, prover versions, and binary hash
 #      (refuses writing on dirty working tree unless `--allow-dirty` is passed; pass `--no-write` to skip writing).
 #
 # @ref LLP 0015#44-offline-reproducible-toolchain-phase-0-verus-spike--honest-tcbmd — offline verify-proofs.sh
+# @ref LLP 0015.001#2-settled-scope-1b--bounded-repair--tcb-shrink-100150-loc — hardened audit & ibex_ts_arith Z3 coverage
 
 set -euo pipefail
 
@@ -19,8 +20,9 @@ cd "$ROOT"
 WRITE_JSON=1
 ALLOW_DIRTY=0
 CHECK_LEDGER=0
-MIN_VERUS_OBLIGATIONS=270
-MIN_CBMC_PROOFS=10
+MIN_LEAN_THEOREMS=42
+MIN_VERUS_OBLIGATIONS=285
+MIN_CBMC_PROOFS=11
 
 for arg in "$@"; do
     case "$arg" in
@@ -32,7 +34,7 @@ for arg in "$@"; do
 done
 
 # Discover local offline prover binaries without requiring custom shell rc files.
-export PATH="$HOME/.elan/bin:$HOME/.local/share/verus/verus-arm64-macos:$HOME/.local/share/verus/verus-x86-linux:$PATH"
+export PATH="$HOME/.elan/bin:$HOME/.local/share/verus/verus-arm64-macos:$HOME/.local/share/verus/verus-x86-linux:/opt/homebrew/bin:$PATH"
 
 LAKE_BIN="${LAKE_BIN:-$(command -v lake || true)}"
 VERUS_BIN="${VERUS_BIN:-$(command -v verus || true)}"
@@ -66,7 +68,7 @@ echo "[verify-proofs] Verus : $VERUS_VERSION"
 echo "[verify-proofs] Z3    : $Z3_VERSION"
 echo "[verify-proofs] CBMC  : $CBMC_VERSION"
 
-# 1. Lean 4 build + mechanical #print axioms audit (strict allowlist, 0 sorryAx, 0 custom axioms).
+# 1. Lean 4 build + mechanical #print axioms audit (strict 3-axiom allowlist, 0 sorryAx, 0 native/custom axioms).
 echo ""
 echo "[verify-proofs] (1/4) Running Lean 4 lake build + CheckAxioms.lean..."
 (cd "$ROOT/formal" && "$LAKE_BIN" build)
@@ -79,29 +81,22 @@ if [ "$LEAN_SORRY_COUNT" -ne 0 ] || [ "$LEAN_UNEXPECTED_AXIOMS" -ne 0 ]; then
     echo "[verify-proofs] FAIL: Lean audit found sorry=$LEAN_SORRY_COUNT unexpected=$LEAN_UNEXPECTED_AXIOMS" >&2
     exit 1
 fi
-if [ "$LEAN_THEOREM_COUNT" -lt 20 ]; then
-    echo "[verify-proofs] FAIL: expected >= 20 audited Lean 4 theorems, got $LEAN_THEOREM_COUNT" >&2
+if [ "$LEAN_THEOREM_COUNT" -lt "$MIN_LEAN_THEOREMS" ]; then
+    echo "[verify-proofs] FAIL: expected >= $MIN_LEAN_THEOREMS audited Lean 4 theorems, got $LEAN_THEOREM_COUNT" >&2
     exit 1
 fi
 echo "[verify-proofs] PASS: Lean 4 ($LEAN_THEOREM_COUNT audited headline theorems, $LEAN_SORRY_COUNT sorryAx, $LEAN_UNEXPECTED_AXIOMS unexpected axioms)"
 
-# 2. Z3 QF_FPBV IEEE-754 Float64 bit-vector proof.
+# 2. Z3 SMT-LIB2 proofs + per-block non-vacuity checks (ieee754_value.smt2 QF_FPBV + ibex_ts_arith.smt2 QF_BV).
 echo ""
-echo "[verify-proofs] (2/4) Running Z3 QF_FPBV IEEE-754 proof (formal/z3/ieee754_value.smt2)..."
-Z3_OUT="$("$Z3_BIN" "$ROOT/formal/z3/ieee754_value.smt2")"
-echo "$Z3_OUT"
-Z3_UNSAT_COUNT="$(echo "$Z3_OUT" | grep -cx 'unsat' || true)"
-Z3_NON_UNSAT="$(echo "$Z3_OUT" | grep -vx 'unsat' || true)"
-if [ "$Z3_UNSAT_COUNT" -ne 5 ] || [ -n "$Z3_NON_UNSAT" ]; then
-    echo "[verify-proofs] FAIL: expected exactly 5 unsat results from Z3, got $Z3_UNSAT_COUNT" >&2
-    exit 1
-fi
-echo "[verify-proofs] PASS: Z3 QF_FPBV ($Z3_UNSAT_COUNT/5 theorems unsat)"
+echo "[verify-proofs] (2/4) Running Z3 proofs + non-vacuity checks (ieee754_value.smt2 & ibex_ts_arith.smt2)..."
+Z3_FPBV_COUNT="$(python3 "$ROOT/scripts/proof_audit.py" z3 "$ROOT/formal/z3/ieee754_value.smt2" "$Z3_BIN" 5)"
+Z3_BV_COUNT="$(python3 "$ROOT/scripts/proof_audit.py" z3 "$ROOT/formal/z3/ibex_ts_arith.smt2" "$Z3_BIN" 8)"
+echo "[verify-proofs] PASS: Z3 QF_FPBV ($Z3_FPBV_COUNT/5 unsat + 5/5 non-vacuous) & QF_BV ($Z3_BV_COUNT/8 unsat + 8/8 non-vacuous)"
 
-# 3. Verus comment-stripped static zero-cheat audit + verification of formal/verus/lib.rs
-#    (auditing both formal/verus/*.rs and all 5 directly-verified shared production cores).
+# 3. Verus default-deny zero-waiver audit (recursive formal/verus/ + 5 shared cores) + Verus verification.
 echo ""
-echo "[verify-proofs] (3/4) Auditing and verifying Verus suite (formal/verus/lib.rs + 5 shared production cores)..."
+echo "[verify-proofs] (3/4) Auditing and verifying Verus suite (formal/verus/ + 5 shared production cores)..."
 SHARED_CORES=(
     "$ROOT/crates/ibex-value/src/value_core.rs"
     "$ROOT/crates/ibex-heap/src/ept_core.rs"
@@ -109,9 +104,9 @@ SHARED_CORES=(
     "$ROOT/crates/ibex-compile/src/package_policy_core.rs"
     "$ROOT/crates/ibex-vm/src/cap_table_core.rs"
 )
-VERUS_CHEAT_COUNT="$(python3 "$ROOT/scripts/proof_audit.py" verus "$ROOT"/formal/verus/*.rs "${SHARED_CORES[@]}")"
+VERUS_CHEAT_COUNT="$(python3 "$ROOT/scripts/proof_audit.py" verus "$ROOT/formal/verus" --cores "${SHARED_CORES[@]}")"
 if [ "$VERUS_CHEAT_COUNT" -ne 0 ]; then
-    echo "[verify-proofs] FAIL: $VERUS_CHEAT_COUNT forbidden cheat construct(s) in formal/verus/" >&2
+    echo "[verify-proofs] FAIL: $VERUS_CHEAT_COUNT forbidden cheat/waiver construct(s) in Verus suite" >&2
     exit 1
 fi
 VERUS_OUT="$("$VERUS_BIN" --triggers-mode silent --crate-type=lib "$ROOT/formal/verus/lib.rs" 2>&1)"
@@ -126,11 +121,16 @@ if [ "$VERUS_ERRORS" -ne 0 ] || [ "$VERUS_VERIFIED" -lt "$MIN_VERUS_OBLIGATIONS"
     echo "[verify-proofs] FAIL: Verus reported verified=$VERUS_VERIFIED (min $MIN_VERUS_OBLIGATIONS), errors=$VERUS_ERRORS" >&2
     exit 1
 fi
-echo "[verify-proofs] PASS: Verus ($VERUS_VERIFIED verified obligations, $VERUS_ERRORS errors, $VERUS_CHEAT_COUNT cheats)"
+echo "[verify-proofs] PASS: Verus ($VERUS_VERIFIED verified obligations, $VERUS_ERRORS errors, $VERUS_CHEAT_COUNT waivers)"
 
-# 4. CBMC bounded model checking directly over unmodified crates/ibex-vm/src/dispatch_abi.h.
+# 4. CBMC literal-vacuity audit + bounded model checking directly over unmodified crates/ibex-vm/src/dispatch_abi.h.
 echo ""
-echo "[verify-proofs] (4/4) Running CBMC C ABI proofs (formal/cbmc/dispatch_abi_proofs.c)..."
+echo "[verify-proofs] (4/4) Auditing and running CBMC C ABI proofs (formal/cbmc/dispatch_abi_proofs.c)..."
+CBMC_CHEAT_COUNT="$(python3 "$ROOT/scripts/proof_audit.py" cbmc "$ROOT/formal/cbmc/dispatch_abi_proofs.c")"
+if [ "$CBMC_CHEAT_COUNT" -ne 0 ]; then
+    echo "[verify-proofs] FAIL: $CBMC_CHEAT_COUNT vacuous __CPROVER_assume construct(s) in dispatch_abi_proofs.c" >&2
+    exit 1
+fi
 CBMC_OUT="$(CBMC_BIN="$CBMC_BIN" "$ROOT/scripts/verify-cbmc.sh")"
 echo "$CBMC_OUT"
 CBMC_PASSED_PROOFS="$(echo "$CBMC_OUT" | sed -nE 's/^\[verify-cbmc\] PASS ([A-Za-z0-9_]+) .*/\1/p')"
@@ -192,8 +192,14 @@ if [ "$WRITE_JSON" -eq 1 ]; then
     "z3_qf_fpbv": {
       "status": "passed",
       "file": "formal/z3/ieee754_value.smt2",
-      "unsat_theorems": $Z3_UNSAT_COUNT,
+      "unsat_theorems": $Z3_FPBV_COUNT,
       "expected_theorems": 5
+    },
+    "z3_qf_bv": {
+      "status": "passed",
+      "file": "formal/z3/ibex_ts_arith.smt2",
+      "unsat_theorems": $Z3_BV_COUNT,
+      "expected_theorems": 8
     },
     "verus": {
       "status": "passed",
@@ -246,7 +252,7 @@ fi
 if [ "$CHECK_LEDGER" -eq 1 ]; then
     echo ""
     echo "[verify-proofs] Checking committed VERIFICATION.json consistency against live prover run..."
-    python3 "$ROOT/scripts/proof_audit.py" ledger "$ROOT/VERIFICATION.json" "$ROOT" "$LEAN_THEOREM_COUNT" "$Z3_UNSAT_COUNT" "$VERUS_VERIFIED" "$VERUS_VERSION" "$Z3_VERSION" "$CBMC_VERIFIED" "$CBMC_PROOFS_JSON"
+    python3 "$ROOT/scripts/proof_audit.py" ledger "$ROOT/VERIFICATION.json" "$ROOT" "$LEAN_THEOREM_COUNT" "$Z3_FPBV_COUNT" "$Z3_BV_COUNT" "$VERUS_VERIFIED" "$VERUS_VERSION" "$Z3_VERSION" "$CBMC_VERIFIED" "$CBMC_PROOFS_JSON"
 fi
 
 echo ""

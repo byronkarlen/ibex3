@@ -13,7 +13,7 @@
 //! Zero runtime dependencies: under normal `rustc` builds `cfg(verus_keep_ghost)` is unset
 //! and all Verus specs evaporate, leaving pure `#[inline(always)]` Rust. Under `verus`,
 //! the exact same compiled function bodies are verified directly with zero mirror duplication
-//! and zero `assume`/`external_body`.
+//! and zero trust waivers.
 //!
 //! @ref LLP 0015#6-phased-execution-plan — single-source ibex-bc verifier core
 //! @ref LLP 0002#1-core-principle-verify-what-justifies-unsafe-and-security-not-the-entire-js-library — verifier soundness core
