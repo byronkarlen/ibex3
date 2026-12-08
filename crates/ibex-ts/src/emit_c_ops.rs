@@ -3,14 +3,14 @@
 use std::fmt::Write as _;
 
 use crate::emit_c::{FnCEmitter, c_type};
-use crate::emit_c_expr::expr_may_trap_or_call;
+use crate::emit_c_expr::expr_needs_short_circuit;
 use crate::ir::*;
 use crate::types::{FixedArrayId, Ty};
 
 impl<'a> FnCEmitter<'a> {
     pub(crate) fn eval_bin(&mut self, op: BinOp, left: &Expr, right: &Expr) -> String {
         // Short-circuit `&&` and `||` when RHS may trap or call!
-        if matches!(op, BinOp::And | BinOp::Or) && expr_may_trap_or_call(right) {
+        if matches!(op, BinOp::And | BinOp::Or) && expr_needs_short_circuit(right) {
             let l = self.eval_expr(left);
             let res = self.fresh("sc");
             self.write_indent();

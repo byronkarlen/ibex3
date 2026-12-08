@@ -722,7 +722,11 @@ impl<'a> FnCEmitter<'a> {
     }
 }
 
-pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) -> bool {
+pub(crate) fn stmts_may_trap_or_break(
+    stmts: &[Stmt],
+    contracts_active: bool,
+    allow_unchecked: bool,
+) -> bool {
     use crate::emit_c_expr::expr_may_trap_or_call;
     for s in stmts {
         match s {
@@ -731,9 +735,23 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
             | Stmt::Return { .. }
             | Stmt::Fail { .. }
             | Stmt::Print { .. }
-            | Stmt::BinaryWrite { .. }
-            | Stmt::SimdStore { .. } => {
+            | Stmt::BinaryWrite { .. } => {
                 return true;
+            }
+            Stmt::SimdStore {
+                buf,
+                index,
+                value,
+                unchecked,
+                ..
+            } => {
+                if !(allow_unchecked && *unchecked)
+                    || expr_may_trap_or_call(buf, allow_unchecked)
+                    || expr_may_trap_or_call(index, allow_unchecked)
+                    || expr_may_trap_or_call(value, allow_unchecked)
+                {
+                    return true;
+                }
             }
             Stmt::Contract { .. } => {
                 if contracts_active {
@@ -741,12 +759,12 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
                 }
             }
             Stmt::Let { init, .. } => {
-                if expr_may_trap_or_call(init) {
+                if expr_may_trap_or_call(init, allow_unchecked) {
                     return true;
                 }
             }
             Stmt::Assign { value, .. } => {
-                if expr_may_trap_or_call(value) {
+                if expr_may_trap_or_call(value, allow_unchecked) {
                     return true;
                 }
             }
@@ -757,10 +775,10 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
                 unchecked,
                 ..
             } => {
-                if !*unchecked
-                    || expr_may_trap_or_call(buf)
-                    || expr_may_trap_or_call(index)
-                    || expr_may_trap_or_call(value)
+                if !(allow_unchecked && *unchecked)
+                    || expr_may_trap_or_call(buf, allow_unchecked)
+                    || expr_may_trap_or_call(index, allow_unchecked)
+                    || expr_may_trap_or_call(value, allow_unchecked)
                 {
                     return true;
                 }
@@ -771,9 +789,9 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
                 else_body,
                 ..
             } => {
-                if expr_may_trap_or_call(cond)
-                    || stmts_may_trap_or_break(then_body, contracts_active)
-                    || stmts_may_trap_or_break(else_body, contracts_active)
+                if expr_may_trap_or_call(cond, allow_unchecked)
+                    || stmts_may_trap_or_break(then_body, contracts_active, allow_unchecked)
+                    || stmts_may_trap_or_break(else_body, contracts_active, allow_unchecked)
                 {
                     return true;
                 }
@@ -782,7 +800,7 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
                 return true;
             }
             Stmt::ExprStmt { expr, .. } => {
-                if expr_may_trap_or_call(expr) {
+                if expr_may_trap_or_call(expr, allow_unchecked) {
                     return true;
                 }
             }

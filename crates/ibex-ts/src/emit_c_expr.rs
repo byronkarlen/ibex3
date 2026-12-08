@@ -17,10 +17,10 @@ use crate::emit_c_ops::i64_offset_str;
 use crate::ir::*;
 use crate::types::*;
 
-/// True if evaluating `e` may trap, call a user function, emit statements (including when
-/// `allow_unchecked() == false`), or perform a guarded memory/division op that MUST respect
-/// short-circuit `&&` / `||` / `?:` evaluation order.
-pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
+/// True if evaluating `e` may trap, call a user function, or emit statements.
+/// When `allow_unchecked` is `false`, `unchecked: true` operations still emit runtime checks and
+/// are conservatively treated as trapping.
+pub(crate) fn expr_may_trap_or_call(e: &Expr, allow_unchecked: bool) -> bool {
     match &e.kind {
         ExprKind::Call { .. }
         | ExprKind::OpenSlab { .. }
@@ -34,66 +34,105 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::BinaryRead { .. }
         | ExprKind::BufFormatWrite { .. }
         | ExprKind::ParseF64 { .. }
-        | ExprKind::SimdLoad { .. }
-        | ExprKind::IndexGet { .. }
-        | ExprKind::Subarray { .. }
-        | ExprKind::SlabAtField { .. }
-        | ExprKind::SlabRowRev { .. }
-        | ExprKind::IntDiv { .. }
-        | ExprKind::Clamp { .. }
         | ExprKind::Quantifier { .. } => true,
-        ExprKind::Un { arg, .. } => is_spec_i128(arg) || expr_may_trap_or_call(arg),
+        ExprKind::IndexGet { buf, index, unchecked }
+        | ExprKind::SimdLoad { buf, index, unchecked, .. } => {
+            !(allow_unchecked && *unchecked)
+                || expr_may_trap_or_call(buf, allow_unchecked)
+                || expr_may_trap_or_call(index, allow_unchecked)
+        }
+        ExprKind::Subarray { base, start, end, unchecked } => {
+            !(allow_unchecked && *unchecked)
+                || expr_may_trap_or_call(base, allow_unchecked)
+                || expr_may_trap_or_call(start, allow_unchecked)
+                || expr_may_trap_or_call(end, allow_unchecked)
+        }
+        ExprKind::SlabAtField { slab, index, unchecked, .. }
+        | ExprKind::SlabRowRev { slab, index, unchecked, .. } => {
+            !(allow_unchecked && *unchecked)
+                || expr_may_trap_or_call(slab, allow_unchecked)
+                || expr_may_trap_or_call(index, allow_unchecked)
+        }
+        ExprKind::IntDiv { left, right, unchecked, .. } => {
+            !(allow_unchecked && *unchecked)
+                || expr_may_trap_or_call(left, allow_unchecked)
+                || expr_may_trap_or_call(right, allow_unchecked)
+        }
+        ExprKind::Clamp { val, lo, hi, unchecked, .. } => {
+            !(allow_unchecked && *unchecked)
+                || expr_may_trap_or_call(val, allow_unchecked)
+                || expr_may_trap_or_call(lo, allow_unchecked)
+                || expr_may_trap_or_call(hi, allow_unchecked)
+        }
+        ExprKind::Un { arg, .. } => is_spec_i128(arg) || expr_may_trap_or_call(arg, allow_unchecked),
         ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::FixedArrayRepeat { fill: arg, .. }
         | ExprKind::FixedArrayInit { body: arg, .. }
-        | ExprKind::Old(arg) => expr_may_trap_or_call(arg),
-        ExprKind::FixedArrayLit { elems, .. } => elems.iter().any(expr_may_trap_or_call),
+        | ExprKind::Old(arg) => expr_may_trap_or_call(arg, allow_unchecked),
+        ExprKind::FixedArrayLit { elems, .. } => {
+            elems.iter().any(|x| expr_may_trap_or_call(x, allow_unchecked))
+        }
         ExprKind::RangedCheck {
             expr: arg,
             runtime_checked,
             ..
-        } => *runtime_checked || expr_may_trap_or_call(arg),
+        } => *runtime_checked || expr_may_trap_or_call(arg, allow_unchecked),
         ExprKind::Cast { to, arg, mode } => {
             matches!(mode, CastMode::Checked { .. } if *to != arg.ty)
                 || (*to == Ty::I53 && arg.ty == Ty::F64)
                 || is_spec_i128(arg)
-                || expr_may_trap_or_call(arg)
+                || expr_may_trap_or_call(arg, allow_unchecked)
         }
         ExprKind::Bin { op, left, right } => {
             let narrows_spec = !matches!(
                 op,
                 BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
             ) && (is_spec_i128(left) || is_spec_i128(right));
-            narrows_spec || expr_may_trap_or_call(left) || expr_may_trap_or_call(right)
+            narrows_spec
+                || expr_may_trap_or_call(left, allow_unchecked)
+                || expr_may_trap_or_call(right, allow_unchecked)
         }
         ExprKind::I53Bin {
             left,
             right,
             spec_exact,
+            unchecked,
             ..
-        } => !*spec_exact || expr_may_trap_or_call(left) || expr_may_trap_or_call(right),
+        } => {
+            (!*spec_exact && !(allow_unchecked && *unchecked))
+                || expr_may_trap_or_call(left, allow_unchecked)
+                || expr_may_trap_or_call(right, allow_unchecked)
+        }
         ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_may_trap_or_call(cond)
-                || expr_may_trap_or_call(then_expr)
-                || expr_may_trap_or_call(else_expr)
+            expr_may_trap_or_call(cond, allow_unchecked)
+                || expr_may_trap_or_call(then_expr, allow_unchecked)
+                || expr_may_trap_or_call(else_expr, allow_unchecked)
         }
         ExprKind::Math { op, args } => {
             (*op == MathOp::Abs && e.ty == Ty::I32)
                 || args.iter().any(is_spec_i128)
-                || args.iter().any(expr_may_trap_or_call)
+                || args.iter().any(|x| expr_may_trap_or_call(x, allow_unchecked))
         }
         ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_may_trap_or_call),
+        | ExprKind::SimdOp { args, .. } => {
+            args.iter().any(|x| expr_may_trap_or_call(x, allow_unchecked))
+        }
         _ => false,
     }
+}
+
+/// True if `e` MUST NOT be evaluated eagerly across short-circuit `&&` / `||` / `?:` boundaries
+/// (including unchecked buffer loads whose safety depends on the left-hand guard).
+pub(crate) fn expr_needs_short_circuit(e: &Expr) -> bool {
+    expr_may_trap_or_call(e, false)
 }
 
 fn expr_is_pure_atom(e: &Expr) -> bool {
@@ -114,7 +153,8 @@ impl<'a> FnCEmitter<'a> {
     /// that mutate buffers: spills non-atomic `e` to a temp so left-to-right semantics hold strictly.
     pub(crate) fn eval_expr_for_lhs(&mut self, e: &Expr, later: &[&Expr]) -> String {
         let v = self.eval_expr(e);
-        if later.iter().any(|x| expr_may_trap_or_call(x))
+        let allow_unck = self.allow_unchecked();
+        if later.iter().any(|x| expr_may_trap_or_call(x, allow_unck))
             && !expr_is_pure_atom(e)
             && !matches!(e.ty, Ty::Void | Ty::Error | Ty::Fn(_) | Ty::ValueArray(_))
         {
@@ -443,7 +483,7 @@ impl<'a> FnCEmitter<'a> {
                 else_expr,
             } => {
                 let use_i128 = is_spec_i128(then_expr) || is_spec_i128(else_expr);
-                if expr_may_trap_or_call(then_expr) || expr_may_trap_or_call(else_expr) {
+                if expr_needs_short_circuit(then_expr) || expr_needs_short_circuit(else_expr) {
                     let c = self.eval_expr(cond);
                     let res = self.fresh("tern");
                     let rty = if use_i128 {
@@ -705,7 +745,7 @@ impl<'a> FnCEmitter<'a> {
             }
             ExprKind::LengthGet { buf } => {
                 if let Ty::FixedArray(_, n) = buf.ty {
-                    if expr_may_trap_or_call(buf) {
+                    if expr_may_trap_or_call(buf, self.allow_unchecked()) {
                         let b = self.eval_expr(buf);
                         self.write_indent();
                         let _ = writeln!(self.out, "(void)({b});");

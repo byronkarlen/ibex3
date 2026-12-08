@@ -697,7 +697,7 @@ impl<'a> FnCEmitter<'a> {
                     let _ = writeln!(self.out, "uint8_t {has} = 0u; IbxI128 {prev} = {{ 0u, 0u, 0u }};");
                     self.while_measures.push((has, prev));
                 }
-                if crate::emit_c_expr::expr_may_trap_or_call(cond) {
+                if crate::emit_c_expr::expr_needs_short_circuit(cond) {
                     self.write_indent();
                     self.out.push_str("for (;;) {\n");
                     self.indent += 1;
@@ -1094,7 +1094,11 @@ impl<'a> FnCEmitter<'a> {
         let leaf_hoistable = cf.cert.bounds_eliminated
             && cf.cert.no_alloc
             && cf.step != 0
-            && !stmts_may_trap_or_break(&cf.body, self.opts.contracts != ContractMode::Erase);
+            && !stmts_may_trap_or_break(
+                &cf.body,
+                self.opts.contracts != ContractMode::Erase,
+                self.allow_unchecked(),
+            );
         let cmp = if cf.step > 0 {
             if cf.inclusive { "<=" } else { "<" }
         } else if cf.inclusive {
