@@ -89,9 +89,8 @@ pub(crate) fn collect_direct_callees_stmts(stmts: &[Stmt], out: &mut BTreeSet<us
                 collect_direct_callees_expr(index, out);
                 collect_direct_callees_expr(value, out);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 collect_direct_callees_expr(buf, out);
                 collect_direct_callees_expr(offset, out);
                 collect_direct_callees_expr(value, out);
@@ -841,7 +840,8 @@ fn collect_small_lits_stmts(stmts: &[Stmt], out: &mut BTreeSet<i128>) {
                 collect_small_lits_expr(index, out);
                 collect_small_lits_expr(value, out);
             }
-            Stmt::BinaryWrite { offset, value, .. } => {
+            Stmt::BinaryWrite { offset, value, .. }
+            | Stmt::SimdStore { index: offset, value, .. } => {
                 collect_small_lits_expr(offset, out);
                 collect_small_lits_expr(value, out);
             }

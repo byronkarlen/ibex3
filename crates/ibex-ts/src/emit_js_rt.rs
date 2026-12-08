@@ -68,6 +68,7 @@ pub(crate) struct UsedHelpers {
     pub fmt_write_i32_dec: bool,
     pub fmt_write_f64_dec: bool,
     pub parse_f64: bool,
+    pub simd: bool,
     pub bin_read_f64_be: bool,
     pub bin_write_u16_be: bool,
     pub bin_write_i16_be: bool,
@@ -402,6 +403,9 @@ pub(crate) fn emit_js_helpers(u: &UsedHelpers, byte_lits: &[Vec<u8>], out: &mut 
     if u.parse_f64 {
         out.push_str(crate::emit_c_parse_f64::IBX_PARSE_F64_JS);
     }
+    if u.simd {
+        out.push_str(crate::emit_c_simd::IBX_SIMD_JS);
+    }
     emit_js_i64_helpers(&u.i64, out);
     for (idx, bytes) in byte_lits.iter().enumerate() {
         let _ = write!(out, "const __ibxB{idx} = new Uint8Array([");
@@ -543,7 +547,8 @@ pub(crate) fn js_collect_old_expr<'a>(e: &'a Expr, out: &mut Vec<(usize, &'a Exp
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
-        | ExprKind::FloatBits { args, .. } => {
+        | ExprKind::FloatBits { args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 js_collect_old_expr(a, out);
             }
@@ -790,7 +795,8 @@ pub(crate) fn js_expr_uses_non_param_local(e: &Expr, func: &Function) -> bool {
         ExprKind::Call { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
-        | ExprKind::FloatBits { args, .. } => args.iter().any(|a| js_expr_uses_non_param_local(a, func)),
+        | ExprKind::FloatBits { args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(|a| js_expr_uses_non_param_local(a, func)),
         _ => false,
     }
 }

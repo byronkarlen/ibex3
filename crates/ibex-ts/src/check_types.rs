@@ -317,6 +317,9 @@ impl Checker {
                     "i64" => Ty::I64,
                     "u64" => Ty::U64,
                     "f64" => Ty::F64,
+                    "f32x4" => Ty::Simd(SimdKind::F32x4),
+                    "i32x4" => Ty::Simd(SimdKind::I32x4),
+                    "u8x16" => Ty::Simd(SimdKind::U8x16),
                     "Bytes" | "BytesView" => Ty::BytesView,
                     "StrSlice" => Ty::StrSlice,
                     "Function" => {

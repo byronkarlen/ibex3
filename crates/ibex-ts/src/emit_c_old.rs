@@ -731,7 +731,8 @@ pub(crate) fn stmts_may_trap_or_break(stmts: &[Stmt], contracts_active: bool) ->
             | Stmt::Return { .. }
             | Stmt::Fail { .. }
             | Stmt::Print { .. }
-            | Stmt::BinaryWrite { .. } => {
+            | Stmt::BinaryWrite { .. }
+            | Stmt::SimdStore { .. } => {
                 return true;
             }
             Stmt::Contract { .. } => {
@@ -839,7 +840,8 @@ fn collect_va_temps_stmts(stmts: &[Stmt], out: &mut Vec<(usize, Ty)>) {
                 collect_va_temps_expr(index, false, out);
                 collect_va_temps_expr(value, false, out);
             }
-            Stmt::BinaryWrite { offset, value, .. } => {
+            Stmt::BinaryWrite { offset, value, .. }
+            | Stmt::SimdStore { index: offset, value, .. } => {
                 collect_va_temps_expr(offset, false, out);
                 collect_va_temps_expr(value, false, out);
             }
@@ -959,6 +961,11 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
             ..
         }
         | ExprKind::Wrap64Bin { left, right, .. }
+        | ExprKind::SimdLoad {
+            buf: left,
+            index: right,
+            ..
+        }
         | ExprKind::BinaryRead {
             buf: left,
             offset: right,
@@ -1023,7 +1030,8 @@ fn collect_va_temps_expr(e: &Expr, owned_by_binding: bool, out: &mut Vec<(usize,
         | ExprKind::CallParam { args, .. }
         | ExprKind::Math { args, .. }
         | ExprKind::FloatBits { args, .. }
-        | ExprKind::StrOp { args, .. } => {
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 collect_va_temps_expr(a, false, out);
             }

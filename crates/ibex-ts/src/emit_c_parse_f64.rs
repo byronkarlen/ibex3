@@ -89,6 +89,9 @@ fn stmts_uses_parse_f64(stmts: &[Stmt]) -> bool {
                 offset: index,
                 value,
                 ..
+            }
+            | Stmt::SimdStore {
+                buf, index, value, ..
             } => {
                 if expr_uses_parse_f64(buf)
                     || expr_uses_parse_f64(index)
@@ -173,6 +176,11 @@ fn expr_uses_parse_f64(e: &Expr) -> bool {
             offset: right,
             ..
         }
+        | ExprKind::SimdLoad {
+            buf: left,
+            index: right,
+            ..
+        }
         | ExprKind::SlabAtField {
             slab: left,
             index: right,
@@ -244,7 +252,8 @@ fn expr_uses_parse_f64(e: &Expr) -> bool {
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::FixedArrayLit { elems: args, .. } => args.iter().any(expr_uses_parse_f64),
+        | ExprKind::FixedArrayLit { elems: args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_uses_parse_f64),
         ExprKind::FixedArrayInit { body, .. } => expr_uses_parse_f64(body),
         _ => false,
     }

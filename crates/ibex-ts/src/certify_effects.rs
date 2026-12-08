@@ -34,7 +34,8 @@ impl<'a> AliasScanCtx<'a> {
                     self.scan_expr(index);
                     self.scan_expr(value);
                 }
-                Stmt::BinaryWrite { buf, offset, value, span, .. } => {
+                Stmt::BinaryWrite { buf, offset, value, span, .. }
+                | Stmt::SimdStore { buf, index: offset, value, span, .. } => {
                     self.check_write(buf, *span);
                     self.scan_expr(buf);
                     self.scan_expr(offset);
@@ -193,7 +194,8 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::IndexGet { buf: left, index: right, .. }
             | ExprKind::SlabAtField { slab: left, index: right, .. }
             | ExprKind::SlabRowRev { slab: left, index: right, .. }
-            | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
+            | ExprKind::BinaryRead { buf: left, offset: right, .. }
+            | ExprKind::SimdLoad { buf: left, index: right, .. } => {
                 self.scan_expr(left);
                 self.scan_expr(right);
             }
@@ -213,7 +215,8 @@ impl<'a> AliasScanCtx<'a> {
             | ExprKind::StrOp { args, .. }
             | ExprKind::StructLit { fields: args, .. }
             | ExprKind::UnionLit { fields: args, .. }
-            | ExprKind::FixedArrayLit { elems: args, .. } => {
+            | ExprKind::FixedArrayLit { elems: args, .. }
+            | ExprKind::SimdOp { args, .. } => {
                 for a in args {
                     self.scan_expr(a);
                 }

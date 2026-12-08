@@ -309,6 +309,43 @@ impl<'a> FnVerifier<'a> {
                     self.check_expr(a, state);
                 }
             }
+            ExprKind::SimdLoad {
+                kind,
+                buf,
+                index,
+                unchecked,
+            } => {
+                self.check_expr(buf, state);
+                self.check_expr(index, state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(span);
+                    let w = kind.lanes();
+                    if let Some(reason) = prove_binary_access(state, buf, index, w, self.vmap) {
+                        *unchecked = true;
+                        self.push_obligation("simd-bounds", line, col, ObligationStatus::Proved, "simd load", &reason);
+                    } else if let Some((reason, cert)) =
+                        prove_farkas_or_2d_index(&self.facts, state, buf, index, w, self.vmap)
+                    {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation("simd-bounds", line, col, ObligationStatus::Proved, "simd load", &seed);
+                    } else {
+                        self.push_obligation("simd-bounds", line, col, ObligationStatus::Residual, "simd load", "");
+                        self.emit_buf_residual("simd-bounds", "simd load", line, col, buf, index, w, state);
+                    }
+                }
+            }
+            ExprKind::SimdOp { args, .. } => {
+                for a in args {
+                    self.check_expr(a, state);
+                }
+            }
             ExprKind::ParseF64 {
                 buf,
                 start,

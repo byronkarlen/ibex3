@@ -81,7 +81,9 @@ fn check_out_expr(
     func: &Function,
 ) {
     match &e.kind {
-        ExprKind::IndexGet { buf, index, .. } | ExprKind::BinaryRead { buf, offset: index, .. } => {
+        ExprKind::IndexGet { buf, index, .. }
+        | ExprKind::BinaryRead { buf, offset: index, .. }
+        | ExprKind::SimdLoad { buf, index, .. } => {
             if let Some(p) = expr_out_param_root(buf, out_params, roots) {
                 emit_out_read_error(diags, func, p, e.span, "read from");
             }
@@ -195,7 +197,8 @@ fn check_out_expr(
         }
         ExprKind::Math { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 check_out_expr(module, a, out_params, roots, diags, func);
             }
@@ -223,7 +226,8 @@ fn check_out_stmts(
                 check_out_expr(module, init, out_params, roots, diags, func);
             }
             Stmt::IndexAssign { buf, index, value, .. }
-            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            | Stmt::BinaryWrite { buf, offset: index, value, .. }
+            | Stmt::SimdStore { buf, index, value, .. } => {
                 if !matches!(buf.kind, ExprKind::Local(_)) {
                     check_out_expr(module, buf, out_params, roots, diags, func);
                 }

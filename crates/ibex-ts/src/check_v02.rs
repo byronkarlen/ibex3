@@ -1029,7 +1029,7 @@ impl Checker {
         }
     }
 
-    fn check_arg_v02(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {
+    pub(crate) fn check_arg_v02(&mut self, arg: &Argument<'_>, expected: Option<Ty>, ctx: &mut FnCtx) -> Expr {
         match arg.as_expression() {
             Some(e) => self.check_expr(e, expected, ctx),
             None => {

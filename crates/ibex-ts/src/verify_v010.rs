@@ -152,6 +152,10 @@ pub(crate) fn sync_checked_brand_discharge(from: &[Stmt], to: &mut [Stmt]) {
             | (
                 Stmt::BinaryWrite { buf: fb, offset: fi, value: fv, .. },
                 Stmt::BinaryWrite { buf: tb, offset: ti, value: tv, .. },
+            )
+            | (
+                Stmt::SimdStore { buf: fb, index: fi, value: fv, .. },
+                Stmt::SimdStore { buf: tb, index: ti, value: tv, .. },
             ) => {
                 sync_checked_brand_expr(fb, tb);
                 sync_checked_brand_expr(fi, ti);
@@ -534,7 +538,8 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_va_havoc),
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_has_va_havoc),
         _ => false,
     }
 }
@@ -593,7 +598,8 @@ pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_touches_global_va),
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_touches_global_va),
         _ => false,
     }
 }
@@ -608,7 +614,8 @@ pub(crate) fn stmts_touch_global_va(stmts: &[Stmt]) -> bool {
         Stmt::Print { args, .. } => args.iter().any(expr_touches_global_va),
         Stmt::Return { value: Some(v), .. } => expr_touches_global_va(v),
         Stmt::IndexAssign { buf, index, value, .. }
-        | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+        | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::SimdStore { buf, index, value, .. } => {
             expr_touches_global_va(buf)
                 || expr_touches_global_va(index)
                 || expr_touches_global_va(value)
@@ -697,7 +704,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 havoc_push_effects(state, a, vmap);
             }
@@ -719,7 +727,8 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
             }
             Stmt::ExprStmt { expr, .. } => collect_pushed_locals_expr(expr, out),
             Stmt::IndexAssign { buf, index, value, .. }
-            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::SimdStore { buf, index, value, .. } => {
                 collect_pushed_locals_expr(buf, out);
                 collect_pushed_locals_expr(index, out);
                 collect_pushed_locals_expr(value, out);
@@ -822,7 +831,8 @@ pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) 
         ExprKind::Math { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 collect_pushed_locals_expr(a, out);
             }
@@ -843,7 +853,8 @@ pub(crate) fn reset_runtime_unchecked_stmts(stmts: &mut [Stmt]) {
             | Stmt::Fail { code: init, .. } => reset_runtime_unchecked_expr(init),
             Stmt::Return { value: Some(v), .. } => reset_runtime_unchecked_expr(v),
             Stmt::IndexAssign { buf, index, value, .. }
-            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::SimdStore { buf, index, value, .. } => {
                 reset_runtime_unchecked_expr(buf);
                 reset_runtime_unchecked_expr(index);
                 reset_runtime_unchecked_expr(value);
@@ -917,6 +928,11 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
             reset_runtime_unchecked_expr(start);
             reset_runtime_unchecked_expr(end);
         }
+        ExprKind::SimdLoad { buf, index, unchecked, .. } => {
+            *unchecked = false;
+            reset_runtime_unchecked_expr(buf);
+            reset_runtime_unchecked_expr(index);
+        }
         ExprKind::BufFormatWrite {
             buf,
             offset,
@@ -973,6 +989,7 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. }
         | ExprKind::FixedArrayLit { elems: args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
@@ -1007,7 +1024,8 @@ pub(crate) fn taint_callees_in_stmts(stmts: &[Stmt], summaries: &mut [FnSummary]
             | Stmt::Fail { code: init, .. } => taint_callees_in_expr(init, summaries),
             Stmt::Return { value: Some(v), .. } => taint_callees_in_expr(v, summaries),
             Stmt::IndexAssign { buf, index, value, .. }
-            | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+            | Stmt::BinaryWrite { buf, offset: index, value, .. }
+        | Stmt::SimdStore { buf, index, value, .. } => {
                 taint_callees_in_expr(buf, summaries);
                 taint_callees_in_expr(index, summaries);
                 taint_callees_in_expr(value, summaries);
@@ -1065,6 +1083,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
@@ -1101,6 +1120,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. }
         | ExprKind::FixedArrayLit { elems: args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
@@ -1239,6 +1259,19 @@ fn subst_expr_checked_inner(
             buf: Box::new(subst_expr_checked_inner(buf, map)?),
             offset: Box::new(subst_expr_checked_inner(offset, map)?),
             unchecked: *unchecked,
+        },
+        ExprKind::SimdLoad { kind, buf, index, unchecked } => ExprKind::SimdLoad {
+            kind: *kind,
+            buf: Box::new(subst_expr_checked_inner(buf, map)?),
+            index: Box::new(subst_expr_checked_inner(index, map)?),
+            unchecked: *unchecked,
+        },
+        ExprKind::SimdOp { op, args } => ExprKind::SimdOp {
+            op: *op,
+            args: args
+                .iter()
+                .map(|a| subst_expr_checked_inner(a, map))
+                .collect::<Option<Vec<_>>>()?,
         },
         ExprKind::ParseF64 {
             buf,

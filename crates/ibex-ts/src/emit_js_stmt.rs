@@ -58,6 +58,29 @@ impl<'a> JsEmitter<'a> {
                     self.out.push_str(";\n");
                 }
             }
+            Stmt::SimdStore {
+                kind,
+                buf,
+                index,
+                value,
+                ..
+            } => {
+                self.used.trap = true;
+                self.used.simd = true;
+                let h = match kind {
+                    crate::types::SimdKind::F32x4 => "__ibxF32x4Store",
+                    crate::types::SimdKind::I32x4 => "__ibxI32x4Store",
+                    crate::types::SimdKind::U8x16 => "__ibxU8x16Store",
+                };
+                self.write_indent();
+                let _ = write!(self.out, "{h}(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(index);
+                self.out.push_str(", ");
+                self.emit_expr(value);
+                self.out.push_str(");\n");
+            }
             Stmt::BinaryWrite {
                 kind,
                 buf,

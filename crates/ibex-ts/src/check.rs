@@ -878,8 +878,20 @@ impl Checker {
                 }
             };
             let has_fixed = self.types.contains_fixed_array(pty);
+            let has_simd = self.types.contains_simd(pty);
             let slab_internal = matches!(pty, Ty::SlabView(sid) if self.types.struct_def(sid).is_internal_only);
-            if exported && has_fixed {
+            if exported && has_simd {
+                self.diags.error(
+                    "IBX1085",
+                    p.span.start,
+                    format!(
+                        "Exported kernel parameter `{pname}` of `{name}` cannot contain SIMD vector type `{}`",
+                        pty.display(&self.types)
+                    ),
+                    "Portable SIMD types (`f32x4`, `i32x4`, `u8x16`) are internal-only ABI (`LLP 0020.013 §2`).",
+                    "Pass flat `Float32Array`/`Int32Array`/`Uint8Array` buffers at the export boundary and load SIMD vectors inside the kernel.",
+                );
+            } else if exported && has_fixed {
                 self.diags.error(
                     "IBX1084",
                     p.span.start,
@@ -934,7 +946,18 @@ impl Checker {
                 "Pass callbacks downward as direct call arguments instead of returning functions.",
             );
         }
-        if exported && self.types.contains_fixed_array(ret_ty) {
+        if exported && self.types.contains_simd(ret_ty) {
+            self.diags.error(
+                "IBX1085",
+                f.span.start,
+                format!(
+                    "Exported kernel `{name}` cannot return a type containing SIMD vector `{}`",
+                    ret_ty.display(&self.types)
+                ),
+                "Portable SIMD types (`f32x4`, `i32x4`, `u8x16`) are internal-only ABI (`LLP 0020.013 §2`).",
+                "Write SIMD results into a caller-owned `TypedArray` parameter or reduce to a scalar before returning.",
+            );
+        } else if exported && self.types.contains_fixed_array(ret_ty) {
             self.diags.error(
                 "IBX1084",
                 f.span.start,

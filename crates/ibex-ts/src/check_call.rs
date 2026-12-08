@@ -520,6 +520,11 @@ impl Checker {
             return fa;
         }
 
+        // v0.12 portable fixed-width SIMD (`f32x4`, `i32x4`, `u8x16`).
+        if let Some(sv) = self.try_check_simd_call(cname, c, ctx) {
+            return sv;
+        }
+
         // v0.2 byte-string, binary LE codec, and constant table intrinsics.
         if let Some(v02) = self.try_check_v02_call(cname, c, ctx) {
             return v02;

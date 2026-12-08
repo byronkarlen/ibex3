@@ -219,7 +219,8 @@ fn stmts_have_ranged_obligations(
                 || expr_has_ranged_obligations(module, index, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, value, summaries, include_runtime_checked)
         }
-        Stmt::BinaryWrite { buf, offset, value, .. } => {
+        Stmt::BinaryWrite { buf, offset, value, .. }
+        | Stmt::SimdStore { buf, index: offset, value, .. } => {
             expr_has_ranged_obligations(module, buf, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, offset, summaries, include_runtime_checked)
                 || expr_has_ranged_obligations(module, value, summaries, include_runtime_checked)
@@ -298,6 +299,7 @@ fn expr_has_ranged_obligations(
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
@@ -492,6 +494,7 @@ fn verify_global_expr_ranged(
         | ExprKind::IntDiv { left, right, .. }
         | ExprKind::IndexGet { buf: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
@@ -560,6 +563,7 @@ fn verify_global_expr_ranged(
         ExprKind::Math { args, .. }
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
+        | ExprKind::SimdOp { args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args.iter_mut() {
                 verify_global_expr_ranged(types, gname, a, state, facts, vmap, fn_summaries, diags);
@@ -612,6 +616,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         | ExprKind::SlabAtField { slab: left, index: right, .. }
         | ExprKind::SlabRowRev { slab: left, index: right, .. }
         | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
         | ExprKind::ValueArrayPush { arr: left, value: right } => {
             check_ranged_in_contract(v, left, state);
             check_ranged_in_contract(v, right, state);
@@ -674,6 +679,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
         ExprKind::Math { args, .. }
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
+        | ExprKind::SimdOp { args, .. }
         | ExprKind::CallParam { args, .. } => {
             for a in args {
                 check_ranged_in_contract(v, a, state);

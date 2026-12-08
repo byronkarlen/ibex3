@@ -281,7 +281,8 @@ fn local_root_escapes(
                     }
                 }
                 Stmt::IndexAssign { buf, index, value, .. }
-                | Stmt::BinaryWrite { buf, offset: index, value, .. } => {
+                | Stmt::BinaryWrite { buf, offset: index, value, .. }
+                | Stmt::SimdStore { buf, index, value, .. } => {
                     if walk_expr(buf, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
                         || walk_expr(index, func, target, root, global_roots, roots, mutated, ret_summaries, carries)
                         || walk_expr(value, func, target, root, global_roots, roots, mutated, ret_summaries, carries)

@@ -79,9 +79,8 @@ pub(crate) fn scan_stmts_alloc_calls(stmts: &[Stmt], alloc: &mut bool, calls: &m
                 scan_expr_alloc_calls(index, alloc, calls);
                 scan_expr_alloc_calls(value, alloc, calls);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 scan_expr_alloc_calls(buf, alloc, calls);
                 scan_expr_alloc_calls(offset, alloc, calls);
                 scan_expr_alloc_calls(value, alloc, calls);
@@ -234,9 +233,15 @@ pub(crate) fn scan_expr_alloc_calls(e: &Expr, alloc: &mut bool, calls: &mut Vec<
             scan_expr_alloc_calls(start, alloc, calls);
             scan_expr_alloc_calls(end, alloc, calls);
         }
-        ExprKind::BinaryRead { buf, offset, .. } => {
+        ExprKind::BinaryRead { buf, offset, .. }
+        | ExprKind::SimdLoad { buf, index: offset, .. } => {
             scan_expr_alloc_calls(buf, alloc, calls);
             scan_expr_alloc_calls(offset, alloc, calls);
+        }
+        ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                scan_expr_alloc_calls(a, alloc, calls);
+            }
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
@@ -333,6 +338,24 @@ pub(crate) fn scan_loop_body(
                         let entry = iv_indexed_bufs.entry(bref).or_insert(0);
                         if off > *entry {
                             *entry = off;
+                        }
+                    } else {
+                        *non_iv_indexed = true;
+                    }
+                } else {
+                    *non_iv_indexed = true;
+                }
+                scan_loop_expr(index, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+                scan_loop_expr(value, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            }
+            Stmt::SimdStore { kind, buf, index, value, .. } => {
+                if let Some(bref) = expr_buf_ref(buf) {
+                    written_bufs.insert(bref);
+                    if let Some(off) = extract_iv_plus_const(index, iv) {
+                        let need = off.saturating_add(kind.lanes().saturating_sub(1));
+                        let entry = iv_indexed_bufs.entry(bref).or_insert(0);
+                        if need > *entry {
+                            *entry = need;
                         }
                     } else {
                         *non_iv_indexed = true;
@@ -598,6 +621,28 @@ pub(crate) fn scan_loop_expr(
             *non_iv_indexed = true;
             scan_loop_expr(offset, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
         }
+        ExprKind::SimdLoad { kind, buf, index, .. } => {
+            if let Some(bref) = expr_buf_ref(buf) {
+                read_bufs.insert(bref);
+                if let Some(off) = extract_iv_plus_const(index, iv) {
+                    let need = off.saturating_add(kind.lanes().saturating_sub(1));
+                    let entry = iv_indexed_bufs.entry(bref).or_insert(0);
+                    if need > *entry {
+                        *entry = need;
+                    }
+                } else {
+                    *non_iv_indexed = true;
+                }
+            } else {
+                *non_iv_indexed = true;
+            }
+            scan_loop_expr(index, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+        }
+        ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                scan_loop_expr(a, iv, pushed_bufs, read_bufs, written_bufs, iv_indexed_bufs, non_iv_indexed);
+            }
+        }
         ExprKind::ParseF64 {
             buf, start, end, ..
         } => {
@@ -660,9 +705,8 @@ pub(crate) fn mark_unchecked_in_stmts(stmts: &mut [Stmt], iv: LocalId, hoisted: 
                 mark_unchecked_in_expr(index, iv, hoisted);
                 mark_unchecked_in_expr(value, iv, hoisted);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 mark_unchecked_in_expr(buf, iv, hoisted);
                 mark_unchecked_in_expr(offset, iv, hoisted);
                 mark_unchecked_in_expr(value, iv, hoisted);
@@ -790,9 +834,15 @@ pub(crate) fn mark_unchecked_in_expr(e: &mut Expr, iv: LocalId, hoisted: &BTreeS
             mark_unchecked_in_expr(start, iv, hoisted);
             mark_unchecked_in_expr(end, iv, hoisted);
         }
-        ExprKind::BinaryRead { buf, offset, .. } => {
+        ExprKind::BinaryRead { buf, offset, .. }
+        | ExprKind::SimdLoad { buf, index: offset, .. } => {
             mark_unchecked_in_expr(buf, iv, hoisted);
             mark_unchecked_in_expr(offset, iv, hoisted);
+        }
+        ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                mark_unchecked_in_expr(a, iv, hoisted);
+            }
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..
@@ -849,13 +899,8 @@ pub(crate) fn has_any_checked_indexing_stmts(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::BinaryWrite {
-                buf,
-                offset,
-                value,
-                unchecked,
-                ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, unchecked, .. }
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. } => {
                 if !*unchecked
                     || has_any_checked_indexing_expr(buf)
                     || has_any_checked_indexing_expr(offset)
@@ -993,16 +1038,13 @@ pub(crate) fn has_any_checked_indexing_expr(e: &Expr) -> bool {
                 || has_any_checked_indexing_expr(start)
                 || has_any_checked_indexing_expr(end)
         }
-        ExprKind::BinaryRead {
-            buf,
-            offset,
-            unchecked,
-            ..
-        } => {
+        ExprKind::BinaryRead { buf, offset, unchecked, .. }
+        | ExprKind::SimdLoad { buf, index: offset, unchecked, .. } => {
             !*unchecked
                 || has_any_checked_indexing_expr(buf)
                 || has_any_checked_indexing_expr(offset)
         }
+        ExprKind::SimdOp { args, .. } => args.iter().any(has_any_checked_indexing_expr),
         ExprKind::ParseF64 {
             buf,
             start,
@@ -1062,9 +1104,8 @@ pub(crate) fn scan_stmts_written_params(
                 scan_expr_written_params(index, params, written, forwards);
                 scan_expr_written_params(value, params, written, forwards);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 if let ExprKind::Local(l) = buf.kind
                     && let Some(idx) = params.iter().position(|&p| p == l)
                 {
@@ -1147,7 +1188,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
     }
     fn expr_uses(e: &Expr, target: BufRef) -> bool {
         match &e.kind {
-            ExprKind::BinaryRead { buf, offset, .. } => is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target),
+            ExprKind::BinaryRead { buf, offset, .. }
+            | ExprKind::SimdLoad { buf, index: offset, .. } => is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target),
             ExprKind::ParseF64 {
                 buf, start, end, ..
             } => {
@@ -1214,7 +1256,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
             | ExprKind::FloatBits { args, .. }
             | ExprKind::StructLit { fields: args, .. }
             | ExprKind::UnionLit { fields: args, .. }
-            | ExprKind::FixedArrayLit { elems: args, .. } => args.iter().any(|a| expr_uses(a, target)),
+            | ExprKind::FixedArrayLit { elems: args, .. }
+            | ExprKind::SimdOp { args, .. } => args.iter().any(|a| expr_uses(a, target)),
             ExprKind::Wrap64Bin { left, right, .. } => {
                 expr_uses(left, target) || expr_uses(right, target)
             }
@@ -1238,7 +1281,8 @@ pub(crate) fn loop_body_has_non_hoisted_buf_use(stmts: &[Stmt], target: BufRef) 
     }
     for s in stmts {
         let hit = match s {
-            Stmt::BinaryWrite { buf, offset, value, .. } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 is_ref(buf, target) || expr_uses(buf, target) || expr_uses(offset, target) || expr_uses(value, target)
             }
             Stmt::IndexAssign { buf, index, value, unchecked, .. } => {

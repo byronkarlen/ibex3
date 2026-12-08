@@ -43,6 +43,9 @@ impl Checker {
                 if self.try_check_binary_write_stmt(c, ctx, out) {
                     return;
                 }
+                if self.try_check_simd_store_stmt(c, ctx, out) {
+                    return;
+                }
                 if self.try_check_va_set_stmt(expr, ctx, out) {
                     return;
                 }

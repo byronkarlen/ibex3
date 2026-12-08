@@ -1043,6 +1043,75 @@ impl<'a> JsEmitter<'a> {
                 self.emit_expr(end);
                 self.out.push(')');
             }
+            ExprKind::SimdLoad { kind, buf, index, .. } => {
+                self.used.trap = true;
+                self.used.simd = true;
+                let h = match kind {
+                    SimdKind::F32x4 => "__ibxF32x4Load",
+                    SimdKind::I32x4 => "__ibxI32x4Load",
+                    SimdKind::U8x16 => "__ibxU8x16Load",
+                };
+                let _ = write!(self.out, "{h}(");
+                self.emit_expr(buf);
+                self.out.push_str(", ");
+                self.emit_expr(index);
+                self.out.push(')');
+            }
+            ExprKind::SimdOp { op, args } => {
+                self.used.simd = true;
+                let (h, lane) = match op {
+                    SimdOp::F32x4Splat => ("__ibxF32x4Splat", None),
+                    SimdOp::F32x4Make => ("__ibxF32x4Make", None),
+                    SimdOp::F32x4Add => ("__ibxF32x4Add", None),
+                    SimdOp::F32x4Sub => ("__ibxF32x4Sub", None),
+                    SimdOp::F32x4Mul => ("__ibxF32x4Mul", None),
+                    SimdOp::F32x4Div => ("__ibxF32x4Div", None),
+                    SimdOp::F32x4Neg => ("__ibxF32x4Neg", None),
+                    SimdOp::F32x4Abs => ("__ibxF32x4Abs", None),
+                    SimdOp::F32x4Sqrt => ("__ibxF32x4Sqrt", None),
+                    SimdOp::F32x4Min => ("__ibxF32x4Min", None),
+                    SimdOp::F32x4Max => ("__ibxF32x4Max", None),
+                    SimdOp::F32x4Sum => ("__ibxF32x4Sum", None),
+                    SimdOp::F32x4Lane(k) => ("__ibxF32x4Lane", Some(*k)),
+                    SimdOp::I32x4Splat => ("__ibxI32x4Splat", None),
+                    SimdOp::I32x4Make => ("__ibxI32x4Make", None),
+                    SimdOp::I32x4AddWrap => ("__ibxI32x4AddWrap", None),
+                    SimdOp::I32x4SubWrap => ("__ibxI32x4SubWrap", None),
+                    SimdOp::I32x4MulWrap => ("__ibxI32x4MulWrap", None),
+                    SimdOp::I32x4NegWrap => ("__ibxI32x4NegWrap", None),
+                    SimdOp::I32x4And => ("__ibxI32x4And", None),
+                    SimdOp::I32x4Or => ("__ibxI32x4Or", None),
+                    SimdOp::I32x4Xor => ("__ibxI32x4Xor", None),
+                    SimdOp::I32x4Min => ("__ibxI32x4Min", None),
+                    SimdOp::I32x4Max => ("__ibxI32x4Max", None),
+                    SimdOp::I32x4Eq => ("__ibxI32x4Eq", None),
+                    SimdOp::I32x4Lt => ("__ibxI32x4Lt", None),
+                    SimdOp::I32x4Select => ("__ibxI32x4Select", None),
+                    SimdOp::I32x4Lane(k) => ("__ibxI32x4Lane", Some(*k)),
+                    SimdOp::U8x16Splat => ("__ibxU8x16Splat", None),
+                    SimdOp::U8x16AddWrap => ("__ibxU8x16AddWrap", None),
+                    SimdOp::U8x16SubWrap => ("__ibxU8x16SubWrap", None),
+                    SimdOp::U8x16And => ("__ibxU8x16And", None),
+                    SimdOp::U8x16Or => ("__ibxU8x16Or", None),
+                    SimdOp::U8x16Xor => ("__ibxU8x16Xor", None),
+                    SimdOp::U8x16Eq => ("__ibxU8x16Eq", None),
+                    SimdOp::U8x16Lt => ("__ibxU8x16Lt", None),
+                    SimdOp::U8x16Select => ("__ibxU8x16Select", None),
+                    SimdOp::U8x16Lane(k) => ("__ibxU8x16Lane", Some(*k)),
+                    SimdOp::U8x16Bitmask => ("__ibxU8x16Bitmask", None),
+                };
+                let _ = write!(self.out, "{h}(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.emit_expr(a);
+                }
+                if let Some(k) = lane {
+                    let _ = write!(self.out, ", {k}");
+                }
+                self.out.push(')');
+            }
             ExprKind::ConstTable(data) => emit_js_const_table(data, self.out),
             ExprKind::Old(inner) => {
                 let key = std::ptr::from_ref(e) as usize;

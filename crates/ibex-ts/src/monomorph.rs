@@ -326,9 +326,8 @@ impl<'a> RewriteCtx<'a> {
                     self.rewrite_expr(index);
                     self.rewrite_expr(value);
                 }
-                Stmt::BinaryWrite {
-                    buf, offset, value, ..
-                } => {
+                Stmt::BinaryWrite { buf, offset, value, .. }
+                | Stmt::SimdStore { buf, index: offset, value, .. } => {
                     self.rewrite_expr(buf);
                     self.rewrite_expr(offset);
                     self.rewrite_expr(value);
@@ -539,9 +538,15 @@ impl<'a> RewriteCtx<'a> {
                 self.rewrite_expr(start);
                 self.rewrite_expr(end);
             }
-            ExprKind::BinaryRead { buf, offset, .. } => {
+            ExprKind::BinaryRead { buf, offset, .. }
+            | ExprKind::SimdLoad { buf, index: offset, .. } => {
                 self.rewrite_expr(buf);
                 self.rewrite_expr(offset);
+            }
+            ExprKind::SimdOp { args, .. } => {
+                for a in args {
+                    self.rewrite_expr(a);
+                }
             }
             ExprKind::BufFormatWrite {
                 buf, offset, value, ..
@@ -585,9 +590,8 @@ fn remap_stmts(stmts: &mut [Stmt], map: &[Option<FnId>]) {
                 remap_expr(index, map);
                 remap_expr(value, map);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 remap_expr(buf, map);
                 remap_expr(offset, map);
                 remap_expr(value, map);
@@ -744,9 +748,15 @@ fn remap_expr(e: &mut Expr, map: &[Option<FnId>]) {
             remap_expr(start, map);
             remap_expr(end, map);
         }
-        ExprKind::BinaryRead { buf, offset, .. } => {
+        ExprKind::BinaryRead { buf, offset, .. }
+        | ExprKind::SimdLoad { buf, index: offset, .. } => {
             remap_expr(buf, map);
             remap_expr(offset, map);
+        }
+        ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                remap_expr(a, map);
+            }
         }
         ExprKind::BufFormatWrite {
             buf, offset, value, ..

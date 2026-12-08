@@ -724,6 +724,17 @@ fn eval_finite_expr(
             let _ = eval_finite_expr(c, env, violations, false);
             FloatInterval::TOP
         }
+        ExprKind::SimdLoad { buf, index, .. } => {
+            let _ = eval_finite_expr(buf, env, violations, false);
+            let _ = eval_finite_expr(index, env, violations, false);
+            FloatInterval::TOP
+        }
+        ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                let _ = eval_finite_expr(a, env, violations, false);
+            }
+            FloatInterval::TOP
+        }
         ExprKind::Call { args, .. }
         | ExprKind::CallParam { args, .. }
         | ExprKind::StrOp { args, .. }
@@ -818,7 +829,8 @@ fn check_finite_stmts(
                 let _ = eval_finite_expr(value, &env, violations, false);
                 cur = Some(env);
             }
-            Stmt::BinaryWrite { buf, offset, value, .. } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 let _ = eval_finite_expr(buf, &env, violations, false);
                 let _ = eval_finite_expr(offset, &env, violations, false);
                 let _ = eval_finite_expr(value, &env, violations, false);

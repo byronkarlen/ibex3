@@ -576,7 +576,8 @@ fn extract_requires_seeds(
                 | Stmt::ExprStmt { expr: init, .. }
                 | Stmt::Contract { cond: init, .. } => walk_cmp_expr(module, init, acc),
                 Stmt::IndexAssign { index, value, .. }
-                | Stmt::BinaryWrite { offset: index, value, .. } => {
+                | Stmt::BinaryWrite { offset: index, value, .. }
+                | Stmt::SimdStore { index, value, .. } => {
                     walk_cmp_expr(module, index, acc);
                     walk_cmp_expr(module, value, acc);
                 }

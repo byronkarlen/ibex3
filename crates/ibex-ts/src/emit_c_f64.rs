@@ -362,7 +362,8 @@ pub(crate) fn module_uses_buf_format(module: &crate::ir::Module) -> (bool, bool)
                 | Stmt::Return { value: Some(e), .. }
                 | Stmt::Fail { code: e, .. } => scan_expr(e, basic, f64_fmt),
                 Stmt::IndexAssign { buf: a, index: b, value: c, .. }
-                | Stmt::BinaryWrite { buf: a, offset: b, value: c, .. } => {
+                | Stmt::BinaryWrite { buf: a, offset: b, value: c, .. }
+                | Stmt::SimdStore { buf: a, index: b, value: c, .. } => {
                     scan_expr(a, basic, f64_fmt);
                     scan_expr(b, basic, f64_fmt);
                     scan_expr(c, basic, f64_fmt);

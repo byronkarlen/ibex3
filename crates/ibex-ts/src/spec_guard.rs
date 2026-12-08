@@ -581,6 +581,15 @@ fn canonical_stmt_rec(
                 canonical_expr_rec(value, func, module, visited)
             );
         }
+        Stmt::SimdStore { kind, buf, index, value, .. } => {
+            let _ = write!(
+                out,
+                "simd_st_{kind:?}({},{},{})",
+                canonical_expr_rec(buf, func, module, visited),
+                canonical_expr_rec(index, func, module, visited),
+                canonical_expr_rec(value, func, module, visited)
+            );
+        }
         Stmt::If { cond, then_body, else_body, .. } => {
             let _ = write!(out, "if({}){{", canonical_expr_rec(cond, func, module, visited));
             for st in then_body {
@@ -843,6 +852,18 @@ fn canonical_expr_rec(
             canonical_expr_rec(start, func, module, visited),
             canonical_expr_rec(end, func, module, visited)
         ),
+        ExprKind::SimdLoad { kind, buf, index, .. } => format!(
+            "simd_ld_{kind:?}({},{})",
+            canonical_expr_rec(buf, func, module, visited),
+            canonical_expr_rec(index, func, module, visited)
+        ),
+        ExprKind::SimdOp { op, args } => {
+            let ps: Vec<String> = args
+                .iter()
+                .map(|a| canonical_expr_rec(a, func, module, visited))
+                .collect();
+            format!("simd_{op:?}({})", ps.join(","))
+        }
         ExprKind::OpenSlab { bytes, struct_id } => format!(
             "openSlab<{}>({})",
             ty_lock_sig(Ty::Struct(*struct_id), module),

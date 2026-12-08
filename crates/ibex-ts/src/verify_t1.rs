@@ -675,6 +675,7 @@ impl<'a> FnVerifier<'a> {
             | Stmt::Assign { span, .. }
             | Stmt::IndexAssign { span, .. }
             | Stmt::BinaryWrite { span, .. }
+            | Stmt::SimdStore { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
             | Stmt::SwitchUnion { span, .. }
@@ -818,6 +819,64 @@ impl<'a> FnVerifier<'a> {
                     } else {
                         self.push_obligation("bounds", line, col, ObligationStatus::Residual, "index write", "");
                         self.emit_buf_residual("bounds", "index write", line, col, buf, index, 1, &state);
+                    }
+                }
+                FlowOut::normal(state)
+            }
+            Stmt::SimdStore {
+                kind,
+                buf,
+                index,
+                value,
+                unchecked,
+                span,
+            } => {
+                self.record_line_facts(*span, &state);
+                self.check_expr(buf, &mut state);
+                self.check_expr(index, &mut state);
+                self.check_expr(value, &mut state);
+                if !*unchecked && self.discharge {
+                    let (line, col) = self.diags.line_col(*span);
+                    let w = kind.lanes();
+                    if let Some(reason) = prove_binary_access(&state, buf, index, w, self.vmap) {
+                        *unchecked = true;
+                        self.push_obligation(
+                            "simd-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "simd store",
+                            &reason,
+                        );
+                    } else if let Some((reason, cert)) =
+                        prove_farkas_or_2d_index(&self.facts, &state, buf, index, w, self.vmap)
+                    {
+                        *unchecked = true;
+                        let seed = if let Some(c) = cert {
+                            let lean = c.to_lean_check_expr();
+                            self.farkas_certs.push(c);
+                            lean
+                        } else {
+                            reason
+                        };
+                        self.push_obligation(
+                            "simd-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Proved,
+                            "simd store",
+                            &seed,
+                        );
+                    } else {
+                        self.push_obligation(
+                            "simd-bounds",
+                            line,
+                            col,
+                            ObligationStatus::Residual,
+                            "simd store",
+                            "",
+                        );
+                        self.emit_buf_residual("simd-bounds", "simd store", line, col, buf, index, w, &state);
                     }
                 }
                 FlowOut::normal(state)

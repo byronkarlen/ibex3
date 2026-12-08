@@ -34,6 +34,7 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
         | ExprKind::BinaryRead { .. }
         | ExprKind::BufFormatWrite { .. }
         | ExprKind::ParseF64 { .. }
+        | ExprKind::SimdLoad { .. }
         | ExprKind::IndexGet { .. }
         | ExprKind::Subarray { .. }
         | ExprKind::SlabAtField { .. }
@@ -89,7 +90,8 @@ pub(crate) fn expr_may_trap_or_call(e: &Expr) -> bool {
                 || args.iter().any(expr_may_trap_or_call)
         }
         ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_may_trap_or_call),
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_may_trap_or_call),
         _ => false,
     }
 }
@@ -1263,6 +1265,13 @@ impl<'a> FnCEmitter<'a> {
                 end,
                 unchecked,
             } => self.emit_parse_f64(e.ty, buf, start, end, *unchecked),
+            ExprKind::SimdLoad {
+                kind,
+                buf,
+                index,
+                unchecked,
+            } => self.emit_simd_load(*kind, buf, index, *unchecked),
+            ExprKind::SimdOp { op, args } => self.emit_simd_op(*op, args),
             ExprKind::ConstTable(data) => {
                 let kind = data.ta_kind();
                 let len = match data {

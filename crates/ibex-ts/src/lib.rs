@@ -21,6 +21,7 @@ mod check_fixed;
 mod check_i64;
 mod check_member;
 mod check_refine;
+mod check_simd;
 mod check_spec;
 mod check_stmt;
 mod check_stmt_for;
@@ -41,6 +42,7 @@ mod emit_c_header;
 mod emit_c_old;
 mod emit_c_ops;
 mod emit_c_parse_f64;
+mod emit_c_simd;
 pub mod emit_c_rt;
 pub mod emit_js;
 mod emit_js_i64;
@@ -276,3 +278,5 @@ mod v012_fixed_tests;
 mod v012_forall_tests;
 #[cfg(test)]
 mod v012_parse_f64_tests;
+#[cfg(test)]
+mod v012_simd_tests;

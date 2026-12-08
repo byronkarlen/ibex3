@@ -616,7 +616,8 @@ impl<'a> FnVerifier<'a> {
                 let max_off = cf.cert.hoisted_max_off.get(idx).copied().unwrap_or(0) as i128;
                 let proved = if cf.step > 0 {
                     let extra = max_off + i128::from(cf.inclusive);
-                    let nonneg = matches!(lim_iv, Some((lo, _)) if lo >= 0);
+                    // Guarded by `init <= lim` (or `init < lim`), so `init >= 0` implies `lim >= 0` whenever the loop runs (`LLP 0020.013 §4.2`).
+                    let nonneg = matches!(init_iv, Some((lo, _)) if lo >= 0);
                     let fits_len = lim_lin.is_some_and(|ll| {
                         entry
                             .diff_upper(ll.var, len_v)

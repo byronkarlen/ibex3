@@ -506,6 +506,50 @@ impl Expr {
     }
 }
 
+/// Portable fixed-width SIMD expression operations (`LLP 0020.013`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SimdOp {
+    F32x4Splat,
+    F32x4Make,
+    F32x4Add,
+    F32x4Sub,
+    F32x4Mul,
+    F32x4Div,
+    F32x4Neg,
+    F32x4Abs,
+    F32x4Sqrt,
+    F32x4Min,
+    F32x4Max,
+    F32x4Sum,
+    F32x4Lane(u8),
+    I32x4Splat,
+    I32x4Make,
+    I32x4AddWrap,
+    I32x4SubWrap,
+    I32x4MulWrap,
+    I32x4NegWrap,
+    I32x4And,
+    I32x4Or,
+    I32x4Xor,
+    I32x4Min,
+    I32x4Max,
+    I32x4Eq,
+    I32x4Lt,
+    I32x4Select,
+    I32x4Lane(u8),
+    U8x16Splat,
+    U8x16AddWrap,
+    U8x16SubWrap,
+    U8x16And,
+    U8x16Or,
+    U8x16Xor,
+    U8x16Eq,
+    U8x16Lt,
+    U8x16Select,
+    U8x16Lane(u8),
+    U8x16Bitmask,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     LitF64(f64),
@@ -728,6 +772,18 @@ pub enum ExprKind {
         end: Box<Expr>,
         unchecked: bool,
     },
+    /// Portable fixed-width SIMD vector load (`f32x4Load`, `i32x4Load`, `u8x16Load` — `LLP 0020.013`).
+    SimdLoad {
+        kind: crate::types::SimdKind,
+        buf: Box<Expr>,
+        index: Box<Expr>,
+        unchecked: bool,
+    },
+    /// Portable fixed-width SIMD value operation (`LLP 0020.013`).
+    SimdOp {
+        op: SimdOp,
+        args: Vec<Expr>,
+    },
     /// Compile-time constant lookup table (`f64Table([...])` etc., zero runtime allocation).
     ConstTable(ConstTableData),
     /// Compile-time function reference passed to a monomorphized helper parameter (eliminated before certify).
@@ -844,6 +900,15 @@ pub enum Stmt {
         kind: BinaryKind,
         buf: Expr,
         offset: Expr,
+        value: Expr,
+        unchecked: bool,
+        span: u32,
+    },
+    /// Portable fixed-width SIMD store (`f32x4Store`, `i32x4Store`, `u8x16Store` — `LLP 0020.013`).
+    SimdStore {
+        kind: crate::types::SimdKind,
+        buf: Expr,
+        index: Expr,
         value: Expr,
         unchecked: bool,
         span: u32,

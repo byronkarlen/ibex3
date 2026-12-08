@@ -221,13 +221,8 @@ fn stmts_have_direct_trap(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::BinaryWrite {
-                buf,
-                offset,
-                value,
-                unchecked,
-                ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, unchecked, .. }
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, .. } => {
                 if !*unchecked
                     || expr_has_direct_trap(buf)
                     || expr_has_direct_trap(offset)
@@ -365,12 +360,10 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
             index,
             unchecked,
         } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(index),
-        ExprKind::BinaryRead {
-            buf,
-            offset,
-            unchecked,
-            ..
-        } => !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(offset),
+        ExprKind::BinaryRead { buf, offset, unchecked, .. }
+        | ExprKind::SimdLoad { buf, index: offset, unchecked, .. } => {
+            !*unchecked || expr_has_direct_trap(buf) || expr_has_direct_trap(offset)
+        }
         ExprKind::ParseF64 {
             buf,
             start,
@@ -462,7 +455,8 @@ fn expr_has_direct_trap(e: &Expr) -> bool {
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => args.iter().any(expr_has_direct_trap),
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_has_direct_trap),
         ExprKind::Old(arg) => expr_has_direct_trap(arg),
         ExprKind::Quantifier { lo, hi, body, .. } => {
             expr_has_direct_trap(lo) || expr_has_direct_trap(hi) || expr_has_direct_trap(body)
@@ -586,12 +580,8 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
                 || scan_expr_atomic(index, ctx, written)
                 || (!*unchecked && *written)
         }
-        ExprKind::BinaryRead {
-            buf,
-            offset,
-            unchecked,
-            ..
-        } => {
+        ExprKind::BinaryRead { buf, offset, unchecked, .. }
+        | ExprKind::SimdLoad { buf, index: offset, unchecked, .. } => {
             scan_expr_atomic(buf, ctx, written)
                 || scan_expr_atomic(offset, ctx, written)
                 || (!*unchecked && *written)
@@ -757,7 +747,8 @@ fn scan_expr_atomic(e: &Expr, ctx: &AtomicCtx<'_>, written: &mut bool) -> bool {
         | ExprKind::FloatBits { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             args.iter().any(|a| scan_expr_atomic(a, ctx, written))
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
@@ -809,20 +800,14 @@ fn scan_atomic_stmts(
                     written_so_far = true;
                 }
             }
-            Stmt::BinaryWrite {
-                buf,
-                offset,
-                value,
-                unchecked,
-                span,
-                ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, unchecked, span, .. }
+            | Stmt::SimdStore { buf, index: offset, value, unchecked, span, .. } => {
                 if scan_expr_atomic(buf, ctx, &mut written_so_far)
                     || scan_expr_atomic(offset, ctx, &mut written_so_far)
                     || scan_expr_atomic(value, ctx, &mut written_so_far)
                     || (written_so_far && !*unchecked)
                 {
-                    violations.push((*span, "checked binary write after earlier output mutation"));
+                    violations.push((*span, "checked binary/simd write after earlier output mutation"));
                 }
                 if is_param_buf(buf, ctx.func, ctx.fn_roots) {
                     written_so_far = true;
@@ -1056,9 +1041,8 @@ fn stmts_write_param(stmts: &[Stmt], ctx: &AtomicCtx<'_>) -> bool {
                     return true;
                 }
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 if is_param_buf(buf, ctx.func, ctx.fn_roots)
                     || expr_writes_buf(buf, ctx)
                     || expr_writes_buf(offset, ctx)
@@ -1170,9 +1154,8 @@ pub(crate) fn scan_fn_direct_effects(
                 scan_expr_effects(module, index, has_non_bit_exact, has_impure_io_or_global);
                 scan_expr_effects(module, value, has_non_bit_exact, has_impure_io_or_global);
             }
-            Stmt::BinaryWrite {
-                buf, offset, value, ..
-            } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+            | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 if matches!(buf.kind, ExprKind::Global(_)) {
                     *has_impure_io_or_global = true;
                 }
@@ -1276,6 +1259,11 @@ fn scan_expr_effects(
             offset: right,
             ..
         }
+        | ExprKind::SimdLoad {
+            buf: left,
+            index: right,
+            ..
+        }
         | ExprKind::ValueArrayPush {
             arr: left,
             value: right,
@@ -1319,7 +1307,8 @@ fn scan_expr_effects(
         ExprKind::Call { args, .. }
         | ExprKind::StrOp { args, .. }
         | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. } => {
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
             for a in args {
                 scan_expr_effects(module, a, has_non_bit_exact, has_impure_io_or_global);
             }

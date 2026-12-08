@@ -1099,6 +1099,19 @@ impl Checker {
 
         // Forbid `===` / `!==` on `Value<T>` structs, unions, and `FixedArray<T, N>`!
         if matches!(op, BinOp::Eq | BinOp::Neq) {
+            if matches!(left.ty, Ty::Simd(_)) || matches!(right.ty, Ty::Simd(_)) {
+                self.diags.error(
+                    "IBX1008",
+                    span,
+                    format!(
+                        "Reference equality (`===`/`!==`) is forbidden on SIMD vector `{}`",
+                        left.ty.display(&self.types)
+                    ),
+                    "SIMD vectors have no object identity; use lane-wise comparison intrinsics (`i32x4Eq`, `u8x16Eq` + `u8x16Bitmask`).",
+                    "Compare vectors using lane-wise SIMD comparison intrinsics.",
+                );
+                return err_expr(span);
+            }
             if matches!(left.ty, Ty::FixedArray(_, _)) || matches!(right.ty, Ty::FixedArray(_, _)) {
                 self.diags.error(
                     "IBX1083",

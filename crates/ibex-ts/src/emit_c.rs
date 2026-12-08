@@ -78,6 +78,9 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     if crate::emit_c_parse_f64::module_uses_parse_f64(module) {
         out.push_str(crate::emit_c_parse_f64::ibx_parse_f64_h());
     }
+    if crate::emit_c_simd::module_uses_simd(module) {
+        out.push_str(crate::emit_c_simd::IBX_SIMD_H);
+    }
     if uses_print_f64 {
         out.push_str(crate::emit_c_rt::IBX_PRINT_F64_H);
     }
@@ -185,6 +188,7 @@ pub(crate) fn write_c_type(types: &TypeArena, ty: Ty, prefix: &str, out: &mut St
         Ty::I53 | Ty::I64 => out.push_str("int64_t"),
         Ty::U64 => out.push_str("uint64_t"),
         Ty::F64 => out.push_str("double"),
+        Ty::Simd(k) => out.push_str(k.c_type()),
         Ty::Struct(id) => out.push_str(&c_pod_struct_name(&types.struct_def(id).name, prefix)),
         Ty::Union(id) => out.push_str(&c_pod_union_name(&types.union_def(id).name, prefix)),
         Ty::FixedArray(id, _) => out.push_str(&c_fixed_array_name(id, prefix)),
@@ -612,6 +616,16 @@ impl<'a> FnCEmitter<'a> {
             } => {
                 let eff_unchecked = *unchecked && self.allow_unchecked();
                 self.emit_index_assign(buf, index, value, eff_unchecked);
+            }
+            Stmt::SimdStore {
+                kind,
+                buf,
+                index,
+                value,
+                unchecked,
+                ..
+            } => {
+                self.emit_simd_store(*kind, buf, index, value, *unchecked);
             }
             Stmt::BinaryWrite {
                 kind,
@@ -1069,7 +1083,7 @@ impl<'a> FnCEmitter<'a> {
 
         let leaf_hoistable = cf.cert.bounds_eliminated
             && cf.cert.no_alloc
-            && cf.step.abs() == 1
+            && cf.step != 0
             && !stmts_may_trap_or_break(&cf.body, self.opts.contracts != ContractMode::Erase);
         let cmp = if cf.step > 0 {
             if cf.inclusive { "<=" } else { "<" }
@@ -1083,15 +1097,21 @@ impl<'a> FnCEmitter<'a> {
             let body_ops = count_body_ops(&cf.body).max(1);
             let chunk_iters = (65_536u64 / body_ops).max(1);
             let trip = self.fresh("trip");
-            let trip_expr = if cf.step > 0 {
-                let inc = u64::from(cf.inclusive);
-                format!(
-                    "({init_var} {cmp} {lim_var}) ? ((uint64_t)((int64_t){lim_var} - (int64_t){init_var}) + {inc}u) : 0u"
-                )
+            let step_abs = cf.step.unsigned_abs() as u64;
+            let step64 = cf.step as i64;
+            let diff_expr = if cf.step > 0 {
+                format!("(uint64_t)((int64_t){lim_var} - (int64_t){init_var})")
             } else {
+                format!("(uint64_t)((int64_t){init_var} - (int64_t){lim_var})")
+            };
+            let trip_expr = if step_abs == 1 {
                 let inc = u64::from(cf.inclusive);
+                format!("({init_var} {cmp} {lim_var}) ? ({diff_expr} + {inc}u) : 0u")
+            } else if cf.inclusive {
+                format!("({init_var} {cmp} {lim_var}) ? (({diff_expr} / {step_abs}u) + 1u) : 0u")
+            } else {
                 format!(
-                    "({init_var} {cmp} {lim_var}) ? ((uint64_t)((int64_t){init_var} - (int64_t){lim_var}) + {inc}u) : 0u"
+                    "({init_var} {cmp} {lim_var}) ? ((({diff_expr} - 1u) / {step_abs}u) + 1u) : 0u"
                 )
             };
             self.write_indent();
@@ -1147,16 +1167,24 @@ impl<'a> FnCEmitter<'a> {
             let _ = writeln!(self.out, "for (uint64_t {ci} = 0u; {ci} < {ch_c}; {ci}++) {{");
             self.indent += 1;
             self.write_indent();
-            if cf.step > 0 {
-                let _ = writeln!(
-                    self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci}); (void)l_{};",
-                    cf.iv.0, cf.iv.0
-                );
+            if step_abs == 1 {
+                if cf.step > 0 {
+                    let _ = writeln!(
+                        self.out,
+                        "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci}); (void)l_{};",
+                        cf.iv.0, cf.iv.0
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci}); (void)l_{};",
+                        cf.iv.0, cf.iv.0
+                    );
+                }
             } else {
                 let _ = writeln!(
                     self.out,
-                    "{iv_c} l_{} = ({iv_c})({cur} - (int64_t){ci}); (void)l_{};",
+                    "{iv_c} l_{} = ({iv_c})({cur} + (int64_t){ci} * INT64_C({step64})); (void)l_{};",
                     cf.iv.0, cf.iv.0
                 );
             }
@@ -1165,10 +1193,14 @@ impl<'a> FnCEmitter<'a> {
             self.write_indent();
             self.out.push_str("}\n");
             self.write_indent();
-            if cf.step > 0 {
-                let _ = writeln!(self.out, "{cur} += (int64_t){ch_c};");
+            if step_abs == 1 {
+                if cf.step > 0 {
+                    let _ = writeln!(self.out, "{cur} += (int64_t){ch_c};");
+                } else {
+                    let _ = writeln!(self.out, "{cur} -= (int64_t){ch_c};");
+                }
             } else {
-                let _ = writeln!(self.out, "{cur} -= (int64_t){ch_c};");
+                let _ = writeln!(self.out, "{cur} += (int64_t){ch_c} * INT64_C({step64});");
             }
             self.write_indent();
             let _ = writeln!(self.out, "{rem} -= {ch_c};");

@@ -798,4 +798,49 @@ export function print(...args) {
   const dec = typeof TextDecoder === "function" ? new TextDecoder() : null;
   console.log(...args.map((a) => (a instanceof Uint8Array && dec ? dec.decode(a) : a)));
 }
+export function f32x4Splat(x) { const r = new Float32Array(4); r[0] = r[1] = r[2] = r[3] = x; return r; }
+export function f32x4Make(a, b, c, d) { const r = new Float32Array(4); r[0] = a; r[1] = b; r[2] = c; r[3] = d; return r; }
+export function f32x4Load(buf, idx) { if (!Number.isInteger(idx) || idx < 0 || idx + 4 > buf.length) _trap("simd load out of bounds"); const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = buf[idx + k]; return r; }
+export function f32x4Store(buf, idx, v) { if (!Number.isInteger(idx) || idx < 0 || idx + 4 > buf.length) _trap("simd store out of bounds"); for (let k = 0; k < 4; k++) buf[idx + k] = Number.isNaN(v[k]) ? NaN : v[k]; }
+export function f32x4Lane(v, k) { const x = v[k]; return Number.isNaN(x) ? NaN : x; }
+export function f32x4Add(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] + b[k]; return r; }
+export function f32x4Sub(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] - b[k]; return r; }
+export function f32x4Mul(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] * b[k]; return r; }
+export function f32x4Div(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] / b[k]; return r; }
+export function f32x4Neg(a) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = -a[k]; return r; }
+export function f32x4Abs(a) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = Math.abs(a[k]); return r; }
+export function f32x4Sqrt(a) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = Math.sqrt(a[k]); return r; }
+export function f32x4Min(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = Math.min(a[k], b[k]); return r; }
+export function f32x4Max(a, b) { const r = new Float32Array(4); for (let k = 0; k < 4; k++) r[k] = Math.max(a[k], b[k]); return r; }
+export function f32x4Sum(v) { const s = Math.fround(Math.fround(v[0] + v[1]) + Math.fround(v[2] + v[3])); return Number.isNaN(s) ? NaN : s; }
+export function i32x4Splat(x) { const r = new Int32Array(4); r[0] = r[1] = r[2] = r[3] = x | 0; return r; }
+export function i32x4Make(a, b, c, d) { const r = new Int32Array(4); r[0] = a | 0; r[1] = b | 0; r[2] = c | 0; r[3] = d | 0; return r; }
+export function i32x4Load(buf, idx) { if (!Number.isInteger(idx) || idx < 0 || idx + 4 > buf.length) _trap("simd load out of bounds"); const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = buf[idx + k]; return r; }
+export function i32x4Store(buf, idx, v) { if (!Number.isInteger(idx) || idx < 0 || idx + 4 > buf.length) _trap("simd store out of bounds"); for (let k = 0; k < 4; k++) buf[idx + k] = v[k]; }
+export function i32x4Lane(v, k) { return v[k] | 0; }
+export function i32x4AddWrap(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = (a[k] + b[k]) | 0; return r; }
+export function i32x4SubWrap(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = (a[k] - b[k]) | 0; return r; }
+export function i32x4MulWrap(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = Math.imul(a[k], b[k]); return r; }
+export function i32x4NegWrap(a) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = (-a[k]) | 0; return r; }
+export function i32x4And(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] & b[k]; return r; }
+export function i32x4Or(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] | b[k]; return r; }
+export function i32x4Xor(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] ^ b[k]; return r; }
+export function i32x4Min(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] < b[k] ? a[k] : b[k]; return r; }
+export function i32x4Max(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] > b[k] ? a[k] : b[k]; return r; }
+export function i32x4Eq(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] === b[k] ? -1 : 0; return r; }
+export function i32x4Lt(a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = a[k] < b[k] ? -1 : 0; return r; }
+export function i32x4Select(m, a, b) { const r = new Int32Array(4); for (let k = 0; k < 4; k++) r[k] = (m[k] & a[k]) | (~m[k] & b[k]); return r; }
+export function u8x16Splat(x) { const r = new Uint8Array(16); r.fill(x & 255); return r; }
+export function u8x16Load(buf, idx) { if (!Number.isInteger(idx) || idx < 0 || idx + 16 > buf.length) _trap("simd load out of bounds"); const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = buf[idx + k]; return r; }
+export function u8x16Store(buf, idx, v) { if (!Number.isInteger(idx) || idx < 0 || idx + 16 > buf.length) _trap("simd store out of bounds"); for (let k = 0; k < 16; k++) buf[idx + k] = v[k]; }
+export function u8x16Lane(v, k) { return v[k] | 0; }
+export function u8x16AddWrap(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = (a[k] + b[k]) & 255; return r; }
+export function u8x16SubWrap(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = (a[k] - b[k]) & 255; return r; }
+export function u8x16And(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] & b[k]; return r; }
+export function u8x16Or(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] | b[k]; return r; }
+export function u8x16Xor(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] ^ b[k]; return r; }
+export function u8x16Eq(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] === b[k] ? 255 : 0; return r; }
+export function u8x16Lt(a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = a[k] < b[k] ? 255 : 0; return r; }
+export function u8x16Select(m, a, b) { const r = new Uint8Array(16); for (let k = 0; k < 16; k++) r[k] = ((m[k] & a[k]) | ((~m[k]) & b[k])) & 255; return r; }
+export function u8x16Bitmask(v) { let m = 0; for (let k = 0; k < 16; k++) m |= ((v[k] >>> 7) & 1) << k; return m >>> 0; }
 "#;

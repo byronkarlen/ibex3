@@ -647,6 +647,18 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             visited.insert(func.id.0 as usize);
             while let Some(cur_idx) = queue.pop() {
                 let target_fn = &module.functions[cur_idx];
+                if crate::emit_c_simd::fn_uses_f32x4(&module.types, target_fn) {
+                    diags.error(
+                        "IBX2019",
+                        if cur_idx == func.id.0 as usize { target_fn.span } else { func.span },
+                        format!(
+                            "Function `{}` cannot certify `finite` while using `f32x4` SIMD operations",
+                            func.name
+                        ),
+                        "Tier 1.5 finite interval analysis tracks scalar `f64` ranges only (`LLP 0020.013 §2`).",
+                        "Remove `certify(\"finite\")` on SIMD `f32x4` kernels or use scalar `f64`.",
+                    );
+                }
                 let violations = verify_fn_finite_f64(target_fn, cur_idx == func.id.0 as usize);
                 for (vspan, why) in violations {
                     let msg = if cur_idx == func.id.0 as usize {
@@ -1047,7 +1059,9 @@ fn certify_counted_for(
             BufRef::Global(_) => true,
             BufRef::Local(l) => matches!(fn_roots.get(l), Some(BufRoot::Param(_))),
         });
-    if direction_safe && iv_clean {
+    // Disable unproved T0 hoisting when `cf.step.abs() > 1` so strided loops (`i += 4`) never
+    // emit speculative `step == 1` pre-loop guards (`LLP 0020.013 §4.2`); Tier-1 DBM discharges them.
+    if direction_safe && iv_clean && cf.step.abs() == 1 {
         for (&bref, &max_off) in &iv_indexed_bufs {
             let reassigned = matches!(
                 bref,

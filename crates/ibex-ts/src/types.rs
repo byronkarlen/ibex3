@@ -208,6 +208,47 @@ pub enum ParamMode {
     InOut,
 }
 
+/// Portable 128-bit fixed-width SIMD value types (`LLP 0020.013`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum SimdKind {
+    F32x4,
+    I32x4,
+    U8x16,
+}
+
+impl SimdKind {
+    pub const fn lanes(self) -> u32 {
+        match self {
+            Self::F32x4 | Self::I32x4 => 4,
+            Self::U8x16 => 16,
+        }
+    }
+
+    pub const fn buf_kind(self) -> TaKind {
+        match self {
+            Self::F32x4 => TaKind::F32,
+            Self::I32x4 => TaKind::I32,
+            Self::U8x16 => TaKind::U8,
+        }
+    }
+
+    pub const fn ts_name(self) -> &'static str {
+        match self {
+            Self::F32x4 => "f32x4",
+            Self::I32x4 => "i32x4",
+            Self::U8x16 => "u8x16",
+        }
+    }
+
+    pub const fn c_type(self) -> &'static str {
+        match self {
+            Self::F32x4 => "ibx_f32x4",
+            Self::I32x4 => "ibx_i32x4",
+            Self::U8x16 => "ibx_u8x16",
+        }
+    }
+}
+
 /// Core Ibex TS type representation (compact copyable value, zero Rc/Box).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum Ty {
@@ -222,6 +263,8 @@ pub enum Ty {
     /// Explicit unsigned 64-bit integer `[0, 2^64 - 1]` (`BigInt` in JS/TS, `uint64_t` in C11, `LLP 0020.016`).
     U64,
     F64,
+    /// Portable 128-bit fixed-width SIMD value (`f32x4`, `i32x4`, `u8x16` — internal-only ABI, `LLP 0020.013`).
+    Simd(SimdKind),
     /// Flat acyclic POD `Value<T>` struct.
     Struct(StructId),
     /// Flat acyclic tagged discriminated union of POD `Value<T>` arms.
@@ -287,6 +330,7 @@ impl Ty {
                 | Self::I64
                 | Self::U64
                 | Self::F64
+                | Self::Simd(_)
                 | Self::Struct(_)
                 | Self::Union(_)
                 | Self::FixedArray(_, _)
@@ -379,6 +423,7 @@ impl Ty {
             Self::I64 => "i64".into(),
             Self::U64 => "u64".into(),
             Self::F64 => "f64".into(),
+            Self::Simd(k) => k.ts_name().into(),
             Self::Struct(id) => arena.struct_def(id).name.clone(),
             Self::Union(id) => arena.union_def(id).name.clone(),
             Self::FixedArray(id, n) => {
@@ -663,6 +708,24 @@ impl TypeArena {
         }
     }
 
+    pub fn contains_simd(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Simd(_) => true,
+            Ty::Struct(sid) => self
+                .struct_def(sid)
+                .fields
+                .iter()
+                .any(|f| self.contains_simd(f.ty)),
+            Ty::Union(uid) => self
+                .union_def(uid)
+                .arms
+                .iter()
+                .any(|a| self.contains_simd(Ty::Struct(a.struct_id))),
+            Ty::FixedArray(fid, _) => self.contains_simd(self.fixed_array_def(fid).elem),
+            _ => false,
+        }
+    }
+
     pub fn fixed_array_bytes(&self, ty: Ty) -> u32 {
         if self.contains_fixed_array(ty) {
             self.c_size_align(ty).0
@@ -727,6 +790,7 @@ impl TypeArena {
             Ty::Bool => (1, 1),
             Ty::I32 | Ty::U32 => (4, 4),
             Ty::I53 | Ty::I64 | Ty::U64 | Ty::F64 => (8, 8),
+            Ty::Simd(_) => (16, 16),
             Ty::Struct(id) => {
                 let s = self.struct_def(id);
                 (s.c_size, s.c_align)
@@ -1226,4 +1290,55 @@ declare function f32Table(values: readonly number[]): Float32Array;
 declare function i32Table(values: readonly number[]): Int32Array;
 declare function u32Table(values: readonly number[]): Uint32Array;
 declare function u8Table(values: readonly number[]): Uint8Array;
+
+/** Portable fixed-width 128-bit SIMD types and intrinsics (internal-only ABI — LLP 0020.013). */
+declare const __ibxSimdBrand: unique symbol;
+type f32x4 = { readonly [__ibxSimdBrand]: "f32x4" };
+type i32x4 = { readonly [__ibxSimdBrand]: "i32x4" };
+type u8x16 = { readonly [__ibxSimdBrand]: "u8x16" };
+declare function f32x4Splat(x: f64): f32x4;
+declare function f32x4Make(a: f64, b: f64, c: f64, d: f64): f32x4;
+declare function f32x4Load(buf: Float32Array | In<Float32Array> | InOut<Float32Array>, idx: IntIndex): f32x4;
+declare function f32x4Store(buf: Float32Array | Out<Float32Array> | InOut<Float32Array>, idx: IntIndex, v: f32x4): void;
+declare function f32x4Lane(v: f32x4, lane: 0 | 1 | 2 | 3): f64;
+declare function f32x4Add(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Sub(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Mul(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Div(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Neg(a: f32x4): f32x4;
+declare function f32x4Abs(a: f32x4): f32x4;
+declare function f32x4Sqrt(a: f32x4): f32x4;
+declare function f32x4Min(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Max(a: f32x4, b: f32x4): f32x4;
+declare function f32x4Sum(v: f32x4): f64;
+declare function i32x4Splat(x: i32): i32x4;
+declare function i32x4Make(a: i32, b: i32, c: i32, d: i32): i32x4;
+declare function i32x4Load(buf: Int32Array | In<Int32Array> | InOut<Int32Array>, idx: IntIndex): i32x4;
+declare function i32x4Store(buf: Int32Array | Out<Int32Array> | InOut<Int32Array>, idx: IntIndex, v: i32x4): void;
+declare function i32x4Lane(v: i32x4, lane: 0 | 1 | 2 | 3): i32;
+declare function i32x4AddWrap(a: i32x4, b: i32x4): i32x4;
+declare function i32x4SubWrap(a: i32x4, b: i32x4): i32x4;
+declare function i32x4MulWrap(a: i32x4, b: i32x4): i32x4;
+declare function i32x4NegWrap(a: i32x4): i32x4;
+declare function i32x4And(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Or(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Xor(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Min(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Max(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Eq(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Lt(a: i32x4, b: i32x4): i32x4;
+declare function i32x4Select(mask: i32x4, a: i32x4, b: i32x4): i32x4;
+declare function u8x16Splat(x: i32 | u32): u8x16;
+declare function u8x16Load(buf: Uint8Array | In<Uint8Array> | InOut<Uint8Array> | BytesView | StrSlice, idx: IntIndex): u8x16;
+declare function u8x16Store(buf: Uint8Array | Out<Uint8Array> | InOut<Uint8Array>, idx: IntIndex, v: u8x16): void;
+declare function u8x16Lane(v: u8x16, lane: IntIndex): i32;
+declare function u8x16AddWrap(a: u8x16, b: u8x16): u8x16;
+declare function u8x16SubWrap(a: u8x16, b: u8x16): u8x16;
+declare function u8x16And(a: u8x16, b: u8x16): u8x16;
+declare function u8x16Or(a: u8x16, b: u8x16): u8x16;
+declare function u8x16Xor(a: u8x16, b: u8x16): u8x16;
+declare function u8x16Eq(a: u8x16, b: u8x16): u8x16;
+declare function u8x16Lt(a: u8x16, b: u8x16): u8x16;
+declare function u8x16Select(mask: u8x16, a: u8x16, b: u8x16): u8x16;
+declare function u8x16Bitmask(v: u8x16): u32;
 "#;

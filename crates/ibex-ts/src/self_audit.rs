@@ -141,7 +141,8 @@ fn count_discharged_in_stmts(stmts: &[Stmt]) -> usize {
             Stmt::Let { init, .. } | Stmt::Assign { value: init, .. } | Stmt::ExprStmt { expr: init, .. } => {
                 n += count_discharged_in_expr(init);
             }
-            Stmt::BinaryWrite { buf, offset, value, .. } => {
+            Stmt::BinaryWrite { buf, offset, value, .. }
+        | Stmt::SimdStore { buf, index: offset, value, .. } => {
                 n += count_discharged_in_expr(buf)
                     + count_discharged_in_expr(offset)
                     + count_discharged_in_expr(value);

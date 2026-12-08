@@ -533,6 +533,11 @@ pub(crate) fn eval_interval(e: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(i
                 type_bounds(e.ty)
             }
         }
+        ExprKind::SimdOp { op, .. } => match op {
+            SimdOp::U8x16Lane(_) => Some((0, 255)),
+            SimdOp::U8x16Bitmask => Some((0, 65535)),
+            _ => type_bounds(e.ty),
+        },
         ExprKind::IndexGet { buf, .. } => {
             let base = match buf.ty {
                 Ty::TypedArray(TaKind::U8) | Ty::BytesView | Ty::StrSlice => Some((0, 255)),
