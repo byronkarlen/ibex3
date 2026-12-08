@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 [build-dependencies]
 ibex-compile = { path = "../../crates/ibex-compile" }
 ibex-aot = { path = "../../crates/ibex-aot" }
+ibex-ts = { path = "../../crates/ibex-ts" }
 cc = "1"
 
 [profile.release]

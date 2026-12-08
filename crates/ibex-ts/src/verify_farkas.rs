@@ -772,7 +772,8 @@ fn prove_farkas_inner(
     if dbm.is_bottom() {
         return None;
     }
-    let mut slice_vars: BTreeSet<usize> = goal.vars().collect();
+    let goal_vars: BTreeSet<usize> = goal.vars().collect();
+    let mut slice_vars: BTreeSet<usize> = goal_vars.clone();
     let mut hyps: Vec<LinIneq> = Vec::new();
     let mut picked_store = vec![false; store.facts.len()];
     let slice_passes = if expand_dbm_hop { 2 } else { 1 };
@@ -803,8 +804,31 @@ fn prove_farkas_inner(
         }
     }
     let num_store_hyps = hyps.len();
-    let max_vars = if expand_dbm_hop { 14 } else { 10 };
-    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(max_vars).collect();
+    // Always retain `goal_vars` and variables directly DBM-linked to `goal_vars` first so large
+    // `ViewBundle` functions with many low-ID parameter length vars never evict loop IVs or
+    // `StructView`/`arena` locals from the Farkas slice.
+    let max_vars = if expand_dbm_hop { 20 } else { 14 };
+    let mut vars_vec: Vec<usize> = goal_vars.iter().copied().collect();
+    for &v in &slice_vars {
+        if vars_vec.len() >= max_vars {
+            break;
+        }
+        if !goal_vars.contains(&v)
+            && goal_vars
+                .iter()
+                .any(|&gv| dbm.diff_upper(gv, v).is_some() || dbm.diff_upper(v, gv).is_some())
+        {
+            vars_vec.push(v);
+        }
+    }
+    for &v in &slice_vars {
+        if vars_vec.len() >= max_vars {
+            break;
+        }
+        if !vars_vec.contains(&v) {
+            vars_vec.push(v);
+        }
+    }
     for &a in &vars_vec {
         let (lo, hi) = dbm.bounds(a);
         if let Some(h) = hi {
@@ -821,7 +845,7 @@ fn prove_farkas_inner(
             }
         }
     }
-    hyps.truncate(if expand_dbm_hop { 180 } else { 64 });
+    hyps.truncate(if expand_dbm_hop { 240 } else { 96 });
     let m = hyps.len();
 
     // Helper: check a candidate multiplier list without cloning `hyps` on misses,

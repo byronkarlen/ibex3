@@ -419,17 +419,31 @@ pub(crate) fn emit_seam_js_export_fn(
         out,
         "const __ibx_raw_{name} = __ibxFns && typeof __ibxFns.{name} === \"function\" ? __ibxFns.{name} : undefined;"
     );
+    let raw_arg_expr = |pid: crate::ir::LocalId, expr: &str| -> String {
+        if matches!(f.locals[pid.0 as usize].ty, Ty::SlabView(_)) {
+            format!("({expr} instanceof Uint8Array ? {expr} : ({expr} && {expr}._ibxRaw ? {expr}._ibxRaw : {expr}))")
+        } else {
+            expr.to_owned()
+        }
+    };
     if f.bundle_params.is_empty() {
         let params: Vec<String> = f
             .params
             .iter()
             .map(|&pid| f.locals[pid.0 as usize].name.clone())
             .collect();
+        let raw_args: Vec<String> = f
+            .params
+            .iter()
+            .zip(&params)
+            .map(|(&pid, p)| raw_arg_expr(pid, p))
+            .collect();
         let plist = params.join(", ");
+        let rlist = raw_args.join(", ");
         let comma = if params.is_empty() { "" } else { ", " };
         let _ = writeln!(
             out,
-            "{exp}const {name} = __ibx_raw_{name} ? function {name}({plist}) {{ const __r = __ibx_raw_{name}(__IBX_DECLINE{comma}{plist}); return __r === __IBX_DECLINE ? __ibxImpl.{name}({plist}) : __r; }} : __ibxImpl.{name};"
+            "{exp}const {name} = __ibx_raw_{name} ? function {name}({plist}) {{ const __r = __ibx_raw_{name}(__IBX_DECLINE{comma}{rlist}); return __r === __IBX_DECLINE ? __ibxImpl.{name}({plist}) : __r; }} : __ibxImpl.{name};"
         );
     } else {
         // Single-snapshot `ViewBundle` flattening: read every bundle field ONCE in declaration order,
@@ -437,15 +451,22 @@ pub(crate) fn emit_seam_js_export_fn(
         let mut unpack_body = String::new();
         let (logical_names, flat_vars) =
             emit_js_single_snapshot_unpack(f, false, "  ", &mut unpack_body);
+        let raw_flat: Vec<String> = f
+            .params
+            .iter()
+            .zip(&flat_vars)
+            .map(|(&pid, v)| raw_arg_expr(pid, v))
+            .collect();
         let lplist = logical_names.join(", ");
         let fplist = flat_vars.join(", ");
+        let rfplist = raw_flat.join(", ");
         let fcomma = if flat_vars.is_empty() { "" } else { ", " };
         let _ = writeln!(out, "{exp}function {name}({lplist}) {{");
         out.push_str(&unpack_body);
         let _ = writeln!(out, "  if (__ibx_raw_{name}) {{");
         let _ = writeln!(
             out,
-            "    const __r = __ibx_raw_{name}(__IBX_DECLINE{fcomma}{fplist});"
+            "    const __r = __ibx_raw_{name}(__IBX_DECLINE{fcomma}{rfplist});"
         );
         let _ = writeln!(out, "    if (__r !== __IBX_DECLINE) return __r;");
         out.push_str("  }\n");

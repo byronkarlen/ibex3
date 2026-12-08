@@ -67,7 +67,7 @@ enum PendingOp {
     RiskCheck { hp: HostPromise, sku: String, amount: f64 },
 }
 
-pub fn run_workload_4(use_aot: bool) {
+pub fn run_workload_4(use_aot: bool) -> (u64, f64) {
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     let pending: Rc<RefCell<Vec<PendingOp>>> = Rc::new(RefCell::new(Vec::with_capacity(16)));
     let next_id = Rc::new(RefCell::new(1u32));
@@ -358,6 +358,7 @@ pub fn run_workload_4(use_aot: bool) {
     );
     let detail = vm.format_slow_stats_detail();
     if !detail.is_empty() { print!("{detail}"); }
+    (approved_total, score_sum)
 }
 
 // ===========================================================================

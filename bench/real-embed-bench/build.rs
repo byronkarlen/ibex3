@@ -1,6 +1,7 @@
 use ibex_aot::{EmitOptions, emit_c_module_with_options};
 use ibex_compile::{CompileOptions, compile_source};
-use std::path::PathBuf;
+use ibex_ts::{CEmitOptions, check_and_certify_path, emit_leaf_pack, emit_seam_js_with_meta};
+use std::path::{Path, PathBuf};
 
 fn compile_ts_aot(name: &str, ts_file: &str, prefix: &str, out_dir: &PathBuf) {
     println!("cargo:rerun-if-changed={ts_file}");
@@ -21,6 +22,7 @@ fn compile_ts_aot(name: &str, ts_file: &str, prefix: &str, out_dir: &PathBuf) {
             embed_abi_header: true,
             symbol_prefix: prefix.to_owned(),
             compile_mask: None,
+            ..EmitOptions::default()
         },
     )
     .unwrap_or_else(|e| panic!("failed to emit AOT C for {ts_file}: {e}"));
@@ -37,6 +39,33 @@ fn compile_ts_aot(name: &str, ts_file: &str, prefix: &str, out_dir: &PathBuf) {
         .compile(name);
 }
 
+fn build_ibx_leaf_pack(out_dir: &Path) {
+    let leaves_src = Path::new("src/leaves");
+    let leaves_out = out_dir.join("ibx_leaves");
+    println!("cargo:rerun-if-changed=src/leaves");
+    if let Ok(rd) = std::fs::read_dir(leaves_src) {
+        for ent in rd.flatten() {
+            println!("cargo:rerun-if-changed={}", ent.path().display());
+        }
+    }
+    let pack = emit_leaf_pack(&[leaves_src], &leaves_out, &CEmitOptions::default(), true)
+        .unwrap_or_else(|e| panic!("emit_leaf_pack failed:\n{e}"));
+
+    // Emit script-mode SEAM v3 bridges (`<stem>.seam.script.js`) for embedding in `ibex-vm`.
+    for ent in &pack.entries {
+        let checked = check_and_certify_path(&ent.source_path, true)
+            .unwrap_or_else(|e| panic!("re-check {} failed: {e:?}", ent.stem));
+        let script_js =
+            emit_seam_js_with_meta(&checked.module, &ent.stem, ent.content_hash, false);
+        std::fs::write(
+            leaves_out.join(format!("{}.seam.script.js", ent.stem)),
+            &script_js,
+        )
+        .unwrap();
+    }
+    println!("cargo:rustc-link-search=native={}", leaves_out.display());
+}
+
 fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     compile_ts_aot("w1_proxy_aot", "src/w1_proxy.ts", "w1_proxy_aot", &out_dir);
@@ -44,4 +73,5 @@ fn main() {
     compile_ts_aot("w3_etl_aot", "src/w3_etl.ts", "w3_etl_aot", &out_dir);
     compile_ts_aot("w4_async_aot", "src/w4_async.ts", "w4_async_aot", &out_dir);
     compile_ts_aot("w5_web_json_aot", "src/w5_web_json.ts", "w5_web_json_aot", &out_dir);
+    build_ibx_leaf_pack(&out_dir);
 }

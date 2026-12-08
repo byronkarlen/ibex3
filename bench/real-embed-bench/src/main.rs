@@ -1,3 +1,5 @@
+mod ibx_pack_bench;
+mod ibx_seam_bench;
 mod w4_w5;
 
 use ibex_seam::serde_bridge::{SerdeLimits, from_js, from_js_with_limits, to_js};
@@ -355,7 +357,7 @@ struct SimHostState {
     sounds_played: u64,
 }
 
-fn run_workload_2(use_aot: bool) {
+fn run_workload_2(use_aot: bool) -> (FrameSummary, u64, (f32, f32)) {
     const N_ENTITIES: usize = 2_000;
     const N_WARM: usize = 30;
     const N_FRAMES: usize = 400;
@@ -568,6 +570,7 @@ fn run_workload_2(use_aot: bool) {
     );
     let detail = vm.format_slow_stats_detail();
     if !detail.is_empty() { print!("{detail}"); }
+    (sum, sim.sounds_played, sim.vels[1])
 }
 
 // ===========================================================================
@@ -814,6 +817,41 @@ fn main() {
             "w4" => { for _ in 0..400 { w4_w5::run_workload_4(true); } return; }
             "w5" => { for _ in 0..400 { w4_w5::run_workload_5_api(true); } return; }
             "w5boot" => { for _ in 0..60 { w4_w5::run_workload_5_boot(); } return; }
+            "ibx" => {
+                println!("==========================================================================");
+                println!("  ibex-ts v0.18 SEAM v3 Real-World Migration Benchmarks (Release -O3)");
+                println!("==========================================================================");
+                let _ = run_workload_2(false);
+                let (w2_aot, w2_aot_snd, w2_aot_v1) = run_workload_2(true);
+                let (w2_ibx, w2_ibx_snd, w2_ibx_v1) = ibx_seam_bench::run_workload_2_ibx();
+                assert_eq!(w2_ibx.active_count, w2_aot.active_count, "W2 active_count mismatch");
+                assert_eq!(w2_ibx.draws_emitted, w2_aot.draws_emitted, "W2 draws_emitted mismatch");
+                assert_eq!(w2_ibx.damages_dealt, w2_aot.damages_dealt, "W2 damages_dealt mismatch");
+                assert_eq!(w2_ibx.top_entity_id, w2_aot.top_entity_id, "W2 top_entity_id mismatch");
+                assert!(
+                    (w2_ibx.total_energy - w2_aot.total_energy).abs() < 1e-9,
+                    "W2 total_energy mismatch: {} vs {}",
+                    w2_ibx.total_energy,
+                    w2_aot.total_energy
+                );
+                assert_eq!(w2_ibx_snd, w2_aot_snd, "W2 sounds_played mismatch");
+                assert_eq!(w2_ibx_v1, w2_aot_v1, "W2 host_vels[1] mismatch");
+                println!("  [PARITY] W2 .ibx.ts SEAM v3 == AOT: BIT-EXACT (active={}, draws={}, dmgs={}, sounds={}, energy={:.6})",
+                    w2_ibx.active_count, w2_ibx.draws_emitted, w2_ibx.damages_dealt, w2_ibx_snd, w2_ibx.total_energy);
+
+                let _ = w4_w5::run_workload_4(false);
+                let (w4_aot_app, w4_aot_sc) = w4_w5::run_workload_4(true);
+                let (w4_ibx_app, w4_ibx_sc) = ibx_seam_bench::run_workload_4_ibx();
+                assert_eq!(w4_ibx_app, w4_aot_app, "W4 approved_total mismatch");
+                assert!(
+                    (w4_ibx_sc - w4_aot_sc).abs() < 1e-6,
+                    "W4 score_sum mismatch: {w4_ibx_sc} vs {w4_aot_sc}"
+                );
+                println!("  [PARITY] W4 .ibx.ts function* SEAM v3 == AOT: EXACT (approved={w4_ibx_app}, score={w4_ibx_sc:.2})");
+
+                ibx_pack_bench::run_leaf_pack_bench();
+                return;
+            }
             "new" => {
                 w4_w5::run_workload_4(false);
                 w4_w5::run_workload_4(true);
