@@ -326,7 +326,7 @@ const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.18) Quick Authoring Guide (`ibex3c
 - **Sealed ROM tables (`comptime*Table` / `i32Table` / `u8Table`):** declare non-exported `const T = comptimeI32Table(N, (out) => { ... });` (NEVER `export const` -> `IBX1154`). Sealed tables auto-supply concrete `[min, max]` ranges & discharge `@ibex/std/dfa` `forall` contracts!
 - **Buffer bundles & scratch arenas (`v0.16`):** group disjoint buffers with `type State = ViewBundle<{ readonly keys: InOut<Int32Array>; readonly vals: InOut<Int32Array> }>;` (zero-cost SROA, max depth 2); carve disjoint zero-filled scratch with `open{U8,I32,U32,F64}Arena(scratch)` + `arenaAlloc(a, n)`.
 - **Zero-alloc state machines (`v0.17`):** `export function* flow(frame: InOut<Uint8Array>, ...)` compiles to `<fn>_init`/`<fn>_next` + flat `Value<T>` `<fn>_Step` + byte-backed frame (use `certify("step-bounded")` for `while (true)` protocols).
-- **SEAM ABI v3 (`v0.18`):** native zero-copy `ibex-vm` leaf supports flat `Value<T>` structs, `i64`/`u64`, `ViewBundle`, `function*`, `<fn>_max_out`/`<fn>_utf8`, and one-line Rust `install_leaf(&mut vm)`.
+- **SEAM ABI v3 (`v0.18`):** native zero-copy `ibex-vm` leaf supports flat `Value<T>` structs, `i64`/`u64`, `ViewBundle`, `function*`, `<fn>_max_out`/`<fn>_utf8`, one-line `install_leaf(&mut vm)`, and multi-file `--emit-leaves <dir>` (`install_all_leaves`).
 - **Closed-set enums:** `const Kind = { A: 0, B: 1 } as const; type Kind = (typeof Kind)[keyof typeof Kind];` (no TS `enum`).
 
 ## 4. Byte Dispatch, Formatting & Capacity Contracts (`v0.14`–`v0.15`)
@@ -356,7 +356,7 @@ const GUIDE_PRELUDE: &str = r#"# Ibex TS `@ibex/prelude` Compact Reference (`--g
 ## Pure Types (MUST use `type` specifier under `verbatimModuleSyntax`)
 - Scalars: `i32`, `u32`, `i53`, `i64`, `u64`, `f64`, `IntIndex`, `f32x4`, `i32x4`, `u8x16`
 - Buffer modes: `In<T>`, `Out<T>`, `InOut<T>` (wrappers over `TypedArray`s; `In<T>` is read-only, `Out<T>` is write-only, `InOut<T>` is read/write and accepted for `In<T>` or `Out<T>` callee params)
-- Views & values: `Value<T>`, `ViewBundle<T>`, `BumpArena<T>`, `StrSlice`, `Bytes`, `BytesView`, `SlabView<Row>`, `StructView<Row>`, `FixedArray<T, N>`, `Brand<T, Tag>`, `Ranged<T, Lo, Hi>` / `Ranged<Lo, Hi>`
+- Views & values: `Value<T>`, `ViewBundle<T>`, `U8Arena`/`I32Arena`/`U32Arena`/`F64Arena`, `StrSlice`, `Bytes`, `BytesView`, `SlabView<Row>`, `StructView<Row>`, `FixedArray<T, N>`, `Brand<T, Tag>`, `Ranged<T, Lo, Hi>` / `Ranged<Lo, Hi>`
 
 ## Runtime Values & Intrinsics (import WITHOUT `type`)
 - **Casts & wrapping:** `i32(x)`, `u32(x)`, `i53(x)`, `i64(x)`, `u64(x)`, `f64(x)`, `i32Wrap(x)`, `u32Wrap(x)`, `i64Wrap(x)`, `u64Wrap(x)`, `i64AddWrap`/`SubWrap`/`MulWrap`, `u64AddWrap`/`SubWrap`/`MulWrap`, `u64Not`, `u64Rotl`/`Rotr`, `f64ToBits`/`f64FromBits`, `f32ToBits`/`f32FromBits`

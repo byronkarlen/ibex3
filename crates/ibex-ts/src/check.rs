@@ -128,6 +128,8 @@ pub(crate) struct FnCtx {
     pub bundle_locals: Vec<HashMap<SymId, crate::check_view_bundle::LocalBundleBinding>>,
     pub arenas: Vec<HashMap<SymId, crate::check_arena::ArenaBinding>>,
     pub arena_owned_bufs: HashSet<LocalId>,
+    pub buf_used_non_len: HashSet<LocalId>,
+    pub fresh_buf_locals: HashSet<LocalId>,
     pub immutable_ivs: HashSet<LocalId>,
     pub narrowed: HashMap<LocalId, (UnionId, i32, StructId)>,
     pub local_brands: HashMap<LocalId, SymId>,
@@ -156,6 +158,8 @@ impl FnCtx {
             bundle_locals: vec![HashMap::default()],
             arenas: vec![HashMap::default()],
             arena_owned_bufs: HashSet::default(),
+            buf_used_non_len: HashSet::default(),
+            fresh_buf_locals: HashSet::default(),
             immutable_ivs: HashSet::default(),
             narrowed: HashMap::default(),
             local_brands: HashMap::default(),
@@ -195,51 +199,23 @@ impl FnCtx {
     }
 
     pub fn lookup_struct_view(&self, sym: SymId) -> Option<&crate::check_struct_view::StructViewBinding> {
-        for scope in self.struct_views.iter().rev() {
-            if let Some(sv) = scope.get(&sym) {
-                return Some(sv);
-            }
-        }
-        None
+        self.struct_views.iter().rev().find_map(|s| s.get(&sym))
     }
 
-    pub fn lookup_struct_view_layout(
-        &self,
-        sym: SymId,
-    ) -> Option<&[crate::check_struct_view::StructViewLayoutEntry]> {
-        for scope in self.struct_view_layouts.iter().rev() {
-            if let Some(entries) = scope.get(&sym) {
-                return Some(entries);
-            }
-        }
-        None
+    pub fn lookup_struct_view_layout(&self, sym: SymId) -> Option<&[crate::check_struct_view::StructViewLayoutEntry]> {
+        self.struct_view_layouts.iter().rev().find_map(|s| s.get(&sym).map(Vec::as_slice))
     }
 
     pub fn lookup_slab_layout(&self, sym: SymId) -> Option<&[crate::check_v010::SlabLayoutEntry]> {
-        for scope in self.slab_layouts.iter().rev() {
-            if let Some(entries) = scope.get(&sym) {
-                return Some(entries);
-            }
-        }
-        None
+        self.slab_layouts.iter().rev().find_map(|s| s.get(&sym).map(Vec::as_slice))
     }
 
     pub fn lookup_string_keys(&self, sym: SymId) -> Option<&[Vec<u8>]> {
-        for scope in self.string_keys.iter().rev() {
-            if let Some(keys) = scope.get(&sym) {
-                return Some(keys);
-            }
-        }
-        None
+        self.string_keys.iter().rev().find_map(|s| s.get(&sym).map(Vec::as_slice))
     }
 
     pub fn lookup_slab_cursor(&self, sym: SymId) -> Option<&SlabRowCursor> {
-        for scope in self.slab_cursors.iter().rev() {
-            if let Some(c) = scope.get(&sym) {
-                return Some(c);
-            }
-        }
-        None
+        self.slab_cursors.iter().rev().find_map(|s| s.get(&sym))
     }
 
     pub fn add_local(&mut self, name: String, sym: SymId, ty: Ty, is_const: bool, is_param: bool) -> LocalId {

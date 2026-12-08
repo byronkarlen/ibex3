@@ -1287,7 +1287,9 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
     script.push_str(&base_js);
     script.push_str("\nreturn { ");
     for &fi in &targets {
-        let _ = write!(script, "{}, ", module.functions[fi].name);
+        let f = &module.functions[fi];
+        let js_sym = if f.exported && !f.bundle_params.is_empty() { format!("__ibx_core_{}", f.name) } else { f.name.clone() };
+        let _ = write!(script, "{}: {js_sym}, ", f.name);
     }
     script.push_str("};\n})();\n");
 
@@ -1321,7 +1323,8 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
                 },
             );
             let vname = format!("__pert_{}", pert_specs.len());
-            let _ = writeln!(script, "const {vname} = (() => {{\n{js_p}\nreturn {};\n}})();", f.name);
+            let js_sym = if f.exported && !f.bundle_params.is_empty() { format!("__ibx_core_{}", f.name) } else { f.name.clone() };
+            let _ = writeln!(script, "const {vname} = (() => {{\n{js_p}\nreturn {js_sym};\n}})();");
             pert_specs.push(PertSpec {
                 fn_name: f.name.clone(),
                 label: tag.to_owned(),
@@ -1361,7 +1364,8 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
                     },
                 );
                 let vname = format!("__mut_{}", mut_specs.len());
-                let _ = writeln!(script, "const {vname} = (() => {{\n{js_m}\nreturn {};\n}})();", f.name);
+                let js_sym = if f.exported && !f.bundle_params.is_empty() { format!("__ibx_core_{}", f.name) } else { f.name.clone() };
+                let _ = writeln!(script, "const {vname} = (() => {{\n{js_m}\nreturn {js_sym};\n}})();");
                 let fn_entry = checked.report.functions.get(fi);
                 let raw_line = span_to_line(&checked.source, span);
                 let fn_raw_line = span_to_line(&checked.source, f.span);
@@ -1423,24 +1427,14 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
         .map_err(|e| format!("run spec-strength node: {e}"))?;
     let _ = std::fs::remove_file(&tmp_path);
     if !out.status.success() {
-        return Err(format!(
-            "spec-strength harness failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+        return Err(format!("spec-strength harness failed: {}", String::from_utf8_lossy(&out.stderr)));
     }
-
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut perturbation_survivors = Vec::new();
-    let mut mutant_survivors = Vec::new();
-    let mut degenerate_warnings = Vec::new();
-    let mut perturbations_killed = 0usize;
-    let mut mutants_killed = 0usize;
-
+    let (mut perturbation_survivors, mut mutant_survivors, mut degenerate_warnings) =
+        (Vec::new(), Vec::new(), Vec::new());
+    let (mut perturbations_killed, mut mutants_killed) = (0usize, 0usize);
     let file_for = |raw: &str| -> String {
-        module
-            .functions
-            .iter()
-            .position(|f| f.name == raw)
+        module.functions.iter().position(|f| f.name == raw)
             .and_then(|fi| checked.report.functions.get(fi))
             .map_or_else(|| checked.module.filename.clone(), |e| e.file.clone())
     };
@@ -1477,7 +1471,6 @@ pub fn analyze_spec_strength(checked: &CheckedModule) -> Result<SpecStrengthRepo
             });
         }
     }
-
     Ok(SpecStrengthReport {
         elapsed_ms: t0.elapsed().as_millis() as u64,
         perturbations_tested: pert_specs.len(),

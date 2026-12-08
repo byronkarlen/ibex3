@@ -808,6 +808,9 @@ impl Checker {
             span,
         });
 
+        if let ExprKind::Local(blid) = buf_expr.kind {
+            ctx.buf_used_non_len.insert(blid);
+        }
         let binding = StructViewBinding {
             buf_expr,
             buf_is_readonly,
@@ -872,6 +875,17 @@ impl Checker {
             && let Some(sym) = self.interner.get(id.name.as_str())
             && let Some(binding) = ctx.lookup_struct_view(sym).cloned()
         {
+            if let ExprKind::Local(blid) = binding.buf_expr.kind
+                && ctx.arena_owned_bufs.contains(&blid)
+            {
+                self.diags.error(
+                    "IBX1162",
+                    span,
+                    format!("`StructView` `{}` aliases a `BumpArena`-owned backing buffer", id.name),
+                    "Accessing a `StructView` backed by an arena-owned buffer aliases carved arena slices (`LLP 0020.021 §3.3`).",
+                    "Open the `StructView` on a slice returned by `arenaAlloc(...)` or a distinct buffer.",
+                );
+            }
             let idx = self.check_index_expr(&cm.expression, ctx);
             let fsym = self.interner.intern(prop);
             let Some(field) = binding.layout.fields.iter().find(|f| f.sym == fsym) else {
@@ -931,6 +945,17 @@ impl Checker {
         let sym = self.interner.get(id.name.as_str())?;
         let binding = ctx.lookup_struct_view(sym)?.clone();
         let span = c.span.start;
+        if let ExprKind::Local(blid) = binding.buf_expr.kind
+            && ctx.arena_owned_bufs.contains(&blid)
+        {
+            self.diags.error(
+                "IBX1162",
+                span,
+                format!("`StructView` `{}` aliases a `BumpArena`-owned backing buffer", id.name),
+                "Accessing a `StructView` backed by an arena-owned buffer aliases carved arena slices (`LLP 0020.021 §3.3`).",
+                "Open the `StructView` on a slice returned by `arenaAlloc(...)` or a distinct buffer.",
+            );
+        }
         let method = m.property.name.as_str();
         if method != "get" {
             self.diags.error(
@@ -1009,6 +1034,18 @@ impl Checker {
             return false;
         }
         let span = c.span.start;
+        if let ExprKind::Local(blid) = binding.buf_expr.kind
+            && ctx.arena_owned_bufs.contains(&blid)
+        {
+            self.diags.error(
+                "IBX1162",
+                span,
+                format!("`StructView` `{}` aliases a `BumpArena`-owned backing buffer", id.name),
+                "Writing through a `StructView` backed by an arena-owned buffer aliases carved arena slices (`LLP 0020.021 §3.3`).",
+                "Open the `StructView` on a slice returned by `arenaAlloc(...)` or a distinct buffer.",
+            );
+            return true;
+        }
         if binding.buf_is_readonly {
             self.diags.error(
                 "IBX1031",
@@ -1102,6 +1139,18 @@ impl Checker {
         let Some(binding) = ctx.lookup_struct_view(sym).cloned() else {
             return false;
         };
+        if let ExprKind::Local(blid) = binding.buf_expr.kind
+            && ctx.arena_owned_bufs.contains(&blid)
+        {
+            self.diags.error(
+                "IBX1162",
+                span,
+                format!("`StructView` `{}` aliases a `BumpArena`-owned backing buffer", id.name),
+                "Mutating a `StructView` backed by an arena-owned buffer aliases carved arena slices (`LLP 0020.021 §3.3`).",
+                "Open the `StructView` on a slice returned by `arenaAlloc(...)` or a distinct buffer.",
+            );
+            return true;
+        }
         if binding.buf_is_readonly {
             self.diags.error(
                 "IBX1031",

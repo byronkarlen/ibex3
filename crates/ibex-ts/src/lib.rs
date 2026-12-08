@@ -113,8 +113,8 @@ pub use diag::{
     format_diagnostics_json,
 };
 pub use emit_bundle::{
-    BundleManifest, bundle_output_paths, compile_c_to_static_lib, emit_bundle,
-    emit_bundle_with_package,
+    BundleManifest, LeafPackEntry, LeafPackManifest, bundle_output_paths, compile_c_to_object,
+    compile_c_to_static_lib, emit_bundle, emit_bundle_with_package, emit_leaf_pack,
 };
 pub use emit_c::{CEmitOptions, emit_c};
 pub use emit_c_rt::{compile_c_module_to_binary, compile_c_to_binary, emit_h, emit_h_named};
@@ -369,5 +369,7 @@ mod v015_tests;
 mod v016_tests;
 #[cfg(test)]
 mod v017_tests;
+#[cfg(test)]
+mod v018_redteam_tests;
 #[cfg(test)]
 mod agent_dx_tests;

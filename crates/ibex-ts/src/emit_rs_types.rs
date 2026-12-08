@@ -205,6 +205,18 @@ pub(crate) fn emit_dts_v09(module: &Module) -> String {
             emitted_structs.push(sid);
         }
     }
+    for gm in &module.gen_sms {
+        if !gm.exported {
+            continue;
+        }
+        for ty in [gm.yield_ty, gm.ret_ty, gm.next_ty] {
+            if let Ty::Struct(sid) = ty
+                && !emitted_structs.contains(&sid)
+            {
+                emitted_structs.push(sid);
+            }
+        }
+    }
     for &sid in &emitted_structs {
         if module.types.struct_def(sid).fields.iter().any(|fld| fld.range.is_some()) {
             needed_ranged = true;

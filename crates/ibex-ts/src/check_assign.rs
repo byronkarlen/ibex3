@@ -196,6 +196,16 @@ impl Checker {
                     );
                     return;
                 };
+                if ctx.arena_owned_bufs.contains(&lid) {
+                    self.diags.error(
+                        "IBX1162",
+                        id.span.start,
+                        format!("Cannot reassign `BumpArena`-owned backing buffer `{}`", id.name),
+                        "Rebinding an arena's backing buffer breaks slice ownership (`LLP 0020.021 §3.3`).",
+                        "Leave the backing buffer parameter bound while the arena is in scope.",
+                    );
+                    return;
+                }
                 let rhs = if compound_op.is_none()
                     && let Some(fe) = self.try_lower_tagged_fmt_stmt(&a.right, Some(lid), ctx, out)
                 {

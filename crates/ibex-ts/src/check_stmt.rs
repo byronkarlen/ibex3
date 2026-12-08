@@ -13,6 +13,14 @@ use crate::types::*;
 
 impl Checker {
     pub fn check_stmt(&mut self, stmt: &Statement<'_>, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
+        let pre_len = out.len();
+        self.check_stmt_inner(stmt, ctx, out);
+        if out.len() > pre_len {
+            crate::check_arena::record_buf_uses_stmts(&out[pre_len..], &mut ctx.buf_used_non_len);
+        }
+    }
+
+    fn check_stmt_inner(&mut self, stmt: &Statement<'_>, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
         match stmt {
             Statement::BlockStatement(b) => {
                 let saved_narrowed = ctx.narrowed.clone();
@@ -237,11 +245,15 @@ impl Checker {
                             if let Some(b) = eff_brand {
                                 ctx.local_brands.insert(lid, b);
                             }
+                            let is_fresh_ta = matches!(init.kind, ExprKind::NewTypedArray { .. });
                             out.push(Stmt::Let {
                                 local: lid,
                                 init,
                                 span: vdecl.span.start,
                             });
+                            if is_fresh_ta {
+                                ctx.fresh_buf_locals.insert(lid);
+                            }
                         }
                         _ => {
                             self.diags.error(
@@ -566,8 +578,12 @@ impl Checker {
         let mut arms = Vec::new();
         let mut seen_cases = HashSet::default();
         let mut default_body = Vec::new();
+        let arena_snap = ctx.snapshot_arenas();
         let n_cases = sw.cases.len();
         for (idx, case) in sw.cases.iter().enumerate() {
+            if idx > 0 {
+                ctx.restore_arena_cursors_for_else(&arena_snap);
+            }
             ctx.push_scope();
             let mut body = Vec::new();
             for s in &case.consequent {
@@ -634,6 +650,7 @@ impl Checker {
                 default_body = body;
             }
         }
+        ctx.finalize_arenas_after_if(&arena_snap);
         out.push(Stmt::SwitchInt {
             scrutinee: disc,
             arms,
@@ -655,9 +672,13 @@ impl Checker {
         let mut default_body = Vec::new();
         let mut covered = HashSet::default();
         let mut has_default = false;
+        let arena_snap = ctx.snapshot_arenas();
 
         let n_cases = sw.cases.len();
         for (idx, case) in sw.cases.iter().enumerate() {
+            if idx > 0 {
+                ctx.restore_arena_cursors_for_else(&arena_snap);
+            }
             let is_last = idx + 1 == n_cases;
             if let Some(test) = &case.test {
                 let (tag_opt, tag_disp) = if let Expression::StringLiteral(sl) = test {
@@ -786,6 +807,7 @@ impl Checker {
             }
         }
 
+        ctx.finalize_arenas_after_if(&arena_snap);
         out.push(Stmt::SwitchUnion {
             scrutinee: lid,
             union_id: uid,
@@ -1143,7 +1165,7 @@ fn extract_obj_pat_prop(prop: &BindingProperty<'_>) -> Option<(String, String, u
     ))
 }
 
-fn stmts_end_with_terminator(stmts: &[Stmt]) -> bool {
+pub(crate) fn stmts_end_with_terminator(stmts: &[Stmt]) -> bool {
     let Some(last) = stmts.last() else {
         return false;
     };

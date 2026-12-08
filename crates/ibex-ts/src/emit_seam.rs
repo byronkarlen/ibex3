@@ -96,10 +96,11 @@ pub fn emit_seam_rs_with_opts(module: &Module, opts: &SeamEmitOptions<'_>) -> St
     out.push_str("use ibex_vm::object::{alloc_object_with_proto, put_own_prop_unchecked, put_own_prop_with_attrs, read_own_slot};\n");
     out.push_str("use ibex_vm::shape::PROP_ACCESSOR;\n");
     out.push_str("use ibex_vm::typed_array::is_typed_array_detached;\n");
-    out.push_str("use ibex_vm::{Vm, alloc_external_native_fn, register_external_native};\n");
+    out.push_str("use ibex_vm::{Vm, alloc_external_native_method, register_named_external_native};\n");
     out.push_str("use std::time::Instant;\n\n");
 
     let _ = writeln!(out, "pub const LEAF_STEM: &str = \"{stem}\";");
+    let _ = writeln!(out, "pub const LEAF_DISPATCH_NAME: &str = \"__ibx_leaf${stem}\";");
     let _ = writeln!(out, "pub const SEAM_ABI_VERSION: u32 = {IBX_SEAM_ABI_VERSION}u32;");
     let _ = writeln!(out, "pub const LEAF_TIER_IS_T0: bool = {};", opts.is_t0);
     let _ = writeln!(out, "pub const MODULE_CONTENT_HASH: u64 = 0x{hash:016x}u64;");
@@ -239,7 +240,8 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
     out.push_str(
         "pub fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op_id: u16) -> Result<Value, Value> {\n",
     );
-    out.push_str("    if vm.heap.is_poisoned() {\n");
+    out.push_str("    if vm.memory_exhausted() {\n");
+    out.push_str("        vm.state.status = ibex_vm::abi::DISPATCH_OOM;\n");
     out.push_str("        return Err(Value::UNDEFINED);\n");
     out.push_str("    }\n");
     out.push_str("    if vm.charge_runtime_fuel(0).is_err() {\n");
@@ -337,14 +339,14 @@ extern "C" fn ibx_budget_refill(ctx_ptr: *mut c_void, fuel_ptr: *mut u64, needed
                     let es = k.elem_size() as usize;
                     let _ = writeln!(
                         out,
-                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, {kind_expr}) else {{\n                return Ok(decline);\n            }};"
+                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, {kind_expr}) else {{\n                if vm.memory_exhausted() {{ return Err(Value::UNDEFINED); }}\n                return Ok(decline);\n            }};"
                     );
                     buf_infos.push((p_idx, kind_expr, es, is_written));
                 }
                 Ty::BytesView | Ty::StrSlice | Ty::SlabView(_) => {
                     let _ = writeln!(
                         out,
-                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, TypedArrayKind::Uint8) else {{\n                return Ok(decline);\n            }};"
+                        "            let Some(proto_{p_idx}) = resolve_pristine_ta_proto(vm, TypedArrayKind::Uint8) else {{\n                if vm.memory_exhausted() {{ return Err(Value::UNDEFINED); }}\n                return Ok(decline);\n            }};"
                     );
                     buf_infos.push((p_idx, "TypedArrayKind::Uint8", 1, false));
                 }
@@ -688,8 +690,12 @@ fn lookup_intrinsic_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
             if g.is_null() {
                 return None;
             }
-            let a_ctor = vm.roots.atoms.intern(ta_ctor_name(other));
-            let a_proto = vm.roots.atoms.intern("prototype");
+            let Ok(a_ctor) = vm.try_intern_atom(ta_ctor_name(other)) else {
+                return None;
+            };
+            let Ok(a_proto) = vm.try_intern_atom("prototype") else {
+                return None;
+            };
             let g_hdr = unsafe { *(vm.heap.ptr_to_raw(g) as *const CellHeader) };
             if g_hdr.kind() != Some(CellKind::Object) {
                 return None;
@@ -796,11 +802,11 @@ fn resolve_pristine_ta_proto(vm: &mut Vm, kind: TypedArrayKind) -> Option<HeapPt
     if expected_proto.is_null() {
         return None;
     }
-    let a_buffer = vm.roots.atoms.intern("buffer");
-    let a_byte_len = vm.roots.atoms.intern("byteLength");
-    let a_byte_off = vm.roots.atoms.intern("byteOffset");
-    let a_length = vm.roots.atoms.intern("length");
-    let a_subarray = vm.roots.atoms.intern("subarray");
+    let Ok(a_buffer) = vm.try_intern_atom("buffer") else { return None; };
+    let Ok(a_byte_len) = vm.try_intern_atom("byteLength") else { return None; };
+    let Ok(a_byte_off) = vm.try_intern_atom("byteOffset") else { return None; };
+    let Ok(a_length) = vm.try_intern_atom("length") else { return None; };
+    let Ok(a_subarray) = vm.try_intern_atom("subarray") else { return None; };
     let obj_proto = vm.roots.intrinsics.object_proto;
 
     let mut cur = expected_proto;

@@ -16,17 +16,26 @@ use crate::ir::{GenSmMeta, Module};
 use crate::trap::sanitize_c_stem;
 use crate::types::Ty;
 
-/// Emit value-snapshot `function* <name>(...)` wrappers in Compiled JS (`emit_js.rs`)
-/// or `.seam.mjs` (`emit_seam.rs`).
+/// Emit value-snapshot `function* <name>(...)` wrappers in Compiled JS (`emit_js.rs`),
+/// `.seam.mjs` (`emit_seam.rs`), or `.wasm.mjs` (`emit_wasm_js.rs`).
 pub(crate) fn emit_js_gen_sm_wrappers(module: &Module, esm_exports: bool, out: &mut String) {
+    emit_js_gen_sm_wrappers_indented(module, esm_exports, "", out);
+}
+
+pub(crate) fn emit_js_gen_sm_wrappers_indented(
+    module: &Module,
+    esm_exports: bool,
+    indent: &str,
+    out: &mut String,
+) {
     let exp = if esm_exports { "export " } else { "" };
     for gm in &module.gen_sms {
         if !gm.exported {
             continue;
         }
         let orig_params: Vec<&str> = gm.orig_param_order.iter().map(|(n, _)| n.as_str()).collect();
-        let _ = writeln!(out, "{exp}function* {}({}) {{", gm.name, orig_params.join(", "));
-        let _ = writeln!(out, "  const __ibxF = new Uint8Array({});", gm.frame_bytes);
+        let _ = writeln!(out, "{indent}{exp}function* {}({}) {{", gm.name, orig_params.join(", "));
+        let _ = writeln!(out, "{indent}  const __ibxF = new Uint8Array({});", gm.frame_bytes);
         let mut start_args = vec!["__ibxF".to_owned()];
         for env_p in &gm.env_param_names {
             start_args.push(env_p.clone());
@@ -36,36 +45,37 @@ pub(crate) fn emit_js_gen_sm_wrappers(module: &Module, esm_exports: bool, out: &
         }
         let _ = writeln!(
             out,
-            "  let __ibxS = {}({});",
+            "{indent}  let __ibxS = {}({});",
             gm.start_fn,
             start_args.join(", ")
         );
-        out.push_str("  while (__ibxS.status === 0) {\n");
+        let _ = writeln!(out, "{indent}  while (__ibxS.status === 0) {{");
         let yield_val_js = reconstruct_step_payload_js(module, gm.yield_ty, "y_", "__ibxS");
         if matches!(gm.next_ty, Ty::Void | Ty::Error) {
-            let _ = writeln!(out, "    yield {yield_val_js};");
+            let _ = writeln!(out, "{indent}    yield {yield_val_js};");
             let mut next_args = vec!["__ibxF".to_owned()];
             for env_p in &gm.env_param_names {
                 next_args.push(env_p.clone());
             }
-            let _ = writeln!(out, "    __ibxS = {}({});", gm.next_fn, next_args.join(", "));
+            let _ = writeln!(out, "{indent}    __ibxS = {}({});", gm.next_fn, next_args.join(", "));
         } else {
-            let _ = writeln!(out, "    const __ibxIn = yield {yield_val_js};");
+            let _ = writeln!(out, "{indent}    const __ibxIn = yield {yield_val_js};");
             let mut next_args = vec!["__ibxF".to_owned(), "__ibxIn".to_owned()];
             for env_p in &gm.env_param_names {
                 next_args.push(env_p.clone());
             }
-            let _ = writeln!(out, "    __ibxS = {}({});", gm.next_fn, next_args.join(", "));
+            let _ = writeln!(out, "{indent}    __ibxS = {}({});", gm.next_fn, next_args.join(", "));
         }
-        out.push_str("  }\n");
-        out.push_str(
-            "  if (__ibxS.status !== 1) throw new RangeError(\"ibex-ts trap: invalid generator frame\");\n",
+        let _ = writeln!(out, "{indent}  }}");
+        let _ = writeln!(
+            out,
+            "{indent}  if (__ibxS.status !== 1) throw new RangeError(\"ibex-ts trap: invalid generator frame\");"
         );
         if !matches!(gm.ret_ty, Ty::Void | Ty::Error) {
             let ret_val_js = reconstruct_step_payload_js(module, gm.ret_ty, "r_", "__ibxS");
-            let _ = writeln!(out, "  return {ret_val_js};");
+            let _ = writeln!(out, "{indent}  return {ret_val_js};");
         }
-        out.push_str("}\n\n");
+        let _ = writeln!(out, "{indent}}}\n");
     }
 }
 
@@ -139,6 +149,62 @@ pub(crate) fn emit_dts_gen_sm_decls(module: &Module, out: &mut String) {
             params.join(", ")
         );
     }
+}
+
+pub(crate) fn emit_wasm_dts_gen_sm_methods(module: &Module, out: &mut String) {
+    for gm in &module.gen_sms {
+        if !gm.exported {
+            continue;
+        }
+        let y_s = dts_wasm_gen_ty(module, gm.yield_ty);
+        let r_s = dts_wasm_gen_ty(module, gm.ret_ty);
+        let n_s = dts_wasm_gen_ty(module, gm.next_ty);
+        let params: Vec<String> = gm
+            .orig_param_order
+            .iter()
+            .map(|(pname, _)| {
+                let ty_s = lookup_gen_orig_param_wasm_dts(module, gm, pname);
+                format!("{pname}: {ty_s}")
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "  {}({}): Generator<{y_s}, {r_s}, {n_s}>;",
+            gm.name,
+            params.join(", ")
+        );
+    }
+}
+
+fn dts_wasm_gen_ty(module: &Module, ty: Ty) -> String {
+    match ty {
+        Ty::Void | Ty::Error => "void".to_owned(),
+        Ty::Bool => "boolean".to_owned(),
+        Ty::I32 | Ty::U32 | Ty::I53 | Ty::F64 => "number".to_owned(),
+        Ty::I64 | Ty::U64 => "bigint".to_owned(),
+        Ty::Struct(sid) => module.types.struct_def(sid).name.clone(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn lookup_gen_orig_param_wasm_dts(module: &Module, gm: &GenSmMeta, pname: &str) -> String {
+    if let Some(start_fn) = module.functions.iter().find(|f| f.name == gm.start_fn) {
+        if let Some(bp) = start_fn.bundle_params.iter().find(|b| b.name == pname) {
+            return bp.type_name.clone();
+        }
+        for &pid in &start_fn.params {
+            let l = &start_fn.locals[pid.0 as usize];
+            if l.name == pname {
+                return match l.ty {
+                    Ty::TypedArray(k) => k.js_name().to_owned(),
+                    Ty::BytesView | Ty::StrSlice => "Uint8Array".to_owned(),
+                    Ty::SlabView(_) => "Uint8Array | { readonly bytes: Uint8Array }".to_owned(),
+                    other => dts_wasm_gen_ty(module, other),
+                };
+            }
+        }
+    }
+    "unknown".to_owned()
 }
 
 fn dts_gen_ty(module: &Module, ty: Ty) -> String {

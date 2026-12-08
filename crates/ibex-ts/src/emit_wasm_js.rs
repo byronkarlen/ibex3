@@ -100,6 +100,8 @@ pub fn emit_wasm_mjs(module: &Module, prefix: &str, trans: WasmTranscendentals) 
         }
     }
 
+    crate::emit_gen_sm::emit_js_gen_sm_wrappers_indented(module, false, "  ", &mut out);
+
     out.push_str("  return {\n");
     out.push_str("    memory,\n");
     out.push_str("    initialPages,\n");
@@ -114,6 +116,7 @@ pub fn emit_wasm_mjs(module: &Module, prefix: &str, trans: WasmTranscendentals) 
     for gm in &module.gen_sms {
         if gm.exported {
             let _ = writeln!(out, "    {}_FRAME_BYTES: {},", gm.name, gm.frame_bytes);
+            let _ = writeln!(out, "    {},", gm.name);
         }
     }
     out.push_str("  };\n}\n\n");
@@ -151,6 +154,18 @@ pub fn emit_wasm_dts(module: &Module) -> String {
             && !emitted_structs.contains(&sid)
         {
             emitted_structs.push(sid);
+        }
+    }
+    for gm in &module.gen_sms {
+        if !gm.exported {
+            continue;
+        }
+        for ty in [gm.yield_ty, gm.ret_ty, gm.next_ty] {
+            if let Ty::Struct(sid) = ty
+                && !emitted_structs.contains(&sid)
+            {
+                emitted_structs.push(sid);
+            }
         }
     }
     for sid in emitted_structs {
@@ -223,6 +238,7 @@ pub fn emit_wasm_dts(module: &Module) -> String {
             let _ = writeln!(out, "  readonly {}_FRAME_BYTES: number;", gm.name);
         }
     }
+    crate::emit_gen_sm::emit_wasm_dts_gen_sm_methods(module, &mut out);
     out.push_str("}\n\n");
     out.push_str("export function instantiate(source: Uint8Array | ArrayBuffer | WebAssembly.Module | URL | string, opts?: WasmInstantiateOptions): Promise<WasmModuleInstance>;\n");
     out.push_str("export function instantiateSync(wasmModule: WebAssembly.Module | BufferSource, opts?: WasmInstantiateOptions): WasmModuleInstance;\n");
@@ -319,26 +335,22 @@ fn emit_js_fn_wrapper(
             }
             Ty::TypedArray(k) => {
                 let ctor = ta_js_ctor(k);
+                let bpe = k.elem_size();
                 let _ = writeln!(
                     out,
-                    "    if (!(a{idx} instanceof {ctor})) throw new TypeError(\"expected {ctor} for argument {idx}\");"
+                    "    const b{idx} = __ibxTaView(a{idx}, {ctor}, \"argument {idx}\");"
                 );
                 let _ = writeln!(
                     out,
-                    "    const b{idx} = new Uint8Array(a{idx}.buffer, a{idx}.byteOffset, a{idx}.byteLength);"
-                );
-                let _ = writeln!(
-                    out,
-                    "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength; const len{idx} = a{idx}.length >>> 0;"
+                    "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength; const len{idx} = (blen{idx} / {bpe}) >>> 0;"
                 );
                 buf_entries.push((idx, is_written));
             }
             Ty::BytesView | Ty::StrSlice => {
                 let _ = writeln!(
                     out,
-                    "    if (!(a{idx} instanceof Uint8Array)) throw new TypeError(\"expected Uint8Array for argument {idx}\");"
+                    "    const b{idx} = __ibxTaView(a{idx}, Uint8Array, \"argument {idx}\");"
                 );
-                let _ = writeln!(out, "    const b{idx} = a{idx};");
                 let _ = writeln!(
                     out,
                     "    const inMem{idx} = b{idx}.buffer === memory.buffer; const off{idx} = b{idx}.byteOffset; const blen{idx} = b{idx}.byteLength;"
@@ -348,11 +360,11 @@ fn emit_js_fn_wrapper(
             Ty::SlabView(_) => {
                 let _ = writeln!(
                     out,
-                    "    const b{idx} = a{idx} instanceof Uint8Array ? a{idx} : a{idx}?.bytes;"
+                    "    const raw{idx} = a{idx} instanceof Uint8Array ? a{idx} : (a{idx}?._ibxRaw ?? a{idx}?.bytes);"
                 );
                 let _ = writeln!(
                     out,
-                    "    if (!(b{idx} instanceof Uint8Array)) throw new TypeError(\"expected SlabView or Uint8Array for argument {idx}\");"
+                    "    const b{idx} = __ibxTaView(raw{idx}, Uint8Array, \"SlabView argument {idx}\");"
                 );
                 let _ = writeln!(
                     out,
@@ -616,6 +628,17 @@ function __ibxCheckDisjoint(a, b) {
   const a0 = a.byteOffset, a1 = a0 + a.byteLength;
   const b0 = b.byteOffset, b1 = b0 + b.byteLength;
   if (a0 < b1 && b0 < a1) throw new RangeError("aliased mutable buffer");
+}
+const __ibxTaProto = Object.getPrototypeOf(Uint8Array.prototype);
+const __ibxTaBufGet = Object.getOwnPropertyDescriptor(__ibxTaProto, "buffer").get;
+const __ibxTaOffGet = Object.getOwnPropertyDescriptor(__ibxTaProto, "byteOffset").get;
+const __ibxTaLenGet = Object.getOwnPropertyDescriptor(__ibxTaProto, "byteLength").get;
+function __ibxTaView(a, Ctor, label) {
+  if (!(a instanceof Ctor)) throw new TypeError("expected " + Ctor.name + " for " + label);
+  const buf = __ibxTaBufGet.call(a);
+  const off = __ibxTaOffGet.call(a);
+  const blen = __ibxTaLenGet.call(a);
+  return new Uint8Array(buf, off, blen);
 }
 function __ibxMakeTrap(code, msg) {
   const text = msg || ("ibex-ts trap (" + code + ")");

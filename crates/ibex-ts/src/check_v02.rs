@@ -1188,6 +1188,16 @@ impl Checker {
         let mut params = Vec::with_capacity(finished_env.captured.len() + explicit_params.len());
         let mut capture_exprs = Vec::with_capacity(finished_env.captured.len());
         for (outer_lid, inner_lid) in &finished_env.captured {
+            if outer_ctx.arena_owned_bufs.contains(outer_lid) {
+                let bname = outer_ctx.locals[outer_lid.0 as usize].name.clone();
+                self.diags.error(
+                    "IBX1162",
+                    arrow.span.start,
+                    format!("Callback cannot capture `BumpArena`-owned backing buffer `{bname}`"),
+                    "Capturing an arena's backing buffer inside a callback aliases carved arena slices (`LLP 0020.021 §3.3`).",
+                    "Capture slices returned by `arenaAlloc(...)` instead of the arena's parent buffer.",
+                );
+            }
             params.push(*inner_lid);
             let ol = &outer_ctx.locals[outer_lid.0 as usize];
             capture_exprs.push(Expr::branded(

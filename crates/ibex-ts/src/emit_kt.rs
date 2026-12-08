@@ -83,6 +83,12 @@ pub fn emit_kt(module: &Module, stem: &str, jvm_package: &str) -> String {
             let _ = writeln!(out, "    const val {su}_SLAB_STRIDE: Int = {stride}");
         }
     }
+    for gm in &module.gen_sms {
+        if gm.exported {
+            let fu = sanitize_c_stem(&gm.name).to_ascii_uppercase();
+            let _ = writeln!(out, "    const val {fu}_FRAME_BYTES: Int = {}", gm.frame_bytes);
+        }
+    }
     out.push('\n');
     out.push_str(
         "    class TrapException(val code: Int, message: String) : RuntimeException(message)\n\n",

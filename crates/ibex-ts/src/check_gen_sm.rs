@@ -6,9 +6,13 @@
 //! @ref LLP 0020.022#3-verified-cross-yield-soundness--continuation-lowering
 
 use oxc_ast::ast::*;
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::check::{Checker, FnSig};
+use crate::check_gen_sm_frame::{
+    collect_expr_mutated_idents, collect_expr_root_idents, collect_stmt_root_idents,
+    expr_creates_non_spill_handle, infer_simple_scalar_ty,
+};
 use crate::check_view_bundle::LogicalParam;
 use crate::ir::*;
 use crate::types::*;
@@ -32,6 +36,7 @@ pub(crate) struct SpilledVar {
     pub sym: SymId,
     pub ty: Ty,
     pub is_const: bool,
+    pub brand: Option<SymId>,
     pub range: Option<(i128, i128)>,
     pub leaves: Vec<ScalarLeaf>,
 }
@@ -48,7 +53,7 @@ pub(crate) struct LoopIvGuard<'a> {
 
 /// One scalar / flat-POD parameter passed only to `<name>_start`.
 pub(crate) type GenScalarParam = (String, SymId, Ty, Option<SymId>, Option<(i128, i128)>, u32);
-type GenLocalDeclInfo = (String, SymId, u32, Option<Ty>, bool, bool);
+type GenLocalDeclInfo = (String, SymId, u32, Option<Ty>, bool, bool, u32);
 
 /// Prepared lowering plan for one `function*` generator (`LLP 0020.022`).
 pub(crate) struct PendingGenSm<'a> {
@@ -78,8 +83,10 @@ pub(crate) struct PendingGenSm<'a> {
     /// Leading `requires(...)` AST expressions that reference ONLY `env` buffers.
     pub env_requires: Vec<&'a Expression<'a>>,
     /// Leading `requires(...)` AST expressions that reference scalar params (emitted as
-    /// contracts in `foo_start` and non-trapping resume guards in `foo__state_k`).
+    /// contracts in `foo_start` and non-trapping resume guards in `foo__state_k` when immutable).
     pub scalar_requires: Vec<&'a Expression<'a>>,
+    /// Identifiers mutated anywhere in the generator body (assignments, updates, `x = yield ...`).
+    pub mutated_idents: HashSet<String>,
     pub body_start_idx: usize,
     pub has_errors: bool,
 }
@@ -398,14 +405,30 @@ impl Checker {
                     body_start_idx += 1;
                     continue;
                 }
+                if cid.name == "ensures" {
+                    self.diags.error(
+                        "IBX1171",
+                        c.span.start,
+                        format!("`ensures(...)` is not yet supported directly on `function*` generator `{name}`"),
+                        "Generators lower to `<name>_start`/`<name>_next` returning `<name>_Step` structs (`LLP 0020.022 §3`).",
+                        "Remove `ensures(...)` from the generator header and verify step outputs at call sites.",
+                    );
+                    has_errors = true;
+                    body_start_idx += 1;
+                    continue;
+                }
                 if cid.name == "requires" {
                     if let Some(cond) = c.arguments.first().and_then(|a| a.as_expression()) {
-                        let mut idents = HashSet::default();
-                        collect_expr_root_idents(cond, &mut idents);
-                        if idents.iter().all(|n| env_param_names_set.contains(n)) {
-                            env_requires.push(cond);
-                        } else {
-                            scalar_requires.push(cond);
+                        let mut parts = Vec::new();
+                        split_logical_and(cond, &mut parts);
+                        for part in parts {
+                            let mut idents = HashSet::default();
+                            collect_expr_root_idents(part, &mut idents);
+                            if idents.iter().all(|n| env_param_names_set.contains(n)) {
+                                env_requires.push(part);
+                            } else {
+                                scalar_requires.push(part);
+                            }
                         }
                     }
                     body_start_idx += 1;
@@ -418,8 +441,12 @@ impl Checker {
         // 5. Validate AST rules (`IBX1170`–`IBX1174`, `IBX2014`) & discover unique `yield` sites + spilled locals.
         let mut yield_spans: Vec<u32> = Vec::new();
         let mut local_decls: Vec<GenLocalDeclInfo> = Vec::new();
-        let mut post_yield_refs: HashSet<String> = HashSet::default();
-        let mut seen_yield = false;
+        let mut ref_max_epoch: HashMap<String, u32> = HashMap::default();
+        let mut mutated_idents: HashSet<String> = HashSet::default();
+        let mut yield_epoch: u32 = 0;
+        let mut root_scope: HashSet<String> = orig_param_order.iter().map(|(n, _)| n.clone()).collect();
+        root_scope.extend(env_param_names_set.iter().cloned());
+        let mut scope_stack: Vec<HashSet<String>> = vec![root_scope];
 
         let exec_stmts = &body_stmts[body_start_idx..];
         let mut val_ctx = GenValCtx {
@@ -427,16 +454,24 @@ impl Checker {
             cert_req,
             yield_spans: &mut yield_spans,
             local_decls: &mut local_decls,
-            post_yield_refs: &mut post_yield_refs,
+            ref_max_epoch: &mut ref_max_epoch,
+            mutated_idents: &mut mutated_idents,
+            scope_stack: &mut scope_stack,
+            has_any_yield: exec_stmts.iter().any(stmt_contains_yield),
             env_param_names: &env_param_names_set,
             has_errors: &mut has_errors,
             next_ty,
         };
-        self.validate_gen_stmts(exec_stmts, &mut seen_yield, false, &mut val_ctx);
+        let mut before_yield = false;
+        self.validate_gen_stmts(exec_stmts, &mut yield_epoch, &mut before_yield, &mut val_ctx);
 
         // Enforce `IBX1170`: non-parameter local buffer/subview/arena/bundle live across `yield`.
-        for (lname, _, lspan, _, _, is_non_spill_handle) in &local_decls {
-            if *is_non_spill_handle && post_yield_refs.contains(lname) {
+        // Compare each declaration's `decl_epoch` against the maximum `yield_epoch` where it is referenced,
+        // so handles created *after* a `yield` and used only within that same step are allowed!
+        for (lname, _, lspan, _, _, is_non_spill_handle, decl_epoch) in &local_decls {
+            if *is_non_spill_handle
+                && ref_max_epoch.get(lname).copied().unwrap_or(0) > *decl_epoch
+            {
                 self.diags.error(
                     "IBX1170",
                     *lspan,
@@ -451,34 +486,54 @@ impl Checker {
         // 6. Assign deterministic byte-backed frame layout (`<= 4096` bytes, `IBX1172`).
         let mut frame_cursor = r_cursor;
         let mut spilled: Vec<SpilledVar> = Vec::new();
-        let mut seen_spill_syms: HashSet<SymId> = HashSet::default();
+        let mut seen_spill_syms: HashMap<SymId, Ty> = HashMap::default();
 
-        for (pname, psym, pty, _, prange, _) in &scalar_params {
-            if seen_spill_syms.insert(*psym) {
+        for (pname, psym, pty, pbrand, prange, _) in &scalar_params {
+            if seen_spill_syms.insert(*psym, *pty).is_none() {
                 let leaves = flatten_scalar_leaves(*pty, &format!("s_{pname}_"), &self.types, &mut frame_cursor);
                 spilled.push(SpilledVar {
                     name: pname.clone(),
                     sym: *psym,
                     ty: *pty,
-                    is_const: true,
+                    is_const: false,
+                    brand: *pbrand,
                     range: *prange,
                     leaves,
                 });
             }
         }
-        for (lname, lsym, _, lty_opt, is_const, is_non_spill) in &local_decls {
-            if *is_non_spill || !seen_spill_syms.insert(*lsym) {
+        for (lname, lsym, lspan, lty_opt, is_const, is_non_spill, _) in &local_decls {
+            if *is_non_spill {
                 continue;
             }
             if let Some(lty) = *lty_opt
                 && (lty.is_scalar() || lty.is_flat_pod_struct(&self.types))
             {
+                if let Some(&prev_ty) = seen_spill_syms.get(lsym) {
+                    if prev_ty != lty {
+                        self.diags.error(
+                            "IBX1171",
+                            *lspan,
+                            format!(
+                                "Generator local `{lname}` is redeclared with conflicting type `{}` (previously `{}`)",
+                                lty.display(&self.types),
+                                prev_ty.display(&self.types)
+                            ),
+                            "Spilled generator locals share a static frame slot per name (`LLP 0020.022 §2.1.2`).",
+                            format!("Use a distinct variable name for `{lname}`."),
+                        );
+                        has_errors = true;
+                    }
+                    continue;
+                }
+                seen_spill_syms.insert(*lsym, lty);
                 let leaves = flatten_scalar_leaves(lty, &format!("s_{lname}_"), &self.types, &mut frame_cursor);
                 spilled.push(SpilledVar {
                     name: lname.clone(),
                     sym: *lsym,
                     ty: lty,
                     is_const: *is_const,
+                    brand: None,
                     range: None,
                     leaves,
                 });
@@ -524,6 +579,25 @@ impl Checker {
         self.const_i32_globals.insert(fb_sym, frame_cursor as i32);
 
         let step_ty = Ty::Struct(step_sid);
+        let fresh_gen_param = |base: &str| -> String {
+            if !orig_param_order.iter().any(|(n, _)| n == base) {
+                return base.to_owned();
+            }
+            let mut k = 0u32;
+            loop {
+                let cand = if k == 0 {
+                    format!("gen_{base}")
+                } else {
+                    format!("gen_{base}_{k}")
+                };
+                if !orig_param_order.iter().any(|(n, _)| n == &cand) {
+                    return cand;
+                }
+                k += 1;
+            }
+        };
+        let frame_param_name = fresh_gen_param("frame");
+        let input_param_name = fresh_gen_param("input");
         let frame_sym = self.interner.intern("__ibx_frame");
         let input_sym = self.interner.intern("__ibx_input");
         let has_input = !matches!(next_ty, Ty::Void | Ty::Error);
@@ -540,7 +614,7 @@ impl Checker {
 
             // Param 0: `frame: InOut<Uint8Array>`
             params.push((
-                "frame".to_owned(),
+                frame_param_name.to_owned(),
                 frame_sym,
                 Ty::TypedArray(TaKind::U8),
                 ParamMode::InOut,
@@ -552,7 +626,13 @@ impl Checker {
 
             if with_input {
                 let idx = params.len();
-                params.push(("input".to_owned(), input_sym, next_ty, ParamMode::In, decl_span));
+                params.push((
+                    input_param_name.to_owned(),
+                    input_sym,
+                    next_ty,
+                    ParamMode::In,
+                    decl_span,
+                ));
                 param_brands.push(None);
                 param_ranges.push(None);
                 logical_params.push(LogicalParam::Single(idx));
@@ -653,6 +733,7 @@ impl Checker {
             cert_req,
             env_requires,
             scalar_requires,
+            mutated_idents,
             body_start_idx,
             has_errors,
         })
@@ -684,6 +765,13 @@ impl Checker {
             return None;
         };
         let TSTypeName::IdentifierReference(id) = &tr.type_name else {
+            self.diags.error(
+                "IBX1171",
+                rt.span.start,
+                format!("Generator `{name}` return type must be `Generator<Y, R, N>`"),
+                "Qualified type names are not supported for generator return types.",
+                "Annotate `: Generator<YieldTy, RetTy, NextTy>`.",
+            );
             return None;
         };
         if id.name != "Generator" {
@@ -745,34 +833,78 @@ impl Checker {
     fn validate_gen_stmts(
         &mut self,
         stmts: &[Statement<'_>],
-        seen_yield: &mut bool,
-        in_yielding_loop_before_yield: bool,
+        yield_epoch: &mut u32,
+        in_yielding_loop_before_yield: &mut bool,
         vctx: &mut GenValCtx<'_>,
     ) {
         for s in stmts {
-            self.validate_gen_stmt(s, seen_yield, in_yielding_loop_before_yield, vctx);
+            self.validate_gen_stmt(s, yield_epoch, in_yielding_loop_before_yield, vctx);
         }
+    }
+
+    fn record_expr_refs(&self, expr: &Expression<'_>, epoch: u32, vctx: &mut GenValCtx<'_>) {
+        let mut idents = HashSet::default();
+        collect_expr_root_idents(expr, &mut idents);
+        for name in idents {
+            vctx.ref_max_epoch
+                .entry(name)
+                .and_modify(|e| *e = (*e).max(epoch))
+                .or_insert(epoch);
+        }
+        collect_expr_mutated_idents(expr, vctx.mutated_idents);
     }
 
     fn validate_gen_stmt(
         &mut self,
         stmt: &Statement<'_>,
-        seen_yield: &mut bool,
-        in_yielding_loop_before_yield: bool,
+        yield_epoch: &mut u32,
+        in_yielding_loop_before_yield: &mut bool,
         vctx: &mut GenValCtx<'_>,
     ) {
         match stmt {
             Statement::BlockStatement(b) => {
-                self.validate_gen_stmts(&b.body, seen_yield, in_yielding_loop_before_yield, vctx);
+                vctx.scope_stack.push(HashSet::default());
+                self.validate_gen_stmts(&b.body, yield_epoch, in_yielding_loop_before_yield, vctx);
+                vctx.scope_stack.pop();
             }
             Statement::VariableDeclaration(vd) => {
                 let is_const = vd.kind == VariableDeclarationKind::Const;
+                if vd.declarations.len() > 1
+                    && vd
+                        .declarations
+                        .iter()
+                        .any(|d| d.init.as_ref().is_some_and(expr_contains_yield))
+                {
+                    self.diags.error(
+                        "IBX1171",
+                        vd.span.start,
+                        format!("Multi-variable declaration with `yield` is not supported in `{}`", vctx.name),
+                        "Keep `const x = yield ...;` as a single-variable declaration (`LLP 0020.022 §3.2`).",
+                        "Split each declaration onto its own statement.",
+                    );
+                    *vctx.has_errors = true;
+                }
                 for d in &vd.declarations {
                     let Some(id) = d.id.get_binding_identifier() else {
                         continue;
                     };
                     let lname = id.name.to_string();
                     let lsym = self.interner.intern(&lname);
+                    if vctx.has_any_yield
+                        && vctx.scope_stack.iter().any(|sc| sc.contains(&lname))
+                    {
+                        self.diags.error(
+                            "IBX1171",
+                            d.span.start,
+                            format!("Local `{lname}` shadows an enclosing binding inside yielding generator `{}`", vctx.name),
+                            "Zero-alloc generator frames map each spilled variable name to one static frame slot (`LLP 0020.022 §2.1.2`).",
+                            format!("Rename the inner `{lname}` variable to a distinct identifier."),
+                        );
+                        *vctx.has_errors = true;
+                    }
+                    if let Some(cur_sc) = vctx.scope_stack.last_mut() {
+                        cur_sc.insert(lname.clone());
+                    }
                     let mut decl_ty = d
                         .type_annotation
                         .as_ref()
@@ -786,15 +918,13 @@ impl Checker {
                     }
                     if let Some(init) = &d.init {
                         if let Some(y) = unwrap_direct_yield(init) {
-                            self.validate_direct_yield(y, seen_yield, vctx);
+                            self.validate_direct_yield(y, yield_epoch, in_yielding_loop_before_yield, vctx);
                             if decl_ty.is_none() {
                                 decl_ty = Some(vctx.next_ty);
                             }
                         } else {
                             self.reject_nested_yields_in_expr(init, vctx);
-                            if *seen_yield {
-                                collect_expr_root_idents(init, vctx.post_yield_refs);
-                            }
+                            self.record_expr_refs(init, *yield_epoch, vctx);
                             if expr_creates_non_spill_handle(init) {
                                 is_non_spill = true;
                             }
@@ -804,12 +934,12 @@ impl Checker {
                         }
                     }
                     vctx.local_decls
-                        .push((lname, lsym, d.span.start, decl_ty, is_const, is_non_spill));
+                        .push((lname, lsym, d.span.start, decl_ty, is_const, is_non_spill, *yield_epoch));
                 }
             }
             Statement::ExpressionStatement(es) => {
                 if let Some(y) = unwrap_direct_yield(&es.expression) {
-                    self.validate_direct_yield(y, seen_yield, vctx);
+                    self.validate_direct_yield(y, yield_epoch, in_yielding_loop_before_yield, vctx);
                     return;
                 }
                 if let Expression::AssignmentExpression(ae) = &es.expression
@@ -817,74 +947,83 @@ impl Checker {
                     && matches!(ae.left, AssignmentTarget::AssignmentTargetIdentifier(_))
                     && let Some(y) = unwrap_direct_yield(&ae.right)
                 {
-                    if let AssignmentTarget::AssignmentTargetIdentifier(id) = &ae.left
-                        && *seen_yield
-                    {
-                        vctx.post_yield_refs.insert(id.name.to_string());
+                    if let AssignmentTarget::AssignmentTargetIdentifier(id) = &ae.left {
+                        vctx.mutated_idents.insert(id.name.to_string());
+                        vctx.ref_max_epoch
+                            .entry(id.name.to_string())
+                            .and_modify(|e| *e = (*e).max(*yield_epoch))
+                            .or_insert(*yield_epoch);
                     }
-                    self.validate_direct_yield(y, seen_yield, vctx);
+                    self.validate_direct_yield(y, yield_epoch, in_yielding_loop_before_yield, vctx);
                     return;
                 }
                 self.reject_nested_yields_in_expr(&es.expression, vctx);
-                if *seen_yield {
-                    collect_expr_root_idents(&es.expression, vctx.post_yield_refs);
-                }
+                self.record_expr_refs(&es.expression, *yield_epoch, vctx);
             }
             Statement::IfStatement(ifs) => {
                 self.reject_nested_yields_in_expr(&ifs.test, vctx);
-                if *seen_yield {
-                    collect_expr_root_idents(&ifs.test, vctx.post_yield_refs);
-                }
-                let before = *seen_yield;
-                let mut then_seen = before;
-                self.validate_gen_stmt(&ifs.consequent, &mut then_seen, in_yielding_loop_before_yield, vctx);
-                let mut else_seen = before;
+                self.record_expr_refs(&ifs.test, *yield_epoch, vctx);
+                let mut then_by = *in_yielding_loop_before_yield;
+                self.validate_gen_stmt(&ifs.consequent, yield_epoch, &mut then_by, vctx);
+                let mut else_by = *in_yielding_loop_before_yield;
                 if let Some(alt) = &ifs.alternate {
-                    self.validate_gen_stmt(alt, &mut else_seen, in_yielding_loop_before_yield, vctx);
+                    self.validate_gen_stmt(alt, yield_epoch, &mut else_by, vctx);
                 }
-                *seen_yield = then_seen || else_seen;
+                *in_yielding_loop_before_yield = then_by || else_by;
             }
             Statement::ForStatement(fs) => {
                 let body_has_yield = stmt_contains_yield(&fs.body);
+                let pre_epoch = *yield_epoch;
+                vctx.scope_stack.push(HashSet::default());
                 if let Some(ForStatementInit::VariableDeclaration(vd)) = &fs.init {
                     for d in &vd.declarations {
                         if let Some(id) = d.id.get_binding_identifier() {
+                            let iv_name = id.name.to_string();
+                            if vctx.has_any_yield
+                                && vctx.scope_stack.iter().any(|sc| sc.contains(&iv_name))
+                            {
+                                self.diags.error(
+                                    "IBX1171",
+                                    d.span.start,
+                                    format!("Loop variable `{iv_name}` shadows an enclosing binding inside yielding generator `{}`", vctx.name),
+                                    "Zero-alloc generator frames map each spilled variable name to one static frame slot (`LLP 0020.022 §2.1.2`).",
+                                    format!("Rename loop variable `{iv_name}` to a distinct identifier."),
+                                );
+                                *vctx.has_errors = true;
+                            }
+                            if let Some(cur_sc) = vctx.scope_stack.last_mut() {
+                                cur_sc.insert(iv_name.clone());
+                            }
                             let decl_ty = d
                                 .type_annotation
                                 .as_ref()
                                 .map(|a| self.resolve_type(&a.type_annotation))
                                 .or(Some(Ty::I32));
                             vctx.local_decls.push((
-                                id.name.to_string(),
+                                iv_name,
                                 self.interner.intern(id.name.as_str()),
                                 d.span.start,
                                 decl_ty,
                                 false,
                                 false,
+                                pre_epoch,
                             ));
                         }
                         if let Some(init) = &d.init {
                             self.reject_nested_yields_in_expr(init, vctx);
-                            if *seen_yield {
-                                collect_expr_root_idents(init, vctx.post_yield_refs);
-                            }
+                            self.record_expr_refs(init, pre_epoch, vctx);
                         }
                     }
                 }
                 if let Some(test) = &fs.test {
                     self.reject_nested_yields_in_expr(test, vctx);
-                    if *seen_yield || body_has_yield {
-                        collect_expr_root_idents(test, vctx.post_yield_refs);
-                    }
+                    self.record_expr_refs(test, pre_epoch, vctx);
                 }
                 if let Some(upd) = &fs.update {
                     self.reject_nested_yields_in_expr(upd, vctx);
-                    if *seen_yield || body_has_yield {
-                        collect_expr_root_idents(upd, vctx.post_yield_refs);
-                    }
+                    self.record_expr_refs(upd, pre_epoch, vctx);
                 }
                 if body_has_yield {
-                    // Enforce Acyclic-Step Fence (`IBX1174`): every path back to loop header MUST yield!
                     if stmt_can_bypass_yield_to_loop_backedge(&fs.body) {
                         self.diags.error(
                             "IBX1174",
@@ -895,28 +1034,46 @@ impl Checker {
                         );
                         *vctx.has_errors = true;
                     }
-                    let mut inner_seen = *seen_yield;
-                    self.validate_gen_stmt(&fs.body, &mut inner_seen, true, vctx);
-                    // Because loop body re-enters itself on next step, collect post-yield refs in pre-yield prefix too.
-                    collect_stmt_root_idents(&fs.body, vctx.post_yield_refs);
-                    *seen_yield = true;
+                    let mut inner_by = true;
+                    self.validate_gen_stmt(&fs.body, yield_epoch, &mut inner_by, vctx);
+                    let post_epoch = (*yield_epoch).max(pre_epoch + 1);
+                    let mut body_refs = HashSet::default();
+                    collect_stmt_root_idents(&fs.body, &mut body_refs);
+                    if let Some(test) = &fs.test {
+                        collect_expr_root_idents(test, &mut body_refs);
+                    }
+                    if let Some(upd) = &fs.update {
+                        collect_expr_root_idents(upd, &mut body_refs);
+                    }
+                    for r in body_refs {
+                        // Only handles declared BEFORE the loop re-enter across the backedge!
+                        if vctx.local_decls.iter().any(|d| d.0 == r && d.6 <= pre_epoch) {
+                            vctx.ref_max_epoch
+                                .entry(r)
+                                .and_modify(|e| *e = (*e).max(post_epoch))
+                                .or_insert(post_epoch);
+                        }
+                    }
+                    *yield_epoch = post_epoch;
+                    *in_yielding_loop_before_yield = false;
                 } else {
-                    self.validate_gen_stmt(&fs.body, seen_yield, false, vctx);
+                    let mut inner_by = false;
+                    self.validate_gen_stmt(&fs.body, yield_epoch, &mut inner_by, vctx);
                 }
+                vctx.scope_stack.pop();
             }
             Statement::WhileStatement(ws) => {
                 let body_has_yield = stmt_contains_yield(&ws.body);
+                let pre_epoch = *yield_epoch;
                 self.reject_nested_yields_in_expr(&ws.test, vctx);
-                if *seen_yield || body_has_yield {
-                    collect_expr_root_idents(&ws.test, vctx.post_yield_refs);
-                }
+                self.record_expr_refs(&ws.test, pre_epoch, vctx);
                 if body_has_yield {
-                    if vctx.cert_req.total && !stmt_has_decreases_call(&ws.body) {
+                    if vctx.cert_req.total {
                         self.diags.error(
                             "IBX2014",
                             ws.span.start,
-                            format!("Yielding `while` loop in `{}` cannot certify `terminates` without `decreases(...)`", vctx.name),
-                            "`certify(\"terminates\")` requires total workflow termination across yields (`LLP 0020.022 §3.2`).",
+                            format!("Yielding `while` loop in `{}` cannot certify `terminates`", vctx.name),
+                            "`certify(\"terminates\")` requires statically verified total workflow termination across yields (`LLP 0020.022 §3.2`).",
                             "Use `certify(\"step-bounded\")` for unbounded event/protocol loops, or rewrite as a bounded counted `for` loop.",
                         );
                         *vctx.has_errors = true;
@@ -931,16 +1088,29 @@ impl Checker {
                         );
                         *vctx.has_errors = true;
                     }
-                    let mut inner_seen = *seen_yield;
-                    self.validate_gen_stmt(&ws.body, &mut inner_seen, true, vctx);
-                    collect_stmt_root_idents(&ws.body, vctx.post_yield_refs);
-                    *seen_yield = true;
+                    let mut inner_by = true;
+                    self.validate_gen_stmt(&ws.body, yield_epoch, &mut inner_by, vctx);
+                    let post_epoch = (*yield_epoch).max(pre_epoch + 1);
+                    let mut body_refs = HashSet::default();
+                    collect_stmt_root_idents(&ws.body, &mut body_refs);
+                    collect_expr_root_idents(&ws.test, &mut body_refs);
+                    for r in body_refs {
+                        if vctx.local_decls.iter().any(|d| d.0 == r && d.6 <= pre_epoch) {
+                            vctx.ref_max_epoch
+                                .entry(r)
+                                .and_modify(|e| *e = (*e).max(post_epoch))
+                                .or_insert(post_epoch);
+                        }
+                    }
+                    *yield_epoch = post_epoch;
+                    *in_yielding_loop_before_yield = false;
                 } else {
-                    self.validate_gen_stmt(&ws.body, seen_yield, false, vctx);
+                    let mut inner_by = false;
+                    self.validate_gen_stmt(&ws.body, yield_epoch, &mut inner_by, vctx);
                 }
             }
             Statement::ContinueStatement(c) => {
-                if in_yielding_loop_before_yield {
+                if *in_yielding_loop_before_yield {
                     self.diags.error(
                         "IBX1174",
                         c.span.start,
@@ -954,24 +1124,30 @@ impl Checker {
             Statement::ReturnStatement(ret) => {
                 if let Some(arg) = &ret.argument {
                     self.reject_nested_yields_in_expr(arg, vctx);
-                    if *seen_yield {
-                        collect_expr_root_idents(arg, vctx.post_yield_refs);
-                    }
+                    self.record_expr_refs(arg, *yield_epoch, vctx);
                 }
             }
             Statement::SwitchStatement(sw) => {
                 self.reject_nested_yields_in_expr(&sw.discriminant, vctx);
-                if *seen_yield {
-                    collect_expr_root_idents(&sw.discriminant, vctx.post_yield_refs);
+                self.record_expr_refs(&sw.discriminant, *yield_epoch, vctx);
+                if stmt_contains_yield(stmt) {
+                    self.diags.error(
+                        "IBX1171",
+                        sw.span.start,
+                        format!("`switch` containing `yield` is not supported in generator `{}`", vctx.name),
+                        "Zero-alloc state machines lower `if`/`else`, counted `for`, and `while` across `yield` (`LLP 0020.022 §3.2`).",
+                        "Rewrite yielding `switch` branches as an `if`/`else if`/`else` chain.",
+                    );
+                    *vctx.has_errors = true;
+                    return;
                 }
-                let before = *seen_yield;
-                let mut any_seen = before;
+                let mut any_by = *in_yielding_loop_before_yield;
                 for case in &sw.cases {
-                    let mut cseen = before;
-                    self.validate_gen_stmts(&case.consequent, &mut cseen, in_yielding_loop_before_yield, vctx);
-                    any_seen |= cseen;
+                    let mut cby = *in_yielding_loop_before_yield;
+                    self.validate_gen_stmts(&case.consequent, yield_epoch, &mut cby, vctx);
+                    any_by |= cby;
                 }
-                *seen_yield = any_seen;
+                *in_yielding_loop_before_yield = any_by;
             }
             Statement::TryStatement(ts) if stmt_contains_yield(stmt) => {
                 self.diags.error(
@@ -990,7 +1166,8 @@ impl Checker {
     fn validate_direct_yield(
         &mut self,
         y: &YieldExpression<'_>,
-        seen_yield: &mut bool,
+        yield_epoch: &mut u32,
+        in_yielding_loop_before_yield: &mut bool,
         vctx: &mut GenValCtx<'_>,
     ) {
         if y.delegate {
@@ -1006,14 +1183,13 @@ impl Checker {
         }
         if let Some(arg) = &y.argument {
             self.reject_nested_yields_in_expr(arg, vctx);
-            if *seen_yield {
-                collect_expr_root_idents(arg, vctx.post_yield_refs);
-            }
+            self.record_expr_refs(arg, *yield_epoch, vctx);
         }
         if !vctx.yield_spans.contains(&y.span.start) {
             vctx.yield_spans.push(y.span.start);
         }
-        *seen_yield = true;
+        *yield_epoch += 1;
+        *in_yielding_loop_before_yield = false;
     }
 
     fn reject_nested_yields_in_expr(&mut self, expr: &Expression<'_>, vctx: &mut GenValCtx<'_>) {
@@ -1096,11 +1272,28 @@ struct GenValCtx<'a> {
     cert_req: CertReq,
     yield_spans: &'a mut Vec<u32>,
     local_decls: &'a mut Vec<GenLocalDeclInfo>,
-    post_yield_refs: &'a mut HashSet<String>,
+    ref_max_epoch: &'a mut HashMap<String, u32>,
+    mutated_idents: &'a mut HashSet<String>,
+    scope_stack: &'a mut Vec<HashSet<String>>,
+    has_any_yield: bool,
     #[allow(dead_code)]
     env_param_names: &'a HashSet<String>,
     has_errors: &'a mut bool,
     next_ty: Ty,
+}
+
+fn split_logical_and<'a>(mut expr: &'a Expression<'a>, out: &mut Vec<&'a Expression<'a>>) {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    if let Expression::LogicalExpression(l) = expr
+        && l.operator == LogicalOperator::And
+    {
+        split_logical_and(&l.left, out);
+        split_logical_and(&l.right, out);
+    } else {
+        out.push(expr);
+    }
 }
 
 pub(crate) fn unwrap_direct_yield<'a>(mut expr: &'a Expression<'a>) -> Option<&'a YieldExpression<'a>> {
@@ -1240,179 +1433,5 @@ fn stmt_has_direct_continue_before_yield(stmt: &Statement<'_>) -> bool {
                     .is_some_and(|a| stmt_has_direct_continue_before_yield(a))
         }
         _ => false,
-    }
-}
-
-fn stmt_has_decreases_call(stmt: &Statement<'_>) -> bool {
-    match stmt {
-        Statement::BlockStatement(b) => b.body.iter().any(|s| {
-            matches!(s, Statement::ExpressionStatement(es)
-                if matches!(&es.expression, Expression::CallExpression(c)
-                    if matches!(&c.callee, Expression::Identifier(id) if id.name == "decreases")))
-        }),
-        _ => false,
-    }
-}
-
-fn expr_creates_non_spill_handle(expr: &Expression<'_>) -> bool {
-    match expr {
-        Expression::CallExpression(c) => match &c.callee {
-            Expression::Identifier(id) => matches!(
-                id.name.as_str(),
-                "openU8Arena"
-                    | "openI32Arena"
-                    | "openU32Arena"
-                    | "openF64Arena"
-                    | "arenaAlloc"
-                    | "openStructView"
-                    | "openSlab"
-                    | "strSlice"
-            ),
-            Expression::StaticMemberExpression(m) => m.property.name == "subarray",
-            _ => false,
-        },
-        Expression::NewExpression(_) => true,
-        _ => false,
-    }
-}
-
-fn infer_simple_scalar_ty(expr: &Expression<'_>) -> Option<Ty> {
-    match expr {
-        Expression::NumericLiteral(n) => {
-            if n.value.fract() == 0.0 && n.value >= i32::MIN as f64 && n.value <= i32::MAX as f64 {
-                Some(Ty::I32)
-            } else {
-                Some(Ty::F64)
-            }
-        }
-        Expression::BooleanLiteral(_) => Some(Ty::Bool),
-        Expression::BigIntLiteral(_) => Some(Ty::I64),
-        Expression::CallExpression(c) => {
-            if let Expression::Identifier(id) = &c.callee {
-                match id.name.as_str() {
-                    "i32" => Some(Ty::I32),
-                    "u32" => Some(Ty::U32),
-                    "i53" => Some(Ty::I53),
-                    "i64" => Some(Ty::I64),
-                    "u64" => Some(Ty::U64),
-                    "f64" => Some(Ty::F64),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-pub(crate) fn collect_expr_root_idents(expr: &Expression<'_>, out: &mut HashSet<String>) {
-    match expr {
-        Expression::Identifier(id) => {
-            out.insert(id.name.to_string());
-        }
-        Expression::ParenthesizedExpression(p) => collect_expr_root_idents(&p.expression, out),
-        Expression::UnaryExpression(u) => collect_expr_root_idents(&u.argument, out),
-        Expression::UpdateExpression(u) => {
-            if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument {
-                out.insert(id.name.to_string());
-            }
-        }
-        Expression::BinaryExpression(b) => {
-            collect_expr_root_idents(&b.left, out);
-            collect_expr_root_idents(&b.right, out);
-        }
-        Expression::LogicalExpression(l) => {
-            collect_expr_root_idents(&l.left, out);
-            collect_expr_root_idents(&l.right, out);
-        }
-        Expression::ConditionalExpression(c) => {
-            collect_expr_root_idents(&c.test, out);
-            collect_expr_root_idents(&c.consequent, out);
-            collect_expr_root_idents(&c.alternate, out);
-        }
-        Expression::StaticMemberExpression(m) => collect_expr_root_idents(&m.object, out),
-        Expression::ComputedMemberExpression(m) => {
-            collect_expr_root_idents(&m.object, out);
-            collect_expr_root_idents(&m.expression, out);
-        }
-        Expression::CallExpression(c) => {
-            if !matches!(c.callee, Expression::Identifier(_)) {
-                collect_expr_root_idents(&c.callee, out);
-            }
-            for a in &c.arguments {
-                if let Some(ae) = a.as_expression() {
-                    collect_expr_root_idents(ae, out);
-                }
-            }
-        }
-        Expression::ObjectExpression(o) => {
-            for prop in &o.properties {
-                if let ObjectPropertyKind::ObjectProperty(p) = prop {
-                    collect_expr_root_idents(&p.value, out);
-                }
-            }
-        }
-        Expression::AssignmentExpression(a) => {
-            match &a.left {
-                AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                    out.insert(id.name.to_string());
-                }
-                AssignmentTarget::ComputedMemberExpression(m) => {
-                    collect_expr_root_idents(&m.object, out);
-                    collect_expr_root_idents(&m.expression, out);
-                }
-                AssignmentTarget::StaticMemberExpression(m) => {
-                    collect_expr_root_idents(&m.object, out);
-                }
-                _ => {}
-            }
-            collect_expr_root_idents(&a.right, out);
-        }
-        _ => {}
-    }
-}
-
-fn collect_stmt_root_idents(stmt: &Statement<'_>, out: &mut HashSet<String>) {
-    match stmt {
-        Statement::BlockStatement(b) => {
-            for s in &b.body {
-                collect_stmt_root_idents(s, out);
-            }
-        }
-        Statement::VariableDeclaration(vd) => {
-            for d in &vd.declarations {
-                if let Some(init) = &d.init {
-                    collect_expr_root_idents(init, out);
-                }
-            }
-        }
-        Statement::ExpressionStatement(es) => collect_expr_root_idents(&es.expression, out),
-        Statement::IfStatement(ifs) => {
-            collect_expr_root_idents(&ifs.test, out);
-            collect_stmt_root_idents(&ifs.consequent, out);
-            if let Some(alt) = &ifs.alternate {
-                collect_stmt_root_idents(alt, out);
-            }
-        }
-        Statement::ForStatement(fs) => {
-            if let Some(t) = &fs.test {
-                collect_expr_root_idents(t, out);
-            }
-            if let Some(u) = &fs.update {
-                collect_expr_root_idents(u, out);
-            }
-            collect_stmt_root_idents(&fs.body, out);
-        }
-        Statement::WhileStatement(ws) => {
-            collect_expr_root_idents(&ws.test, out);
-            collect_stmt_root_idents(&ws.body, out);
-        }
-        Statement::ReturnStatement(r) => {
-            if let Some(a) = &r.argument {
-                collect_expr_root_idents(a, out);
-            }
-        }
-        _ => {}
     }
 }

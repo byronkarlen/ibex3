@@ -616,7 +616,7 @@ impl<'a> FnCEmitter<'a> {
                     let rhs = self.eval_expr(init);
                     self.write_indent();
                     write_c_type(&self.module.types, ty, &self.opts.symbol_prefix, self.out);
-                    let _ = writeln!(self.out, " l_{} = {rhs};", local.0);
+                    let _ = writeln!(self.out, " l_{} = {rhs}; (void)l_{};", local.0, local.0);
                 }
             }
             Stmt::Assign { local, value, .. } => {

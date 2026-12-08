@@ -27,9 +27,9 @@ pub(crate) fn logical_param_slots(f: &Function) -> Vec<LogicalParamSlot<'_>> {
     let mut slots = Vec::new();
     let mut flat_idx = 0usize;
     while flat_idx < f.params.len() {
-        if let Some(bp) = f.bundle_params.iter().find(|b| b.flat_start == flat_idx) {
+        if let Some(bp) = f.bundle_params.iter().find(|b| b.flat_start == flat_idx && b.flat_len > 0) {
             slots.push(LogicalParamSlot::Bundle(bp));
-            flat_idx += bp.flat_len.max(1);
+            flat_idx += bp.flat_len;
         } else {
             slots.push(LogicalParamSlot::Single(flat_idx));
             flat_idx += 1;
@@ -59,13 +59,18 @@ pub(crate) fn emit_js_single_snapshot_unpack(
                 let name = if use_positional_a {
                     format!("a{flat_idx}")
                 } else {
-                    f.locals[f.params[*flat_idx].0 as usize].name.clone()
+                    let raw = &f.locals[f.params[*flat_idx].0 as usize].name;
+                    if raw.starts_with("__ibx_") {
+                        format!("__ibx_p{flat_idx}")
+                    } else {
+                        raw.clone()
+                    }
                 };
                 logical_names.push(name.clone());
                 flat_vars[*flat_idx] = name;
             }
             LogicalParamSlot::Bundle(bp) => {
-                let bvar = if use_positional_a {
+                let bvar = if use_positional_a || bp.name.starts_with("__ibx_") {
                     format!("__ibx_b{lidx}")
                 } else {
                     bp.name.clone()
@@ -81,7 +86,7 @@ pub(crate) fn emit_js_single_snapshot_unpack(
                     let fvar = if use_positional_a {
                         format!("a{}", fld.flat_param_idx)
                     } else {
-                        format!("__ibx_f{}", fld.flat_param_idx)
+                        format!("__ibx_vb_f{}", fld.flat_param_idx)
                     };
                     if fld.path.len() == 1 {
                         let _ = writeln!(out, "{indent}const {fvar} = {bvar}.{};", fld.path[0]);
@@ -90,7 +95,7 @@ pub(crate) fn emit_js_single_snapshot_unpack(
                         let sub_var = if let Some((_, sv)) = seen_subs.iter().find(|(k, _)| k == sub_key) {
                             sv.clone()
                         } else {
-                            let sv = format!("__ibx_sub_{lidx}_{sub_key}");
+                            let sv = format!("__ibx_vb_sub_{lidx}_{}", seen_subs.len());
                             let _ = writeln!(out, "{indent}const {sv} = {bvar}.{sub_key};");
                             let _ = writeln!(
                                 out,
@@ -109,6 +114,71 @@ pub(crate) fn emit_js_single_snapshot_unpack(
         }
     }
     (logical_names, flat_vars)
+}
+
+/// Compute collision-free, C11-keyword-safe `(ptr_field, len_field)` names for all fields of a bundle.
+/// Preserves clean `<path>` / `<path>_len` names when collision-free, disambiguating keywords or
+/// `<x>` + `<x>_len` / `<a.b>` + `<a_b>` conflicts deterministically.
+fn c_bundle_field_names(fields: &[BundleFieldMeta]) -> Vec<(String, String)> {
+    let mut used: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut out = Vec::with_capacity(fields.len());
+    for (idx, fld) in fields.iter().enumerate() {
+        let mut base = fld.path.join("_");
+        if is_c_keyword(&base) {
+            base = format!("f_{base}");
+        }
+        let mut ptr_name = base.clone();
+        let mut len_name = format!("{base}_len");
+        if used.contains(&ptr_name) || used.contains(&len_name) {
+            ptr_name = format!("f{idx}_{base}");
+            len_name = format!("f{idx}_{base}_len");
+        }
+        used.insert(ptr_name.clone());
+        used.insert(len_name.clone());
+        out.push((ptr_name, len_name));
+    }
+    out
+}
+
+fn is_c_keyword(s: &str) -> bool {
+    matches!(
+        s,
+        "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" | "double"
+            | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" | "inline" | "int"
+            | "long" | "register" | "restrict" | "return" | "short" | "signed" | "sizeof"
+            | "static" | "struct" | "switch" | "typedef" | "union" | "unsigned" | "void"
+            | "volatile" | "while" | "_Alignas" | "_Alignof" | "_Atomic" | "_Bool" | "_Complex"
+            | "_Generic" | "_Imaginary" | "_Noreturn" | "_Static_assert" | "_Thread_local"
+    )
+}
+
+fn rs_bundle_ident(raw: &str) -> String {
+    let s = to_snake_case(raw);
+    match s.as_str() {
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
+        | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop"
+        | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self"
+        | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
+        | "where" | "while" | "abstract" | "become" | "box" | "do" | "final" | "macro"
+        | "override" | "priv" | "try" | "typeof" | "unsized" | "virtual" | "yield" => {
+            format!("r#{s}")
+        }
+        _ => s,
+    }
+}
+
+fn rs_bundle_field_names(fields: &[BundleFieldMeta]) -> Vec<String> {
+    let mut used: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    let mut out = Vec::with_capacity(fields.len());
+    for (idx, fld) in fields.iter().enumerate() {
+        let mut name = rs_bundle_ident(&fld.path.join("_"));
+        if !used.insert(name.clone()) {
+            name = format!("f{idx}_{}", to_snake_case(&fld.path.join("_")));
+            used.insert(name.clone());
+        }
+        out.push(name);
+    }
+    out
 }
 
 /// Emit deduplicated C11 `typedef struct` definitions for every exported `ViewBundle<T>` type
@@ -132,12 +202,12 @@ pub(crate) fn emit_c_bundle_structs_and_wrappers(
             let cname = c_pod_struct_name(&bp.type_name, prefix);
             let t_upper = sanitize_c_stem(&bp.type_name).to_ascii_uppercase();
             let guard = format!("IBX_VB_{stem_upper}_{t_upper}_H");
+            let fnames = c_bundle_field_names(&bp.fields);
             let _ = writeln!(out, "\n#ifndef {guard}\n#define {guard}\ntypedef struct {{");
-            for fld in &bp.fields {
-                let fname = fld.path.join("_");
+            for (fld, (ptr_name, len_name)) in bp.fields.iter().zip(fnames.iter()) {
                 let (qual, c_elem) = c_bundle_field_ptr_ty(fld);
-                let _ = writeln!(out, "    {qual}{c_elem} * IBX_NULLABLE {fname};");
-                let _ = writeln!(out, "    uint32_t {fname}_len;");
+                let _ = writeln!(out, "    {qual}{c_elem} * IBX_NULLABLE {ptr_name};");
+                let _ = writeln!(out, "    uint32_t {len_name};");
             }
             let _ = writeln!(out, "}} {cname};\n#endif");
         }
@@ -151,7 +221,7 @@ pub(crate) fn emit_c_bundle_structs_and_wrappers(
         let slots = logical_param_slots(f);
         let _ = write!(out, "\nstatic inline uint32_t {sym}_bundle(");
         let mut first = true;
-        for slot in &slots {
+        for (lidx, slot) in slots.iter().enumerate() {
             if !first {
                 out.push_str(", ");
             }
@@ -159,7 +229,9 @@ pub(crate) fn emit_c_bundle_structs_and_wrappers(
             match slot {
                 LogicalParamSlot::Bundle(bp) => {
                     let cname = c_pod_struct_name(&bp.type_name, prefix);
-                    let _ = write!(out, "const {cname} * IBX_NONNULL {}", bp.name);
+                    // Nullable in signature so the runtime NULL check below is never optimized away
+                    // and never triggers `-Wnonnull-compare` under `-Wall -Wextra -Werror`!
+                    let _ = write!(out, "const {cname} * IBX_NULLABLE b_{lidx}");
                 }
                 LogicalParamSlot::Single(idx) => {
                     let p = &f.locals[f.params[*idx].0 as usize];
@@ -180,21 +252,21 @@ pub(crate) fn emit_c_bundle_structs_and_wrappers(
             out.push_str(", ");
         }
         out.push_str("const char * IBX_NULLABLE * IBX_NULLABLE out_trap_msg) {\n");
-        for bp in &f.bundle_params {
-            let _ = writeln!(
-                out,
-                "    if (!{}) {{ if (out_trap_msg) *out_trap_msg = \"null ViewBundle pointer\"; return {stem_upper}_IBX_TRAP_BOUNDS; }}",
-                bp.name
-            );
+        for (lidx, slot) in slots.iter().enumerate() {
+            if matches!(slot, LogicalParamSlot::Bundle(_)) {
+                let _ = writeln!(
+                    out,
+                    "    if (!b_{lidx}) {{ if (out_trap_msg) *out_trap_msg = \"null ViewBundle pointer\"; return {stem_upper}_IBX_TRAP_BOUNDS; }}"
+                );
+            }
         }
         let mut call_args = Vec::with_capacity(f.params.len() * 2 + 2);
-        for slot in &slots {
+        for (lidx, slot) in slots.iter().enumerate() {
             match slot {
                 LogicalParamSlot::Bundle(bp) => {
-                    for fld in &bp.fields {
-                        let fname = fld.path.join("_");
-                        call_args.push(format!("{}->{fname}", bp.name));
-                        call_args.push(format!("{}->{fname}_len", bp.name));
+                    for (ptr_name, len_name) in c_bundle_field_names(&bp.fields) {
+                        call_args.push(format!("b_{lidx}->{ptr_name}"));
+                        call_args.push(format!("b_{lidx}->{len_name}"));
                     }
                 }
                 LogicalParamSlot::Single(idx) => {
@@ -278,8 +350,8 @@ pub(crate) fn emit_rs_bundle_structs_and_wrappers(
             }
             emitted_types.push(bp.type_name.clone());
             let _ = writeln!(out, "pub struct {}<'a> {{", bp.type_name);
-            for fld in &bp.fields {
-                let fname = to_snake_case(&fld.path.join("_"));
+            let fnames = rs_bundle_field_names(&bp.fields);
+            for (fld, fname) in bp.fields.iter().zip(fnames.iter()) {
                 let writable = fld.mode != ParamMode::In;
                 let fty = match fld.ty {
                     Ty::TypedArray(k) => {
@@ -304,14 +376,28 @@ pub(crate) fn emit_rs_bundle_structs_and_wrappers(
         }
         let rs_name = to_snake_case(&f.name);
         let slots = logical_param_slots(f);
+        let mut param_names: Vec<String> = Vec::with_capacity(slots.len());
+        let mut used_pnames: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        for (i, slot) in slots.iter().enumerate() {
+            let raw = match slot {
+                LogicalParamSlot::Bundle(bp) => bp.name.as_str(),
+                LogicalParamSlot::Single(idx) => f.locals[f.params[*idx].0 as usize].name.as_str(),
+            };
+            let mut pn = rs_bundle_ident(raw);
+            if !used_pnames.insert(pn.clone()) {
+                pn = format!("p_{i}");
+                used_pnames.insert(pn.clone());
+            }
+            param_names.push(pn);
+        }
         let _ = write!(out, "pub fn {rs_name}_bundle(");
         for (i, slot) in slots.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
+            let pname = &param_names[i];
             match slot {
                 LogicalParamSlot::Bundle(bp) => {
-                    let pname = to_snake_case(&bp.name);
                     let any_mut = bp.fields.iter().any(|fld| fld.mode != ParamMode::In);
                     if any_mut {
                         let _ = write!(out, "{pname}: &mut {}<'_>", bp.type_name);
@@ -321,7 +407,6 @@ pub(crate) fn emit_rs_bundle_structs_and_wrappers(
                 }
                 LogicalParamSlot::Single(idx) => {
                     let p = &f.locals[f.params[*idx].0 as usize];
-                    let pname = to_snake_case(&p.name);
                     let is_written = f.written_params.get(*idx).copied().unwrap_or(false);
                     let pty = rust_brand_alias_fn(module, p.brand)
                         .map(str::to_owned)
@@ -335,12 +420,12 @@ pub(crate) fn emit_rs_bundle_structs_and_wrappers(
             .unwrap_or_else(|| rust_safe_ret_ty_fn(module, f.ret_ty));
         let _ = writeln!(out, ") -> Result<{safe_ret}, TrapError> {{");
         let mut args = Vec::with_capacity(f.params.len());
-        for slot in &slots {
+        for (i, slot) in slots.iter().enumerate() {
+            let pname = &param_names[i];
             match slot {
                 LogicalParamSlot::Bundle(bp) => {
-                    let pname = to_snake_case(&bp.name);
-                    for fld in &bp.fields {
-                        let fname = to_snake_case(&fld.path.join("_"));
+                    let fnames = rs_bundle_field_names(&bp.fields);
+                    for (fld, fname) in bp.fields.iter().zip(fnames.iter()) {
                         let is_written = f
                             .written_params
                             .get(fld.flat_param_idx)
@@ -356,9 +441,8 @@ pub(crate) fn emit_rs_bundle_structs_and_wrappers(
                         }
                     }
                 }
-                LogicalParamSlot::Single(idx) => {
-                    let p = &f.locals[f.params[*idx].0 as usize];
-                    args.push(to_snake_case(&p.name));
+                LogicalParamSlot::Single(_) => {
+                    args.push(pname.clone());
                 }
             }
         }

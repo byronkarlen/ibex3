@@ -1348,7 +1348,7 @@ fn collect_roots_stmts(
                                     slice_lid: *local,
                                     site,
                                 },
-                                false,
+                                parent_rs.readonly,
                             ),
                             Some(BufRoot::Fresh(f)) => RootSet::single(
                                 BufRoot::ArenaSlice {
@@ -1356,9 +1356,9 @@ fn collect_roots_stmts(
                                     slice_lid: *local,
                                     site,
                                 },
-                                false,
+                                parent_rs.readonly,
                             ),
-                            _ => RootSet::unknown_ro(false),
+                            _ => RootSet::unknown_ro(parent_rs.readonly),
                         }
                     } else if matches!(
                         init.kind,

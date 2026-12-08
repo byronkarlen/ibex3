@@ -29,58 +29,87 @@ pub(crate) struct ArenaBinding {
 
 impl FnCtx {
     pub(crate) fn lookup_arena(&self, sym: SymId) -> Option<&ArenaBinding> {
-        for scope in self.arenas.iter().rev() {
-            if let Some(a) = scope.get(&sym) {
+        for depth in (0..self.arenas.len()).rev() {
+            if let Some(a) = self.arenas[depth].get(&sym) {
                 return Some(a);
+            }
+            if self.scopes.get(depth).is_some_and(|s| s.contains_key(&sym))
+                || self
+                    .bundle_locals
+                    .get(depth)
+                    .is_some_and(|s| s.contains_key(&sym))
+                || self
+                    .struct_views
+                    .get(depth)
+                    .is_some_and(|s| s.contains_key(&sym))
+            {
+                return None;
             }
         }
         None
     }
 
     pub(crate) fn lookup_arena_mut(&mut self, sym: SymId) -> Option<&mut ArenaBinding> {
-        for scope in self.arenas.iter_mut().rev() {
-            if let Some(a) = scope.get_mut(&sym) {
-                return Some(a);
+        let mut found_depth = None;
+        for depth in (0..self.arenas.len()).rev() {
+            if self.arenas[depth].contains_key(&sym) {
+                found_depth = Some(depth);
+                break;
+            }
+            if self.scopes.get(depth).is_some_and(|s| s.contains_key(&sym))
+                || self
+                    .bundle_locals
+                    .get(depth)
+                    .is_some_and(|s| s.contains_key(&sym))
+                || self
+                    .struct_views
+                    .get(depth)
+                    .is_some_and(|s| s.contains_key(&sym))
+            {
+                return None;
             }
         }
-        None
+        found_depth.and_then(|d| self.arenas[d].get_mut(&sym))
     }
 
-    /// Snapshot `(scope_idx, sym, ssa_cursor, next_site)` for every in-scope arena before an `if`.
-    pub(crate) fn snapshot_arenas(&self) -> Vec<(usize, SymId, Option<LocalId>, u32)> {
+    /// Snapshot `(scope_idx, sym, ssa_cursor, next_site, branch_tainted)` for every in-scope arena before an `if`/`switch`.
+    pub(crate) fn snapshot_arenas(&self) -> Vec<(usize, SymId, Option<LocalId>, u32, bool)> {
         let mut snap = Vec::new();
         for (si, scope) in self.arenas.iter().enumerate() {
             for (&sym, b) in scope {
-                snap.push((si, sym, b.ssa_cursor, b.next_site));
+                snap.push((si, sym, b.ssa_cursor, b.next_site, b.branch_tainted));
             }
         }
         snap
     }
 
-    /// Restore `ssa_cursor` before checking an `else` branch (keeping `next_site` monotonic).
+    /// Restore `ssa_cursor` and `branch_tainted` before checking an `else` / sibling `switch` arm (keeping `next_site` monotonic).
     pub(crate) fn restore_arena_cursors_for_else(
         &mut self,
-        snap: &[(usize, SymId, Option<LocalId>, u32)],
+        snap: &[(usize, SymId, Option<LocalId>, u32, bool)],
     ) {
-        for &(si, sym, ssa_cursor, _) in snap {
+        for &(si, sym, ssa_cursor, _, branch_tainted) in snap {
             if let Some(b) = self.arenas.get_mut(si).and_then(|s| s.get_mut(&sym)) {
                 b.ssa_cursor = ssa_cursor;
+                b.branch_tainted = branch_tainted;
             }
         }
     }
 
-    /// After an `if`/`else` completes, mark any outer arena that allocated in either branch as
+    /// After an `if`/`else` or `switch` completes, mark any outer arena that allocated in any arm as
     /// `branch_tainted` so post-branch allocations cannot diverge from Stock Node's dynamic offset.
     pub(crate) fn finalize_arenas_after_if(
         &mut self,
-        snap: &[(usize, SymId, Option<LocalId>, u32)],
+        snap: &[(usize, SymId, Option<LocalId>, u32, bool)],
     ) {
-        for &(si, sym, ssa_cursor, pre_site) in snap {
-            if let Some(b) = self.arenas.get_mut(si).and_then(|s| s.get_mut(&sym))
-                && b.next_site > pre_site
-            {
-                b.ssa_cursor = ssa_cursor;
-                b.branch_tainted = true;
+        for &(si, sym, ssa_cursor, pre_site, pre_tainted) in snap {
+            if let Some(b) = self.arenas.get_mut(si).and_then(|s| s.get_mut(&sym)) {
+                if b.next_site > pre_site {
+                    b.ssa_cursor = ssa_cursor;
+                    b.branch_tainted = true;
+                } else {
+                    b.branch_tainted = pre_tainted;
+                }
             }
         }
     }
@@ -155,6 +184,16 @@ impl Checker {
             return true;
         };
         let bdecl = ctx.local(buf_lid);
+        if !bdecl.is_param && !ctx.fresh_buf_locals.contains(&buf_lid) {
+            self.diags.error(
+                "IBX1162",
+                buf_expr.span,
+                format!("`{cname}` backing buffer `{}` must be a direct parameter, `ViewBundle` field, or fresh scratch array", bdecl.name),
+                "Opening an arena on a local alias or subview would allow pre-existing aliases to overlap carved arena slices (`LLP 0020.021 §3.3`).",
+                "Pass the backing buffer parameter or `ViewBundle` field directly to `open*Arena(...)`.",
+            );
+            return true;
+        }
         if bdecl.is_readonly || bdecl.param_mode == ParamMode::In {
             self.diags.error(
                 "IBX1040",
@@ -175,9 +214,9 @@ impl Checker {
             );
             return true;
         }
-        // Pre-use exclusivity check (Neon #3): forbid ANY pre-existing read/write/subview/call on `buf_lid`
-        // outside `Stmt::Contract` (contracts like `requires(buf.length >= ...)` and `.length` guards are allowed!).
-        if stmts_use_buf_non_contract(out, buf_lid) {
+        // Pre-use exclusivity check (Neon #3): forbid ANY pre-existing read/write/subview/call/StructView
+        // on `buf_lid` anywhere earlier in the function (including outside the current `if`/`switch` block!).
+        if ctx.buf_used_non_len.contains(&buf_lid) || stmts_use_buf_non_contract(out, buf_lid) {
             self.diags.error(
                 "IBX1162",
                 buf_expr.span,
@@ -500,6 +539,133 @@ fn stmts_use_buf_non_contract(stmts: &[Stmt], target: LocalId) -> bool {
         }
     }
     false
+}
+
+/// Record every buffer `LocalId` used outside `Stmt::Contract` and `.length` reads across `stmts`
+/// so `open*Arena` inside nested `if`/`switch` blocks enforces function-wide pre-use exclusivity.
+pub(crate) fn record_buf_uses_stmts(
+    stmts: &[Stmt],
+    out: &mut rustc_hash::FxHashSet<LocalId>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Contract { .. } => {}
+            Stmt::Let { init, .. }
+            | Stmt::Assign { value: init, .. }
+            | Stmt::ExprStmt { expr: init, .. } => record_buf_uses_expr(init, out),
+            Stmt::IndexAssign { buf, index, value, .. }
+            | Stmt::BinaryWrite { buf, offset: index, value, .. }
+            | Stmt::SimdStore { buf, index, value, .. } => {
+                record_buf_uses_expr(buf, out);
+                record_buf_uses_expr(index, out);
+                record_buf_uses_expr(value, out);
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                record_buf_uses_expr(cond, out);
+                record_buf_uses_stmts(then_body, out);
+                record_buf_uses_stmts(else_body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                record_buf_uses_expr(cond, out);
+                record_buf_uses_stmts(body, out);
+            }
+            Stmt::ForCounted(cf) => {
+                record_buf_uses_expr(&cf.init, out);
+                record_buf_uses_expr(&cf.limit, out);
+                record_buf_uses_stmts(&cf.body, out);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    record_buf_uses_stmts(&a.body, out);
+                }
+                record_buf_uses_stmts(default_body, out);
+            }
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+                record_buf_uses_expr(scrutinee, out);
+                for (_, b) in arms {
+                    record_buf_uses_stmts(b, out);
+                }
+                record_buf_uses_stmts(default_body, out);
+            }
+            Stmt::Return { value: Some(v), .. } => record_buf_uses_expr(v, out),
+            Stmt::Print { args, .. } => {
+                for a in args {
+                    record_buf_uses_expr(a, out);
+                }
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. }
+            | Stmt::Fail { .. } => {}
+        }
+    }
+}
+
+fn record_buf_uses_expr(e: &Expr, out: &mut rustc_hash::FxHashSet<LocalId>) {
+    match &e.kind {
+        ExprKind::Local(l) => {
+            if e.ty.is_buffer() {
+                out.insert(*l);
+            }
+        }
+        ExprKind::LengthGet { buf } if matches!(buf.kind, ExprKind::Local(_)) => {}
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right } => {
+            record_buf_uses_expr(left, out);
+            record_buf_uses_expr(right, out);
+        }
+        ExprKind::Un { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
+        | ExprKind::Cast { arg, .. }
+        | ExprKind::FieldGet { base: arg, .. }
+        | ExprKind::UnionTag { base: arg, .. }
+        | ExprKind::UnionFieldGet { base: arg, .. }
+        | ExprKind::LengthGet { buf: arg }
+        | ExprKind::OpenSlab { bytes: arg, .. }
+        | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
+        | ExprKind::Old(arg)
+        | ExprKind::RangedCheck { expr: arg, .. } => record_buf_uses_expr(arg, out),
+        ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
+        | ExprKind::Closure { captures: args, .. }
+        | ExprKind::Math { args, .. }
+        | ExprKind::FloatBits { args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::StructLit { fields: args, .. }
+        | ExprKind::UnionLit { fields: args, .. }
+        | ExprKind::FixedArrayLit { elems: args, .. }
+        | ExprKind::SimdOp { args, .. } => {
+            for a in args {
+                record_buf_uses_expr(a, out);
+            }
+        }
+        ExprKind::FixedArrayWith { base: a, index: b, value: c, .. }
+        | ExprKind::StrSlice { base: a, start: b, end: c, .. }
+        | ExprKind::Subarray { base: a, start: b, end: c, .. }
+        | ExprKind::Clamp { val: a, lo: b, hi: c, .. }
+        | ExprKind::ParseF64 { buf: a, start: b, end: c, .. }
+        | ExprKind::BufFormatWrite { buf: a, offset: b, value: c, .. }
+        | ExprKind::Ternary { cond: a, then_expr: b, else_expr: c }
+        | ExprKind::Quantifier { lo: a, hi: b, body: c, .. } => {
+            record_buf_uses_expr(a, out);
+            record_buf_uses_expr(b, out);
+            record_buf_uses_expr(c, out);
+        }
+        _ => {}
+    }
 }
 
 fn expr_uses_buf(e: &Expr, target: LocalId) -> bool {

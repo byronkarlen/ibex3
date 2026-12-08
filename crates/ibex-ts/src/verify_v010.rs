@@ -527,33 +527,53 @@ pub(crate) fn havoc_all_param_va_lens(state: &mut Dbm, vmap: &FnVarMap) {
     }
 }
 
-pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
+/// Exhaustive child-expression visitor over every `ExprKind` variant (no `_ =>` wildcard so
+/// newly added IR nodes cannot silently skip `ValueArray` havoc tracking).
+fn for_each_child_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
     match &e.kind {
-        ExprKind::Call { .. }
-        | ExprKind::CallParam { .. }
-        | ExprKind::ValueArrayPush { .. }
-        | ExprKind::ValueArrayPop { .. }
-        | ExprKind::ValueArrayClear { .. } => true,
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet { buf: left, index: right, .. }
-        | ExprKind::SlabAtField { slab: left, index: right, .. }
-        | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            expr_has_va_havoc(left) || expr_has_va_havoc(right)
-        }
+        ExprKind::LitF64(_)
+        | ExprKind::LitI32(_)
+        | ExprKind::LitU32(_)
+        | ExprKind::LitI53(_)
+        | ExprKind::LitI64(_)
+        | ExprKind::LitU64(_)
+        | ExprKind::LitBool(_)
+        | ExprKind::Local(_)
+        | ExprKind::Global(_)
+        | ExprKind::BytesLit(_)
+        | ExprKind::ConstTable(_)
+        | ExprKind::ComptimeTable { .. }
+        | ExprKind::FnRef(_)
+        | ExprKind::ResultVal => {}
         ExprKind::Un { arg, .. }
         | ExprKind::Cast { arg, .. }
+        | ExprKind::Bit64Un { arg, .. }
         | ExprKind::FieldGet { base: arg, .. }
         | ExprKind::UnionTag { base: arg, .. }
         | ExprKind::UnionFieldGet { base: arg, .. }
         | ExprKind::LengthGet { buf: arg }
         | ExprKind::OpenSlab { bytes: arg, .. }
         | ExprKind::NewTypedArray { len: arg, .. }
+        | ExprKind::FixedArrayRepeat { fill: arg, .. }
+        | ExprKind::FixedArrayInit { body: arg, .. }
         | ExprKind::NewValueArray { initial_cap: arg, .. }
+        | ExprKind::ValueArrayPop { arr: arg }
+        | ExprKind::ValueArrayClear { arr: arg }
         | ExprKind::RangedCheck { expr: arg, .. }
-        | ExprKind::Old(arg) => expr_has_va_havoc(arg),
+        | ExprKind::Old(arg) => f(arg),
+        ExprKind::Bin { left, right, .. }
+        | ExprKind::I53Bin { left, right, .. }
+        | ExprKind::IntDiv { left, right, .. }
+        | ExprKind::Wrap64Bin { left, right, .. }
+        | ExprKind::IndexGet { buf: left, index: right, .. }
+        | ExprKind::SlabAtField { slab: left, index: right, .. }
+        | ExprKind::SlabRowRev { slab: left, index: right, .. }
+        | ExprKind::ValueArrayPush { arr: left, value: right }
+        | ExprKind::BinaryRead { buf: left, offset: right, .. }
+        | ExprKind::SimdLoad { buf: left, index: right, .. } => {
+            f(left);
+            f(right);
+        }
         ExprKind::Ternary { cond, then_expr, else_expr }
         | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
@@ -562,15 +582,45 @@ pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
         | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
         | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
         | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
-            expr_has_va_havoc(cond) || expr_has_va_havoc(then_expr) || expr_has_va_havoc(else_expr)
+            f(cond);
+            f(then_expr);
+            f(else_expr);
         }
         ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
+        | ExprKind::FloatBits { args, .. }
+        | ExprKind::Call { args, .. }
+        | ExprKind::CallParam { args, .. }
         | ExprKind::StructLit { fields: args, .. }
         | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_has_va_havoc),
-        _ => false,
+        | ExprKind::FixedArrayLit { elems: args, .. }
+        | ExprKind::StrOp { args, .. }
+        | ExprKind::SimdOp { args, .. }
+        | ExprKind::Closure { captures: args, .. } => {
+            for a in args {
+                f(a);
+            }
+        }
     }
+}
+
+pub(crate) fn expr_has_va_havoc(e: &Expr) -> bool {
+    if matches!(
+        e.kind,
+        ExprKind::Call { .. }
+            | ExprKind::CallParam { .. }
+            | ExprKind::ValueArrayPush { .. }
+            | ExprKind::ValueArrayPop { .. }
+            | ExprKind::ValueArrayClear { .. }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    for_each_child_expr(e, &mut |c| {
+        if !found && expr_has_va_havoc(c) {
+            found = true;
+        }
+    });
+    found
 }
 
 pub(crate) fn refine_cond_after_havoc(
@@ -584,54 +634,23 @@ pub(crate) fn refine_cond_after_havoc(
 
 pub(crate) fn expr_touches_global_va(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Call { .. } | ExprKind::CallParam { .. } => true,
-        ExprKind::ValueArrayPush { arr, value } => {
-            matches!(arr.kind, ExprKind::Global(_))
-                || expr_touches_global_va(arr)
-                || expr_touches_global_va(value)
+        ExprKind::Call { .. } | ExprKind::CallParam { .. } => return true,
+        ExprKind::ValueArrayPush { arr, .. }
+        | ExprKind::ValueArrayPop { arr }
+        | ExprKind::ValueArrayClear { arr }
+            if matches!(arr.kind, ExprKind::Global(_)) =>
+        {
+            return true;
         }
-        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
-            matches!(arr.kind, ExprKind::Global(_)) || expr_touches_global_va(arr)
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet { buf: left, index: right, .. }
-        | ExprKind::SlabAtField { slab: left, index: right, .. }
-        | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            expr_touches_global_va(left) || expr_touches_global_va(right)
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray { initial_cap: arg, .. }
-        | ExprKind::RangedCheck { expr: arg, .. }
-        | ExprKind::Old(arg) => expr_touches_global_va(arg),
-        ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. }
-        | ExprKind::Quantifier { lo: cond, hi: then_expr, body: else_expr, .. } => {
-            expr_touches_global_va(cond)
-                || expr_touches_global_va(then_expr)
-                || expr_touches_global_va(else_expr)
-        }
-        ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => args.iter().any(expr_touches_global_va),
-        _ => false,
+        _ => {}
     }
+    let mut found = false;
+    for_each_child_expr(e, &mut |c| {
+        if !found && expr_touches_global_va(c) {
+            found = true;
+        }
+    });
+    found
 }
 
 pub(crate) fn stmts_touch_global_va(stmts: &[Stmt]) -> bool {
@@ -691,37 +710,6 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_push_effects(state, arr, vmap);
             havoc_va_expr_direct(state, arr, vmap, true);
         }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet { buf: left, index: right, .. }
-        | ExprKind::SlabAtField { slab: left, index: right, .. }
-        | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            havoc_push_effects(state, left, vmap);
-            havoc_push_effects(state, right, vmap);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray { initial_cap: arg, .. }
-        | ExprKind::RangedCheck { expr: arg, .. } => havoc_push_effects(state, arg, vmap),
-        ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
-            havoc_push_effects(state, cond, vmap);
-            havoc_push_effects(state, then_expr, vmap);
-            havoc_push_effects(state, else_expr, vmap);
-        }
         ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } => {
             for a in args {
                 if matches!(a.ty, Ty::ValueArray(_)) {
@@ -732,16 +720,8 @@ pub(crate) fn havoc_push_effects(state: &mut Dbm, e: &Expr, vmap: &FnVarMap) {
             havoc_all_global_va_lens(state, vmap);
             havoc_all_param_va_lens(state, vmap);
         }
-        ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => {
-            for a in args {
-                havoc_push_effects(state, a, vmap);
-            }
-        }
-        _ => {}
+        ExprKind::Old(_) | ExprKind::Quantifier { .. } => {}
+        _ => for_each_child_expr(e, &mut |c| havoc_push_effects(state, c, vmap)),
     }
 }
 
@@ -759,7 +739,7 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
             Stmt::ExprStmt { expr, .. } => collect_pushed_locals_expr(expr, out),
             Stmt::IndexAssign { buf, index, value, .. }
             | Stmt::BinaryWrite { buf, offset: index, value, .. }
-        | Stmt::SimdStore { buf, index, value, .. } => {
+            | Stmt::SimdStore { buf, index, value, .. } => {
                 collect_pushed_locals_expr(buf, out);
                 collect_pushed_locals_expr(index, out);
                 collect_pushed_locals_expr(value, out);
@@ -806,71 +786,26 @@ pub(crate) fn collect_assigned_locals(stmts: &[Stmt], out: &mut BTreeSet<LocalId
 
 pub(crate) fn collect_pushed_locals_expr(e: &Expr, out: &mut BTreeSet<LocalId>) {
     match &e.kind {
-        ExprKind::ValueArrayPush { arr, value } => {
+        ExprKind::ValueArrayPush { arr, .. }
+        | ExprKind::ValueArrayPop { arr }
+        | ExprKind::ValueArrayClear { arr } => {
             if let ExprKind::Local(l) = arr.kind {
                 out.insert(l);
             }
-            collect_pushed_locals_expr(arr, out);
-            collect_pushed_locals_expr(value, out);
         }
-        ExprKind::ValueArrayPop { arr } | ExprKind::ValueArrayClear { arr } => {
-            if let ExprKind::Local(l) = arr.kind {
-                out.insert(l);
-            }
-            collect_pushed_locals_expr(arr, out);
-        }
-        ExprKind::Bin { left, right, .. }
-        | ExprKind::I53Bin { left, right, .. }
-        | ExprKind::IntDiv { left, right, .. }
-        | ExprKind::IndexGet { buf: left, index: right, .. }
-        | ExprKind::SlabAtField { slab: left, index: right, .. }
-        | ExprKind::SlabRowRev { slab: left, index: right, .. }
-        | ExprKind::BinaryRead { buf: left, offset: right, .. } => {
-            collect_pushed_locals_expr(left, out);
-            collect_pushed_locals_expr(right, out);
-        }
-        ExprKind::Un { arg, .. }
-        | ExprKind::Cast { arg, .. }
-        | ExprKind::FieldGet { base: arg, .. }
-        | ExprKind::UnionTag { base: arg, .. }
-        | ExprKind::UnionFieldGet { base: arg, .. }
-        | ExprKind::LengthGet { buf: arg }
-        | ExprKind::OpenSlab { bytes: arg, .. }
-        | ExprKind::NewTypedArray { len: arg, .. }
-        | ExprKind::NewValueArray { initial_cap: arg, .. }
-        | ExprKind::RangedCheck { expr: arg, .. } => collect_pushed_locals_expr(arg, out),
-        ExprKind::Ternary { cond, then_expr, else_expr }
-        | ExprKind::StrSlice { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Subarray { base: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::Clamp { val: cond, lo: then_expr, hi: else_expr, .. }
-        | ExprKind::BufFormatWrite { buf: cond, offset: then_expr, value: else_expr, .. }
-        | ExprKind::ParseF64 { buf: cond, start: then_expr, end: else_expr, .. }
-        | ExprKind::FixedArrayWith { base: cond, index: then_expr, value: else_expr, .. } => {
-            collect_pushed_locals_expr(cond, out);
-            collect_pushed_locals_expr(then_expr, out);
-            collect_pushed_locals_expr(else_expr, out);
-        }
-        ExprKind::Call { args, .. } => {
+        ExprKind::Call { args, .. } | ExprKind::CallParam { args, .. } => {
             for a in args {
                 if matches!(a.ty, Ty::ValueArray(_))
                     && let ExprKind::Local(l) = a.kind
                 {
                     out.insert(l);
                 }
-                collect_pushed_locals_expr(a, out);
             }
         }
-        ExprKind::Math { args, .. }
-        | ExprKind::StrOp { args, .. }
-        | ExprKind::StructLit { fields: args, .. }
-        | ExprKind::UnionLit { fields: args, .. }
-        | ExprKind::SimdOp { args, .. } => {
-            for a in args {
-                collect_pushed_locals_expr(a, out);
-            }
-        }
+        ExprKind::Old(_) | ExprKind::Quantifier { .. } => return,
         _ => {}
     }
+    for_each_child_expr(e, &mut |c| collect_pushed_locals_expr(c, out));
 }
 
 /// Reset `Clamp.unchecked` and `RangedCheck { runtime_checked: true, unchecked }` to `false`

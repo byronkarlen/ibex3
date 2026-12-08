@@ -122,7 +122,7 @@ pub(crate) fn emit_seam_extract_pod_param(
     for (fi, fld) in s.fields.iter().enumerate() {
         let _ = writeln!(
             out,
-            "            let pod_atom_{p_idx}_{fi} = vm.roots.atoms.intern(\"{}\");",
+            "            let Ok(pod_atom_{p_idx}_{fi}) = vm.try_intern_atom(\"{}\") else {{\n                return Err(Value::UNDEFINED);\n            }};",
             fld.name
         );
         let _ = writeln!(
@@ -231,11 +231,11 @@ pub(crate) fn emit_seam_return_pod_struct(sid: StructId, types: &TypeArena, out:
         }
         let _ = writeln!(
             out,
-            "            let atom = scope.vm().roots.atoms.intern(\"{}\");",
+            "            let h_fv = scope.root(fv);\n            let Ok(atom) = scope.vm().try_intern_atom(\"{}\") else {{\n                return Err(Value::UNDEFINED);\n            }};",
             fld.name
         );
         out.push_str(
-            "            let obj_live = scope.get_ptr(h_obj);\n            if put_own_prop_unchecked(scope.vm(), obj_live, atom, fv).is_err() {\n                return Err(Value::UNDEFINED);\n            }\n",
+            "            let obj_live = scope.get_ptr(h_obj);\n            let fv_live = scope.get(h_fv);\n            if put_own_prop_unchecked(scope.vm(), obj_live, atom, fv_live).is_err() {\n                return Err(Value::UNDEFINED);\n            }\n",
         );
     }
     out.push_str("            Ok(scope.get(h_obj))\n");
@@ -305,37 +305,83 @@ fn read_own_data_prop(vm: &Vm, obj: HeapPtr32, shape: u32, atom: u32) -> Option<
     Some(read_own_slot(vm, obj, desc.slot))
 }
 
+#[inline]
+fn seal_leaf_cell(vm: &mut Vm, ptr: HeapPtr32) {
+    freeze_object(vm, ptr);
+    unsafe {
+        (*(vm.heap.ptr_to_raw(ptr) as *mut CellHeader)).meta |= FLAG_IMMUTABLE_PROTO;
+    }
+}
+
 /// One-line host installation for `ibex-vm` embedders (`LLP 0020.023 §1.2.5`):
-/// registers this module's external native dispatcher and installs the frozen null-prototype
-/// `globalThis["__ibx_leaf$<stem>"] = { hash, fns }` namespace object.
+/// registers this module's named external native dispatcher (`IBS0`-snapshot-safe) and installs
+/// the frozen, immutable-prototype `globalThis["__ibx_leaf$<stem>"] = { hash, fns }` namespace.
 pub fn install_leaf(vm: &mut Vm) -> Result<(), Value> {
-    let mod_id = register_external_native(vm, dispatch);
+    if vm.memory_exhausted() {
+        vm.state.status = ibex_vm::abi::DISPATCH_OOM;
+        return Err(Value::UNDEFINED);
+    }
+    let global_obj = vm.roots.intrinsics.global_obj;
+    if global_obj.is_null() {
+        return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is null"));
+    }
+    let a_ns = vm.try_intern_atom(LEAF_DISPATCH_NAME).map_err(|_| Value::UNDEFINED)?;
+    let g_hdr = unsafe { *(vm.heap.ptr_to_raw(global_obj) as *const CellHeader) };
+    if g_hdr.kind() != Some(CellKind::Object) {
+        return Err(vm.make_type_error("cannot install SEAM leaf: globalThis is not an object"));
+    }
+    let hash_hex = format!("{MODULE_CONTENT_HASH:016x}");
+    if let Some(existing_desc) = vm.shapes.lookup(g_hdr.extra, a_ns) {
+        // Idempotent if the exact same content hash is already installed; fail closed on collision!
+        if (existing_desc.attrs & PROP_ACCESSOR) == 0 {
+            let ex_v = read_own_slot(vm, global_obj, existing_desc.slot);
+            if let Some(ex_ptr) = ex_v.as_ptr()
+                && !ex_ptr.is_null()
+                && let Ok(a_hash_chk) = vm.try_intern_atom("hash")
+            {
+                let ex_hdr = unsafe { *(vm.heap.ptr_to_raw(ex_ptr) as *const CellHeader) };
+                if ex_hdr.kind() == Some(CellKind::Object)
+                    && let Some(hv) = read_own_data_prop(vm, ex_ptr, ex_hdr.extra, a_hash_chk)
+                    && as_ascii_str(vm, hv) == Some(hash_hex.as_str())
+                {
+                    return Ok(());
+                }
+            }
+        }
+        return Err(vm.make_type_error("SEAM leaf namespace already installed with different module hash"));
+    }
+    if g_hdr.is_frozen_cell() || (g_hdr.flags() & FLAG_NON_EXTENSIBLE) != 0 {
+        return Err(vm.make_type_error("cannot install SEAM leaf on frozen/non-extensible globalThis"));
+    }
+
+    let mod_id = register_named_external_native(vm, LEAF_DISPATCH_NAME, dispatch);
     let mut scope = vm.root_scope();
     let fns_cap = (LEAF_EXPORTS.len().max(1) as u16).min(64);
     let fns_ptr = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, fns_cap)
         .map_err(|_| Value::UNDEFINED)?;
     let h_fns = scope.root(Value::from_object(fns_ptr));
     for (op_idx, &name) in LEAF_EXPORTS.iter().enumerate() {
-        let fn_ptr = alloc_external_native_fn(scope.vm(), name, mod_id, op_idx as u16)
+        let fn_ptr = alloc_external_native_method(scope.vm(), name, mod_id, op_idx as u16)
             .map_err(|_| Value::UNDEFINED)?;
         let h_fn = scope.root(Value::from_object(fn_ptr));
-        let atom = scope.vm().roots.atoms.intern(name);
+        let fn_live = scope.get_ptr(h_fn);
+        seal_leaf_cell(scope.vm(), fn_live);
+        let atom = scope.vm().try_intern_atom(name).map_err(|_| Value::UNDEFINED)?;
         let fns_live = scope.get_ptr(h_fns);
         let fn_val = scope.get(h_fn);
         put_own_prop_unchecked(scope.vm(), fns_live, atom, fn_val)
             .map_err(|_| Value::UNDEFINED)?;
     }
     let fns_live = scope.get_ptr(h_fns);
-    freeze_object(scope.vm(), fns_live);
+    seal_leaf_cell(scope.vm(), fns_live);
 
     let ns_ptr = alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 2)
         .map_err(|_| Value::UNDEFINED)?;
     let h_ns = scope.root(Value::from_object(ns_ptr));
-    let hash_hex = format!("{MODULE_CONTENT_HASH:016x}");
     let hash_ptr = scope.vm().alloc_str(&hash_hex).map_err(|_| Value::UNDEFINED)?;
     let h_hash = scope.root(Value::from_string(hash_ptr));
-    let a_hash = scope.vm().roots.atoms.intern("hash");
-    let a_fns = scope.vm().roots.atoms.intern("fns");
+    let a_hash = scope.vm().try_intern_atom("hash").map_err(|_| Value::UNDEFINED)?;
+    let a_fns = scope.vm().try_intern_atom("fns").map_err(|_| Value::UNDEFINED)?;
     let ns_live = scope.get_ptr(h_ns);
     let hash_val = scope.get(h_hash);
     put_own_prop_unchecked(scope.vm(), ns_live, a_hash, hash_val)
@@ -345,14 +391,13 @@ pub fn install_leaf(vm: &mut Vm) -> Result<(), Value> {
     put_own_prop_unchecked(scope.vm(), ns_live, a_fns, fns_val)
         .map_err(|_| Value::UNDEFINED)?;
     let ns_live = scope.get_ptr(h_ns);
-    freeze_object(scope.vm(), ns_live);
+    seal_leaf_cell(scope.vm(), ns_live);
 
     let global_obj = scope.vm().roots.intrinsics.global_obj;
-    let ns_key = format!("__ibx_leaf${LEAF_STEM}");
-    let a_ns = scope.vm().roots.atoms.intern(&ns_key);
     let ns_val = scope.get(h_ns);
     put_own_prop_with_attrs(scope.vm(), global_obj, a_ns, ns_val, 0)
         .map_err(|_| Value::UNDEFINED)?;
+    scope.vm().invalidate_all_pics();
     Ok(())
 }
 
@@ -430,8 +475,10 @@ pub(crate) fn emit_seam_js_export_fn(
                     && matches!(f.locals[f.params[*idx].0 as usize].param_mode, ParamMode::Out | ParamMode::InOut))
         });
         if let Some(out_pos) = out_slot_pos {
-            // Ensure every term in `spec.terms` references a top-level non-bundle parameter!
+            // Ensure every term in `spec.terms` references a top-level non-bundle, non-SlabView parameter
+            // and collect exact `instanceof` guards so non-TypedArray args fail closed instead of coercing!
             let mut max_out_call_args = Vec::with_capacity(spec.terms.len());
+            let mut param_guards: Vec<String> = Vec::new();
             let mut all_terms_ok = true;
             for term in &spec.terms {
                 match term {
@@ -443,6 +490,18 @@ pub(crate) fn emit_seam_js_export_fn(
                             all_terms_ok = false;
                             break;
                         }
+                        let pty = f.locals[f.params[*param_idx].0 as usize].ty;
+                        let ctor = match pty {
+                            Ty::TypedArray(k) => k.js_name(),
+                            Ty::BytesView | Ty::StrSlice => "Uint8Array",
+                            _ => {
+                                all_terms_ok = false;
+                                break;
+                            }
+                        };
+                        param_guards.push(format!(
+                            "  if (!({param_name} instanceof {ctor})) throw new TypeError(\"expected {ctor} for {param_name}\");"
+                        ));
                         max_out_call_args.push(format!("{param_name}.length"));
                     }
                     MaxOutTerm::ParamScalar { param_idx, param_name, .. } => {
@@ -453,6 +512,9 @@ pub(crate) fn emit_seam_js_export_fn(
                             all_terms_ok = false;
                             break;
                         }
+                        param_guards.push(format!(
+                            "  if (typeof {param_name} !== \"number\" || !Number.isFinite({param_name})) throw new TypeError(\"expected finite number for {param_name}\");"
+                        ));
                         max_out_call_args.push(param_name.clone());
                     }
                 }
@@ -480,10 +542,16 @@ pub(crate) fn emit_seam_js_export_fn(
                     "{exp}function {name}_utf8({}) {{",
                     wrapper_params.join(", ")
                 );
+                for g in &param_guards {
+                    let _ = writeln!(out, "{g}");
+                }
                 let _ = writeln!(
                     out,
                     "  const __ibxCap = {name}_max_out({});",
                     max_out_call_args.join(", ")
+                );
+                out.push_str(
+                    "  if (!(Number.isInteger(__ibxCap) && __ibxCap >= 0 && __ibxCap <= 0x7fffffff)) throw new RangeError(\"invalid maxOut capacity\");\n",
                 );
                 out.push_str("  const __ibxOut = new Uint8Array(__ibxCap);\n");
                 let _ = writeln!(out, "  const __ibxN = {name}({});", call_args.join(", "));
@@ -495,8 +563,9 @@ pub(crate) fn emit_seam_js_export_fn(
     }
 }
 
-/// Pure JS + optional `TextDecoder` UTF-8 helper used by `<fn>_utf8(...)` in `.seam.mjs`
-/// (works in Node, browsers, AND bare `ibex-vm` without `web-apis`).
+/// Strict WHATWG UTF-8 decoder (with optional native `TextDecoder` fast path) used by `<fn>_utf8(...)`
+/// in `.seam.mjs`. Rejects overlong sequences, UTF-16 surrogates, out-of-range code points (> U+10FFFF),
+/// and invalid continuation bytes with WHATWG maximal-subpart U+FFFD replacement (`LLP 0020.023 §1.2.4`).
 pub(crate) const SEAM_UTF8_HELPER_JS: &str = r#"const __ibxTd = typeof TextDecoder === "function" ? new TextDecoder() : null;
 function __ibxDecodeUtf8(buf, n) {
   const len = n > buf.length ? buf.length : n;
@@ -504,20 +573,58 @@ function __ibxDecodeUtf8(buf, n) {
   let s = "";
   let i = 0;
   while (i < len) {
-    const b0 = buf[i++];
+    const b0 = buf[i];
     if (b0 < 0x80) {
       s += String.fromCharCode(b0);
-    } else if ((b0 & 0xe0) === 0xc0 && i < len) {
-      const cp = ((b0 & 0x1f) << 6) | (buf[i++] & 0x3f);
-      s += String.fromCharCode(cp);
-    } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
-      const cp = ((b0 & 0x0f) << 12) | ((buf[i++] & 0x3f) << 6) | (buf[i++] & 0x3f);
-      s += String.fromCharCode(cp);
-    } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
-      const cp = (((b0 & 0x07) << 18) | ((buf[i++] & 0x3f) << 12) | ((buf[i++] & 0x3f) << 6) | (buf[i++] & 0x3f)) - 0x10000;
-      s += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 < len && (buf[i + 1] & 0xc0) === 0x80) {
+        s += String.fromCharCode(((b0 & 0x1f) << 6) | (buf[i + 1] & 0x3f));
+        i += 2;
+      } else {
+        s += "\ufffd";
+        i += 1;
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const lo = b0 === 0xe0 ? 0xa0 : 0x80;
+      const hi = b0 === 0xed ? 0x9f : 0xbf;
+      if (i + 1 < len && buf[i + 1] >= lo && buf[i + 1] <= hi) {
+        if (i + 2 < len && (buf[i + 2] & 0xc0) === 0x80) {
+          const cp = ((b0 & 0x0f) << 12) | ((buf[i + 1] & 0x3f) << 6) | (buf[i + 2] & 0x3f);
+          s += String.fromCharCode(cp);
+          i += 3;
+        } else {
+          s += "\ufffd";
+          i += 2;
+        }
+      } else {
+        s += "\ufffd";
+        i += 1;
+      }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const lo = b0 === 0xf0 ? 0x90 : 0x80;
+      const hi = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (i + 1 < len && buf[i + 1] >= lo && buf[i + 1] <= hi) {
+        if (i + 2 < len && (buf[i + 2] & 0xc0) === 0x80) {
+          if (i + 3 < len && (buf[i + 3] & 0xc0) === 0x80) {
+            const cp = (((b0 & 0x07) << 18) | ((buf[i + 1] & 0x3f) << 12) | ((buf[i + 2] & 0x3f) << 6) | (buf[i + 3] & 0x3f)) - 0x10000;
+            s += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+            i += 4;
+          } else {
+            s += "\ufffd";
+            i += 3;
+          }
+        } else {
+          s += "\ufffd";
+          i += 2;
+        }
+      } else {
+        s += "\ufffd";
+        i += 1;
+      }
     } else {
       s += "\ufffd";
+      i += 1;
     }
   }
   return s;

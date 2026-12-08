@@ -78,9 +78,18 @@ pub(crate) enum LogicalParam {
 
 impl FnCtx {
     pub(crate) fn lookup_bundle(&self, sym: SymId) -> Option<&LocalBundleBinding> {
-        for scope in self.bundle_locals.iter().rev() {
-            if let Some(b) = scope.get(&sym) {
+        for depth in (0..self.bundle_locals.len()).rev() {
+            if let Some(b) = self.bundle_locals[depth].get(&sym) {
                 return Some(b);
+            }
+            if self.scopes.get(depth).is_some_and(|s| s.contains_key(&sym))
+                || self.arenas.get(depth).is_some_and(|s| s.contains_key(&sym))
+                || self
+                    .struct_views
+                    .get(depth)
+                    .is_some_and(|s| s.contains_key(&sym))
+            {
+                return None;
             }
         }
         None
@@ -146,6 +155,20 @@ impl Checker {
                 }
             }
             if !progress {
+                if pass < MAX_VIEW_BUNDLE_DEPTH {
+                    // Diagnose any unresolved cyclic or invalid ViewBundle definitions immediately!
+                    for &(sym, ref name, members, span) in pending {
+                        if self.view_bundles.contains_key(&sym) {
+                            continue;
+                        }
+                        if let Some(def) =
+                            self.try_build_view_bundle_def(sym, name, members, span, 0, true)
+                        {
+                            self.view_bundles.insert(sym, def);
+                            resolved_order.push(sym);
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -161,50 +184,65 @@ impl Checker {
         depth: usize,
         report_unresolved: bool,
     ) -> Option<ViewBundleDef> {
+        // Pre-scan for unresolved sibling ViewBundle references so we defer cleanly BEFORE
+        // emitting structural diagnostics (ensuring every structural check runs unconditionally
+        // once sibling references are resolved or on the final diagnostic pass!).
+        if !report_unresolved {
+            for m in members {
+                if let TSSignature::TSPropertySignature(prop) = m
+                    && let Some(ann) = &prop.type_annotation
+                    && let TSType::TSTypeReference(tr) = &ann.type_annotation
+                    && tr.type_arguments.is_none()
+                    && let TSTypeName::IdentifierReference(rid) = &tr.type_name
+                {
+                    let rsym = self.interner.intern(rid.name.as_str());
+                    if self.pending_view_bundle_syms.contains(&rsym)
+                        && !self.view_bundles.contains_key(&rsym)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
         let mut leaves: Vec<ViewBundleLeaf> = Vec::new();
         let mut top_fields: Vec<(String, SymId, ViewBundleEntry)> = Vec::new();
         let mut seen_names: rustc_hash::FxHashSet<SymId> = rustc_hash::FxHashSet::default();
 
         for m in members {
             let TSSignature::TSPropertySignature(prop) = m else {
-                if report_unresolved {
-                    self.diags.error(
-                        "IBX1160",
-                        m.span().start,
-                        format!("`ViewBundle` `{name}` may only contain `readonly` property fields"),
-                        "Bundles group disjoint caller-owned buffer views with no methods or index signatures (`LLP 0020.021 §2.2`).",
-                        "Declare each view as `readonly fieldName: InOut<Int32Array>;`.",
-                    );
-                }
+                self.diags.error(
+                    "IBX1160",
+                    m.span().start,
+                    format!("`ViewBundle` `{name}` may only contain `readonly` property fields"),
+                    "Bundles group disjoint caller-owned buffer views with no methods or index signatures (`LLP 0020.021 §2.2`).",
+                    "Declare each view as `readonly fieldName: InOut<Int32Array>;`.",
+                );
                 continue;
             };
             let PropertyKey::StaticIdentifier(id) = &prop.key else {
-                if report_unresolved {
-                    self.diags.error(
-                        "IBX1160",
-                        prop.span.start,
-                        "`ViewBundle` field keys must be plain identifiers",
-                        "Computed or numeric property keys are not supported in `ViewBundle<T>`.",
-                        "Use a plain identifier field name.",
-                    );
-                }
+                self.diags.error(
+                    "IBX1160",
+                    prop.span.start,
+                    "`ViewBundle` field keys must be plain identifiers",
+                    "Computed or numeric property keys are not supported in `ViewBundle<T>`.",
+                    "Use a plain identifier field name.",
+                );
                 continue;
             };
             let fname = id.name.to_string();
             let fsym = self.interner.intern(&fname);
             if !seen_names.insert(fsym) {
-                if report_unresolved {
-                    self.diags.error(
-                        "IBX1160",
-                        prop.span.start,
-                        format!("Duplicate field `{fname}` in `ViewBundle` `{name}`"),
-                        "Every view field in a `ViewBundle` must have a distinct name.",
-                        "Remove or rename the duplicate field.",
-                    );
-                }
+                self.diags.error(
+                    "IBX1160",
+                    prop.span.start,
+                    format!("Duplicate field `{fname}` in `ViewBundle` `{name}`"),
+                    "Every view field in a `ViewBundle` must have a distinct name.",
+                    "Remove or rename the duplicate field.",
+                );
                 continue;
             }
-            if !prop.readonly && report_unresolved {
+            if !prop.readonly {
                 self.diags.error(
                     "IBX1160",
                     prop.span.start,
@@ -214,15 +252,13 @@ impl Checker {
                 );
             }
             let Some(ann) = &prop.type_annotation else {
-                if report_unresolved {
-                    self.diags.error(
-                        "IBX1002",
-                        prop.span.start,
-                        format!("Field `{fname}` in `ViewBundle` `{name}` is missing a type annotation"),
-                        "Every `ViewBundle` field requires an explicit buffer view type.",
-                        format!("Annotate `readonly {fname}: InOut<Int32Array>;`."),
-                    );
-                }
+                self.diags.error(
+                    "IBX1002",
+                    prop.span.start,
+                    format!("Field `{fname}` in `ViewBundle` `{name}` is missing a type annotation"),
+                    "Every `ViewBundle` field requires an explicit buffer view type.",
+                    format!("Annotate `readonly {fname}: InOut<Int32Array>;`."),
+                );
                 continue;
             };
 
@@ -265,14 +301,27 @@ impl Checker {
                 ));
                 continue;
             }
-            // If the field names an as-yet-unresolved sibling ViewBundle, defer to next pass.
-            if !report_unresolved
-                && let TSType::TSTypeReference(tr) = &ann.type_annotation
+            // Cyclic / unresolved sibling ViewBundle reference on the final pass!
+            if let TSType::TSTypeReference(tr) = &ann.type_annotation
                 && tr.type_arguments.is_none()
                 && let TSTypeName::IdentifierReference(rid) = &tr.type_name
-                && self.pending_view_bundle_syms.contains(&self.interner.intern(rid.name.as_str()))
             {
-                return None;
+                let rsym = self.interner.intern(rid.name.as_str());
+                if self.pending_view_bundle_syms.contains(&rsym)
+                    && !self.view_bundles.contains_key(&rsym)
+                {
+                    self.diags.error(
+                        "IBX1160",
+                        prop.span.start,
+                        format!(
+                            "Cyclic or unresolvable nested `ViewBundle` reference `{}` in `{name}.{fname}`",
+                            rid.name
+                        ),
+                        "`ViewBundle<T>` nesting must be acyclic and at most depth 2 (`LLP 0020.021 §2.2`).",
+                        "Break the cycle between `ViewBundle` definitions.",
+                    );
+                    continue;
+                }
             }
 
             let fty = self.resolve_type(&ann.type_annotation);
@@ -315,7 +364,7 @@ impl Checker {
             top_fields.push((fname, fsym, ViewBundleEntry::Leaf(leaf_idx)));
         }
 
-        if leaves.is_empty() && report_unresolved {
+        if leaves.is_empty() {
             self.diags.error(
                 "IBX1160",
                 span,
@@ -323,8 +372,9 @@ impl Checker {
                 "Empty `ViewBundle` definitions have no views to flatten.",
                 "Add at least one `readonly` buffer view field.",
             );
+            return None;
         }
-        if leaves.len() > MAX_VIEW_BUNDLE_FIELDS && report_unresolved {
+        if leaves.len() > MAX_VIEW_BUNDLE_FIELDS {
             self.diags.error(
                 "IBX1160",
                 span,
@@ -673,13 +723,24 @@ impl Checker {
                     let leaf = &def.leaves[*leaf_idx];
                     let e = self.check_expr(val_ast, Some(leaf.ty), ctx);
                     self.expect_type(leaf.ty, e.ty, e.span, &format!("`ViewBundle` field `{fname}`"));
-                    if let ExprKind::Local(lid) = e.kind {
-                        let d = ctx.local(lid);
-                        self.check_bundle_field_mode(fname, leaf.mode, d.param_mode, d.is_readonly, e.span);
-                    } else if leaf.mode != ParamMode::In && !matches!(e.kind, ExprKind::Subarray { .. }) {
-                        // ConstTable / BytesLit / etc. are read-only!
-                        self.check_bundle_field_mode(fname, leaf.mode, ParamMode::In, true, e.span);
+                    // Walk through nested `.subarray()` / `strSlice()` to enforce mode & readonly
+                    // soundness against the true underlying buffer root (prevents `ro.subarray()` -> `InOut`
+                    // and `out.subarray()` -> `In`/`InOut` bypasses!).
+                    let mut root = &e;
+                    while let ExprKind::Subarray { base, .. } | ExprKind::StrSlice { base, .. } =
+                        &root.kind
+                    {
+                        root = base;
                     }
+                    let (actual_mode, actual_ro) = match &root.kind {
+                        ExprKind::Local(lid) => {
+                            let d = ctx.local(*lid);
+                            (d.param_mode, d.is_readonly || self.is_readonly_buf(&e, ctx))
+                        }
+                        ExprKind::NewTypedArray { .. } => (ParamMode::InOut, false),
+                        _ => (ParamMode::In, true),
+                    };
+                    self.check_bundle_field_mode(fname, leaf.mode, actual_mode, actual_ro, e.span);
                     out.push(e);
                 }
                 ViewBundleEntry::Nested { bundle_sym, .. } => {
@@ -776,17 +837,21 @@ impl Checker {
             return true;
         };
 
-        // Direct-local binding: reuse existing `LocalId` when field expr is `ExprKind::Local(lid)`;
-        // only synthesize a local for subview expressions (`Subarray`/`StrSlice`/etc.).
+        // Direct-local binding: reuse existing `LocalId` when field expr is `ExprKind::Local(lid)`
+        // and does not narrow a writable local into a read-only `In<T>` view; synthesize a local
+        // for subview expressions or `In<T>` views over writable buffers so `is_readonly` is enforced!
         let mut leaf_lids = Vec::with_capacity(def.leaves.len());
         for (idx, expr) in exprs.into_iter().enumerate() {
             let leaf = &def.leaves[idx];
             match expr.kind {
-                ExprKind::Local(lid) => {
+                ExprKind::Local(lid)
+                    if !(leaf.mode == ParamMode::In && !ctx.local(lid).is_readonly) =>
+                {
                     leaf_lids.push(lid);
                 }
                 _ => {
-                    let lname = format!("__vb_{name}_{}", leaf.path.join("_"));
+                    let eff_ro = leaf.mode == ParamMode::In || self.is_readonly_buf(&expr, ctx);
+                    let lname = format!("__vb_{name}_{}_{}", idx, leaf.path.join("_"));
                     let lsym = self.interner.intern(&lname);
                     let lid = ctx.add_local_with_mode(
                         lname,
@@ -795,7 +860,7 @@ impl Checker {
                         true,
                         false,
                         leaf.mode,
-                        leaf.mode == ParamMode::In,
+                        eff_ro,
                     );
                     out.push(Stmt::Let {
                         local: lid,
@@ -910,7 +975,7 @@ impl Checker {
         let mut fields = Vec::with_capacity(def.leaves.len());
         for leaf in &def.leaves {
             let flat_idx = params.len();
-            let flat_name = format!("{pname}__{}", leaf.path.join("__"));
+            let flat_name = format!("__vb_{flat_idx}_{pname}_{}", leaf.path.join("_"));
             let flat_sym = self.interner.intern(&flat_name);
             params.push((flat_name, flat_sym, leaf.ty, leaf.mode, pspan));
             param_brands.push(None);

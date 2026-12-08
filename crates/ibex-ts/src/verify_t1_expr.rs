@@ -551,6 +551,12 @@ impl<'a> FnVerifier<'a> {
             }
             ExprKind::FixedArrayInit { iv, body, .. } => {
                 let mut inner = state.clone();
+                let has_va = crate::verify_v010::expr_has_va_havoc(body);
+                if has_va {
+                    // Sound over-approximation across all iterations i = 0..N-1: havoc any
+                    // ValueArray lengths touched by `body` BEFORE verifying `body` AND on `state`/`facts`!
+                    crate::verify_v010::havoc_push_effects(&mut inner, body, self.vmap);
+                }
                 if let Ty::FixedArray(_, n) = e.ty
                     && let Some(&v) = self.vmap.local_var.get(iv)
                 {
@@ -559,6 +565,24 @@ impl<'a> FnVerifier<'a> {
                     inner.add_diff(v, 0, (n as i128) - 1);
                 }
                 self.check_expr(body, &mut inner);
+                if has_va {
+                    crate::verify_v010::havoc_push_effects(state, body, self.vmap);
+                    let mut touched = std::collections::BTreeSet::new();
+                    crate::verify_v010::collect_pushed_locals_expr(body, &mut touched);
+                    for l in touched {
+                        if let Some(&lv) = self.vmap.len_var.get(&BufRef::Local(l)) {
+                            self.facts.kill_var(lv);
+                        }
+                    }
+                    if crate::verify_v010::expr_touches_global_va(body) {
+                        for &lv in &self.vmap.global_va_len_vars {
+                            self.facts.kill_var(lv);
+                        }
+                        for &lv in &self.vmap.param_va_len_vars {
+                            self.facts.kill_var(lv);
+                        }
+                    }
+                }
             }
             ExprKind::FixedArrayWith {
                 base,

@@ -345,7 +345,19 @@ impl Checker {
             return err_expr(span);
         };
 
-        // Step 3: Check any remaining arguments (e.g. callbacks / literals needing expected type) and validate brands/types!
+        // Step 3: If the specialized signature has `ViewBundle<T>` params, expand bundles cleanly!
+        if let Some(flat_args) = self.check_fn_call_with_bundles(&sig, c, ctx) {
+            return Expr::branded(
+                sig.ret_ty,
+                span,
+                ExprKind::Call {
+                    callee: fn_id,
+                    args: flat_args,
+                },
+                sig.ret_brand,
+            );
+        }
+        // Check any remaining arguments (e.g. callbacks / literals needing expected type) and validate brands/types!
         let mut args = Vec::with_capacity(sig.params.len());
         for (idx, a) in c.arguments.iter().enumerate() {
             let expected_ty = sig.params[idx].2;
@@ -402,7 +414,10 @@ impl Checker {
             let Some(ann) = &p.type_annotation else {
                 continue;
             };
-            if is_ts_fn_type(&ann.type_annotation) {
+            if is_ts_fn_type(&ann.type_annotation)
+                || crate::check_view_bundle::named_view_bundle_sym(self, &ann.type_annotation)
+                    .is_some()
+            {
                 continue;
             }
             let arg_expr = self.check_arg(&c.arguments[idx], None, ctx);

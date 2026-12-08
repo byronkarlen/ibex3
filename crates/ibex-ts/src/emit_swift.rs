@@ -90,6 +90,19 @@ pub fn emit_swift(module: &Module, stem: &str, prefix: &str) -> String {
             );
         }
     }
+    for gm in &module.gen_sms {
+        if gm.exported {
+            let mut cname = to_pascal_case(&gm.name);
+            if let Some(first) = cname.get_mut(0..1) {
+                first.make_ascii_lowercase();
+            }
+            let _ = writeln!(
+                out,
+                "    public static let {cname}FrameBytes: Int = {}",
+                gm.frame_bytes
+            );
+        }
+    }
     // Emit first-class nominal Swift 6 wrappers for exported Brand / Ranged types.
     for bsym in collect_exported_brands(module) {
         let Some(bd) = module.types.brand_def(bsym) else {

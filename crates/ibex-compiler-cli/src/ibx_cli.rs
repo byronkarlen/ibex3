@@ -14,7 +14,8 @@ use ibex_ts::{
     check_and_certify_path_with_report, check_and_certify_with_report, check_embeddable_module,
     check_theorem_lock, compile_c_module_to_binary, compile_to_ibc, compile_wasm_module,
     emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
-    emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, emit_audio_worklet_js,
+    emit_leaf_pack, emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift,
+    emit_audio_worklet_js,
     falsify_module, format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
     format_facts_at_file_line_json, format_ibex_guide, format_repair_packets_json, ibex_ts_prelude,
     sanitize_c_stem, self_audit_module,
@@ -107,6 +108,7 @@ pub fn is_ibx_invocation(args: &[OsString]) -> bool {
         let s = a.to_string_lossy();
         s == "--ibx"
             || s == "--ibx-prelude"
+            || s == "--emit-leaves"
             || s == "--guide"
             || s.starts_with("--guide=")
             || s.ends_with(".ibx.ts")
@@ -132,6 +134,8 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         ExitCode::from(code)
     };
     let mut input: Option<PathBuf> = None;
+    let mut extra_inputs: Vec<PathBuf> = Vec::new();
+    let mut emit_leaves_dir: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut emit_c_path: Option<PathBuf> = None;
     let mut emit_h_path: Option<PathBuf> = None;
@@ -412,6 +416,13 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 };
                 bundle_dir = Some(PathBuf::from(v));
             }
+            "--emit-leaves" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return fail_early(2, "--emit-leaves requires an output directory".into());
+                };
+                emit_leaves_dir = Some(PathBuf::from(v));
+            }
             "--filename" => {
                 i += 1;
                 let Some(v) = args.get(i).and_then(|x| x.to_str()) else {
@@ -421,7 +432,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--emit-leaves <dir> <files|dirs...>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]\nTip: Run `ibex3c --ibx --guide` (or `--guide prelude`, `--guide idioms`, `--guide std/<mod>`) for a compact authoring & stdlib reference (prefer over the 425-line `--ibx-prelude`)."
                 );
                 return ExitCode::SUCCESS;
             }
@@ -438,20 +449,71 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
                 return fail_early(2, format!("unknown option `{other}`"));
             }
             _ => {
-                if let Some(prev) = &input {
-                    return fail_early(
-                        2,
-                        format!(
-                            "multiple input files specified (`{}` and `{}`); pass one entry file",
-                            prev.display(),
-                            args[i].to_string_lossy()
-                        ),
-                    );
+                if input.is_none() {
+                    input = Some(PathBuf::from(&args[i]));
+                } else {
+                    extra_inputs.push(PathBuf::from(&args[i]));
                 }
-                input = Some(PathBuf::from(&args[i]));
             }
         }
         i += 1;
+    }
+
+    if let Some(leaves_dir) = &emit_leaves_dir {
+        let mut all_inputs: Vec<PathBuf> = Vec::new();
+        if let Some(first) = &input {
+            all_inputs.push(first.clone());
+        }
+        all_inputs.extend(extra_inputs.iter().cloned());
+        if all_inputs.is_empty() {
+            return fail_early(2, "`--emit-leaves <dir>` requires at least one `.ibx.ts` file or directory".into());
+        }
+        let refs: Vec<&Path> = all_inputs.iter().map(PathBuf::as_path).collect();
+        let pack_opts = CEmitOptions {
+            fast_build,
+            ubsan,
+            emit_main: false,
+            contracts: contracts_mode,
+            symbol_prefix: String::new(),
+        };
+        let leaves_json = guide_json || certify_json || diagnostics_json;
+        return match emit_leaf_pack(&refs, leaves_dir, &pack_opts, certify_strict) {
+            Ok(pack) => {
+                if leaves_json {
+                    println!(
+                        "{{\"ok\":true,\"leaves\":{},\"manifest\":{}}}",
+                        pack.entries.len(),
+                        json_quote(&pack.manifest_json.display().to_string())
+                    );
+                } else {
+                    println!(
+                        "ibex-ts leaf pack: {} module(s) -> {} (libibx_leaves.a + leaves_seam.rs + index.d.ts)",
+                        pack.entries.len(),
+                        pack.out_dir.display()
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                if leaves_json {
+                    println!("{{\"ok\":false,\"error\":{}}}", json_quote(&msg));
+                    ExitCode::from(1)
+                } else {
+                    fail_early(1, msg)
+                }
+            }
+        };
+    }
+    if let Some(second) = extra_inputs.first() {
+        let prev = input.as_ref().unwrap();
+        return fail_early(
+            2,
+            format!(
+                "multiple input files specified (`{}` and `{}`); pass one entry file (or use `--emit-leaves <dir>` for multi-module packs)",
+                prev.display(),
+                second.display()
+            ),
+        );
     }
 
     if show_guide {

@@ -12,10 +12,12 @@
 
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
-use rustc_hash::FxHashMap as HashMap;
 
 use crate::check::{Checker, FnCtx};
 use crate::check_gen_sm::{LoopIvGuard, PendingGenSm, unwrap_direct_yield};
+use crate::check_gen_sm_frame::{
+    clone_fn_ctx, parse_yielding_counted_for, restore_ctx_scopes,
+};
 use crate::ir::{Function, *};
 use crate::types::*;
 
@@ -23,6 +25,10 @@ use crate::types::*;
 #[derive(Clone)]
 enum Cont<'a> {
     ImplicitReturn,
+    ExitScope {
+        saved_sp_len: usize,
+        next: Box<Cont<'a>>,
+    },
     Seq {
         rest: &'a [Statement<'a>],
         next: Box<Cont<'a>>,
@@ -161,13 +167,14 @@ impl Checker {
     }
 
     fn finish_synth_fn(
-        &self,
+        &mut self,
         sig: crate::check::FnSig,
         params: Vec<LocalId>,
         ctx: FnCtx,
         body: Vec<Stmt>,
         req: CertReq,
     ) -> Function {
+        self.validate_contract_placement(&body, &ctx.locals);
         Function {
             id: sig.id,
             name: sig.name,
@@ -215,6 +222,10 @@ impl Checker {
         // Non-trapping frame capacity check: `if (frame.length < FRAME_BYTES) return invalidStep;`
         self.emit_frame_len_guard(plan, frame_lid, span, &mut body);
 
+        // Deterministically zero `frame[4..frame_bytes]` so C11 stack-allocated frames never leak
+        // uninitialized bytes into inactive spilled slots or stored `R`.
+        self.emit_gen_frame_zero_init(plan, frame_lid, span, &mut ctx, &mut body);
+
         // Stamp deterministic `__layout_hash` at offset `0..4`.
         body.push(Stmt::BinaryWrite {
             kind: BinaryKind::U32,
@@ -239,11 +250,7 @@ impl Checker {
         );
 
         self.cur_fn_name = prev_fn_name;
-        let mut req = plan.cert_req;
-        if req.step_bounded {
-            req.total = true;
-        }
-        self.finish_synth_fn(sig, param_ids, ctx, body, req)
+        self.finish_synth_fn(sig, param_ids, ctx, body, plan.cert_req)
     }
 
     fn lower_gen_next_fn(&mut self, plan: &PendingGenSm<'_>) -> Function {
@@ -379,11 +386,7 @@ impl Checker {
         });
 
         self.cur_fn_name = prev_fn_name;
-        let mut req = plan.cert_req;
-        if req.step_bounded {
-            req.total = true;
-        }
-        self.finish_synth_fn(sig, param_ids, ctx, body, req)
+        self.finish_synth_fn(sig, param_ids, ctx, body, plan.cert_req)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -415,12 +418,17 @@ impl Checker {
 
         match first {
             Statement::BlockStatement(b) => {
-                ctx.push_scope();
+                let saved_ctx = clone_fn_ctx(ctx);
                 let saved_sp = active_spilled.len();
+                let nc = Cont::ExitScope {
+                    saved_sp_len: saved_sp,
+                    next: Box::new(next_cont()),
+                };
+                ctx.push_scope();
                 self.lower_stmts_cps(
                     env,
                     &b.body,
-                    next_cont(),
+                    nc,
                     frame_lid,
                     ctx,
                     active_spilled,
@@ -428,7 +436,7 @@ impl Checker {
                     out,
                 );
                 active_spilled.truncate(saved_sp);
-                ctx.pop_scope();
+                restore_ctx_scopes(ctx, &saved_ctx);
             }
 
             // 1. Direct `const x = yield expr;` or `let x = yield expr;`
@@ -442,9 +450,13 @@ impl Checker {
                 let d = &vd.declarations[0];
                 let y = unwrap_direct_yield(d.init.as_ref().unwrap()).unwrap();
                 let is_const = vd.kind == VariableDeclarationKind::Const;
+                let annot_ty = d
+                    .type_annotation
+                    .as_ref()
+                    .map(|a| self.resolve_type(&a.type_annotation));
                 let bind = d.id.get_binding_identifier().map(|id| {
                     let sym = self.interner.intern(id.name.as_str());
-                    (id.name.to_string(), sym, is_const)
+                    (id.name.to_string(), sym, is_const, annot_ty, d.span.start)
                 });
                 self.lower_yield_point(
                     env,
@@ -509,18 +521,36 @@ impl Checker {
             }
 
             // 4. `break;` targeting an enclosing yielding loop -> jump to loop's `after` continuation.
-            Statement::BreakStatement(_) => {
-                if let Some(after_c) = find_loop_break_cont(&cont) {
+            Statement::BreakStatement(bs) => {
+                if let Some((after_c, is_for)) = find_loop_break_cont(&cont) {
                     let mut popped_guards = active_iv_guards.clone();
-                    popped_guards.pop();
+                    if is_for {
+                        popped_guards.pop();
+                    }
                     self.invoke_cont(env, after_c, frame_lid, ctx, active_spilled, &mut popped_guards, out);
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        bs.span.start,
+                        "`break` statement outside of a loop or `switch`",
+                        "`break` may only appear inside a loop or `switch` body.",
+                        "Remove the stray `break` statement.",
+                    );
                 }
             }
 
             // 5. `continue;` after yield inside a yielding loop -> jump straight to loop's `ForNext`/`WhileNext`.
-            Statement::ContinueStatement(_) => {
+            Statement::ContinueStatement(cs) => {
                 if let Some(loop_c) = find_loop_continue_cont(&cont) {
                     self.invoke_cont(env, loop_c, frame_lid, ctx, active_spilled, active_iv_guards, out);
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        cs.span.start,
+                        "`continue` statement outside of a loop",
+                        "`continue` may only appear inside a loop body.",
+                        "Remove the stray `continue` statement.",
+                    );
                 }
             }
 
@@ -534,8 +564,14 @@ impl Checker {
                 let has_yield = crate::check_gen_sm::stmt_contains_yield(first);
 
                 if has_yield {
-                    // Both branches carry the full continuation `next_cont()`!
+                    // Both branches carry `next_cont()`, wrapped in `ExitScope` so branch-local
+                    // bindings are popped BEFORE lowering statements after the `if`!
                     let nc = next_cont();
+                    let pre_sp_len = active_spilled.len();
+                    let scoped_nc = Cont::ExitScope {
+                        saved_sp_len: pre_sp_len,
+                        next: Box::new(nc.clone()),
+                    };
                     let mut then_body = Vec::new();
                     let saved_ctx = clone_fn_ctx(ctx);
                     let mut then_sp = active_spilled.clone();
@@ -544,36 +580,35 @@ impl Checker {
                     self.lower_stmts_cps(
                         env,
                         std::slice::from_ref(&ifs.consequent),
-                        nc.clone(),
+                        scoped_nc.clone(),
                         frame_lid,
                         ctx,
                         &mut then_sp,
                         &mut then_iv,
                         &mut then_body,
                     );
-                    ctx.pop_scope();
-
-                    // Restore ctx to before `then` (preserving newly created locals in `ctx.locals`!).
                     restore_ctx_scopes(ctx, &saved_ctx);
+
                     let mut else_body = Vec::new();
                     let mut else_sp = active_spilled.clone();
                     let mut else_iv = active_iv_guards.clone();
-                    ctx.push_scope();
                     if let Some(alt) = &ifs.alternate {
+                        ctx.push_scope();
                         self.lower_stmts_cps(
                             env,
                             std::slice::from_ref(alt),
-                            nc,
+                            scoped_nc,
                             frame_lid,
                             ctx,
                             &mut else_sp,
                             &mut else_iv,
                             &mut else_body,
                         );
+                        restore_ctx_scopes(ctx, &saved_ctx);
                     } else {
                         self.invoke_cont(env, nc, frame_lid, ctx, &mut else_sp, &mut else_iv, &mut else_body);
+                        restore_ctx_scopes(ctx, &saved_ctx);
                     }
-                    ctx.pop_scope();
                     out.push(Stmt::If {
                         cond,
                         then_body,
@@ -584,7 +619,7 @@ impl Checker {
                     });
                 } else {
                     // Yield-free `if` that contains `return`/`break`/`continue`: lower branches locally,
-                    // then continue with `rest` on fall-through!
+                    // then continue with `rest` on fall-through (unless BOTH arms definitely terminate)!
                     let mut then_body = Vec::new();
                     ctx.push_scope();
                     self.lower_yield_free_stmt(
@@ -613,6 +648,9 @@ impl Checker {
                         );
                         ctx.pop_scope();
                     }
+                    let both_term = ifs.alternate.is_some()
+                        && crate::check_stmt::stmts_end_with_terminator(&then_body)
+                        && crate::check_stmt::stmts_end_with_terminator(&else_body);
                     out.push(Stmt::If {
                         cond,
                         then_body,
@@ -621,21 +659,23 @@ impl Checker {
                         else_braced: ifs.alternate.is_some(),
                         span: ifs.span.start,
                     });
-                    self.lower_stmts_cps(env, rest, cont, frame_lid, ctx, active_spilled, active_iv_guards, out);
+                    if !both_term {
+                        self.lower_stmts_cps(env, rest, cont, frame_lid, ctx, active_spilled, active_iv_guards, out);
+                    }
                 }
             }
 
             // 7. Yielding counted `for (let iv = init; iv < limit; iv += step)` loop!
             Statement::ForStatement(fs) if crate::check_gen_sm::stmt_contains_yield(&fs.body) => {
                 let Some((iv_name, iv_sym, init_ast, limit_ast, inclusive, step)) =
-                    parse_yielding_counted_for(fs, &mut self.interner)
+                    parse_yielding_counted_for(fs, &mut self.interner, &env.plan.mutated_idents)
                 else {
                     self.diags.error(
                         "IBX1171",
                         fs.span.start,
-                        format!("Yielding `for` loop in `{}` must use canonical counted form `for (let i: i32 = a; i < b; i++)`", env.plan.name),
-                        "Counted `for` loop headers allow automatic non-trapping resume guards across yields (`LLP 0020.022 §3.1`).",
-                        "Write `for (let i: i32 = 0; i < N; i++) { ... }` or use a `while` loop.",
+                        format!("Yielding `for` loop in `{}` must use canonical `i32` counted form `for (let i: i32 = a; i < b; i++)` with immutable bounds", env.plan.name),
+                        "Counted `for` loop headers require `i32` IV and loop-invariant bounds for non-trapping resume guards (`LLP 0020.022 §3.1`).",
+                        "Write `for (let i: i32 = 0; i < N; i++) { ... }` (without mutating `i` or `N`) or use a `while` loop.",
                     );
                     return;
                 };
@@ -706,9 +746,9 @@ impl Checker {
                     out.extend(then_body);
                     ctx.pop_scope();
                 } else {
+                    ctx.pop_scope();
                     let mut else_body = Vec::new();
                     self.invoke_cont(env, after, frame_lid, ctx, active_spilled, active_iv_guards, &mut else_body);
-                    ctx.pop_scope();
 
                     out.push(Stmt::If {
                         cond,
@@ -771,7 +811,9 @@ impl Checker {
                 }
             }
 
-            // 9. Any ordinary yield-free statement: reuse existing `self.check_stmt` directly!
+            // 9. Any ordinary yield-free statement (including yield-free `for`/`while`/`switch`
+            //    that may contain `return` statements!): check with `ctx.ret_ty = plan.ret_ty`
+            //    and rewrite any `Stmt::Return` into generator done-step returns!
             _ => {
                 if let Statement::VariableDeclaration(vd) = first {
                     for d in &vd.declarations {
@@ -785,7 +827,12 @@ impl Checker {
                         }
                     }
                 }
-                self.check_stmt(first, ctx, out);
+                let prev_ret = ctx.ret_ty;
+                ctx.ret_ty = env.plan.ret_ty;
+                let mut tmp = Vec::new();
+                self.check_stmt(first, ctx, &mut tmp);
+                ctx.ret_ty = prev_ret;
+                self.rewrite_gen_returns_in_stmts(env.plan, frame_lid, tmp, ctx, out);
                 self.lower_stmts_cps(env, rest, cont, frame_lid, ctx, active_spilled, active_iv_guards, out);
             }
         }
@@ -823,16 +870,34 @@ impl Checker {
             Statement::ReturnStatement(ret) => {
                 self.emit_gen_done_return_ast(env.plan, frame_lid, ret.argument.as_ref(), ret.span.start, ctx, out);
             }
-            Statement::BreakStatement(_) => {
-                if let Some(after_c) = find_loop_break_cont(enclosing_cont) {
+            Statement::BreakStatement(bs) => {
+                if let Some((after_c, is_for)) = find_loop_break_cont(enclosing_cont) {
                     let mut popped = active_iv_guards.clone();
-                    popped.pop();
+                    if is_for {
+                        popped.pop();
+                    }
                     self.invoke_cont(env, after_c, frame_lid, ctx, active_spilled, &mut popped, out);
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        bs.span.start,
+                        "`break` statement outside of a loop or `switch`",
+                        "`break` may only appear inside a loop or `switch` body.",
+                        "Remove the stray `break` statement.",
+                    );
                 }
             }
-            Statement::ContinueStatement(_) => {
+            Statement::ContinueStatement(cs) => {
                 if let Some(loop_c) = find_loop_continue_cont(enclosing_cont) {
                     self.invoke_cont(env, loop_c, frame_lid, ctx, active_spilled, active_iv_guards, out);
+                } else {
+                    self.diags.error(
+                        "IBX1005",
+                        cs.span.start,
+                        "`continue` statement outside of a loop",
+                        "`continue` may only appear inside a loop body.",
+                        "Remove the stray `continue` statement.",
+                    );
                 }
             }
             Statement::IfStatement(ifs) if stmt_contains_return_or_loop_jump(stmt) => {
@@ -875,7 +940,12 @@ impl Checker {
                 });
             }
             other => {
-                self.check_stmt(other, ctx, out);
+                let prev_ret = ctx.ret_ty;
+                ctx.ret_ty = env.plan.ret_ty;
+                let mut tmp = Vec::new();
+                self.check_stmt(other, ctx, &mut tmp);
+                ctx.ret_ty = prev_ret;
+                self.rewrite_gen_returns_in_stmts(env.plan, frame_lid, tmp, ctx, out);
             }
         }
     }
@@ -894,6 +964,13 @@ impl Checker {
         match cont {
             Cont::ImplicitReturn => {
                 self.emit_gen_done_return_ast(env.plan, frame_lid, None, env.plan.decl_span, ctx, out);
+            }
+            Cont::ExitScope { saved_sp_len, next } => {
+                if ctx.scopes.len() > 1 {
+                    ctx.pop_scope();
+                }
+                active_spilled.truncate(saved_sp_len);
+                self.invoke_cont(env, *next, frame_lid, ctx, active_spilled, active_iv_guards, out);
             }
             Cont::Seq { rest, next } => {
                 self.lower_stmts_cps(env, rest, *next, frame_lid, ctx, active_spilled, active_iv_guards, out);
@@ -962,7 +1039,14 @@ impl Checker {
                     let mut else_body = Vec::new();
                     let mut popped_guards = active_iv_guards.clone();
                     popped_guards.pop();
-                    self.invoke_cont(env, *after, frame_lid, ctx, active_spilled, &mut popped_guards, &mut else_body);
+                    let mut else_sp = active_spilled.clone();
+                    else_sp.retain(|&s| s != iv_sym);
+                    let saved_else_ctx = clone_fn_ctx(ctx);
+                    for sc in &mut ctx.scopes {
+                        sc.remove(&iv_sym);
+                    }
+                    self.invoke_cont(env, *after, frame_lid, ctx, &mut else_sp, &mut popped_guards, &mut else_body);
+                    restore_ctx_scopes(ctx, &saved_else_ctx);
                     out.push(Stmt::If {
                         cond,
                         then_body,
@@ -1116,31 +1200,17 @@ impl Checker {
             if active_spilled.contains(&sv.sym)
                 && let Some((lo, hi)) = sv.range
                 && let Some(lid) = rctx.lookup(sv.sym)
-                && sv.ty == Ty::I32
             {
-                let ge = Expr::unbranded(
-                    Ty::Bool,
-                    span,
-                    ExprKind::Bin {
-                        op: BinOp::Ge,
-                        left: Box::new(Expr::unbranded(Ty::I32, span, ExprKind::Local(lid))),
-                        right: Box::new(Expr::unbranded(Ty::I32, span, ExprKind::LitI32(lo as i32))),
-                    },
-                );
-                let le = Expr::unbranded(
-                    Ty::Bool,
-                    span,
-                    ExprKind::Bin {
-                        op: BinOp::Le,
-                        left: Box::new(Expr::unbranded(Ty::I32, span, ExprKind::Local(lid))),
-                        right: Box::new(Expr::unbranded(Ty::I32, span, ExprKind::LitI32(hi as i32))),
-                    },
-                );
-                let ok = Expr::unbranded(Ty::Bool, span, ExprKind::Bin { op: BinOp::And, left: Box::new(ge), right: Box::new(le) });
-                self.emit_non_trapping_guard(plan, ok, span, &mut rbody);
+                let v = Expr::unbranded(sv.ty, span, ExprKind::Local(lid));
+                self.emit_ranged_resume_guard(plan, v, sv.ty, lo, hi, span, &mut rbody);
             }
         }
         for &req_ast in &plan.scalar_requires {
+            let mut idents = rustc_hash::FxHashSet::default();
+            crate::check_gen_sm_frame::collect_expr_root_idents(req_ast, &mut idents);
+            if idents.iter().any(|n| plan.mutated_idents.contains(n)) {
+                continue;
+            }
             let cond = self.check_expr(req_ast, Some(Ty::Bool), &mut rctx);
             self.emit_non_trapping_guard(plan, cond, span, &mut rbody);
         }
@@ -1204,12 +1274,16 @@ impl Checker {
         // Bind the resume value `input` to the yield target!
         match target {
             YieldTarget::Discard => {}
-            YieldTarget::Decl(Some((vname, vsym, is_const))) => {
+            YieldTarget::Decl(Some((vname, vsym, is_const, annot_ty, dspan))) => {
                 if let Some(in_lid) = r_input_lid {
+                    if let Some(at) = annot_ty {
+                        self.expect_type(at, plan.next_ty, dspan, "yield declaration");
+                    }
+                    let eff_ty = annot_ty.unwrap_or(plan.next_ty);
                     let vlid = rctx.add_local_with_mode(
                         vname,
                         vsym,
-                        plan.next_ty,
+                        eff_ty,
                         is_const,
                         false,
                         ParamMode::In,
@@ -1223,18 +1297,56 @@ impl Checker {
                     if plan.spilled.iter().any(|s| s.sym == vsym) && !r_spilled_syms.contains(&vsym) {
                         r_spilled_syms.push(vsym);
                     }
+                } else {
+                    self.diags.error(
+                        "IBX1003",
+                        dspan,
+                        format!("Cannot bind `yield` result to `{vname}` when generator `Next` type is `void`"),
+                        "Specify a non-void third type argument `Generator<Y, R, N>` to receive resume values.",
+                        "Use standalone `yield expr;` or declare `Generator<Y, R, NextTy>`.",
+                    );
                 }
             }
             YieldTarget::Decl(None) => {}
             YieldTarget::Assign(vsym, aspan) => {
-                if let Some(in_lid) = r_input_lid
-                    && let Some(vlid) = rctx.lookup(vsym)
-                {
-                    rbody.push(Stmt::Assign {
-                        local: vlid,
-                        value: Expr::unbranded(plan.next_ty, aspan, ExprKind::Local(in_lid)),
-                        span: aspan,
-                    });
+                if let Some(in_lid) = r_input_lid {
+                    if let Some(vlid) = rctx.lookup(vsym) {
+                        let vdecl = rctx.local(vlid);
+                        if vdecl.is_const {
+                            let vname = vdecl.name.clone();
+                            self.diags.error(
+                                "IBX1008",
+                                aspan,
+                                format!("Cannot reassign `const` binding `{vname}` from `yield`"),
+                                "`const` bindings are immutable.",
+                                format!("Declare `let {vname}` if it needs to be updated across yields."),
+                            );
+                        } else {
+                            let vty = vdecl.ty;
+                            self.expect_type(vty, plan.next_ty, aspan, "yield assignment");
+                            rbody.push(Stmt::Assign {
+                                local: vlid,
+                                value: Expr::unbranded(plan.next_ty, aspan, ExprKind::Local(in_lid)),
+                                span: aspan,
+                            });
+                        }
+                    } else {
+                        self.diags.error(
+                            "IBX1009",
+                            aspan,
+                            "Assignment target of `yield` is undeclared",
+                            "Every variable assigned from `yield` must be declared in an enclosing scope.",
+                            "Declare `let x: NextTy = ...;` before `x = yield ...;`.",
+                        );
+                    }
+                } else {
+                    self.diags.error(
+                        "IBX1003",
+                        aspan,
+                        "Cannot assign `yield` result when generator `Next` type is `void`",
+                        "Specify a non-void third type argument `Generator<Y, R, N>` to receive resume values.",
+                        "Use standalone `yield expr;` or declare `Generator<Y, R, NextTy>`.",
+                    );
                 }
             }
         }
@@ -1252,11 +1364,7 @@ impl Checker {
         );
 
         self.cur_fn_name = prev_fn_name;
-        let mut req = plan.cert_req;
-        if req.step_bounded {
-            req.total = true;
-        }
-        env.state_funcs[state_idx] = Some(self.finish_synth_fn(sig, rparams, rctx, rbody, req));
+        env.state_funcs[state_idx] = Some(self.finish_synth_fn(sig, rparams, rctx, rbody, plan.cert_req));
     }
 
     fn emit_gen_requires_contracts<'a>(
@@ -1282,14 +1390,15 @@ impl Checker {
 
 enum YieldTarget {
     Discard,
-    Decl(Option<(String, SymId, bool)>),
+    Decl(Option<(String, SymId, bool, Option<Ty>, u32)>),
     Assign(SymId, u32),
 }
 
-fn find_loop_break_cont<'a>(cont: &Cont<'a>) -> Option<Cont<'a>> {
+fn find_loop_break_cont<'a>(cont: &Cont<'a>) -> Option<(Cont<'a>, bool)> {
     match cont {
-        Cont::ForNext { after, .. } | Cont::WhileNext { after, .. } => Some((**after).clone()),
-        Cont::Seq { next, .. } => find_loop_break_cont(next),
+        Cont::ForNext { after, .. } => Some(((**after).clone(), true)),
+        Cont::WhileNext { after, .. } => Some(((**after).clone(), false)),
+        Cont::Seq { next, .. } | Cont::ExitScope { next, .. } => find_loop_break_cont(next),
         Cont::ImplicitReturn => None,
     }
 }
@@ -1297,7 +1406,7 @@ fn find_loop_break_cont<'a>(cont: &Cont<'a>) -> Option<Cont<'a>> {
 fn find_loop_continue_cont<'a>(cont: &Cont<'a>) -> Option<Cont<'a>> {
     match cont {
         Cont::ForNext { .. } | Cont::WhileNext { .. } => Some(cont.clone()),
-        Cont::Seq { next, .. } => find_loop_continue_cont(next),
+        Cont::Seq { next, .. } | Cont::ExitScope { next, .. } => find_loop_continue_cont(next),
         Cont::ImplicitReturn => None,
     }
 }
@@ -1317,71 +1426,4 @@ fn stmt_contains_return_or_loop_jump(stmt: &Statement<'_>) -> bool {
         }
         _ => false,
     }
-}
-
-fn parse_yielding_counted_for<'a>(
-    fs: &'a ForStatement<'a>,
-    interner: &mut Interner,
-) -> Option<(String, SymId, &'a Expression<'a>, &'a Expression<'a>, bool, i32)> {
-    let Some(ForStatementInit::VariableDeclaration(vd)) = &fs.init else {
-        return None;
-    };
-    if vd.declarations.len() != 1 {
-        return None;
-    }
-    let d = &vd.declarations[0];
-    let id = d.id.get_binding_identifier()?;
-    let init_ast = d.init.as_ref()?;
-    let iv_name = id.name.to_string();
-    let iv_sym = interner.intern(&iv_name);
-
-    let Some(Expression::BinaryExpression(test)) = &fs.test else {
-        return None;
-    };
-    let inclusive = match test.operator {
-        BinaryOperator::LessThan => false,
-        BinaryOperator::LessEqualThan => true,
-        _ => return None,
-    };
-    let Expression::Identifier(lhs_id) = &test.left else {
-        return None;
-    };
-    if lhs_id.name.as_str() != iv_name.as_str() {
-        return None;
-    }
-    let limit_ast = &test.right;
-
-    let step = match fs.update.as_ref()? {
-        Expression::UpdateExpression(u)
-            if u.operator == UpdateOperator::Increment
-                && matches!(&u.argument, SimpleAssignmentTarget::AssignmentTargetIdentifier(uid) if uid.name.as_str() == iv_name.as_str()) =>
-        {
-            1
-        }
-        Expression::AssignmentExpression(ae)
-            if ae.operator == AssignmentOperator::Addition
-                && matches!(&ae.left, AssignmentTarget::AssignmentTargetIdentifier(aid) if aid.name.as_str() == iv_name.as_str()) =>
-        {
-            crate::check_const::extract_const_i32_expr(&ae.right).filter(|&s| s > 0)?
-        }
-        _ => return None,
-    };
-    Some((iv_name, iv_sym, init_ast, limit_ast, inclusive, step))
-}
-
-struct SavedCtxScopes {
-    scopes: Vec<HashMap<SymId, LocalId>>,
-    bundle_locals: Vec<HashMap<SymId, crate::check_view_bundle::LocalBundleBinding>>,
-}
-
-fn clone_fn_ctx(ctx: &FnCtx) -> SavedCtxScopes {
-    SavedCtxScopes {
-        scopes: ctx.scopes.clone(),
-        bundle_locals: ctx.bundle_locals.clone(),
-    }
-}
-
-fn restore_ctx_scopes(ctx: &mut FnCtx, saved: &SavedCtxScopes) {
-    ctx.scopes = saved.scopes.clone();
-    ctx.bundle_locals = saved.bundle_locals.clone();
 }
