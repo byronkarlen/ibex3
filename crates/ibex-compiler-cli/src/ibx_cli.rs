@@ -15,10 +15,9 @@ use ibex_ts::{
     check_theorem_lock, compile_c_module_to_binary, compile_to_ibc, compile_wasm_module,
     emit_bundle_with_package, emit_c, emit_dts, emit_h_named, emit_jni_c, emit_js, emit_kt,
     emit_modulemap, emit_proguard, emit_rs, emit_seam_rs, emit_swift, emit_audio_worklet_js,
-    falsify_module,
-    format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
-    format_facts_at_file_line_json, format_repair_packets_json, ibex_ts_prelude, sanitize_c_stem,
-    self_audit_module,
+    falsify_module, format_diagnostics_human, format_diagnostics_json, format_facts_at_file_line,
+    format_facts_at_file_line_json, format_ibex_guide, format_repair_packets_json, ibex_ts_prelude,
+    sanitize_c_stem, self_audit_module,
 };
 
 #[derive(Clone, Debug)]
@@ -106,7 +105,11 @@ enum Target {
 pub fn is_ibx_invocation(args: &[OsString]) -> bool {
     args.iter().any(|a| {
         let s = a.to_string_lossy();
-        s == "--ibx" || s == "--ibx-prelude" || s.ends_with(".ibx.ts")
+        s == "--ibx"
+            || s == "--ibx-prelude"
+            || s == "--guide"
+            || s.starts_with("--guide=")
+            || s.ends_with(".ibx.ts")
     })
 }
 
@@ -157,6 +160,9 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut no_main = false;
     let mut runner = false;
     let mut show_prelude = false;
+    let mut show_guide = false;
+    let mut guide_topic: Option<String> = None;
+    let mut guide_json = false;
     let mut auto_fix = false;
     let mut explicit_fix = false;
     let mut fix_dry_run = false;
@@ -175,6 +181,21 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         match s.as_ref() {
             "--ibx" => {}
             "--ibx-prelude" => show_prelude = true,
+            "--guide" => {
+                show_guide = true;
+                if let Some(next) = args.get(i + 1).and_then(|x| x.to_str())
+                    && !next.starts_with('-')
+                    && !next.ends_with(".ibx.ts")
+                {
+                    guide_topic = Some(next.to_owned());
+                    i += 1;
+                }
+            }
+            other if other.starts_with("--guide=") => {
+                show_guide = true;
+                guide_topic = Some(other.trim_start_matches("--guide=").to_owned());
+            }
+            "--json" => guide_json = true,
             "--certify" => certify = true,
             "--verify" => {
                 certify = true;
@@ -400,7 +421,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]"
+                    "Usage: ibex3c --ibx <input.ibx.ts|-> [--target native|js|ibc|wasm] [--simd] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--emit-rs <out.rs>] [--emit-seam-rs <out_seam.rs>] [--emit-dts <out.d.ts>] [--emit-swift <out.swift>] [--emit-modulemap <out.modulemap>] [--emit-kt <out.kt>] [--emit-jni-c <out_jni.c>] [--emit-proguard <out.pro>] [--bundle <dir>] [--module-name <name>] [--symbol-prefix <pfx>] [--jvm-package <pkg>] [--filename <virtual.ibx.ts>] [--contracts=erase|boundary|check] [--verify] [--falsify] [--self-audit] [--spec-lock <file>] [--spec-strength] [--explain] [--facts-at [file:]<line>] [--fix] [--fix-dry-run] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude] [--guide [overview|prelude|idioms|errors|std|std/<mod>|all] [--json]]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -433,6 +454,24 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
         i += 1;
     }
 
+    if show_guide {
+        if input.is_some() {
+            return fail_early(2, "`--guide` cannot be combined with an input file".into());
+        }
+        match format_ibex_guide(guide_topic.as_deref(), guide_json || early_json) {
+            Ok(txt) => {
+                print!("{txt}");
+                if !txt.ends_with('\n') {
+                    println!();
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(msg) => return fail_early(2, msg),
+        }
+    }
+    if guide_json {
+        return fail_early(2, "`--json` is only valid with `--guide` (use `--diagnostics-json` / `--certify-json` / `--explain` for compilation)".into());
+    }
     if show_prelude {
         if early_json {
             return fail_early(2, "cannot combine `--ibx-prelude` with JSON output flags".into());

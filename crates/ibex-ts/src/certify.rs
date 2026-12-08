@@ -430,15 +430,6 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 "Replace mutable module globals with explicit `InOut<T>` parameters or `const` tables.",
             );
         }
-        if fn_req.bit_exact && alias_effects.non_bit_exact[i] {
-            diags.error(
-                "IBX2006",
-                func.span,
-                format!("Function `{}` failed `bit-exact` certification", func.name),
-                "Function transitively calls libm transcendentals (`Math.sin/cos/tan/exp/log/pow`), whose last ULP varies across platforms.",
-                "Restrict `bit-exact` kernels to IEEE-754 `+ - * / sqrt floor ceil trunc abs min max fround` and integer ops.",
-            );
-        }
         if fn_req.pure && alias_effects.impure[i] {
             diags.error(
                 "IBX2008",
@@ -458,20 +449,6 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             );
         }
 
-        // Mandatory pure-2A export safety: every `export function` MUST be transitively `no-alloc` (LLP 0020.001 §2.1).
-        if (func.exported || fn_req.no_alloc || strict) && !fn_no_alloc {
-            diags.error(
-                "IBX2001",
-                func.span,
-                if func.exported {
-                    format!("Exported kernel `{}` failed mandatory `no-alloc` safety (LLP 0020.001 §2.1)", func.name)
-                } else {
-                    format!("Function `{}` failed `no-alloc` certification", func.name)
-                },
-                "Exported Ibex TS kernels must be strictly `no-alloc` (zero `new TypedArray`/`new ValueArray`/`.push` in transitive callees) to guarantee leak-free host-owned memory safety.",
-                "Pre-allocate caller-owned `TypedArray` buffers outside the kernel and pass them as parameters (keep test harnesses non-exported).",
-            );
-        }
         if fn_req.disjoint_buffers && !all_loops_disjoint {
             diags.error(
                 "IBX2004",
@@ -510,7 +487,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
 
     // Step 3: Run pure-Rust Tier 1 relational verifier (DBM + independent loop witness checker)
     // to discharge general bounds checks, `i53` overflow, checked div/mod, and contracts!
-    let t1 = verify_module_t1(
+    let mut t1 = verify_module_t1(
         module,
         &alias_effects.wrote_global,
         &alias_effects.sealed_const_tables,
@@ -572,32 +549,40 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         } else {
             "T1"
         };
+        if func.req.bit_exact && alias_effects.non_bit_exact[i] {
+            crate::certify_diag::emit_bit_exact_diag(module, i, &direct_calls, &mut diags);
+        }
+        // Mandatory pure-2A export safety: every `export function` MUST be transitively `no-alloc` (LLP 0020.001 §2.1).
+        if (func.exported || func.req.no_alloc || strict) && !entry.no_alloc {
+            crate::certify_diag::emit_no_alloc_diagnostics(
+                module,
+                i,
+                &direct_calls,
+                &recursive_fns,
+                &mut diags,
+            );
+        }
         if func.req.bounds_eliminated && !entry.bounds_eliminated {
-            diags.error(
-                "IBX2002",
-                func.span,
-                format!("Function `{}` failed `bounds-eliminated` certification on one or more loops or callees", func.name),
-                "A loop, expression, or transitive callee indexes a buffer not statically proven within `0..len`.",
-                "Use a canonical counted `for` loop or add relational bounds / `requires(...)`.",
+            crate::certify_diag::emit_bounds_diagnostics(
+                module,
+                i,
+                &direct_calls,
+                &t1.repair_packets,
+                &mut diags,
             );
         }
         if func.req.total && !recursive_fns[i] && (trans_unproved_while[i] || trans_rec[i]) {
-            diags.error(
-                "IBX2007",
-                func.span,
-                format!("Function `{}` failed `total` certification (unproven `while` termination or recursive callee)", func.name),
-                "A `while` loop (or transitive callee) lacks a Tier-1-verified `decreases(...)` termination measure.",
-                "Add `decreases(hi - lo)` (or rewrite as a bounded counted `for` loop).",
+            crate::certify_diag::emit_total_diag(
+                module,
+                i,
+                &direct_calls,
+                &t1.fn_unproved_while,
+                &recursive_fns,
+                &mut diags,
             );
         }
         if func.req.no_io && alias_effects.has_io[i] {
-            diags.error(
-                "IBX2022",
-                func.span,
-                format!("Function `{}` failed `no-io` certification", func.name),
-                "`no-io` (including `realtime-audio` and `rollback-deterministic`) forbids `console.log`/`print` in transitive callees (`LLP 0020.015 §3.1`).",
-                "Remove logging/printing from certified kernels.",
-            );
+            crate::certify_diag::emit_no_io_diag(module, i, &direct_calls, &mut diags);
         }
         if func.req.recursion_free && trans_rec[i] {
             diags.error(
@@ -654,12 +639,15 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
             }
         }
         if func.req.no_trap && fn_may_trap[func.id.0 as usize] {
-            diags.error(
-                "IBX2013",
-                func.span,
-                format!("Function `{}` failed `no-trap` certification", func.name),
-                "Function or a transitive callee still has an undischarged runtime check (bounds, overflow, division, cast, or `fail(...)`).",
-                "Add `requires(...)` bounds so Tier 1 / Farkas discharges all checks, or remove `no-trap`.",
+            crate::certify_diag::emit_no_trap_diagnostics(
+                module,
+                fi,
+                &direct_calls,
+                &t1.obligations,
+                &recursive_fns,
+                &alias_effects.unproved_export_alias_spans,
+                &mut t1.repair_packets,
+                &mut diags,
             );
         }
         if func.req.finite {

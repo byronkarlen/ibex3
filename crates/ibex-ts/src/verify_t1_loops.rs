@@ -622,6 +622,16 @@ impl<'a> FnVerifier<'a> {
                         entry
                             .diff_upper(ll.var, len_v)
                             .is_some_and(|d| d + ll.off + extra <= 0)
+                            || (ll.var != 0
+                                && crate::verify_farkas::prove_farkas(
+                                    &self.facts,
+                                    &entry,
+                                    &crate::verify_farkas::LinIneq::from_terms(
+                                        [(ll.var, 1), (len_v, -1)],
+                                        -ll.off - extra,
+                                    ),
+                                )
+                                .is_some())
                     });
                     nonneg && fits_len
                 } else {

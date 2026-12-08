@@ -1137,7 +1137,7 @@ fn extract_var_plus_interval(
 }
 
 /// Recognize `lo + ((hi - lo) >> 1)` / `lo + ((hi - lo) >>> 1)` when `0 <= lo < hi <= I32_MAX`.
-fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize, usize)> {
+pub(crate) fn recognize_midpoint(rhs: &Expr, state: &Dbm, vmap: &FnVarMap) -> Option<(usize, usize)> {
     if crate::verify_v010::expr_has_va_havoc(rhs) {
         return None;
     }

@@ -25,13 +25,28 @@ impl Checker {
             }
             Statement::VariableDeclaration(vdecl) => {
                 if vdecl.kind == VariableDeclarationKind::Var {
-                    self.diags.error(
-                        "IBX1005",
-                        vdecl.span.start,
-                        "`var` is forbidden in Ibex TS",
-                        "Use block-scoped `let` or `const`.",
-                        "Replace `var` with `let` or `const`.",
-                    );
+                    if self.src.get(vdecl.span.start as usize..vdecl.span.start as usize + 3) == Some("var") {
+                        self.diags.error_with_edit(
+                            "IBX1005",
+                            vdecl.span.start,
+                            "`var` is forbidden in Ibex TS",
+                            "Use block-scoped `let` or `const`.",
+                            "Replace `var` with `let` or `const` (or run `ibex3c --ibx --fix`).",
+                            crate::diag::TextEdit {
+                                start: vdecl.span.start,
+                                end: vdecl.span.start + 3,
+                                replacement: "let".to_owned(),
+                            },
+                        );
+                    } else {
+                        self.diags.error(
+                            "IBX1005",
+                            vdecl.span.start,
+                            "`var` is forbidden in Ibex TS",
+                            "Use block-scoped `let` or `const`.",
+                            "Replace `var` with `let` or `const`.",
+                        );
+                    }
                 }
                 let is_const = vdecl.kind == VariableDeclarationKind::Const;
                 for d in &vdecl.declarations {

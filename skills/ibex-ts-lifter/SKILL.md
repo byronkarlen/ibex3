@@ -1,86 +1,82 @@
 ---
 name: ibex-ts-lifter
-description: Lift hot TypeScript kernels into statically verified, zero-GC `.ibx.ts` modules using `ibex3c --ibx` (`--verify`, `--explain`, `--facts-at`, `--spec-lock`, `--falsify`, `--spec-strength`) and differential testing across native C11, WebAssembly, JS, and Stock Node.
+description: Write and lift hot TypeScript kernels into statically verified, zero-GC `.ibx.ts` (v0.15) modules using `ibex3c --ibx` (`--guide`, `--fix`, `--verify`, `--explain`, `--facts-at`, `--spec-lock`, `--falsify`) with bit-exact parity across C11, WebAssembly, JS, `.ibc`, and Stock Node.
 ---
 
 # ibex-ts-lifter
 
-Use this skill when lifting compute-, memory-, DSP-, or simulation-heavy TypeScript code into certified Ibex TS (`*.ibx.ts`) kernels without breaking Stock-Node executability or weakening specifications.
+Use this skill when writing new `.ibx.ts` kernels or lifting compute-, codec-, protocol-, DSP-, or simulation-heavy TypeScript code into certified Ibex TS (`*.ibx.ts`) without breaking Stock-Node executability or weakening specifications.
 
-## 1. Decide What to Lift
+## 1. Orient Fast with the Built-In Compiler Guide
 
-Lift pure compute loops, parsers, codecs, search/ranking scorers, SIMD/DSP pipelines, physics/simulation steps, and compact binary/AoS walkers. Keep I/O, network, DOM, dynamic JSON graphs, and irregular heap object graphs in ordinary TypeScript outside the kernel boundary.
-
-## 2. Shape the Kernel Boundary
-
-1. **Hoist caller-owned buffers:** Replace internal heap allocations with explicit `In<TypedArray>`, `InOut<TypedArray>`, or `Out<TypedArray>` parameters (`export function` kernels must be transitively `no-alloc`).
-2. **Choose data layout deliberately:**
-   - **SoA (`TypedArray`s):** Fastest default; vectorizes cleanly with `f32x4` / `i32x4` / `u8x16`.
-   - **Mutable AoS (`StructView<Row>`):** Keep the export parameter as `In` / `InOut` / `Out<Uint8Array>`, declare `const LAYOUT = [["field", "f32"], ...] as const`, and open `const view = openStructView<Row>(buf, LAYOUT)` (C-ABI aligned) or `openPackedStructView<Row>(buf, LAYOUT)` (1-byte packed, zero padding) inside the kernel. Admit only bit-complete scalar fields (`bool`, `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `f32`, `i64`/`u64`, `f64`).
-   - **Read-only string/record tables:** Use `SlabView<Row>` (`openSlab`).
-   - **Small fixed local scratch:** Use `FixedArray<T, N>` (immutable by value, <= 4 KB) or non-escaping constant-size `new TypedArray(N)` (stack-promoted, <= 8 KB).
-3. **Make numeric & prelude imports explicit:**
-   - Import from `@ibex/prelude` (and `@ibex/std/*`) with strict `verbatimModuleSyntax` (`type` on pure types like `In`, `Out`, `InOut`, `StructView`, `Brand`, `Ranged`).
-   - Replace bare integer `/` and `%` with `idiv`/`imod`/`udiv`/`umod`; use `Math.imul`, `| 0`, `>>> 0`, or explicit `i64`/`u64` wrapping helpers (`i64AddWrap`, `u64MulWrap`).
-4. **Declare certification target upfront:**
-   - General hot kernel: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates")`
-   - Deterministic replay/netcode: `certify("rollback-deterministic")` (+ `@ibex/std/hash` `stateHash*` / `hashMix*`)
-   - Real-time audio / DSP: `certify("realtime-audio")` (optional `max-stack(N)`, stateful `InOut` buffer + optional `initState(state, sampleRate)`)
-
-## 3. Run the Proof-Guided Repair Loop
-
-Never delete `certify(...)` facets or weaken `ensures(...)` just to get green. Drive repairs from the verifier's machine-readable diagnostics:
+Never guess prelude/stdlib signatures or read compiler internals when `ibex3c` can answer directly:
 
 ```sh
-# 1. Verify and emit structured RepairPackets (counterexamples + exact PatchAnchors)
-ibex3c --ibx --verify --explain kernel.ibx.ts
-
-# 2. Inspect exact DBM intervals, difference constraints, and Farkas facts at a residual line
-ibex3c --ibx --facts-at kernel.ibx.ts:42 kernel.ibx.ts
+ibex3c --ibx --guide                 # compact v0.15 cheatsheet + @ibex/std/* index
+ibex3c --ibx --guide std/<mod>       # exact signatures + requires(...) for one std module
+ibex3c --ibx --guide idioms          # DBM/Farkas, StructView, jsonFmt, DFA recipes
+ibex3c --ibx --ibx-prelude           # full @ibex/prelude .d.ts
 ```
 
-Apply minimal, true specifications at the reported anchors:
-- Missing buffer/length relation -> add `requires(n >= 0 && n <= buf.length)` (or `requires(imod(buf.length, STRIDE) === 0)` for `openStructView`).
-- Unproved `while` loop -> add `invariant(...)` and `decreases(hi - lo)` (or rewrite as a canonical counted `for` loop).
-- Aliased local buffer write -> mutate the owning parameter directly or disjoint `.subarray(a, b)` slices.
+## 2. Shape the Kernel Boundary & Data Layout
 
-## 4. Lock, Falsify, and Audit Spec Strength
+Lift pure compute loops, codecs, parsers, route/JSON handlers, SIMD/DSP pipelines, DFAs, and compact AoS/SoA state transitions. Keep I/O, networking, DOM, and dynamic heap object graphs in ordinary TypeScript.
 
-Once `--verify` is clean, lock the theorem surface and probe for vacuous specs or missed edge cases:
+1. **Caller-owned buffers:** Exported functions MUST be transitively `no-alloc`. Pass `In<TypedArray>`, `Out<TypedArray>`, or `InOut<TypedArray>`.
+2. **Choose layout deliberately:**
+   - **SoA (`TypedArray`s):** Fastest default; vectorizes with `f32x4` / `i32x4` / `u8x16`.
+   - **Mutable AoS (`StructView<Row>`):** Keep the export param `In`/`InOut`/`Out<Uint8Array>`, declare `type Row = Value<{ readonly x: f64; ... }>` (use `f64` in TS for `"f32"` layout fields!), declare `const LAYOUT = [["x", "f32"], ...] as const`, add `requires(imod(buf.length, STRIDE) === 0)`, and open `const view = openStructView<Row>(buf, LAYOUT)` (C-ABI) or `openPackedStructView<Row>(buf, LAYOUT)` (packed).
+   - **Read-only tables:** `SlabView<Row>` (`openSlab`) or sealed non-exported ROM tables (`i32Table`, `u8Table`, `comptimeI32Table(N, (out) => { ... })` — NEVER `export const`, or `IBX1154`).
+   - **Small local scratch:** `FixedArray<T, N>` (immutable by value, <= 4 KB, update via `fixedArrayWith(a, i, v)`) or outermost non-escaping constant-size `const tmp = new TypedArray(N)` (<= 8 KB, <= 1024 elems).
+   - **Enums & PODs:** Use `const Kind = { A: 0, B: 1 } as const; type Kind = (typeof Kind)[keyof typeof Kind];` (no TS `enum`). `Value<{ readonly ... }>` fields are strictly `readonly` (update via `{ ...r, field: v }`).
+3. **Strict imports (`verbatimModuleSyntax`):** Mark pure types (`In`, `Out`, `InOut`, `StrSlice`, `BytesView`, `StructView`, `Value`, `Brand`, `Ranged`, `FixedArray`, `i32`, `u32`, `i53`, `i64`, `u64`, `f64`) with `type` in `import { ... } from "@ibex/prelude"`.
+
+## 3. Exact vs Wrapping Arithmetic (Top Mistake Source)
+
+Bare `+`, `-`, `*` on integers are **exact-or-trap** (overflow fails `no-trap`). Bare `/` and `%` on `i32`/`u32` are forbidden (`IBX1012`). No implicit `i32`/`u32`/`f64` mixing; use `===`/`!==` only.
+
+| Operation | Zero-trap idiom |
+|---|---|
+| Wrapping `i32` `+` / `-` / `*` | `((a + b) | 0)`, `((a - b) | 0)`, `Math.imul(a, b)` |
+| Wrapping `u32` `+` / `-` / `*` | `((a + b) >>> 0)`, `((a - b) >>> 0)`, `(Math.imul(a, b) >>> 0)` |
+| Wrapping `i64` / `u64` | `i64AddWrap`/`SubWrap`/`MulWrap`, `u64AddWrap`/`SubWrap`/`MulWrap` |
+| Integer division / remainder | `idiv`, `imod`, `udiv`, `umod`, `idiv53`, `imod53` |
+| Checked vs wrapping cast | `i32(x)`/`u32(x)` (traps OOB) vs `(x) | 0` / `(x) >>> 0` / `i32Wrap` / `u32Wrap` |
+| `Math.abs` on `i32` | Traps on `-2147483648`; use `(x < 0 ? ((0 - x) | 0) : x)` or `Math.abs(f64(x))` |
+
+## 4. v0.14–v0.15 Primitives & Embedded `@ibex/std/*` Catalog
+
+- **Closed-set byte dispatch:** `matchBytes(src, ["a", "b"] as const)` / `matchBytesRange(buf, start, end, KEYS)` returns `-1..K-1` (never traps; 1..4096 keys).
+- **Formatting (`fmt` / `jsonFmt`):** Statement-level ONLY (`pos = jsonFmt(out, pos)\`...\`` or `return jsonFmt(...)`). `jsonFmt` enforces RFC 8259 syntax at compile time and auto-quotes/escapes `${strSlice}` (never put quotes around `${expr}`).
+  - **Worst-case byte reservations** (for `maxOut` / capacity guards): static UTF-8 bytes + `i32`=11, `u32`=10, `i53`=17, `f64`=25, `boolean`=5, `StrSlice`/`Uint8Array` in `jsonFmt`=`2 + 6 * s.length` (in `fmt`=`s.length`).
+- **Output sizing (`maxOut`):** Entry prefix only: `maxOut(out, 6 * src.length + 64);` (non-negative affine sum over lengths/scalar params; emits FFI `*_max_out` helpers).
+- **`@ibex/std/*` modules** (query exact signatures + `requires(...)` via `ibex3c --ibx --guide std/<mod>`):
+  - `result`: `Option<T>`, `Result<T, E>`, `Pair<A, B>`, `some`/`none`/`ok`/`err`/`unwrapOr`
+  - `algo`: `binarySearchI32`, `insertionSortI32`, `filterIntoI32`, `filterIndices*`, `dedupSortedI32`
+  - `bitset`: `bitsetTestBit`/`SetBit`/`ClearBit`, `popcnt32`, `bitsetPopcountWrap`
+  - `text`: UTF-8 / ASCII / integer parsing helpers
+  - `hash`: `fnv1a32`, `murmur3Mix32`, `flatMapI32*`, `hashMix*`, `stateHash*`
+  - `json`: `JsonTokenKind`, `JsonToken`, `jsonNextToken`, `jsonSkipWs`, `jsonEscapedByteLen`, `writeJsonString`
+  - `pool`: `ByteSpan`, `poolPushBytes`/`Slice`, `slotPoolInit`, `slotAlloc`, `slotFree`, `slotIsLive`
+  - `map`: `halfSipHash13*`, `bsMapI32Find`/`Insert`/`Delete`, `poolMapFind*`/`Insert`/`Delete`
+  - `crypto`: zero-alloc `sha256`/`sha256Range`, `hmacSha256`, `ctBytesEqRange`, `hexEncode`/`Decode`, `base64*`
+  - `dfa`: `dfaRunRange`, `dfaMatch`, `dfaInitDead`, `dfaSetByte`/`Range`/`Bytes` (pairs with sealed `comptimeI32Table`)
+
+## 5. Certification, DBM Idioms & Proof-Guided Repair Loop
+
+Put `certify(...)` first, then `requires(...)` / `maxOut(...)`, then `ensures(...)`. Never weaken `certify` or `ensures` to get green.
+- Profiles: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact")`, `certify("realtime-audio")`, `certify("rollback-deterministic")`, `certify("trap-atomic")`, `certify("finite")`.
+- Counted loops: `for (let i: i32 = 0; i < n; i++)` (do NOT add `decreases(...)` to counted `for` loops).
+- Verified `while`: `while (lo < hi) { invariant(0 <= lo && lo <= hi && hi <= n); decreases(hi - lo); const mid: i32 = lo + ((hi - lo) >> 1); ... }`.
+- Overflow-safe multi-byte guard: `if (off < 0 || buf.length < W || off > buf.length - W) return -1;`.
+- Struct-return fields (`slotAlloc`): guard `if (!res.ok || res.index < 0 || res.index >= arr.length) return -1;`.
+- Positivity refinement: prefer `if (total <= 0) return 0;` over `if (total === 0)` so DBM refines `total > 0`.
 
 ```sh
-# Lock requires/ensures/certify surface against silent weakening in future edits
-ibex3c --ibx --spec-lock kernel.lock.json kernel.ibx.ts
-
-# Bounded counterexample search + mutation/perturbation spec-strength check
+ibex3c --ibx --fix kernel.ibx.ts                 # auto-fix mechanical IBX1xxx edits
+ibex3c --ibx --verify --explain kernel.ibx.ts    # per-site causes + RepairPackets
+ibex3c --ibx --facts-at kernel.ibx.ts:42 kernel.ibx.ts
 ibex3c --ibx --falsify --spec-strength kernel.ibx.ts
 ```
 
-Fix any surviving mutant or degenerate warning by tightening `ensures(...)` or boundary preconditions before shipping.
-
-## 5. Compile and Differential-Test
-
-Emit the required target(s) and verify bit-exact parity against the original TypeScript implementation:
-
-```sh
-ibex3c --ibx --target native kernel.ibx.ts -o kernel_bin
-ibex3c --ibx --target wasm kernel.ibx.ts -o kernel.wasm
-ibex3c --ibx --target wasm --emit-worklet kernel.worklet.mjs kernel.ibx.ts -o kernel.wasm
-```
-
-Always test: empty (`length === 0`) buffers, 1-element buffers, unaligned `subarray(1)` slices, `NaN`/`-0.0`/subnormal floats, `i32` min/max wrap edges, and trap inputs (OOB indices, non-divisible `StructView` byteLength, overlapping mutable buffers). Verify the raw `.ibx.ts` file also runs directly in Stock Node and type-checks under `tsc --noEmit --strict`.
-
-## 6. Common Diagnostics Quick Reference
-
-| Code | Cause | Fix |
-|---|---|---|
-| `IBX1012` | Bare `/` or `%` on `i32`/`u32` | Use `idiv`/`imod`/`udiv`/`umod` or `f64(a) / f64(b)` |
-| `IBX1015` | Pure prelude type imported as value | Mark `type In`, `type StructView`, etc. |
-| `IBX1031` / `IBX1040` | Write through `In<T>` / readonly view | Change parameter to `InOut<T>` or `Out<T>` |
-| `IBX1044` | Read from write-only `Out<T>` | Change parameter to `InOut<T>` |
-| `IBX1086` | `Brand`/`Ranged`/`i53`/mismatch in `StructView` | Use bit-complete scalars & matching `as const` layout |
-| `IBX1087` | Bare `view[i]` or escaping `StructView` | Use `view[i].field`, `view.get(i)`, or pass `Uint8Array` |
-| `IBX2001` | Allocation reachable from export | Pre-allocate caller buffer or constant scratch <= 8 KB |
-| `IBX2002` | Residual bounds check in loop | Add `requires(...)` or counted `for (let i: i32 = 0; i < len; i++)` |
-| `IBX2013` | Residual trap under `no-trap` | Discharge div/cast/stride via `requires(...)` or `imod` guard |
-| `IBX2020`–`IBX2022` | Recursion, compiled `-fstack-usage` > cap, or `console.log` | Iterate, shrink stack buffers, remove logging |
+Before shipping, test empty/1-elem buffers, edge floats (`NaN`/`-0.0`), `i32` wrap edges, and trap inputs across `--target native`, `--target js`, `--target wasm`, and Stock Node.

@@ -13,6 +13,19 @@ pub(crate) const STD_MAP: &str = include_str!("../../../std/ibex-ts/map.ibx.ts")
 pub(crate) const STD_CRYPTO: &str = include_str!("../../../std/ibex-ts/crypto.ibx.ts");
 pub(crate) const STD_DFA: &str = include_str!("../../../std/ibex-ts/dfa.ibx.ts");
 
+pub(crate) const ALL_STD_MODULES: &[(&str, &str)] = &[
+    ("@ibex/std/result", STD_RESULT),
+    ("@ibex/std/algo", STD_ALGO),
+    ("@ibex/std/bitset", STD_BITSET),
+    ("@ibex/std/text", STD_TEXT),
+    ("@ibex/std/hash", STD_HASH),
+    ("@ibex/std/json", STD_JSON),
+    ("@ibex/std/pool", STD_POOL),
+    ("@ibex/std/map", STD_MAP),
+    ("@ibex/std/crypto", STD_CRYPTO),
+    ("@ibex/std/dfa", STD_DFA),
+];
+
 /// Map an `@ibex/std/<name>` import specifier to its canonical static key.
 pub(crate) fn resolve_std_key(spec: &str) -> Option<&'static str> {
     match spec {

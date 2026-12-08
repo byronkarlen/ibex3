@@ -540,7 +540,7 @@ impl<'a> FnVerifier<'a> {
         if let Some(&dv) = self.vmap.local_var.get(&local) {
             self.facts.kill_var(dv);
             if let Some(form) = rhs_lin
-                && form.coeffs.len() >= 2
+                && (form.coeffs.len() >= 2 || form.coeffs.values().any(|&c| c != 1))
                 && !form.coeffs.contains_key(&dv)
             {
                 let mut pos = form.coeffs.clone();

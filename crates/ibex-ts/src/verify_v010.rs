@@ -407,8 +407,21 @@ pub(crate) fn apply_clamp_assign(
     state.close_canonical();
 }
 
+fn is_literal_ordered_clamp(lo: &Expr, hi: &Expr) -> bool {
+    match (&lo.kind, &hi.kind) {
+        (ExprKind::LitF64(l), ExprKind::LitF64(h)) => *l <= *h,
+        (ExprKind::LitI32(l), ExprKind::LitI32(h)) => *l <= *h,
+        (ExprKind::LitU32(l), ExprKind::LitU32(h)) => *l <= *h,
+        (ExprKind::LitI53(l), ExprKind::LitI53(h)) => *l <= *h,
+        (ExprKind::LitI64(l), ExprKind::LitI64(h)) => *l <= *h,
+        (ExprKind::LitU64(l), ExprKind::LitU64(h)) => *l <= *h,
+        _ => false,
+    }
+}
+
 /// Discharge `Clamp.unchecked = true` ONLY when Tier 1 DBM statically proves `lo <= hi`
-/// without relying on erasable `requires(...)` (`!v.caller_depends_on_requires`).
+/// without relying on erasable `requires(...)` (`!v.caller_depends_on_requires`), or when
+/// `lo` and `hi` are constant literals satisfying `lo <= hi` unconditionally.
 pub(crate) fn check_clamp_expr(
     v: &mut FnVerifier<'_>,
     lo: &Expr,
@@ -421,7 +434,9 @@ pub(crate) fn check_clamp_expr(
         return;
     }
     let (line, col) = v.diags.line_col(span);
-    if !v.caller_depends_on_requires && prove_clamp_bounds_ordered(lo, hi, state, &v.facts, v.vmap) {
+    if is_literal_ordered_clamp(lo, hi)
+        || (!v.caller_depends_on_requires && prove_clamp_bounds_ordered(lo, hi, state, &v.facts, v.vmap))
+    {
         *unchecked = true;
         v.push_obligation("clamp-bounds", line, col, ObligationStatus::Proved, "clamp lo <= hi", "dbm-clamp");
     } else {

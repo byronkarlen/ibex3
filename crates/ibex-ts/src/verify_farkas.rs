@@ -733,20 +733,44 @@ fn unwrap_mul_vars(
 /// Searches 1-, 2-, and 3-hypothesis positive integer combinations + Fourier-Motzkin elimination
 /// over intermediate variables, verifying EVERY returned `FarkasCert` with `verify_farkas_cert`!
 pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<FarkasCert> {
+    prove_farkas_inner(store, dbm, goal, false).or_else(|| {
+        if store.facts.is_empty() {
+            None
+        } else {
+            prove_farkas_inner(store, dbm, goal, true)
+        }
+    })
+}
+
+fn prove_farkas_inner(
+    store: &LinFactStore,
+    dbm: &Dbm,
+    goal: &LinIneq,
+    expand_dbm_hop: bool,
+) -> Option<FarkasCert> {
     if dbm.is_bottom() {
         return None;
     }
-    // 1. Slice hypotheses: include all multi-var facts sharing a variable with `goal`,
-    //    plus DBM bounds/diffs on the slice's variables (up to 1 hop).
     let mut slice_vars: BTreeSet<usize> = goal.vars().collect();
     let mut hyps: Vec<LinIneq> = Vec::new();
     for f in &store.facts {
-        if f.vars().any(|v| slice_vars.contains(&v)) {
+        let touches = f.vars().any(|fv| {
+            slice_vars.contains(&fv)
+                || (expand_dbm_hop
+                    && slice_vars.iter().any(|&gv| {
+                        gv != fv
+                            && (dbm.diff_upper(gv, fv).is_some()
+                                || dbm.diff_upper(fv, gv).is_some())
+                    }))
+        });
+        if touches {
             slice_vars.extend(f.vars());
             hyps.push(f.clone());
         }
     }
-    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(10).collect();
+    let num_store_hyps = hyps.len();
+    let max_vars = if expand_dbm_hop { 14 } else { 10 };
+    let vars_vec: Vec<usize> = slice_vars.iter().copied().take(max_vars).collect();
     for &a in &vars_vec {
         let (lo, hi) = dbm.bounds(a);
         if let Some(h) = hi {
@@ -763,7 +787,7 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
             }
         }
     }
-    hyps.truncate(64);
+    hyps.truncate(if expand_dbm_hop { 180 } else { 64 });
     let m = hyps.len();
 
     // Helper: check a candidate multiplier list and return verified `FarkasCert`.
@@ -794,7 +818,8 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
 
     // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
     // Filter to hypotheses that actually touch `slice_vars` and have <= 4 vars for microsecond speed.
-    let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(28).collect();
+    let small_cap = if expand_dbm_hop { 36 } else { 28 };
+    let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(small_cap).collect();
     for a in 0..small.len() {
         let i = small[a];
         for b in (a + 1)..small.len() {
@@ -886,11 +911,73 @@ pub fn prove_farkas(store: &LinFactStore, dbm: &Dbm, goal: &LinIneq) -> Option<F
         }
     }
 
-    // Pass 6: slack elimination using DBM unit bounds on 1- or 2-hyp unit sums.
+    // Pass 6: slack elimination using DBM unit bounds on 1- or 2-hyp unit sums, plus O(|store_hyps|)
+    // greedy DBM substitution for multi-var facts (e.g. `count - n + window <= 1` + `i - count <= -1`
+    // + `j - window <= -1` + `n - len <= 0`), always verified by `verify_farkas_cert`.
     for (a, &i) in small.iter().enumerate() {
         if let Some(c) = try_slack(&[(i, 1)]) { return Some(c); }
         for &j in small.iter().skip(a + 1) {
             if let Some(c) = try_slack(&[(i, 1), (j, 1)]) { return Some(c); }
+        }
+    }
+    if expand_dbm_hop && num_store_hyps > 0 {
+        // Index tight DBM diff edges `v1 - v2 <= c` (`+1 on v1, -1 on v2`) for O(1) substitution.
+        let mut by_neg: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut by_pos: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (idx, h) in hyps.iter().enumerate().skip(num_store_hyps) {
+            if h.coeffs.len() == 2 {
+                let mut it = h.coeffs.iter();
+                if let (Some((&v1, &c1)), Some((&v2, &c2))) = (it.next(), it.next()) {
+                    if c1 == 1 && c2 == -1 {
+                        by_neg.entry(v2).or_default().push((v1, idx));
+                        by_pos.entry(v1).or_default().push((v2, idx));
+                    } else if c1 == -1 && c2 == 1 {
+                        by_neg.entry(v1).or_default().push((v2, idx));
+                        by_pos.entry(v2).or_default().push((v1, idx));
+                    }
+                }
+            }
+        }
+        // For each store fact `f`: greedily replace non-goal unit vars (`+1`/`-1`) with DBM edges
+        // connecting directly to goal vars (or unit bounds via `try_slack`).
+        for fi in 0..num_store_hyps {
+            let mut mults: Vec<(usize, u64)> = vec![(fi, 1)];
+            let mut sum_c = hyps[fi].coeffs.clone();
+            let f_vars: Vec<(usize, i128)> = hyps[fi].coeffs.iter().map(|(&v, &c)| (v, c)).collect();
+            for (v, c) in f_vars {
+                let want = goal.coeffs.get(&v).copied().unwrap_or(0);
+                if want == c {
+                    continue;
+                }
+                if c == 1 && want == 0 {
+                    // Need an edge `u - v <= d` where `goal` wants `+1` on `u` (e.g. `i - count <= -1`).
+                    if let Some(edges) = by_neg.get(&v)
+                        && let Some(&(_, eidx)) = edges
+                            .iter()
+                            .find(|&&(u, _)| goal.coeffs.get(&u).copied().unwrap_or(0) > sum_c.get(&u).copied().unwrap_or(0))
+                    {
+                        mults.push((eidx, 1));
+                        for (&ev, &ec) in &hyps[eidx].coeffs {
+                            *sum_c.entry(ev).or_insert(0) += ec;
+                        }
+                    }
+                } else if c == -1 && want == 0 {
+                    // Need an edge `v - u <= d` where `goal` wants `-1` on `u` (e.g. `n - data.length <= 0`).
+                    if let Some(edges) = by_pos.get(&v)
+                        && let Some(&(_, eidx)) = edges
+                            .iter()
+                            .find(|&&(u, _)| goal.coeffs.get(&u).copied().unwrap_or(0) < sum_c.get(&u).copied().unwrap_or(0))
+                    {
+                        mults.push((eidx, 1));
+                        for (&ev, &ec) in &hyps[eidx].coeffs {
+                            *sum_c.entry(ev).or_insert(0) += ec;
+                        }
+                    }
+                }
+            }
+            if let Some(cert) = try_slack(&mults) {
+                return Some(cert);
+            }
         }
     }
 

@@ -26,6 +26,8 @@ impl<'a> FnVerifier<'a> {
             return;
         }
         let span = e.span;
+        let is_i32_midpoint =
+            e.ty == Ty::I32 && recognize_midpoint(e, state, self.vmap).is_some();
         match &mut e.kind {
             ExprKind::Bin {
                 op: BinOp::And,
@@ -149,9 +151,10 @@ impl<'a> FnVerifier<'a> {
                     let iv_ok = eval_i53_bin_range(*op, left, right, state, self.vmap)
                         .filter(|&(lo, hi)| lo >= tlo && hi <= thi);
                     let extra_ok = iv_ok.is_none()
-                        && ((*op == BinOp::Mul
-                            && e.ty == Ty::I32
-                            && prove_2d_mul_no_overflow(&self.facts, state, left, right, self.vmap))
+                        && (is_i32_midpoint
+                            || (*op == BinOp::Mul
+                                && e.ty == Ty::I32
+                                && prove_2d_mul_no_overflow(&self.facts, state, left, right, self.vmap))
                             || (matches!(op, BinOp::Add | BinOp::Sub)
                                 && eval_lin_form(left, &self.facts, state, self.vmap)
                                     .zip(eval_lin_form(right, &self.facts, state, self.vmap))
