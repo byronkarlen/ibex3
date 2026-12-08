@@ -891,36 +891,46 @@ impl Vm {
     /// GC-safe allocation synchronized with `VmState`.
     pub fn alloc_gc(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
         self.sync_heap_from_state();
-        if !self.heap.is_poisoned() {
-            // Proactively compact dead `BoundCallback` entries (e.g., settled Promise resolvers in
-            // long-running async servers) before minor GC scans turn O(N^2) or aux growth trips OOM.
-            let cb_threshold = self.last_major_live_callbacks.saturating_mul(2).max(4096);
-            if self.roots.bound_callbacks.len() >= cb_threshold {
-                let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
-                if self.heap.collect_major(&mut self.roots).is_err() {
-                    self.state.nursery_ptr = self.heap.nursery_ptr;
-                    if self.heap.is_poisoned() {
-                        self.state.nursery_end = self.heap.nursery_ptr;
-                    }
-                    return Err(OutOfMemory);
-                }
-                self.after_gc_caches(prev_minor, prev_major);
-            }
+        if self.memory_exhausted() {
+            self.state.status = DISPATCH_OOM;
+            return Err(OutOfMemory);
         }
+        // Proactively compact dead `BoundCallback` entries (e.g., settled Promise resolvers in
+        // long-running async servers) before minor GC scans turn O(N^2) or aux growth trips OOM.
+        let cb_threshold = self.last_major_live_callbacks.saturating_mul(2).max(4096);
+        if self.roots.bound_callbacks.len() >= cb_threshold {
+            let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
+            if self.heap.collect_major(&mut self.roots).is_err() {
+                self.state.nursery_ptr = self.heap.nursery_ptr;
+                if self.heap.is_poisoned() {
+                    self.state.nursery_end = self.heap.nursery_ptr;
+                }
+                self.state.status = DISPATCH_OOM;
+                return Err(OutOfMemory);
+            }
+            self.after_gc_caches(prev_minor, prev_major);
+        }
+        let prev_status = self.state.status;
         if self.sync_atom_aux_bytes().is_err() {
-            if !self.heap.is_poisoned() {
-                self.state.status = crate::abi::DISPATCH_OK;
+            if !self.heap.is_poisoned() && !self.roots.atoms.is_oom() {
                 let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
                 if self.heap.collect_major(&mut self.roots).is_err() {
                     self.state.nursery_ptr = self.heap.nursery_ptr;
                     if self.heap.is_poisoned() {
                         self.state.nursery_end = self.heap.nursery_ptr;
                     }
+                    self.state.status = DISPATCH_OOM;
                     return Err(OutOfMemory);
                 }
                 self.after_gc_caches(prev_minor, prev_major);
+                if self.heap.is_poisoned() || self.roots.atoms.is_oom() {
+                    self.state.status = DISPATCH_OOM;
+                    return Err(OutOfMemory);
+                }
                 self.sync_atom_aux_bytes()?;
+                self.state.status = prev_status;
             } else {
+                self.state.status = DISPATCH_OOM;
                 return Err(OutOfMemory);
             }
         }
@@ -933,17 +943,18 @@ impl Vm {
                 if self.heap.is_poisoned() {
                     self.state.nursery_end = self.heap.nursery_ptr;
                 }
+                self.state.status = DISPATCH_OOM;
             })?;
         self.after_gc_caches(prev_minor, prev_major);
         self.sync_state_from_heap();
         Ok(ptr)
     }
 
-    /// Whether inline nursery bump allocation is currently permitted (no gc_stress, OOM poison, or
+    /// Whether inline nursery bump allocation is currently permitted (no gc_stress, OOM latch, or
     /// remembered-set overflow awaiting major GC escalation).
     #[inline(always)]
     pub(crate) fn can_nursery_bump(&self) -> bool {
-        !self.heap.gc_stress && !self.heap.is_poisoned() && !self.heap.remembered_overflow
+        !self.heap.gc_stress && !self.heap.remembered_overflow && !self.memory_exhausted()
     }
 
     /// Pack a 64-bit `Value` into a 32-bit `SmallValue`, allocating a `BoxedDouble` if needed.

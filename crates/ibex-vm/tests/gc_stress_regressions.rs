@@ -258,3 +258,97 @@ fn proactive_major_gc_reclaims_bound_callbacks_in_long_lived_async_realm() {
         "expected proactive major GC to run, got 0"
     );
 }
+
+#[test]
+fn shape_table_oom_preserves_dispatch_oom_and_is_not_catchable_or_formatted_via_getters() {
+    // Regression: when `put_prop_with_ic` hits `sync_atom_aux_bytes` OOM on shape-table growth
+    // (which sets `DISPATCH_OOM` without poisoning `heap`) and constructs a fallback RangeError
+    // via `alloc_gc`, `alloc_gc` must fail closed immediately instead of clearing `DISPATCH_OOM`
+    // to `DISPATCH_OK` and reclaiming dead heap objects so the RangeError becomes catchable.
+    let src = r#"
+        const wide = {};
+        for (let j = 0; j < 256; j++) wide["w" + j] = 0;
+        export function tryCatchShapeOom() {
+            try {
+                for (let i = 0; ; i++) Object.assign({ ["s" + i]: 0 }, wide);
+            } catch (e) {
+                return "escaped:" + e;
+            }
+        }
+        globalThis.__nameGetterRan = false;
+        export function thrownFake() {
+            throw {
+                toString() {
+                    for (let i = 0; ; i++) Object.assign({ ["s" + i]: 0 }, wide);
+                },
+                get name() {
+                    globalThis.__nameGetterRan = true;
+                    return "FakeError";
+                },
+                message: "x",
+            };
+        }
+    "#;
+    let opts = ibex_compile::CompileOptions {
+        return_module_namespace: true,
+        ..Default::default()
+    };
+    let ibc = ibex_compile::compile_module_with_exports(src, &opts).expect("compile");
+
+    // 1. Inside try/catch: shape-table OOM must not be caught.
+    {
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            max_heap_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        })
+        .expect("Vm::new");
+        let ns = vm.run_module(ibc.clone()).expect("run_module");
+        let r_ns = vm.push_root(ns);
+        let a = vm.roots.atoms.intern("tryCatchShapeOom");
+        let ns_live = vm.root_at(r_ns);
+        let f = ibex_vm::object::get_prop_by_atom(&mut vm, ns_live, a);
+        let res = vm.call_value(f, ibex_value::Value::UNDEFINED, &[]);
+        assert!(
+            res.is_err(),
+            "shape-table OOM inside try/catch must not be caught, got {res:?}"
+        );
+        assert!(
+            vm.memory_exhausted() && vm.state.status == ibex_vm::abi::DISPATCH_OOM,
+            "shape-table OOM must preserve DISPATCH_OOM (status={}, memory_exhausted={})",
+            vm.state.status,
+            vm.memory_exhausted()
+        );
+    }
+
+    // 2. Inside format_thrown -> custom toString(): shape-table OOM must latch memory_exhausted
+    //    and prevent the fallback `get name()` getter from running.
+    {
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            max_heap_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        })
+        .expect("Vm::new");
+        let ns = vm.run_module(ibc).expect("run_module");
+        let r_ns = vm.push_root(ns);
+        let a_fn = vm.roots.atoms.intern("thrownFake");
+        let ns_live = vm.root_at(r_ns);
+        let f = ibex_vm::object::get_prop_by_atom(&mut vm, ns_live, a_fn);
+        let exc = vm
+            .call_value(f, ibex_value::Value::UNDEFINED, &[])
+            .expect_err("expected thrown fakeError");
+        let formatted = vm.format_thrown(exc);
+        assert!(
+            vm.memory_exhausted(),
+            "format_thrown after shape-table OOM must leave memory_exhausted=true (formatted={formatted:?})"
+        );
+        assert!(
+            !formatted.contains("FakeError"),
+            "fallback name getter must not run after shape-table OOM (formatted={formatted:?})"
+        );
+        assert_eq!(
+            vm.get_global("__nameGetterRan"),
+            ibex_value::Value::FALSE,
+            "name getter must not have executed"
+        );
+    }
+}
