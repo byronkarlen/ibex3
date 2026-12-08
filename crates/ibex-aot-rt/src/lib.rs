@@ -93,6 +93,10 @@ pub extern "C" fn ibex_subsys_uri_clone() -> *const UriCloneHooks {
     &URI_CLONE_HOOKS
 }
 
+unsafe extern "C" {
+    fn ibex_rt_instanceof_fast();
+}
+
 #[repr(transparent)]
 struct Anchor(*const ());
 unsafe impl Sync for Anchor {}
@@ -149,4 +153,5 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_rt_instanceof_fast as *const ()),
 ];

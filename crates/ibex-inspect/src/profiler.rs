@@ -22,6 +22,7 @@ pub const DEFAULT_MAX_PROFILER_NODES: usize = 65_536;
 pub const DEFAULT_MAX_PROFILER_INTERVALS: usize = 262_144;
 pub const DEFAULT_MAX_FUEL_STACKS: usize = 65_536;
 pub const DEFAULT_MAX_RESOLVED_CACHE: usize = 65_536;
+pub const DEFAULT_MAX_CALL_TARGETS: usize = 65_536;
 const MAX_NATIVE_LABEL_CHARS: usize = 256;
 
 /// Configuration for [`Profiler`].
@@ -35,6 +36,8 @@ pub struct ProfilerConfig {
     pub record_cpu: bool,
     /// Enable deterministic `.folded` fuel recording (default: `true`).
     pub record_fuel: bool,
+    /// Record direct JS->JS monomorphic `(caller_fn, call_end_pc) -> callee_fn` edges (`LLP 0023`).
+    pub record_calls: bool,
     /// Hard ceiling on `.cpuprofile` call-tree nodes (default: `65_536`).
     pub max_nodes: usize,
     /// Hard ceiling on `.cpuprofile` sample intervals (default: `262_144`).
@@ -43,6 +46,8 @@ pub struct ProfilerConfig {
     pub max_fuel_stacks: usize,
     /// Hard ceiling on cached `RawFrame -> ResolvedFrame` entries (default: `65_536`).
     pub max_resolved_cache: usize,
+    /// Hard ceiling on tracked PGO `(caller_fn, call_end_pc)` call-target entries (default: `65_536`).
+    pub max_call_targets: usize,
 }
 
 impl Default for ProfilerConfig {
@@ -51,10 +56,12 @@ impl Default for ProfilerConfig {
             sample_interval_us: 100,
             record_cpu: true,
             record_fuel: true,
+            record_calls: false,
             max_nodes: DEFAULT_MAX_PROFILER_NODES,
             max_intervals: DEFAULT_MAX_PROFILER_INTERVALS,
             max_fuel_stacks: DEFAULT_MAX_FUEL_STACKS,
             max_resolved_cache: DEFAULT_MAX_RESOLVED_CACHE,
+            max_call_targets: DEFAULT_MAX_CALL_TARGETS,
         }
     }
 }
@@ -152,6 +159,8 @@ pub struct Profiler {
     intervals: Vec<SampleInterval>,
     dropped_intervals: u64,
     fuel_stacks: BTreeMap<String, u64>,
+    /// Observed `(caller_fn_id, call_end_pc) -> Some((callee_fn_id, hits))` (or `None` if polymorphic).
+    call_targets: BTreeMap<(u32, u32), Option<(u32, u64)>>,
     finalized: bool,
 }
 
@@ -185,6 +194,7 @@ impl Profiler {
             intervals: Vec::with_capacity(256),
             dropped_intervals: 0,
             fuel_stacks: BTreeMap::new(),
+            call_targets: BTreeMap::new(),
             finalized: false,
         }
     }
@@ -254,6 +264,17 @@ impl Profiler {
         for (stack, &fuel) in &self.fuel_stacks {
             if fuel > 0 {
                 writeln!(w, "{stack} {fuel}")?;
+            }
+        }
+        w.flush()
+    }
+
+    /// Write monomorphic same-module `(caller_fn, call_end_pc) -> (callee_fn, hits)` PGO lines (`LLP 0023`).
+    pub fn write_pgo_call_feedback(&self, writer: &mut impl Write) -> io::Result<()> {
+        let mut w = BufWriter::new(writer);
+        for (&(caller_fn, caller_pc), target) in &self.call_targets {
+            if let Some((callee_fn, hits)) = *target {
+                writeln!(w, "call {caller_fn} {caller_pc} {callee_fn} {hits}")?;
             }
         }
         w.flush()
@@ -424,10 +445,51 @@ impl Profiler {
         key
     }
 
+    fn record_call_targets_from_raw(&mut self, raw_buf: &[RawFrame]) {
+        if !self.config.record_calls || raw_buf.len() < 2 {
+            return;
+        }
+        let max_entries = self.config.max_call_targets.max(1);
+        for k in 0..(raw_buf.len() - 1) {
+            let caller = raw_buf[k];
+            let callee = raw_buf[k + 1];
+            if caller.mod_id == 0
+                && callee.mod_id == 0
+                && !self.native_stack.iter().any(|n| n.js_depth == k + 1)
+            {
+                let key = (caller.fn_id, caller.pc);
+                match self.call_targets.get_mut(&key) {
+                    None => {
+                        if self.call_targets.len() < max_entries {
+                            self.call_targets.insert(key, Some((callee.fn_id, 1)));
+                        }
+                    }
+                    Some(Some((prev_id, hits))) if *prev_id == callee.fn_id => {
+                        *hits = hits.saturating_add(1);
+                    }
+                    Some(slot) => {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_raw_call_targets_only(&mut self, vm: &Vm) {
+        if !self.config.record_calls {
+            return;
+        }
+        let mut raw_buf = core::mem::take(&mut self.raw_stack_buf);
+        vm.capture_raw_stack(&mut raw_buf);
+        self.record_call_targets_from_raw(&raw_buf);
+        self.raw_stack_buf = raw_buf;
+    }
+
     /// Build the interleaved JS + active-native call stack from outermost to innermost.
     fn build_current_stack(&mut self, vm: &Vm) -> Vec<CallFrameKey> {
         let mut raw_buf = core::mem::take(&mut self.raw_stack_buf);
         vm.capture_raw_stack(&mut raw_buf);
+        self.record_call_targets_from_raw(&raw_buf);
         let mut keys = Vec::with_capacity(raw_buf.len() + self.native_stack.len());
         let mut nat_idx = 0usize;
         for (depth, &raw) in raw_buf.iter().enumerate() {
@@ -627,6 +689,7 @@ impl ProfilerSink for Profiler {
                 let need_fuel = self.config.record_fuel && delta_fuel > 0;
                 self.pending_js_ns = self.pending_js_ns.saturating_add(delta_ns);
                 if !due && !need_fuel {
+                    self.record_raw_call_targets_only(vm);
                     self.last_ts = Instant::now();
                     return;
                 }
@@ -660,6 +723,8 @@ impl ProfilerSink for Profiler {
                         self.last_js_node_idx = Some(idx);
                         self.record_wall_ns(idx, flush_ns, false);
                     }
+                } else if self.config.record_calls {
+                    self.record_raw_call_targets_only(vm);
                 }
                 self.last_ts = Instant::now();
             }

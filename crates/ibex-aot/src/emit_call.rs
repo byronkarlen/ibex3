@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// Resolve an offline PGO monomorphic callee `fn_id` for a call instruction at `(pc, len)`.
+pub(super) fn resolve_pgo_call_hint(ctx: &EmitCtx<'_>, pc: usize, len: usize) -> Option<u32> {
+    ctx.feedback
+        .and_then(|fb| fb.mono_callee(ctx.fa.fn_id, pc, len))
+        .filter(|cid| {
+            ctx.hints.compiled_fns.contains(cid)
+                && ctx
+                    .view
+                    .function_meta(*cid)
+                    .is_some_and(|m| (m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0)
+        })
+}
+
+/// Prefer PGO-observed monomorphic callee over static name heuristics for guarded devirtualization.
+pub(super) fn resolve_call_hint_with_pgo(
+    ctx: &EmitCtx<'_>,
+    inst_idx: usize,
+    pc: usize,
+    len: usize,
+    reg: u8,
+) -> Option<u32> {
+    resolve_pgo_call_hint(ctx, pc, len).or_else(|| resolve_call_hint(ctx, inst_idx, reg))
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Statically infer a likely unique module-local callee `fn_id` for guarded AOT devirtualization.
 pub(super) fn resolve_call_hint(ctx: &EmitCtx<'_>, inst_idx: usize, mut reg: u8) -> Option<u32> {
@@ -146,7 +170,7 @@ pub(super) fn emit_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let this_r = base + 1;
-    let hint = resolve_call_hint(ctx, inst_idx, base);
+    let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, base);
     if ctx.compact_calls && argc <= 4 {
         let arg_exprs: Vec<String> = (0..argc)
             .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))

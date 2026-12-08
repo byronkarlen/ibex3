@@ -434,6 +434,7 @@ impl Vm {
                 rest_cache,
                 gen_proto_cache,
                 priv_brand_cache,
+                instanceof_cache,
                 caches_dirty,
                 has_nursery_pic_holders,
                 obj_to_str_atoms,
@@ -621,6 +622,7 @@ impl Vm {
                 }
                 if (dirty & 512) != 0 { rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
                 if (dirty & 1024) != 0 { gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
+                if (dirty & 2048) != 0 { instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
                 *caches_dirty = 0;
             }
             has_nursery_pic_holders.set(false);
@@ -767,6 +769,7 @@ impl Vm {
             }
             if (dirty & 512) != 0 { self.rest_cache.fill(crate::abi::ObjectRestEntry::default()); }
             if (dirty & 1024) != 0 { self.gen_proto_cache.fill(crate::abi::GenProtoEntry::default()); }
+            if (dirty & 2048) != 0 { self.instanceof_cache.fill(crate::abi::InstanceOfEntry::default()); }
             self.caches_dirty = 0;
         }
         self.has_nursery_pic_holders.set(false);

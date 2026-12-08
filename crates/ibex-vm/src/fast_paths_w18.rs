@@ -453,6 +453,74 @@ pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     }
 }
 
+/// Populate the 16-entry shape-keyed zero-FFI `instanceof` cache when `rhs` uses the
+/// default `Function.prototype[Symbol.hasInstance]` and stores `.prototype` inline.
+pub(crate) fn record_instanceof_cache(
+    vm: &mut Vm,
+    rhs: Value,
+    inst_handler: Value,
+    a_has_inst: u32,
+) {
+    let Some(hptr) = inst_handler.as_ptr() else {
+        return;
+    };
+    let hhdr = unsafe { *(vm.heap.ptr_to_raw(hptr) as *const CellHeader) };
+    if hhdr.kind() != Some(CellKind::NativeFn)
+        || hhdr.extra != crate::builtin_ids::BuiltinId::FunctionHasInstance as u32
+    {
+        return;
+    }
+    let Some(rptr) = rhs.as_ptr() else {
+        return;
+    };
+    let rraw = vm.heap.ptr_to_raw(rptr);
+    let rhdr = unsafe { *(rraw as *const CellHeader) };
+    let (rproto, rprops) = match rhdr.kind() {
+        Some(CellKind::Closure) => unsafe {
+            let c = &*(rraw as *const ibex_heap::ClosureCell);
+            (c.proto, c.props)
+        },
+        Some(CellKind::NativeFn)
+            if rhdr.extra != crate::builtin_ids::BuiltinId::BoundCallback as u32 =>
+        unsafe {
+            let n = &*(rraw as *const ibex_heap::NativeFnCell);
+            (n.proto, n.props)
+        },
+        _ => return,
+    };
+    if rproto != vm.roots.intrinsics.function_proto || rprops.is_null() {
+        return;
+    }
+    let praw = vm.heap.ptr_to_raw(rprops);
+    let phdr = unsafe { *(praw as *const CellHeader) };
+    if phdr.kind() != Some(CellKind::Object) {
+        return;
+    }
+    let psh = phdr.extra;
+    if psh == 0 || vm.shapes.is_dict(psh) {
+        return;
+    }
+    if vm.shapes.lookup(psh, a_has_inst).is_some() {
+        return;
+    }
+    let Some(pdesc) = vm.shapes.lookup(psh, vm.wk.prototype) else {
+        return;
+    };
+    let icap = phdr.aux() as usize;
+    if (pdesc.attrs & crate::shape::PROP_ACCESSOR) != 0 || (pdesc.slot as usize) >= icap {
+        return;
+    }
+    let idx = (psh.wrapping_mul(2654435761) as usize) & (crate::abi::INSTANCEOF_CACHE_LEN - 1);
+    vm.instanceof_cache[idx] = crate::abi::InstanceOfEntry {
+        rhs_props_shape: psh,
+        proto_epoch: vm.shapes.proto_epoch,
+        proto_slot: pdesc.slot as u16,
+        flags: 1,
+        pad: 0,
+    };
+    vm.caches_dirty |= 2048;
+}
+
 #[cfg(test)]
 mod wave18_tests {
     use crate::{Vm, VmConfig};

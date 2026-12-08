@@ -1257,4 +1257,12 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
     return hit ^ (t >> 7);
 }
 
+extern int ibex_rt_instanceof_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t lhs,
+    uint64_t rhs,
+    uint32_t *out_res
+);
+
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

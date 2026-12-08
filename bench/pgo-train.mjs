@@ -8,13 +8,13 @@
  * instrumented `ibex3` binary.
  *
  * Usage:
- *   node bench/pgo-train.mjs --bin <ibex3> [--compiler <ibex3c>] [--cache-dir <dir>]
+ *   node bench/pgo-train.mjs --bin <ibex3> [--compiler <ibex3c>] [--cache-dir <dir>] [--real-apps] [--real-apps-dir <dir>]
  */
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { allWorkloads } from './workloads.mjs';
 
@@ -23,6 +23,9 @@ function parseArgs(argv) {
     bin: process.env.IBEX3_BIN || resolve('target/release/ibex3'),
     compiler: process.env.IBEX3C_BIN || resolve('target/release/ibex3c'),
     cacheDir: null,
+    realAppsDir: process.env.IBEX_PGO_REAL_APPS_DIR
+      ? resolve(process.env.IBEX_PGO_REAL_APPS_DIR)
+      : null,
     quiet: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -30,7 +33,11 @@ function parseArgs(argv) {
     if (a === '--bin') opts.bin = resolve(argv[++i]);
     else if (a === '--compiler') opts.compiler = resolve(argv[++i]);
     else if (a === '--cache-dir') opts.cacheDir = resolve(argv[++i]);
-    else if (a === '--quiet') opts.quiet = true;
+    else if (a === '--real-apps') {
+      opts.realAppsDir = opts.realAppsDir || join(homedir(), '.cache', 'ibex3-real-apps', 'work');
+    } else if (a === '--real-apps-dir') {
+      opts.realAppsDir = resolve(argv[++i]);
+    } else if (a === '--quiet') opts.quiet = true;
   }
   return opts;
 }
@@ -499,7 +506,14 @@ export function ensureTrainingArtifact({ workDir, workload, compiler, compilerHa
   return { ibcPath, key: expectedKey, cached: false };
 }
 
-export function runTraining({ bin, compiler, cacheDir = null, workloads = null, quiet = false }) {
+export function runTraining({
+  bin,
+  compiler,
+  cacheDir = null,
+  realAppsDir = null,
+  workloads = null,
+  quiet = false,
+}) {
   if (!existsSync(bin)) {
     throw new Error(`pgo-train: ibex3 binary not found: ${bin}`);
   }
@@ -548,6 +562,32 @@ export function runTraining({ bin, compiler, cacheDir = null, workloads = null, 
         const okLine = (r.stdout || '').trim().split('\n').pop() ?? '';
         if (okLine !== `OK ${w.expected}`) {
           throw new Error(`wrong answer on ${w.id}: got "${okLine}", expected "OK ${w.expected}"`);
+        }
+        runsExecuted++;
+      }
+    }
+    if (realAppsDir && existsSync(realAppsDir)) {
+      const realAppNames = [
+        'react-tsx-native',
+        'react-dom-ssr',
+        'edge-api-hono',
+        'graphql-engine',
+        'search-etl-minisearch',
+        'css-linter-postcss',
+        'prettier-format-js',
+        'async-sse-pipeline',
+        'protocols-msgpack-xml-csv',
+        'spatial-delaunay-rbush',
+      ];
+      for (const appName of realAppNames) {
+        const appIbc = join(realAppsDir, `${appName}.ibc`);
+        if (!existsSync(appIbc)) continue;
+        const r = spawnSync(bin, [appIbc], {
+          encoding: 'utf8',
+          maxBuffer: 16 * 1024 * 1024,
+        });
+        if (r.status !== 0) {
+          throw new Error(`ibex3 failed on real-app ${appName} (exit ${r.status}): ${r.stderr}`);
         }
         runsExecuted++;
       }

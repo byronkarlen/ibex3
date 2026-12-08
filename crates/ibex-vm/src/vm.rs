@@ -178,6 +178,7 @@ pub struct Vm {
     pub rest_cache: Box<[crate::abi::ObjectRestEntry; 64]>,
     pub gen_proto_cache: Box<[crate::abi::GenProtoEntry; 64]>,
     pub priv_brand_cache: Box<[crate::abi::PrivBrandEntry; 64]>,
+    pub instanceof_cache: Box<[crate::abi::InstanceOfEntry; crate::abi::INSTANCEOF_CACHE_LEN]>,
     pub(crate) caches_dirty: u16,
     /// True if any persistent `Pic4` holds a nursery prototype pointer or any `CollectionCell`
     /// hash table hashes a nursery object key since the last epoch bump.
@@ -301,6 +302,7 @@ impl Vm {
         let mut rest_cache = Box::new([crate::abi::ObjectRestEntry::default(); 64]);
         let mut gen_proto_cache = Box::new([crate::abi::GenProtoEntry::default(); 64]);
         let mut priv_brand_cache = Box::new([crate::abi::PrivBrandEntry::default(); 64]);
+        let instanceof_cache = Box::new([crate::abi::InstanceOfEntry::default(); crate::abi::INSTANCEOF_CACHE_LEN]);
         let mut c_microtasks = Box::new([crate::abi::CMicrotaskJob::default(); 64]);
         let c_mt_cap = if heap.max_heap_bytes >= 256 * 1024 { 64 } else { 0 };
         let ascii_chars = Box::new([HeapPtr32::NULL; 128]);
@@ -399,7 +401,7 @@ impl Vm {
             array_ctor: HeapPtr32::NULL, array_ctor_slot: u32::MAX,
             bound_fn_fast: core::ptr::null(), num_bound_fn_fast: 0, set_add_slot: 0, join_active: 0, nursery_epoch_refs: 0,
             c_microtasks: c_microtasks.as_mut_ptr(), c_microtasks_len: 0, c_microtasks_cap: c_mt_cap,
-            proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: rest_cache.as_mut_ptr(), gen_proto_cache: gen_proto_cache.as_mut_ptr(),
+            proxy_set_shapes: [0; 4], proxy_set_slots: [0; 4], rest_cache: rest_cache.as_mut_ptr(), gen_proto_cache: gen_proto_cache.as_mut_ptr(), instanceof_cache: instanceof_cache.as_ptr(),
         });
 
         let mut atoms = AtomTable::with_capacity(0);
@@ -452,7 +454,7 @@ impl Vm {
             mega_get,
             mega_put,
             regexp_ctor_cache,
-            for_in_cache, assign_cache, rest_cache, gen_proto_cache, priv_brand_cache, caches_dirty: 0,
+            for_in_cache, assign_cache, rest_cache, gen_proto_cache, priv_brand_cache, instanceof_cache, caches_dirty: 0,
             has_nursery_pic_holders: core::cell::Cell::new(false),
             obj_to_str_atoms: [0; 8],
             modules: Vec::new(),

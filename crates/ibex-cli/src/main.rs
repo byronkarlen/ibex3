@@ -60,6 +60,7 @@ Options:\n\
   --cpu-profile <file>   Write V8 .cpuprofile (inspect feature)\n\
   --fuel-profile <file>  Write folded fuel flamegraph (inspect feature)\n\
   --heap-snapshot <file> Write heap snapshot (inspect feature)\n\
+  --pgo-feedback <file>  Write offline AOT PGO IC/callee feedback (inspect feature)\n\
   -h, --help             Show this help\n\
   -V, --version          Show version\n\n\
 Note: ibex3 executes precompiled .ibc bytecode only.\n\
@@ -108,6 +109,8 @@ struct CliOptions {
     fuel_profile: Option<String>,
     #[cfg(feature = "inspect")]
     heap_snapshot: Option<String>,
+    #[cfg(feature = "inspect")]
+    pgo_feedback: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -310,8 +313,21 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 opts.heap_snapshot = Some(raw.to_string());
             }
+            #[cfg(feature = "inspect")]
+            "--pgo-feedback" => {
+                opts.pgo_feedback =
+                    Some(take_flag_value("--pgo-feedback", args, &mut i)?.to_string());
+            }
+            #[cfg(feature = "inspect")]
+            a if a.starts_with("--pgo-feedback=") => {
+                let raw = &a["--pgo-feedback=".len()..];
+                if raw.is_empty() {
+                    return Err("--pgo-feedback requires an output file path".to_string());
+                }
+                opts.pgo_feedback = Some(raw.to_string());
+            }
             #[cfg(not(feature = "inspect"))]
-            flag @ ("--cpu-profile" | "--fuel-profile" | "--heap-snapshot") => {
+            flag @ ("--cpu-profile" | "--fuel-profile" | "--heap-snapshot" | "--pgo-feedback") => {
                 return Err(format!(
                     "{flag} requires building ibex3 with `--features inspect`"
                 ));
@@ -319,7 +335,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             #[cfg(not(feature = "inspect"))]
             a if a.starts_with("--cpu-profile=")
                 || a.starts_with("--fuel-profile=")
-                || a.starts_with("--heap-snapshot=") =>
+                || a.starts_with("--heap-snapshot=")
+                || a.starts_with("--pgo-feedback=") =>
             {
                 let flag = a.split('=').next().unwrap_or(a);
                 return Err(format!(
@@ -582,6 +599,8 @@ fn main() {
         fuel_profile,
         #[cfg(feature = "inspect")]
         heap_snapshot,
+        #[cfg(feature = "inspect")]
+        pgo_feedback,
     } = opts;
 
     let log_buf = Arc::new(Mutex::new(BoundedLogBuffer::default()));
@@ -747,12 +766,13 @@ fn main() {
 
     #[cfg(feature = "inspect")]
     {
-        if cpu_profile.is_some() || fuel_profile.is_some() {
+        if cpu_profile.is_some() || fuel_profile.is_some() || pgo_feedback.is_some() {
             ibex_inspect::Profiler::attach(
                 &mut vm,
                 ibex_inspect::ProfilerConfig {
                     record_cpu: cpu_profile.is_some(),
                     record_fuel: fuel_profile.is_some(),
+                    record_calls: pgo_feedback.is_some(),
                     ..ibex_inspect::ProfilerConfig::default()
                 },
             );
@@ -897,6 +917,17 @@ fn main() {
                 record_inspect_io_error(
                     "fuel_profile_write_failed",
                     format!("failed to write fuel profile {fuel_path}: {e}"),
+                );
+            }
+            if let Some(ref pgo_path) = pgo_feedback
+                && let Err(e) = fs::File::create(pgo_path).and_then(|mut f| {
+                    vm.write_pgo_ic_feedback(&mut f)?;
+                    prof.write_pgo_call_feedback(&mut f)
+                })
+            {
+                record_inspect_io_error(
+                    "pgo_feedback_write_failed",
+                    format!("failed to write PGO feedback {pgo_path}: {e}"),
                 );
             }
         }
@@ -1125,6 +1156,7 @@ mod tests {
             "--fuel-profile=out.folded",
             "--heap-snapshot",
             "out.heapsnapshot",
+            "--pgo-feedback=out.pgo",
             "mod.ibc",
         ]))
         .unwrap();
@@ -1133,6 +1165,7 @@ mod tests {
                 assert_eq!(opts.cpu_profile.as_deref(), Some("out.cpuprofile"));
                 assert_eq!(opts.fuel_profile.as_deref(), Some("out.folded"));
                 assert_eq!(opts.heap_snapshot.as_deref(), Some("out.heapsnapshot"));
+                assert_eq!(opts.pgo_feedback.as_deref(), Some("out.pgo"));
                 assert_eq!(opts.path.as_deref(), Some("mod.ibc"));
             }
             CliAction::Help | CliAction::Version => panic!("expected Run"),
@@ -1140,6 +1173,8 @@ mod tests {
         assert!(parse_cli_args(&s(&["mod.ibc", "--cpu-profile"])).is_err());
         assert!(parse_cli_args(&s(&["mod.ibc", "--fuel-profile"])).is_err());
         assert!(parse_cli_args(&s(&["mod.ibc", "--heap-snapshot"])).is_err());
+        assert!(parse_cli_args(&s(&["mod.ibc", "--pgo-feedback"])).is_err());
+        assert!(parse_cli_args(&s(&["--pgo-feedback=", "mod.ibc"])).is_err());
     }
 
     #[cfg(not(feature = "inspect"))]
@@ -1149,6 +1184,8 @@ mod tests {
             s(&["--cpu-profile", "a.cpuprofile", "mod.ibc"]),
             s(&["--fuel-profile=a.folded", "mod.ibc"]),
             s(&["--heap-snapshot", "a.heapsnapshot", "mod.ibc"]),
+            s(&["--pgo-feedback", "a.pgo", "mod.ibc"]),
+            s(&["--pgo-feedback=a.pgo", "mod.ibc"]),
         ] {
             let err = parse_cli_args(&argv).expect_err("expected error without inspect feature");
             assert!(

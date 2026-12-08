@@ -19,7 +19,7 @@ use ibex_compile::{
 };
 
 const USAGE: &str = "Usage:
-  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
+  ibex3c <input.js|mjs|jsx|ts|tsx|-> [-o <output.ibc|bin|->] [--filename <name>] [--return-exports] [--emit-dts <out.d.ts>] [--admit] [--check-boundaries] [--check-all-casts] [--boundary-report-json] [--json|--diagnostics-json] [--max-source-mb <N>] [--max-ast-depth <N>] [--aot|--aot-size|--aot=size|--aot=speed] [--target-cpu <cpu>] [--aot-select auto|<manifest.json>|<file.cpuprofile>] [--aot-feedback <file.pgo>] [--aot-text-budget-kb <N>] [--aot-text-report] [--aot-report] [--aot-report-json] [--emit-c <out.c>] [--ubsan] [--disasm] [--typescript] [--script] [-V|--version]
   ibex3c <input.ibx.ts|-> [--ibx] [--certify] [--certify-json] [--certify-strict] [--diagnostics-json] [--target native|js|ibc] [-o <out>] [--emit-c <out.c>] [--emit-h <out.h>] [--fast] [--ubsan] [--no-main] [--runner] [--ibx-prelude]";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -41,6 +41,7 @@ struct Arguments {
     aot_size: bool,
     target_cpu: Option<String>,
     aot_select: Option<PathBuf>,
+    aot_feedback: Option<PathBuf>,
     aot_text_budget_kb: Option<u64>,
     aot_text_report: bool,
     aot_report: bool,
@@ -71,6 +72,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     let mut aot_size = false;
     let mut target_cpu = None;
     let mut aot_select = None;
+    let mut aot_feedback = None;
     let mut aot_text_budget_kb = None;
     let mut aot_text_report = false;
     let mut aot_report = false;
@@ -101,6 +103,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     aot_size: false,
                     target_cpu: None,
                     aot_select: None,
+                    aot_feedback: None,
                     aot_text_budget_kb: None,
                     aot_text_report: false,
                     aot_report: false,
@@ -205,6 +208,15 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
                     args.next().ok_or("--aot-select requires a manifest path")?,
                 ));
             }
+            Some("--aot-feedback") => {
+                if aot_feedback.is_some() {
+                    return Err("--aot-feedback specified twice".into());
+                }
+                aot_feedback = Some(PathBuf::from(
+                    args.next()
+                        .ok_or("--aot-feedback requires a .pgo feedback file path")?,
+                ));
+            }
             Some("--aot-text-budget-kb") => {
                 if aot_text_budget_kb.is_some() {
                     return Err("--aot-text-budget-kb specified twice".into());
@@ -249,13 +261,13 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
     if aot && output.as_deref() == Some(std::path::Path::new("-")) {
         return Err("--aot cannot write native binary to stdout (-o -)".into());
     }
-    if (aot_select.is_some() || aot_text_budget_kb.is_some())
+    if (aot_select.is_some() || aot_feedback.is_some() || aot_text_budget_kb.is_some())
         && !aot
         && emit_c.is_none()
         && !aot_text_report
     {
         return Err(
-            "--aot-select and --aot-text-budget-kb require --aot, --emit-c, or --aot-text-report"
+            "--aot-select, --aot-feedback, and --aot-text-budget-kb require --aot, --emit-c, or --aot-text-report"
                 .into(),
         );
     }
@@ -293,6 +305,7 @@ fn arguments(args: impl IntoIterator<Item = OsString>) -> Result<Option<Argument
         aot_size,
         target_cpu,
         aot_select,
+        aot_feedback,
         aot_text_budget_kb,
         aot_text_report,
         aot_report,
@@ -529,6 +542,30 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         }
     }
 
+    let pgo_feedback = match args.aot_feedback {
+        Some(ref path) => {
+            let fb = ibex_aot::load_pgo_feedback(path)?;
+            let mod_hash = ibex_aot::fnv1a64(&bytes);
+            if !fb.matches_hash(mod_hash) {
+                eprintln!(
+                    "ibex3c: warning: PGO feedback {} hash ({:016x}) does not match module ({:016x}); ignoring feedback",
+                    path.display(),
+                    fb.module_hash,
+                    mod_hash
+                );
+                None
+            } else {
+                Some(std::sync::Arc::new(fb))
+            }
+        }
+        None => None,
+    };
+    let base_emit = ibex_aot::EmitOptions {
+        trim_subsystems: args.aot_size,
+        pgo_feedback,
+        ..ibex_aot::EmitOptions::default()
+    };
+
     if args.aot {
         let out_bin = args
             .output
@@ -543,10 +580,11 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         };
         if manifest.is_some() || effective_budget_kb.is_some() || args.aot_text_report {
             // @ref LLP 0005.006#1-selective-aot-cli-per-function-text-report--absolute-__text-cap — selective AOT CLI
-            let report = ibex_aot::compile_selective_aot_binary(
+            let report = ibex_aot::compile_selective_aot_binary_with_emit(
                 &bytes,
                 out_bin,
                 &aot_opts,
+                &base_emit,
                 manifest.as_ref(),
                 effective_budget_kb,
             )?;
@@ -557,7 +595,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
                 print!("{}", report.format_report());
             }
         } else {
-            ibex_aot::compile_aot_binary(&bytes, out_bin, &aot_opts)?;
+            ibex_aot::compile_aot_binary_with_emit(&bytes, out_bin, &aot_opts, &base_emit)?;
         }
     } else {
         if let Some(ref out_ibc) = args.output {
@@ -582,7 +620,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
                     manifest.as_ref(),
                     effective_budget_kb,
                     &aot_opts,
-                    &ibex_aot::EmitOptions::default(),
+                    &base_emit,
                 )?)
             } else {
                 None
@@ -590,7 +628,7 @@ fn run(args: Arguments) -> Result<(), RunFailure> {
         if let Some(ref c_path) = args.emit_c {
             let emit_opts = ibex_aot::EmitOptions {
                 compile_mask: selective_report.as_ref().map(|r| r.compile_mask.clone()),
-                ..ibex_aot::EmitOptions::default()
+                ..base_emit.clone()
             };
             let c_src = ibex_aot::emit_c_module_with_options(&bytes, &emit_opts)?;
             std::fs::write(c_path, c_src).map_err(|e| format!("{}: {e}", c_path.display()))?;
@@ -697,6 +735,7 @@ mod tests {
             aot_size: false,
             target_cpu: None,
             aot_select: None,
+            aot_feedback: None,
             aot_text_budget_kb: None,
             aot_text_report: false,
             aot_report: false,
@@ -721,6 +760,7 @@ mod tests {
         expected_aot.emit_c = Some("app.c".into());
         expected_aot.aot = true;
         expected_aot.aot_select = Some("hot.json".into());
+        expected_aot.aot_feedback = Some("train.pgo".into());
         expected_aot.aot_text_budget_kb = Some(32);
         expected_aot.aot_text_report = true;
         assert_eq!(
@@ -733,6 +773,8 @@ mod tests {
                 "app.c",
                 "--aot-select",
                 "hot.json",
+                "--aot-feedback",
+                "train.pgo",
                 "--aot-text-budget-kb",
                 "32",
                 "--aot-text-report",

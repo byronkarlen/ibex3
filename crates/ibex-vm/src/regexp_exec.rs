@@ -336,6 +336,7 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
+        if let Some(r) = crate::regexp_dfa::try_dfa_exec_latin1(self, input, start_index, step_budget) { return r; }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
         let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
             Ok(true) => {
@@ -372,6 +373,7 @@ impl CompiledRegExp {
             Err(e) => return (Err(e), step_budget.saturating_sub(steps_left)),
             Ok(None) => {}
         }
+        if let Some(r) = crate::regexp_dfa::try_dfa_test_latin1(self, input, start_index, step_budget) { return r; }
         scratch.prepare(self.num_captures * 2, self.num_progress_slots);
         let res = match self.exec_next_into(input, start_index, scratch, &mut steps_left) {
             Ok(true) => Ok(Some(scratch.caps[1])),
@@ -416,6 +418,7 @@ impl CompiledRegExp {
         {
             return (Ok(fm), fast_cost);
         }
+        if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
         let len = input.len();
         let unicode = (self.flags & FLAG_U) != 0;
         let stride = self.num_captures * 2;

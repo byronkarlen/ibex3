@@ -268,6 +268,7 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
         }
         let rv = scope.get(h_rhs);
         let lv = scope.get(h_lhs);
+        crate::fast_paths_w18::record_instanceof_cache(scope.vm(), rv, inst_handler, a_has_inst);
         let res = scope.vm().call_value(inst_handler, rv, &[lv])?;
         return Ok(unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), res) });
     }

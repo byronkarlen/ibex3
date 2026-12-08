@@ -865,3 +865,64 @@ int ibex_try_iter_next_raw(
     }
     return 0;
 }
+
+/* Shape-keyed zero-FFI C instanceof fast path (LLP 0023). */
+int ibex_rt_instanceof_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t lhs,
+    uint64_t rhs,
+    uint32_t *out_res
+) {
+    if (__builtin_expect((rhs & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *ro = cage + (uint32_t)rhs;
+    uint64_t rh0; memcpy(&rh0, ro, 8);
+    uint32_t rk = (uint32_t)rh0 & 0xffu;
+    if (rk != CELL_CLOSURE) {
+        if (rk != CELL_NATIVE_FN || (uint32_t)(rh0 >> 32) == 160u) return 0;
+    }
+    uint32_t rproto, rprops;
+    memcpy(&rproto, ro + 8, 4);
+    memcpy(&rprops, ro + 16, 4);
+    if (rproto != vm->function_proto || rprops == 0u) return 0;
+    const uint8_t *po = cage + rprops;
+    uint64_t ph0; memcpy(&ph0, po, 8);
+    uint32_t pmeta = (uint32_t)ph0, psh = (uint32_t)(ph0 >> 32);
+    if ((pmeta & 0xffu) != CELL_OBJECT || psh == 0u) return 0;
+    const InstanceOfEntry *e = &vm->instanceof_cache[(psh * 2654435761u) & 15u];
+    if (__builtin_expect(
+            e->rhs_props_shape != psh || e->proto_epoch != vm->proto_epoch
+                || (uint32_t)e->proto_slot >= (pmeta >> 16),
+            0)) {
+        return 0;
+    }
+    /* ES2024 OrdinaryHasInstance checks Type(lhs) is Object BEFORE reading rhs.prototype. */
+    if ((lhs & PTAG_MASK) != PTAG_OBJECT) {
+        *out_res = 0u;
+        return 1;
+    }
+    uint32_t psv; memcpy(&psv, po + 16 + (size_t)e->proto_slot * 4u, 4);
+    if (__builtin_expect((psv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
+    uint32_t target_proto = psv & ~7u;
+    const uint8_t *lo = cage + (uint32_t)lhs;
+    uint32_t lmeta; memcpy(&lmeta, lo, 4);
+    uint32_t lk = lmeta & 0xffu, cur;
+    if (lk == CELL_OBJECT) {
+        memcpy(&cur, lo + 12, 4);
+    } else if (lk == CELL_ARRAY || lk == CELL_PROMISE || lk == CELL_MAP || lk == CELL_SET
+               || lk == CELL_WEAKMAP || lk == CELL_REGEXP || lk == CELL_CLOSURE
+               || lk == CELL_NATIVE_FN) {
+        memcpy(&cur, lo + 8, 4);
+    } else {
+        return 0;
+    }
+    for (int hop = 0; hop < 8; hop++) {
+        if (cur == target_proto) { *out_res = 1u; return 1; }
+        if (cur == 0u) { *out_res = 0u; return 1; }
+        const uint8_t *co = cage + cur;
+        uint32_t cm; memcpy(&cm, co, 4);
+        if (__builtin_expect((cm & 0xffu) != CELL_OBJECT, 0)) return 0;
+        memcpy(&cur, co + 12, 4);
+    }
+    return 0;
+}

@@ -457,8 +457,13 @@
         NEXT_AT(ip + OP_LEN_ITER_CLOSE);
     }
     OP_LABEL(OP_INSTANCE_OF, instanceof_op) {
+        uint32_t r = 0u;
+        if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, regs[ip[2]], regs[ip[3]], &r), 1)) {
+            regs[ip[1]] = ETAG_BOOL | r;
+            NEXT_AT(ip + OP_LEN_INSTANCE_OF);
+        }
         PREP_SLOW();
-        uint32_t r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
+        r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
         CHECK_SLOW_STATUS();
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_INSTANCE_OF);

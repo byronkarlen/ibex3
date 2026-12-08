@@ -99,7 +99,7 @@ fn get_compiled(vm: &Vm, re_ptr: HeapPtr32) -> Arc<CompiledRegExp> {
         .clone()
 }
 
-fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) -> Result<Value, Value> {
+pub(crate) fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) -> Result<Value, Value> {
     let (is_two_byte, s, e, len) = unsafe {
         let (_, tb, l, _) = string_parts(&vm.heap, str_ptr);
         let len = l as usize;
@@ -1380,6 +1380,12 @@ pub fn string_split_regexp(
             array_push(vm, vm.root_at(arr_root).as_ptr().unwrap(), empty_s)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
         }
+        let out = vm.root_at(arr_root);
+        vm.pop_roots(saved);
+        return Ok(out);
+    }
+
+    if crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit)? {
         let out = vm.root_at(arr_root);
         vm.pop_roots(saved);
         return Ok(out);

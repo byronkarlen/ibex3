@@ -18,11 +18,13 @@ pub mod loop_opt_int;
 mod loop_opt_str;
 mod loop_opt_typed;
 pub mod num_opt;
+pub mod pgo_feedback;
 pub mod report;
 pub mod select;
 pub mod ta_opt;
 pub mod trim;
 
+pub use pgo_feedback::{IcFeedbackKind, PgoFeedback, load_pgo_feedback, parse_pgo_feedback};
 pub use report::{AotFuncReport, AotLoopEntry, AotModuleReport, analyze_module_report};
 
 pub use select::{
@@ -45,7 +47,7 @@ pub const DISPATCH_ABI_H: &str = include_str!("../../ibex-vm/src/dispatch_abi.h"
 pub const DISPATCH_FAST_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_fast_inline.h");
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
-pub const IBEX_AOT_ABI_VERSION: u32 = 2;
+pub const IBEX_AOT_ABI_VERSION: u32 = 3;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -71,6 +73,8 @@ pub struct EmitOptions {
     /// Emit `ibex_aot_main_trimmed` with a statically analyzed `IbexSubsystemHooks` table so
     /// `ld -dead_strip` / `--gc-sections` drops unreachable ES2024 subsystems (`--aot-size`).
     pub trim_subsystems: bool,
+    /// Optional offline PGO IC & monomorphic-callee feedback (`--aot-feedback <in.pgo>`, `LLP 0023`).
+    pub pgo_feedback: Option<std::sync::Arc<pgo_feedback::PgoFeedback>>,
 }
 
 impl Default for EmitOptions {
@@ -81,6 +85,7 @@ impl Default for EmitOptions {
             symbol_prefix: "ibex_aot".to_owned(),
             compile_mask: None,
             trim_subsystems: false,
+            pgo_feedback: None,
         }
     }
 }
@@ -177,21 +182,30 @@ fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<Prepare
     } else {
         Vec::new()
     };
+    let active_fb = opts
+        .pgo_feedback
+        .as_deref()
+        .filter(|fb| fb.matches_hash(hash));
     let dispatch_leaves: Vec<u32> = if fast_leaves.len() <= fast_leaf::MAX_DISPATCH_FAST_LEAVES {
         fast_leaves
     } else {
-        let mut ranked: Vec<(bool, u32, u32)> = fast_leaves
+        let hot_callees = active_fb.map(pgo_feedback::PgoFeedback::hot_callees);
+        let mut ranked: Vec<(std::cmp::Reverse<u64>, bool, u32, u32)> = fast_leaves
             .into_iter()
             .map(|id| {
                 let fa = analyses[id as usize].as_ref().unwrap();
-                (!fa.is_pure_leaf, fa.meta.code_len, id)
+                let hits = hot_callees
+                    .as_ref()
+                    .and_then(|m| m.get(&id).copied())
+                    .unwrap_or(0);
+                (std::cmp::Reverse(hits), !fa.is_pure_leaf, fa.meta.code_len, id)
             })
             .collect();
         ranked.sort_unstable();
         ranked
             .into_iter()
             .take(fast_leaf::MAX_DISPATCH_FAST_LEAVES)
-            .map(|(_, _, id)| id)
+            .map(|(_, _, _, id)| id)
             .collect()
     };
     let dispatch_leaf_set: std::collections::BTreeSet<u32> = dispatch_leaves.iter().copied().collect();
@@ -433,8 +447,21 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
     };
+    let active_fb = opts
+        .pgo_feedback
+        .as_deref()
+        .filter(|fb| fb.matches_hash(prep.hash));
     for fa in prep.analyses.iter().flatten() {
-        emit::emit_function(&mut out, &prep.view, fa, prefix, &prep.inline_leaves, has_dispatch_leaves, &call_hints);
+        emit::emit_function(
+            &mut out,
+            &prep.view,
+            fa,
+            prefix,
+            &prep.inline_leaves,
+            has_dispatch_leaves,
+            &call_hints,
+            active_fb,
+        );
     }
     emit_module_footer(&mut out, ibc_bytes, prep, opts);
     Ok(out)
@@ -825,6 +852,10 @@ fn compile_aot_sharded(
         num_leaves: &prep.num_leaves,
         numeric_twins: &prep.numeric_twins,
     };
+    let active_fb = emit_opts
+        .pgo_feedback
+        .as_deref()
+        .filter(|fb| fb.matches_hash(prep.hash));
     for (si, fns) in buckets.into_iter().enumerate() {
         if fns.is_empty() {
             continue;
@@ -838,7 +869,16 @@ fn compile_aot_sharded(
             }
         }
         for fa in fns {
-            emit::emit_function(&mut sc, &prep.view, fa, prefix, &prep.inline_leaves, has_dispatch_leaves, &call_hints);
+            emit::emit_function(
+                &mut sc,
+                &prep.view,
+                fa,
+                prefix,
+                &prep.inline_leaves,
+                has_dispatch_leaves,
+                &call_hints,
+                active_fb,
+            );
         }
         let cp = dir.join(format!("shard_{si}.c"));
         let op = dir.join(format!("shard_{si}.o"));
@@ -1064,11 +1104,26 @@ pub fn compile_selective_aot_binary(
     manifest: Option<&SelectionManifest>,
     text_budget_kb: Option<u64>,
 ) -> Result<AotTextReport, String> {
-    let base_emit = EmitOptions::default();
-    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, &base_emit)?;
+    let base_emit = EmitOptions {
+        trim_subsystems: opts.optimize_size,
+        ..EmitOptions::default()
+    };
+    compile_selective_aot_binary_with_emit(ibc_bytes, output, opts, &base_emit, manifest, text_budget_kb)
+}
+
+/// Plan and compile selective AOT with custom base [`EmitOptions`] (e.g. offline PGO feedback).
+pub fn compile_selective_aot_binary_with_emit(
+    ibc_bytes: &[u8],
+    output: &Path,
+    opts: &CompileAotOptions,
+    base_emit: &EmitOptions,
+    manifest: Option<&SelectionManifest>,
+    text_budget_kb: Option<u64>,
+) -> Result<AotTextReport, String> {
+    let report = plan_selective_aot(ibc_bytes, manifest, text_budget_kb, opts, base_emit)?;
     let emit_opts = EmitOptions {
         compile_mask: Some(report.compile_mask.clone()),
-        ..base_emit
+        ..base_emit.clone()
     };
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
     Ok(report)

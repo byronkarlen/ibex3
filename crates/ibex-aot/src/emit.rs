@@ -65,6 +65,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) fast_leaves: &'a [u32],
     pub(crate) has_dispatch_leaves: bool,
     pub(crate) hints: &'a ModuleCallHints<'a>,
+    pub(crate) feedback: Option<&'a crate::pgo_feedback::PgoFeedback>,
     pub(crate) frame_backed: bool,
     pub(crate) use_ool_helpers: bool,
     pub(crate) compact_ics: bool,
@@ -178,6 +179,7 @@ impl EmitCtx<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_function(
     out: &mut String,
     view: &ModuleView<'_>,
@@ -186,6 +188,7 @@ pub fn emit_function(
     fast_leaves: &[u32],
     has_dispatch_leaves: bool,
     hints: &ModuleCallHints<'_>,
+    feedback: Option<&crate::pgo_feedback::PgoFeedback>,
 ) {
     let fn_id = fa.fn_id;
     let nregs = fa.meta.num_regs as usize;
@@ -280,7 +283,7 @@ pub fn emit_function(
         })
         .count();
     let compact_calls = compact_ics || call_count >= 5 || fa.meta.code_len > 512;
-    let cse = plan_get_by_id_cse(fa, compact_ics);
+    let cse = plan_get_by_id_cse(fa, compact_ics, feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
             out,
@@ -302,6 +305,7 @@ pub fn emit_function(
         fast_leaves,
         has_dispatch_leaves,
         hints,
+        feedback,
         frame_backed,
         use_ool_helpers,
         compact_ics,
@@ -967,7 +971,46 @@ fn emit_inst(
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 409u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if matches!(bid, 170 | 410 | 411 | 412 | 502 | 568 | 571) && argc <= 3 {
+            } else if bid == 402 && argc == 2 {
+                let b1 = base + 1;
+                let _ = writeln!(out, "    {{ uint64_t _pbr = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "      if (__builtin_expect(ibex_try_private_brand_get(vm, cage, r{base}, r{b1}, &_pbr), 1)) {{ r{dst} = _pbr; }}");
+                let _ = write!(out, "      else {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 402u, &fp->regs[{base}u], 2u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if bid == 407 && (2..=4).contains(&argc) {
+                let mut arg_init = String::new();
+                for i in 0..argc {
+                    let _ = write!(arg_init, "r{}, ", base + i);
+                }
+                let _ = writeln!(out, "    {{ uint64_t _ra[4] = {{ {arg_init}ETAG_UNDEFINED }}; uint64_t _rr = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "      if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, _ra, {argc}u, &_rr), 1)) {{ r{dst} = _rr; }}");
+                let _ = write!(out, "      else {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 407u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if bid == 503 && argc == 1 {
+                let _ = writeln!(out, "    {{ uint64_t _gpr = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "      if (__builtin_expect(ibex_try_set_generator_proto_fast(vm, cage, r{base}, fp->closure, &_gpr), 1)) {{ r{dst} = _gpr; }}");
+                let _ = write!(out, "      else {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 503u, &fp->regs[{base}u], 1u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if bid == 572 && argc == 3 {
+                let b1 = base + 1;
+                let b2 = base + 2;
+                let _ = writeln!(out, "    {{ uint64_t _aa[3] = {{ r{base}, r{b1}, r{b2} }}; uint64_t _awr = ETAG_UNDEFINED;");
+                let _ = writeln!(out, "      if (ibex_try_await_promise_pending_fast(vm, cage, _aa, 3u, &_awr)) {{ r{dst} = _awr; }}");
+                let _ = write!(out, "      else {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 572u, &fp->regs[{base}u], 3u); budget = vm->fuel_budget_left; ");
+                ctx.check_slow(out, inst_idx, pc, live_after);
+                let _ = writeln!(out, " r{dst} = _r; }} }}");
+            } else if matches!(bid, 170 | 250 | 410 | 411 | 412 | 502 | 568 | 571 | 574) && argc <= 3 {
                 let mut arg_init = String::new();
                 for i in 0..argc {
                     let _ = write!(arg_init, "r{}, ", base + i);
@@ -1014,39 +1057,41 @@ fn emit_inst(
             let _ = writeln!(out, " }} }}");
         }
         DecodedOp::Call0 { dst, callee } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[], live_in, live_after, hint);
         }
         DecodedOp::Call1 { dst, callee, a0 } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0], live_in, live_after, hint);
         }
         DecodedOp::Call2 { dst, callee, a0, a1 } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1], live_in, live_after, hint);
         }
         DecodedOp::Call3 { dst, callee, a0, a1, a2 } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), "ETAG_UNDEFINED", &[a0, a1, a2], live_in, live_after, hint);
         }
         DecodedOp::CallThis0 { dst, callee, this_r } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[], live_in, live_after, hint);
         }
         DecodedOp::CallThis1 { dst, callee, this_r, a0 } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[a0], live_in, live_after, hint);
         }
         DecodedOp::CallThis2 { dst, callee, this_r, a0, a1 } => {
-            let hint = resolve_call_hint(ctx, inst_idx, callee);
+            let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, callee);
             emit_direct_call(out, ctx, inst_idx, pc, len, dst, &format!("r{callee}"), &format!("r{this_r}"), &[a0, a1], live_in, live_after, hint);
         }
         DecodedOp::CallProp0 { dst, obj, atom, ic }
         | DecodedOp::CallProp1 { dst, obj, atom, ic, .. }
         | DecodedOp::CallProp2 { dst, obj, atom, ic, .. } => {
             let prefix = ctx.prefix;
-            let hint = ctx.view.string_entry(u32::from(atom)).filter(|se| !se.is_two_byte)
-                .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied());
+            let hint = resolve_pgo_call_hint(ctx, pc, len).or_else(|| {
+                ctx.view.string_entry(u32::from(atom)).filter(|se| !se.is_two_byte)
+                    .and_then(|se| ctx.hints.unique_fn_by_name.get(se.raw).copied())
+            });
             let mut a_buf = [0u8; 2];
             let args: &[u8] = match op {
                 DecodedOp::CallProp1 { a0, .. } => { a_buf[0] = *a0; &a_buf[..1] }
@@ -1091,9 +1136,9 @@ fn emit_inst(
             }
         }
         DecodedOp::InstanceOf { dst, lhs, rhs } => {
-            let _ = write!(out, "    {{ ");
+            let _ = write!(out, "    {{ uint32_t _ir = 0u; if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, r{lhs}, r{rhs}, &_ir), 1)) {{ r{dst} = ETAG_BOOL | _ir; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_instanceof(vm, r{lhs}, r{rhs});"), &format!("r{dst} = ETAG_BOOL | _r;"));
-            let _ = writeln!(out, " }}");
+            let _ = writeln!(out, " }} }}");
         }
         DecodedOp::In { dst, key, obj } => {
             let _ = write!(out, "    if (__builtin_expect(inline_in_dense_array(vm, cage, r{key}, r{obj}), 1)) {{ r{dst} = ETAG_TRUE; }} else {{ ");
@@ -1143,4 +1188,4 @@ fn emit_inst(
 
 #[path = "emit_call.rs"]
 mod emit_call;
-use emit_call::{emit_call, emit_direct_call, resolve_call_hint};
+use emit_call::{emit_call, emit_direct_call, resolve_call_hint_with_pgo, resolve_pgo_call_hint};

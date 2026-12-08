@@ -553,6 +553,50 @@ pub fn builtin_regexp_symbol_replace(
     Ok(Value::from_string(sp))
 }
 
+/// True when `rx` is a plain RegExp whose constructor & `RegExp[Symbol.species]` are unmodified,
+/// permitting 1-pass Latin-1 splitting without constructing a temporary sticky splitter clone.
+fn is_plain_fast_regexp_for_split(vm: &mut Vm, rx: Value) -> Option<HeapPtr32> {
+    if !is_plain_fast_regexp_replace(vm, rx) {
+        return None;
+    }
+    let re_ptr = rx.as_ptr()?;
+    let rp = vm.roots.intrinsics.regexp_proto;
+    let rctor = vm.roots.intrinsics.regexp_ctor;
+    if rp.is_null() || rctor.is_null() {
+        return None;
+    }
+    let rp_sh = unsafe { (*(vm.heap.ptr_to_raw(rp) as *const CellHeader)).extra };
+    let cd = vm.shapes.lookup(rp_sh, vm.wk.constructor)?;
+    if (cd.attrs & crate::shape::PROP_ACCESSOR) != 0
+        || crate::object::read_own_slot(vm, rp, cd.slot) != Value::from_object(rctor)
+    {
+        return None;
+    }
+    let ctor_props = unsafe { (*(vm.heap.ptr_to_raw(rctor) as *const ibex_heap::NativeFnCell)).props };
+    if !ctor_props.is_null()
+        && let Some(&a_spec) = vm.roots.atoms.by_symbol.get(&crate::collections::SYM_SPECIES)
+    {
+        let cpsh = unsafe { (*(vm.heap.ptr_to_raw(ctor_props) as *const ibex_heap::ObjectCell)).header.extra };
+        if let Some(sd) = vm.shapes.lookup(cpsh, a_spec) {
+            if (sd.attrs & crate::shape::PROP_ACCESSOR) == 0 {
+                return None;
+            }
+            let sv = crate::object::read_own_slot(vm, ctor_props, sd.slot);
+            let (getter, _) = crate::descriptor::read_accessor_pair(vm, sv);
+            if !getter.is_object() {
+                return None;
+            }
+            let gh = unsafe { *(vm.heap.ptr_to_raw(getter.as_ptr().unwrap()) as *const CellHeader) };
+            if gh.kind() != Some(CellKind::NativeFn)
+                || gh.extra != BuiltinId::ReturnThisSpecies as u32
+            {
+                return None;
+            }
+        }
+    }
+    Some(re_ptr)
+}
+
 /// ES2024 §22.2.6.13 `RegExp.prototype[Symbol.split](string, limit)`.
 pub fn builtin_regexp_symbol_split(
     vm: &mut Vm,
@@ -562,6 +606,38 @@ pub fn builtin_regexp_symbol_split(
 ) -> Result<Value, Value> {
     if !rx.is_object() {
         return Err(vm.make_type_error("RegExp.prototype[Symbol.split] requires an object"));
+    }
+    if arg_s.is_string()
+        && (arg_lim.is_undefined()
+            || arg_lim
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 && n.trunc() == n))
+        && let Some(re_ptr) = is_plain_fast_regexp_for_split(vm, rx)
+    {
+        let limit = arg_lim.as_f64().map_or(u32::MAX as usize, |n| n as u32 as usize);
+        if limit == 0 {
+            let empty = alloc_array(vm, 0, ElementsKind::PackedValues)
+                .map_err(|_| vm.make_range_error("Out of memory"))?;
+            return Ok(Value::from_object(empty));
+        }
+        let cid = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra };
+        let compiled = vm.regexps.get(cid).unwrap().clone();
+        let saved = vm.push_root(arg_s);
+        let arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let arr_root = vm.push_root(Value::from_object(arr));
+        match crate::regexp_dfa::try_fast_split_latin1(vm, saved, arr_root, &compiled, limit) {
+            Ok(true) => {
+                let out = vm.root_at(arr_root);
+                vm.pop_roots(saved);
+                return Ok(out);
+            }
+            Ok(false) => vm.pop_roots(saved),
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        }
     }
     let mut scope = vm.root_scope();
     let h_rx = scope.root(rx);

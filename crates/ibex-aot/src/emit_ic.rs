@@ -15,6 +15,7 @@
 
 use crate::analyze::{DecodedOp, FuncAnalysis, RegSet, op_use_def};
 use crate::emit::EmitCtx;
+use crate::pgo_feedback::{IcFeedbackKind, PgoFeedback};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -537,7 +538,11 @@ pub(crate) fn emit_cold_ic_helpers(out: &mut String, prefix: &str, has_dispatch_
 }
 
 /// Analyze `fa` for intra-basic-block Same-Object `GetById` Shape CSE opportunities.
-pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByIdCsePlan {
+pub(crate) fn plan_get_by_id_cse(
+    fa: &FuncAnalysis,
+    compact_ics: bool,
+    feedback: Option<&PgoFeedback>,
+) -> GetByIdCsePlan {
     let n = fa.insts.len();
     if compact_ics || n == 0 {
         return GetByIdCsePlan::empty(n);
@@ -558,16 +563,22 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
             active.clear();
         }
         match inst.op {
-            DecodedOp::GetById { dst, obj, .. } => {
-                if let Some(&cand_idx) = active.get(&obj) {
-                    candidates[cand_idx].consumers.push(idx);
-                } else if dst != obj {
-                    let cand_idx = candidates.len();
-                    candidates.push(Candidate {
-                        prod_idx: idx,
-                        consumers: Vec::new(),
-                    });
-                    active.insert(obj, cand_idx);
+            DecodedOp::GetById { dst, obj, ic, .. } => {
+                let fb_cold = matches!(
+                    feedback.and_then(|fb| fb.ic_kind(fa.fn_id, ic)),
+                    Some(IcFeedbackKind::Cold)
+                );
+                if !fb_cold {
+                    if let Some(&cand_idx) = active.get(&obj) {
+                        candidates[cand_idx].consumers.push(idx);
+                    } else if dst != obj {
+                        let cand_idx = candidates.len();
+                        candidates.push(Candidate {
+                            prod_idx: idx,
+                            consumers: Vec::new(),
+                        });
+                        active.insert(obj, cand_idx);
+                    }
                 }
                 // Writing `dst` overwrites that register; if `dst == obj`, `obj` is no longer cached.
                 active.remove(&dst);
@@ -651,14 +662,55 @@ pub(crate) fn plan_get_by_id_cse(fa: &FuncAnalysis, compact_ics: bool) -> GetByI
     }
 }
 
-/// Emit the 2-entry `PIC_OWN_INLINE` fast probe + outlined cold secondary PIC helper.
+/// Emit the PGO-specialized (or default 2-entry `PIC_OWN_INLINE`) fast probe + outlined cold helper.
 /// Expects `_o`, `_sh`, `_ic`, `_pic`, `_hit`, `_gv` to be in scope.
-fn emit_pic_get_probe(out: &mut String, prefix: &str, dst: u8, atom: u16) {
-    let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
-    let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "              }} else if (_pic->entries[1].shape_id == _sh && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _ic) {{");
-    let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
-    let _ = writeln!(out, "              }} else {{");
+fn emit_pic_get_probe(
+    out: &mut String,
+    prefix: &str,
+    dst: u8,
+    atom: u16,
+    fb_kind: Option<IcFeedbackKind>,
+) {
+    match fb_kind {
+        Some(IcFeedbackKind::MonoOwnInline) => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else {{");
+        }
+        Some(IcFeedbackKind::PolyOwnInline) => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else if (_pic->entries[1].shape_id == _sh && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _ic) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else if (_pic->entries[2].shape_id == _sh && (_pic->entries[2].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[2].slot < _ic) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[2].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else if (_pic->entries[3].shape_id == _sh && (_pic->entries[3].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[3].slot < _ic) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[3].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else {{");
+        }
+        Some(IcFeedbackKind::MonoProtoInline) => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_PROTO_INLINE && (_pic->entries[0].kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, cage + _pic->entries[0].aux_u32 + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else {{");
+        }
+        Some(IcFeedbackKind::MonoOwnOverflow) => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_OVERFLOW && _ic == _pic->entries[0].aux_u32, 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _ovf; memcpy(&_ovf, _o + 8, 4); if (__builtin_expect(_ovf != 0u, 1)) {{ uint32_t _ovl; memcpy(&_ovl, cage + _ovf + 8, 4); if (__builtin_expect(_pic->entries[0].slot < _ovl, 1)) {{ uint32_t _sv; memcpy(&_sv, cage + _ovf + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1; }} }}");
+            let _ = writeln!(out, "              }} else {{");
+        }
+        Some(IcFeedbackKind::MonoAbsent) => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_ABSENT && (_pic->entries[0].kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {{");
+            let _ = writeln!(out, "                  r{dst} = ETAG_UNDEFINED; _hit = 1;");
+            let _ = writeln!(out, "              }} else {{");
+        }
+        _ => {
+            let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[0].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else if (_pic->entries[1].shape_id == _sh && (_pic->entries[1].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[1].slot < _ic) {{");
+            let _ = writeln!(out, "                  uint32_t _sv; memcpy(&_sv, _o + 16 + (size_t)_pic->entries[1].slot * 4u, 4); r{dst} = unpack_sv(cage, _sv); _hit = 1;");
+            let _ = writeln!(out, "              }} else {{");
+        }
+    }
     let _ = writeln!(out, "                  uint64_t _ev = ETAG_UNDEFINED; int _gk = {prefix}_cold_pic_get_extra(vm, cage, _o, _sh, _ic, {atom}u, _pic, &_ev);");
     let _ = writeln!(out, "                  if (_gk == 1) {{ r{dst} = _ev; _hit = 1; }} else if (_gk == 2) {{ _gv = _ev; _hit = 2; }}");
     let _ = writeln!(out, "              }}");
@@ -679,9 +731,11 @@ pub(crate) fn emit_get_by_id(
 ) {
     let prefix = ctx.prefix;
     let post_pc = pc + len;
-    if ctx.compact_ics {
+    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    let is_cold = matches!(fb_kind, Some(IcFeedbackKind::Cold));
+    if ctx.compact_ics || is_cold {
         // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
-        if !ctx.use_ool_helpers {
+        if ctx.compact_ics && !ctx.use_ool_helpers && !is_cold {
             let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; int _gk = 0;");
             let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _hdr; memcpy(&_hdr, _o, 8); uint32_t _sh = (uint32_t)(_hdr >> 32); if (__builtin_expect(((uint32_t)_hdr & 0xffu) == CELL_OBJECT && ics[{ic}u].entries[0].shape_id == _sh && _sh != 0u && (ics[{ic}u].entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {{ uint32_t _sl = ics[{ic}u].entries[0].slot; if (__builtin_expect(_sl < (((uint32_t)_hdr >> 16) & 0xffffu), 1)) {{ uint32_t _sv; memcpy(&_sv, _o + 16u + (size_t)_sl * 4u, 4); _cr = unpack_sv(cage, _sv); _gk = 1; }} }} }}");
             let _ = writeln!(out, "      if (__builtin_expect(!_gk, 0)) {{ _gk = {prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_cr); }}");
@@ -698,6 +752,15 @@ pub(crate) fn emit_get_by_id(
         crate::dataview_opt::emit_dv_invalidate(out, &ctx.dv_plan, inst_idx);
         crate::num_opt::emit_glicm_invalidate(out, &ctx.glicm_plan, inst_idx);
         crate::ta_opt::emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
+        let mask = ctx.cse.active_slots_at[inst_idx];
+        if mask != 0 {
+            let mut m = mask;
+            while m != 0 {
+                let s = m.trailing_zeros();
+                m &= m - 1;
+                let _ = write!(out, " _cse_hdr_{s} = 0u;");
+            }
+        }
         let _ = writeln!(out, " }} r{dst} = _cr; }}");
         return;
     }
@@ -713,7 +776,7 @@ pub(crate) fn emit_get_by_id(
             let _ = writeln!(out, "          if (__builtin_expect(_kind == CELL_OBJECT, 1)) {{");
             let _ = writeln!(out, "              uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16;");
             let _ = writeln!(out, "              Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_get_probe(out, prefix, dst, atom);
+            emit_pic_get_probe(out, prefix, dst, atom, fb_kind);
             let _ = writeln!(out, "              if (__builtin_expect(_hit == 1, 1)) {{ _cse_o_{slot} = _o; _cse_hdr_{slot} = _hdr; }}");
             let _ = writeln!(out, "          }} else {{");
             let _ = writeln!(out, "              uint64_t _sv_out = ETAG_UNDEFINED;");
@@ -728,7 +791,7 @@ pub(crate) fn emit_get_by_id(
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
             let _ = writeln!(out, "          uint8_t *_o = _cse_o_{slot}; uint32_t _sh = (uint32_t)(_cse_hdr_{slot} >> 32), _ic = ((uint32_t)_cse_hdr_{slot}) >> 16;");
             let _ = writeln!(out, "          Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_get_probe(out, prefix, dst, atom);
+            emit_pic_get_probe(out, prefix, dst, atom, fb_kind);
             let _ = writeln!(out, "      }}");
         }
         None => {
@@ -738,7 +801,7 @@ pub(crate) fn emit_get_by_id(
             let _ = writeln!(out, "          if (__builtin_expect(_kind == CELL_OBJECT, 1)) {{");
             let _ = writeln!(out, "              uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16;");
             let _ = writeln!(out, "              Pic4 *_pic = &ics[{ic}u];");
-            emit_pic_get_probe(out, prefix, dst, atom);
+            emit_pic_get_probe(out, prefix, dst, atom, fb_kind);
             let _ = writeln!(out, "          }} else {{");
             let _ = writeln!(out, "              uint64_t _sv_out = ETAG_UNDEFINED;");
             let _ = writeln!(out, "              if ({prefix}_pic_get_synth_cell(vm, cage, _o, _hdr, &ics[{ic}u], &_sv_out)) {{ r{dst} = _sv_out; _hit = 1; }}");
@@ -783,7 +846,8 @@ pub(crate) fn emit_put_by_id(
     ic: u8,
     live_after: RegSet,
 ) {
-    if ctx.compact_ics {
+    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    if ctx.compact_ics || matches!(fb_kind, Some(IcFeedbackKind::Cold)) {
         let prefix = ctx.prefix;
         let _ = write!(out, "    {{ if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
         ctx.spill(out, live_after, pc);
@@ -799,12 +863,21 @@ pub(crate) fn emit_put_by_id(
     let _ = writeln!(out, "          if (__builtin_expect((_m & 0xffu) == CELL_OBJECT, 1)) {{");
     let _ = writeln!(out, "              uint32_t _sh; memcpy(&_sh, _o + 4, 4); uint32_t _ic = _m >> 16;");
     let _ = writeln!(out, "              Pic4 *_pic = &ics[{ic}u];");
-              let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
-    let _ = writeln!(out, "                  uint32_t _sv;");
-    let _ = writeln!(out, "                  if (__builtin_expect(try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{");
-    let _ = writeln!(out, "                      memcpy(_o + 16 + (size_t)_pic->entries[0].slot * 4u, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); _hit = 1;");
-    let _ = writeln!(out, "                  }}");
-    let _ = writeln!(out, "              }} else {{");
+    if matches!(fb_kind, Some(IcFeedbackKind::MonoAddInline)) {
+        let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_ADD_INLINE && (_pic->entries[0].kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu) && _pic->entries[0].slot < _ic, 1)) {{");
+        let _ = writeln!(out, "                  uint32_t _sv;");
+        let _ = writeln!(out, "                  if (__builtin_expect(try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{");
+        let _ = writeln!(out, "                      uint32_t _nsh = _pic->entries[0].aux_u32; memcpy(_o + 16 + (size_t)_pic->entries[0].slot * 4u, &_sv, 4); memcpy(_o + 4, &_nsh, 4); check_write_barrier(vm, cage, _off, _sv); _hit = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "              }} else {{");
+    } else {
+        let _ = writeln!(out, "              if (__builtin_expect(_pic->entries[0].shape_id == _sh && (_pic->entries[0].kind_epoch & 0xffu) == PIC_OWN_INLINE && _pic->entries[0].slot < _ic, 1)) {{");
+        let _ = writeln!(out, "                  uint32_t _sv;");
+        let _ = writeln!(out, "                  if (__builtin_expect(try_pack_sv_fast(vm, cage, r{val}, &_sv), 1)) {{");
+        let _ = writeln!(out, "                      memcpy(_o + 16 + (size_t)_pic->entries[0].slot * 4u, &_sv, 4); check_write_barrier(vm, cage, _off, _sv); _hit = 1;");
+        let _ = writeln!(out, "                  }}");
+        let _ = writeln!(out, "              }} else {{");
+    }
     let _ = writeln!(out, "                  _hit = {prefix}_cold_pic_put_poly(vm, cage, _off, _sh, _ic, {atom}u, _pic, r{val});");
     let _ = writeln!(out, "              }}");
     let _ = writeln!(out, "          }} else if ((_m & 0xffu) == CELL_ARRAY) {{");

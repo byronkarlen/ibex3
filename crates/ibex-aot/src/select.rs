@@ -820,7 +820,7 @@ pub(crate) fn measure_object_symbols(
 }
 
 fn is_anonymous_raw_name(raw_name: &str, fn_id: u32, entry_func: u32) -> bool {
-    raw_name == "<arrow>" || (raw_name.is_empty() && fn_id != entry_func)
+    raw_name == "<arrow>" || raw_name == "<anonymous>" || (raw_name.is_empty() && fn_id != entry_func)
 }
 
 fn normalize_fn_name(raw_name: &str, fn_id: u32, entry_func: u32) -> &str {

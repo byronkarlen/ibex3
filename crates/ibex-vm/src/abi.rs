@@ -238,13 +238,26 @@ pub struct ObjectAssignEntry {
     pub dst_slots: [u8; 8],
 }
 
+/// 16-entry shape-keyed zero-FFI `instanceof` cache (`LLP 0023`).
+pub const INSTANCEOF_CACHE_LEN: usize = 16;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct InstanceOfEntry {
+    pub rhs_props_shape: u32,
+    pub proto_epoch: u32,
+    pub proto_slot: u16,
+    pub flags: u16,
+    pub pad: u32,
+}
+
 /// Native AOT function signature compiled by `ibex-aot` and invoked via `FuncExecMeta::aot_fn`.
 ///
 /// @ref LLP 0004#settled-decisions-post-blind-panel — IbexAotFn calling convention
 pub type IbexAotFn = unsafe extern "C" fn(*mut VmState, *mut CallFrame, *mut u64) -> i32;
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 2;
+pub const IBEX_AOT_ABI_VERSION: u32 = 3;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -675,6 +688,8 @@ pub struct VmState {
     pub rest_cache: *mut ObjectRestEntry,
     /// 64-entry direct-mapped C cache for `SetGeneratorProto(503)` (`LLP 0007.023` §2.3).
     pub gen_proto_cache: *mut GenProtoEntry,
+    /// 16-entry shape-keyed zero-FFI C `instanceof` cache (`LLP 0023`).
+    pub instanceof_cache: *const InstanceOfEntry,
 }
 
 /// Raw-pointer owning wrapper around heap-allocated [`VmState`] (`LLP 0015` §4.2).
@@ -732,6 +747,7 @@ const _: () = {
     assert!(core::mem::size_of::<ObjectAssignEntry>() == 24);
     assert!(core::mem::size_of::<ObjectRestEntry>() == 32);
     assert!(core::mem::size_of::<GenProtoEntry>() == 24);
+    assert!(core::mem::size_of::<InstanceOfEntry>() == 16);
     assert!(core::mem::size_of::<CMicrotaskJob>() == 16);
     #[cfg(target_pointer_width = "64")]
     {

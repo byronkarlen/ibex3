@@ -11,7 +11,7 @@
  *   6. css-linter-postcss     — Real PostCSS AST parse + 6 lint/autofix passes + CSS stringify
  *
  * Usage:
- *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--aot] [--no-detail] [--json out.json]
+ *   node bench/real-apps.mjs [--samples 3] [--only react-dom-ssr,graphql-engine] [--bun] [--aot] [--pgo] [--no-detail] [--json out.json]
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -31,6 +31,7 @@ let samples = 3;
 let only = null;
 let runBun = false;
 let runAot = false;
+let runPgo = false;
 let showDetail = true;
 let jsonOut = null;
 
@@ -40,6 +41,7 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--only') only = new Set(String(args[++i] || '').split(',').filter(Boolean));
   else if (a === '--bun') runBun = true;
   else if (a === '--aot') runAot = true;
+  else if (a === '--pgo') { runAot = true; runPgo = true; }
   else if (a === '--no-detail') showDetail = false;
   else if (a === '--json') jsonOut = args[++i];
 }
@@ -1088,7 +1090,15 @@ for (const app of selected) {
 
   let aotMs = null;
   if (runAot) {
-    const aComp = spawnSync(IBEX3C, [compileTarget, '-o', aotPath, '--aot', '--aot-select', 'auto', '--aot-text-budget-kb', '128'], { cwd: compileCwd, encoding: 'utf8', timeout: 90000 });
+    const aotArgs = [compileTarget, '-o', aotPath, '--aot', '--aot-select', 'auto', '--aot-text-budget-kb', '128'];
+    if (runPgo) {
+      const pgoPath = join(WORK, `${app.name}.pgo`);
+      const pRun = spawnSync(IBEX3, ['--pgo-feedback', pgoPath, ibcPath], { cwd: CACHE, encoding: 'utf8', timeout: 60000 });
+      if (pRun.status === 0 && existsSync(pgoPath)) {
+        aotArgs.push('--aot-feedback', pgoPath);
+      }
+    }
+    const aComp = spawnSync(IBEX3C, aotArgs, { cwd: compileCwd, encoding: 'utf8', timeout: 90000 });
     if (aComp.status === 0) {
       const aotRuns = [];
       for (let s = 0; s < samples; s++) {

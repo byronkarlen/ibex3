@@ -365,6 +365,7 @@ pub struct CompiledRegExp {
     pub(crate) has_first_ascii_mask: bool,
     pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
     pub(crate) required_ascii_byte: Option<u8>,
+    pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
 }
 
 impl CompiledRegExp {
@@ -481,6 +482,7 @@ impl RegExpCache {
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
+            .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
             .saturating_add(128);
         let id = self.programs.len() as u32;
         self.fast_table
@@ -778,27 +780,44 @@ impl Compiler {
                     Some(mx) => {
                         let extra = mx - min_count;
                         if extra == 1 {
-                            if self.num_progress_slots >= u16::MAX as usize {
-                                self.error = Some("RegExp progress/counter slot limit exceeded".into());
-                                return;
-                            }
-                            let slot = self.num_progress_slots as u16;
-                            self.num_progress_slots += 1;
-                            let split_idx = ops.len();
-                            ops.push(Op::Split(0, 0));
-                            let body_start = ops.len();
-                            ops.push(Op::MarkProgress(slot));
-                            if let Some((lo, hi)) = cap_range {
-                                ops.push(Op::ClearCaptures(lo, hi));
-                            }
-                            self.emit(ops, inner, reverse);
-                            ops.push(Op::CheckProgress(slot));
-                            let after = ops.len();
-                            ops[split_idx] = if *greedy {
-                                Op::Split(body_start, after)
+                            let single_consuming = matches!(
+                                inner.as_ref(),
+                                Ast::Lit(_) | Ast::Class(_) | Ast::Dot | Ast::Digit(_) | Ast::Word(_) | Ast::Space(_)
+                            );
+                            if single_consuming && cap_range.is_none() {
+                                let split_idx = ops.len();
+                                ops.push(Op::Split(0, 0));
+                                let body_start = ops.len();
+                                self.emit(ops, inner, reverse);
+                                let after = ops.len();
+                                ops[split_idx] = if *greedy {
+                                    Op::Split(body_start, after)
+                                } else {
+                                    Op::Split(after, body_start)
+                                };
                             } else {
-                                Op::Split(after, body_start)
-                            };
+                                if self.num_progress_slots >= u16::MAX as usize {
+                                    self.error = Some("RegExp progress/counter slot limit exceeded".into());
+                                    return;
+                                }
+                                let slot = self.num_progress_slots as u16;
+                                self.num_progress_slots += 1;
+                                let split_idx = ops.len();
+                                ops.push(Op::Split(0, 0));
+                                let body_start = ops.len();
+                                ops.push(Op::MarkProgress(slot));
+                                if let Some((lo, hi)) = cap_range {
+                                    ops.push(Op::ClearCaptures(lo, hi));
+                                }
+                                self.emit(ops, inner, reverse);
+                                ops.push(Op::CheckProgress(slot));
+                                let after = ops.len();
+                                ops[split_idx] = if *greedy {
+                                    Op::Split(body_start, after)
+                                } else {
+                                    Op::Split(after, body_start)
+                                };
+                            }
                         } else {
                             if self.num_progress_slots + 2 > u16::MAX as usize {
                                 self.error = Some("RegExp progress/counter slot limit exceeded".into());
@@ -1072,7 +1091,7 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         &literal_prefix,
     );
 
-    Ok(CompiledRegExp {
+    let mut compiled = CompiledRegExp {
         source: source.to_string(),
         flags,
         num_captures: parser.num_captures,
@@ -1088,7 +1107,10 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         has_first_ascii_mask,
         fast_matcher,
         required_ascii_byte,
-    })
+        dfa: None,
+    };
+    compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);
+    Ok(compiled)
 }
 
 /// Promote `GreedyClass` / `GreedyDot` to zero-backtrack `Possessive*` whenever the

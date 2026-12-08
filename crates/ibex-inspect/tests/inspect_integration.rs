@@ -1341,6 +1341,7 @@ fn pass4_profiler_caps_bound_nodes_intervals_and_conserve_fuel() {
             max_intervals: 5,
             max_fuel_stacks: 2,
             max_resolved_cache: 2,
+            ..ProfilerConfig::default()
         },
     );
     vm_cap.run_module(ibc).unwrap();
@@ -1362,4 +1363,58 @@ fn pass4_profiler_caps_bound_nodes_intervals_and_conserve_fuel() {
     for line in folded.lines() {
         assert!(!line.contains('\r'));
     }
+}
+
+#[test]
+fn pgo_feedback_export_standalone_record_calls_and_ic_roundtrip() {
+    let src = r#"
+function hotLeaf(o) {
+  let s = 0;
+  for (let j = 0; j < 4; j++) s += o.a + o.b;
+  return s;
+}
+function driver() {
+  const obj = { a: 3, b: 4 };
+  let total = 0;
+  for (let i = 0; i < 30000; i++) {
+    total += hotLeaf(obj);
+  }
+  return total;
+}
+driver();
+"#;
+    let ibc = compile_named("pgo_roundtrip.js", src);
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    // Standalone `record_calls: true` with `record_cpu: false, record_fuel: false`
+    // (mirrors `ibex3 --pgo-feedback out.pgo`).
+    Profiler::attach(
+        &mut vm,
+        ProfilerConfig {
+            record_cpu: false,
+            record_fuel: false,
+            record_calls: true,
+            ..ProfilerConfig::default()
+        },
+    );
+    vm.run_module(ibc.clone()).unwrap();
+    let prof = Profiler::detach(&mut vm).unwrap();
+
+    let mut buf = Vec::new();
+    vm.write_pgo_ic_feedback(&mut buf).unwrap();
+    prof.write_pgo_call_feedback(&mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let fb = ibex_aot::parse_pgo_feedback(&text).expect("parse_pgo_feedback failed");
+    assert!(fb.matches_hash(fnv1a64(&ibc)));
+    assert!(!fb.ic_kinds.is_empty(), "expected IC entries in:\n{text}");
+    assert!(!fb.mono_calls.is_empty(), "expected call entries in:\n{text}");
+
+    let c_src = emit_c_module_with_options(
+        &ibc,
+        &EmitOptions {
+            pgo_feedback: Some(std::sync::Arc::new(fb)),
+            ..Default::default()
+        },
+    )
+    .expect("emit_c_module_with_options failed");
+    assert!(c_src.contains("ibex_aot_fn_"));
 }

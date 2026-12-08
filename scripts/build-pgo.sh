@@ -12,10 +12,12 @@
 #   ./scripts/build-pgo.sh
 #
 # Optional env vars:
-#   CC              Clang binary (default: clang)
-#   CLANG_PROFDATA  llvm-profdata matching CC (auto-detected)
-#   RUST_PROFDATA   llvm-profdata matching rustc (auto-detected from rustup sysroot)
-#   IBEX3C_BIN      Path to ibex3c AOT compiler (default: target/release/ibex3c)
+#   CC                      Clang binary (default: clang)
+#   CLANG_PROFDATA          llvm-profdata matching CC (auto-detected)
+#   RUST_PROFDATA           llvm-profdata matching rustc (auto-detected from rustup sysroot)
+#   IBEX3C_BIN              Path to ibex3c AOT compiler (default: target/release/ibex3c)
+#   IBEX_PGO_REAL_APPS      Set to 0 to skip cached real-app .ibc training (default: auto)
+#   IBEX_PGO_REAL_APPS_DIR  Directory containing cached real-app .ibc files (default: ~/.cache/ibex3-real-apps/work)
 
 set -euo pipefail
 
@@ -62,6 +64,17 @@ else
   fi
 fi
 
+REAL_APPS_DIR="${IBEX_PGO_REAL_APPS_DIR:-$HOME/.cache/ibex3-real-apps/work}"
+TRAIN_EXTRA_ARGS=()
+if [[ "${IBEX_PGO_REAL_APPS:-auto}" != "0" && -d "$REAL_APPS_DIR" ]]; then
+  shopt -s nullglob
+  REAL_APP_IBCS=("$REAL_APPS_DIR"/*.ibc)
+  shopt -u nullglob
+  if [[ ${#REAL_APP_IBCS[@]} -gt 0 ]]; then
+    TRAIN_EXTRA_ARGS+=(--real-apps --real-apps-dir "$REAL_APPS_DIR")
+  fi
+fi
+
 echo "==> ibex3 PGO Release Build Pipeline"
 echo "    target:         $RUST_HOST"
 echo "    clang:          $CLANG_BIN ($("$CLANG_BIN" --version | head -n 1))"
@@ -69,6 +82,9 @@ echo "    c-profdata:     $C_PROFDATA_BIN"
 echo "    rustc:          $(rustc --version)"
 echo "    rust-profdata:  $R_PROFDATA_BIN"
 echo "    pgo-data dir:   $PGO_DATA"
+if [[ ${#TRAIN_EXTRA_ARGS[@]} -gt 0 ]]; then
+  echo "    real-apps dir:  $REAL_APPS_DIR (${#REAL_APP_IBCS[@]} .ibc files)"
+fi
 
 # Ensure the AOT compiler (`ibex3c`) exists for compiling training workloads.
 if [[ ! -x "$IBEX3C" ]]; then
@@ -119,7 +135,8 @@ LLVM_PROFILE_FILE="$PGO_DATA/c-raw/c-%p-%m.profraw" \
   node "$ROOT/bench/pgo-train.mjs" \
     --bin "$TARGET_BIN" \
     --compiler "$IBEX3C" \
-    --cache-dir "$PGO_DATA/ibc"
+    --cache-dir "$PGO_DATA/ibc" \
+    ${TRAIN_EXTRA_ARGS[@]+"${TRAIN_EXTRA_ARGS[@]}"}
 
 shopt -s nullglob
 C_RAW_FILES=("$PGO_DATA/c-raw"/*.profraw)
@@ -139,7 +156,8 @@ LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" \
   node "$ROOT/bench/pgo-train.mjs" \
     --bin "$TARGET_BIN" \
     --compiler "$IBEX3C" \
-    --cache-dir "$PGO_DATA/ibc"
+    --cache-dir "$PGO_DATA/ibc" \
+    ${TRAIN_EXTRA_ARGS[@]+"${TRAIN_EXTRA_ARGS[@]}"}
 
 RUST_RAW_FILES=("$PGO_DATA/rust-raw"/*.profraw)
 if [[ ${#RUST_RAW_FILES[@]} -eq 0 ]]; then
@@ -152,7 +170,7 @@ echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdat
 echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
-RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-pgo-warn-missing-function" \
+RUSTFLAGS="-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0" \
   cargo build --release -p ibex-cli -p ibex-aot-rt --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 cp "$TARGET_BIN" "$OUT_BIN"
