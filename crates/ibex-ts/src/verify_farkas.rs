@@ -128,17 +128,21 @@ impl FarkasCert {
 /// Independent 20-line trusted kernel checker for `FarkasCert` (identical algorithm to
 /// `formal/IbexFormal/FarkasChecker.lean::checkFarkasCert`, zero search!).
 pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
-    if cert.multipliers.is_empty() {
+    verify_farkas_mults(&cert.hyps, &cert.goal, &cert.multipliers)
+}
+
+fn verify_farkas_mults(hyps: &[LinIneq], goal: &LinIneq, multipliers: &[(usize, u64)]) -> bool {
+    if multipliers.is_empty() {
         return false;
     }
     let mut sum_coeffs: BTreeMap<usize, i128> = BTreeMap::new();
     let mut sum_rhs: i128 = 0;
-    for &(idx, mult) in &cert.multipliers {
-        if mult == 0 || idx >= cert.hyps.len() {
+    for &(idx, mult) in multipliers {
+        if mult == 0 || idx >= hyps.len() {
             return false;
         }
         let m = mult as i128;
-        let h = &cert.hyps[idx];
+        let h = &hyps[idx];
         let Some(mr) = m.checked_mul(h.rhs).and_then(|x| sum_rhs.checked_add(x)) else {
             return false;
         };
@@ -157,7 +161,7 @@ pub fn verify_farkas_cert(cert: &FarkasCert) -> bool {
             }
         }
     }
-    sum_coeffs == cert.goal.coeffs && sum_rhs <= cert.goal.rhs
+    sum_coeffs == goal.coeffs && sum_rhs <= goal.rhs
 }
 
 /// Linear combination `sum(c_v * x_v) + constant`.
@@ -753,19 +757,32 @@ fn prove_farkas_inner(
     }
     let mut slice_vars: BTreeSet<usize> = goal.vars().collect();
     let mut hyps: Vec<LinIneq> = Vec::new();
-    for f in &store.facts {
-        let touches = f.vars().any(|fv| {
-            slice_vars.contains(&fv)
-                || (expand_dbm_hop
-                    && slice_vars.iter().any(|&gv| {
-                        gv != fv
-                            && (dbm.diff_upper(gv, fv).is_some()
-                                || dbm.diff_upper(fv, gv).is_some())
-                    }))
-        });
-        if touches {
-            slice_vars.extend(f.vars());
-            hyps.push(f.clone());
+    let mut picked_store = vec![false; store.facts.len()];
+    let slice_passes = if expand_dbm_hop { 2 } else { 1 };
+    for _ in 0..slice_passes {
+        let mut added = false;
+        for (idx, f) in store.facts.iter().enumerate() {
+            if picked_store[idx] {
+                continue;
+            }
+            let touches = f.vars().any(|fv| {
+                slice_vars.contains(&fv)
+                    || (expand_dbm_hop
+                        && slice_vars.iter().any(|&gv| {
+                            gv != fv
+                                && (dbm.diff_upper(gv, fv).is_some()
+                                    || dbm.diff_upper(fv, gv).is_some())
+                        }))
+            });
+            if touches {
+                picked_store[idx] = true;
+                slice_vars.extend(f.vars());
+                hyps.push(f.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
         }
     }
     let num_store_hyps = hyps.len();
@@ -790,8 +807,12 @@ fn prove_farkas_inner(
     hyps.truncate(if expand_dbm_hop { 180 } else { 64 });
     let m = hyps.len();
 
-    // Helper: check a candidate multiplier list and return verified `FarkasCert`.
+    // Helper: check a candidate multiplier list without cloning `hyps` on misses,
+    // and verify every returned `FarkasCert` with `verify_farkas_cert`.
     let try_cert = |mults: Vec<(usize, u64)>| -> Option<FarkasCert> {
+        if !verify_farkas_mults(&hyps, goal, &mults) {
+            return None;
+        }
         let cert = FarkasCert {
             hyps: hyps.clone(),
             goal: goal.clone(),
@@ -812,42 +833,6 @@ fn prove_farkas_inner(
         for j in (i + 1)..m {
             if let Some(cert) = try_cert(vec![(i, 1), (j, 1)]) {
                 return Some(cert);
-            }
-        }
-    }
-
-    // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
-    // Filter to hypotheses that actually touch `slice_vars` and have <= 4 vars for microsecond speed.
-    let small_cap = if expand_dbm_hop { 36 } else { 28 };
-    let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(small_cap).collect();
-    for a in 0..small.len() {
-        let i = small[a];
-        for b in (a + 1)..small.len() {
-            let j = small[b];
-            // Quick pre-filter: combined sum of i and j can cancel or match goal with one more hyp.
-            for &k in small.iter().skip(b + 1) {
-                if let Some(cert) = try_cert(vec![(i, 1), (j, 1), (k, 1)]) {
-                    return Some(cert);
-                }
-            }
-        }
-    }
-
-    // Pass 4: 2-hypothesis small positive integer multipliers (`a*H_i + b*H_j`, `a,b in 1..=4`).
-    for &i in small.iter().take(20) {
-        for &j in small.iter().take(20) {
-            if i >= j {
-                continue;
-            }
-            for ma in 1u64..=4 {
-                for mb in 1u64..=4 {
-                    if ma == 1 && mb == 1 {
-                        continue;
-                    }
-                    if let Some(cert) = try_cert(vec![(i, ma), (j, mb)]) {
-                        return Some(cert);
-                    }
-                }
             }
         }
     }
@@ -883,6 +868,190 @@ fn prove_farkas_inner(
         try_cert(mults)
     };
 
+    if expand_dbm_hop {
+        if num_store_hyps > 0 {
+            // Index strictly tight DBM diff edges `pos - neg <= rhs` (skipping vacuous closure edges
+            // where `rhs >= hi(pos) - lo(neg)`) for O(1) multi-variable substitution.
+            let is_tight = |pos_v: usize, neg_v: usize, rhs: i128| -> bool {
+                match (dbm.bounds(pos_v).1, dbm.bounds(neg_v).0) {
+                    (Some(hi), Some(lo)) => rhs < hi.saturating_sub(lo),
+                    _ => true,
+                }
+            };
+            let mut by_neg: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut by_pos: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut exact_edge: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+            for (idx, h) in hyps.iter().enumerate().skip(num_store_hyps) {
+                if h.coeffs.len() == 2 {
+                    let mut it = h.coeffs.iter();
+                    if let (Some((&v1, &c1)), Some((&v2, &c2))) = (it.next(), it.next()) {
+                        let (pos_v, neg_v) = if c1 == 1 && c2 == -1 {
+                            (v1, v2)
+                        } else if c1 == -1 && c2 == 1 {
+                            (v2, v1)
+                        } else {
+                            continue;
+                        };
+                        if is_tight(pos_v, neg_v, h.rhs) {
+                            by_neg.entry(neg_v).or_default().push((pos_v, idx));
+                            by_pos.entry(pos_v).or_default().push((neg_v, idx));
+                            exact_edge
+                                .entry((pos_v, neg_v))
+                                .and_modify(|cur| {
+                                    if h.rhs < hyps[*cur].rhs {
+                                        *cur = idx;
+                                    }
+                                })
+                                .or_insert(idx);
+                        }
+                    }
+                }
+            }
+            let try_dbm_subst = |base: &[(usize, u64)]| -> Option<FarkasCert> {
+                let mut mults: Vec<(usize, u64)> = base.to_vec();
+                let mut sum_c: BTreeMap<usize, i128> = BTreeMap::new();
+                for &(hi, m) in base {
+                    for (&v, &c) in &hyps[hi].coeffs {
+                        *sum_c.entry(v).or_insert(0) += c * (m as i128);
+                    }
+                }
+                for _ in 0..4 {
+                    let mut best: Option<(i128, usize)> = None;
+                    let negs: Vec<usize> = sum_c
+                        .iter()
+                        .filter(|&(&v, &c)| c == -1 && goal.coeffs.get(&v).copied().unwrap_or(0) == 0)
+                        .map(|(&v, _)| v)
+                        .collect();
+                    let poss: Vec<usize> = sum_c
+                        .iter()
+                        .filter(|&(&v, &c)| c == 1 && goal.coeffs.get(&v).copied().unwrap_or(0) == 0)
+                        .map(|(&v, _)| v)
+                        .collect();
+                    for &vn in &negs {
+                        for &vp in &poss {
+                            if let Some(&eidx) = exact_edge.get(&(vn, vp)) {
+                                let rhs = hyps[eidx].rhs;
+                                if best.is_none_or(|(br, _)| rhs < br) {
+                                    best = Some((rhs, eidx));
+                                }
+                            }
+                        }
+                    }
+                    let Some((_, eidx)) = best else {
+                        break;
+                    };
+                    mults.push((eidx, 1));
+                    for (&ev, &ec) in &hyps[eidx].coeffs {
+                        let e = sum_c.entry(ev).or_insert(0);
+                        *e += ec;
+                        if *e == 0 {
+                            sum_c.remove(&ev);
+                        }
+                    }
+                }
+                let rem_vars: Vec<(usize, i128)> = sum_c.iter().map(|(&v, &c)| (v, c)).collect();
+                for (v, c) in rem_vars {
+                    let cur = sum_c.get(&v).copied().unwrap_or(0);
+                    let want = goal.coeffs.get(&v).copied().unwrap_or(0);
+                    if cur != c || want == c {
+                        continue;
+                    }
+                    if c == 1 && want == 0 {
+                        if let Some(edges) = by_neg.get(&v)
+                            && let Some(&(_, eidx)) = edges
+                                .iter()
+                                .filter(|&&(u, _)| {
+                                    goal.coeffs.get(&u).copied().unwrap_or(0)
+                                        > sum_c.get(&u).copied().unwrap_or(0)
+                                })
+                                .min_by_key(|&&(_, ei)| hyps[ei].rhs)
+                        {
+                            mults.push((eidx, 1));
+                            for (&ev, &ec) in &hyps[eidx].coeffs {
+                                let e = sum_c.entry(ev).or_insert(0);
+                                *e += ec;
+                                if *e == 0 {
+                                    sum_c.remove(&ev);
+                                }
+                            }
+                        }
+                    } else if c == -1 && want == 0
+                        && let Some(edges) = by_pos.get(&v)
+                        && let Some(&(_, eidx)) = edges
+                            .iter()
+                            .filter(|&&(u, _)| {
+                                goal.coeffs.get(&u).copied().unwrap_or(0)
+                                    < sum_c.get(&u).copied().unwrap_or(0)
+                            })
+                            .min_by_key(|&&(_, ei)| hyps[ei].rhs)
+                    {
+                        mults.push((eidx, 1));
+                        for (&ev, &ec) in &hyps[eidx].coeffs {
+                            let e = sum_c.entry(ev).or_insert(0);
+                            *e += ec;
+                            if *e == 0 {
+                                sum_c.remove(&ev);
+                            }
+                        }
+                    }
+                }
+                try_slack(&mults)
+            };
+            let multi_store: Vec<usize> = (0..num_store_hyps)
+                .filter(|&i| hyps[i].coeffs.len() >= 2)
+                .take(16)
+                .collect();
+            for &fi in &multi_store {
+                if let Some(cert) = try_dbm_subst(&[(fi, 1)]) {
+                    return Some(cert);
+                }
+            }
+            for (a, &fi) in multi_store.iter().enumerate() {
+                for &fj in multi_store.iter().skip(a + 1) {
+                    if let Some(cert) = try_dbm_subst(&[(fi, 1), (fj, 1)]) {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Pass 3: 3-hypothesis unit sum (`1*H_i + 1*H_j + 1*H_k`) — covers chained cursor + bound + offset!
+    // Filter to hypotheses that actually touch `slice_vars` and have <= 4 vars for microsecond speed.
+    let small: Vec<usize> = (0..m).filter(|&i| hyps[i].coeffs.len() <= 4).take(28).collect();
+    for a in 0..small.len() {
+        let i = small[a];
+        for b in (a + 1)..small.len() {
+            let j = small[b];
+            // Quick pre-filter: combined sum of i and j can cancel or match goal with one more hyp.
+            for &k in small.iter().skip(b + 1) {
+                if let Some(cert) = try_cert(vec![(i, 1), (j, 1), (k, 1)]) {
+                    return Some(cert);
+                }
+            }
+        }
+    }
+
+    // Pass 4: 2-hypothesis small positive integer multipliers (`a*H_i + b*H_j`, `a,b in 1..=4`).
+    for &i in small.iter().take(20) {
+        for &j in small.iter().take(20) {
+            if i >= j {
+                continue;
+            }
+            for ma in 1u64..=4 {
+                for mb in 1u64..=4 {
+                    if ma == 1 && mb == 1 {
+                        continue;
+                    }
+                    if let Some(cert) = try_cert(vec![(i, ma), (j, mb)]) {
+                        return Some(cert);
+                    }
+                }
+            }
+        }
+    }
+
     // Pass 5: exact 2-hypothesis Fourier-Motzkin variable-cancelling multipliers (+ unit slack)
     // Covers fixed-stride indexing (`stride*(i - n <= -1) + (stride*n - len <= 0) + (col <= stride - 1)`).
     for a in 0..small.len() {
@@ -911,73 +1080,11 @@ fn prove_farkas_inner(
         }
     }
 
-    // Pass 6: slack elimination using DBM unit bounds on 1- or 2-hyp unit sums, plus O(|store_hyps|)
-    // greedy DBM substitution for multi-var facts (e.g. `count - n + window <= 1` + `i - count <= -1`
-    // + `j - window <= -1` + `n - len <= 0`), always verified by `verify_farkas_cert`.
+    // Pass 6: slack elimination using DBM unit bounds on 1- or 2-hyp unit sums.
     for (a, &i) in small.iter().enumerate() {
         if let Some(c) = try_slack(&[(i, 1)]) { return Some(c); }
         for &j in small.iter().skip(a + 1) {
             if let Some(c) = try_slack(&[(i, 1), (j, 1)]) { return Some(c); }
-        }
-    }
-    if expand_dbm_hop && num_store_hyps > 0 {
-        // Index tight DBM diff edges `v1 - v2 <= c` (`+1 on v1, -1 on v2`) for O(1) substitution.
-        let mut by_neg: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-        let mut by_pos: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-        for (idx, h) in hyps.iter().enumerate().skip(num_store_hyps) {
-            if h.coeffs.len() == 2 {
-                let mut it = h.coeffs.iter();
-                if let (Some((&v1, &c1)), Some((&v2, &c2))) = (it.next(), it.next()) {
-                    if c1 == 1 && c2 == -1 {
-                        by_neg.entry(v2).or_default().push((v1, idx));
-                        by_pos.entry(v1).or_default().push((v2, idx));
-                    } else if c1 == -1 && c2 == 1 {
-                        by_neg.entry(v1).or_default().push((v2, idx));
-                        by_pos.entry(v2).or_default().push((v1, idx));
-                    }
-                }
-            }
-        }
-        // For each store fact `f`: greedily replace non-goal unit vars (`+1`/`-1`) with DBM edges
-        // connecting directly to goal vars (or unit bounds via `try_slack`).
-        for fi in 0..num_store_hyps {
-            let mut mults: Vec<(usize, u64)> = vec![(fi, 1)];
-            let mut sum_c = hyps[fi].coeffs.clone();
-            let f_vars: Vec<(usize, i128)> = hyps[fi].coeffs.iter().map(|(&v, &c)| (v, c)).collect();
-            for (v, c) in f_vars {
-                let want = goal.coeffs.get(&v).copied().unwrap_or(0);
-                if want == c {
-                    continue;
-                }
-                if c == 1 && want == 0 {
-                    // Need an edge `u - v <= d` where `goal` wants `+1` on `u` (e.g. `i - count <= -1`).
-                    if let Some(edges) = by_neg.get(&v)
-                        && let Some(&(_, eidx)) = edges
-                            .iter()
-                            .find(|&&(u, _)| goal.coeffs.get(&u).copied().unwrap_or(0) > sum_c.get(&u).copied().unwrap_or(0))
-                    {
-                        mults.push((eidx, 1));
-                        for (&ev, &ec) in &hyps[eidx].coeffs {
-                            *sum_c.entry(ev).or_insert(0) += ec;
-                        }
-                    }
-                } else if c == -1 && want == 0 {
-                    // Need an edge `v - u <= d` where `goal` wants `-1` on `u` (e.g. `n - data.length <= 0`).
-                    if let Some(edges) = by_pos.get(&v)
-                        && let Some(&(_, eidx)) = edges
-                            .iter()
-                            .find(|&&(u, _)| goal.coeffs.get(&u).copied().unwrap_or(0) < sum_c.get(&u).copied().unwrap_or(0))
-                    {
-                        mults.push((eidx, 1));
-                        for (&ev, &ec) in &hyps[eidx].coeffs {
-                            *sum_c.entry(ev).or_insert(0) += ec;
-                        }
-                    }
-                }
-            }
-            if let Some(cert) = try_slack(&mults) {
-                return Some(cert);
-            }
         }
     }
 

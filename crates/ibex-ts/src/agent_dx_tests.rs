@@ -272,3 +272,129 @@ export function echoStr(s: StrSlice, out: Out<Uint8Array>): i32 {
     check_and_certify("fmt_var.ibx.ts", fmt_var, true)
         .unwrap_or_else(|e| panic!("intermediate linear capacity var must certify:\n{}", format_diagnostics_human(&e)));
 }
+
+#[test]
+fn no_requires_ranged_closure_preserves_proved_call_requires() {
+    // Regression for `h5`: a function combining `requires(...)`, a helper with `requires(...)`,
+    // and `clamp(...)` must NOT have `verify_ranged_without_requires` demote already-proved
+    // `call-requires` obligations back to `Residual`!
+    let src = r#"
+function sumClamped(counts: In<Int32Array>, n: i32): i32 {
+  requires(n >= 0 && n <= 1000 && n <= counts.length);
+  let sum: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) {
+    const v: i32 = clamp(counts[i], 0, 1000000);
+    sum = (sum + v) | 0;
+  }
+  return sum;
+}
+
+function scaleBucket(v: i32, total: i32): i32 {
+  requires(total > 0 && v >= 0 && v <= 1000000);
+  return idiv(Math.imul(v, 1000), total);
+}
+
+export function normalizeHistogram(
+  counts: In<Int32Array>,
+  outPermille: Out<Int32Array>,
+  n: i32,
+): i32 {
+  certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+  requires(n >= 0 && n <= 1000 && n <= counts.length && n <= outPermille.length);
+  const total: i32 = sumClamped(counts, n);
+  if (total <= 0) {
+    for (let i: i32 = 0; i < n; i++) {
+      outPermille[i] = 0;
+    }
+    return 0;
+  }
+  for (let i: i32 = 0; i < n; i++) {
+    const v: i32 = clamp(counts[i], 0, 1000000);
+    outPermille[i] = scaleBucket(v, total);
+  }
+  return total;
+}
+"#;
+    let cm = check_and_certify("hist_helpers.ibx.ts", src, true)
+        .unwrap_or_else(|e| panic!("helper call-requires + clamp must certify:\n{}", format_diagnostics_human(&e)));
+    assert_eq!(
+        cm.report.obligations.iter().filter(|o| o.status != crate::ObligationStatus::Proved).count(),
+        0,
+        "all obligations must stay proved: {:?}",
+        cm.report.obligations
+    );
+    // Soundness check: `normalizeHistogram` MUST still retain `unchecked_depends_on_requires = true`
+    // so `--contracts erase` keeps runtime guards live!
+    let nh = cm.module.functions.iter().find(|f| f.name == "normalizeHistogram").unwrap();
+    assert!(nh.unchecked_depends_on_requires);
+}
+
+#[test]
+fn sliding_window_three_var_farkas_and_json_fmt_exact_capacity_formula() {
+    // 1. Natural 3-variable sliding window (`const count = n - window + 1; i < count; j < window`)
+    // certifies both direct `data[i + j]` and intermediate `const idx = i + j; data[idx]` via
+    // Farkas certificates verified by `verify_farkas_cert`.
+    let sw = r#"
+export function slidingDirect(data: In<Uint8Array>, out: Out<Uint32Array>, n: i32, window: i32): i32 {
+  certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+  requires(n >= 0 && n <= data.length && out.length >= n);
+  if (window <= 0 || window > n) return 0;
+  const count: i32 = n - window + 1;
+  for (let i: i32 = 0; i < count; i++) {
+    let s: u32 = u32(0);
+    for (let j: i32 = 0; j < window; j++) {
+      s = (s + u32Wrap(data[i + j])) >>> 0;
+    }
+    out[i] = s;
+  }
+  return count;
+}
+
+export function slidingTempIdx(data: In<Uint8Array>, out: Out<Uint32Array>, n: i32, window: i32): i32 {
+  certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+  requires(n >= 0 && n <= data.length && out.length >= n);
+  if (window <= 0 || window > n) return 0;
+  const count: i32 = n - window + 1;
+  for (let i: i32 = 0; i < count; i++) {
+    let s: u32 = u32(0);
+    for (let j: i32 = 0; j < window; j++) {
+      const idx: i32 = i + j;
+      s = (s + u32Wrap(data[idx])) >>> 0;
+    }
+    out[i] = s;
+  }
+  return count;
+}
+"#;
+    let cm = check_and_certify("sliding.ibx.ts", sw, true)
+        .unwrap_or_else(|e| panic!("sliding window must certify:\n{}", format_diagnostics_human(&e)));
+    assert_eq!(
+        cm.report.obligations.iter().filter(|o| o.status != crate::ObligationStatus::Proved).count(),
+        0,
+        "all sliding-window obligations must be proved: {:?}",
+        cm.report.obligations
+    );
+
+    // 2. Undersized `jsonFmt` reports the exact worst-case byte formula (`61 + 6 * route.length`).
+    let under_fmt = r#"
+export function fmtUnder(route: StrSlice, id: i32, status: i32, ok: boolean, out: Out<Uint8Array>): i32 {
+  certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+  maxOut(out, 20 + 6 * route.length);
+  return jsonFmt(out, 0)`{"route":${route},"id":${id},"status":${status},"ok":${ok}}`;
+}
+"#;
+    let err = check_and_certify("under_fmt.ibx.ts", under_fmt, true)
+        .expect_err("undersized jsonFmt must fail");
+    let rendered = format_diagnostics_human(&err);
+    assert!(
+        rendered.contains("61 + 6 * route.length"),
+        "expected exact worst-case jsonFmt formula `61 + 6 * route.length`, got:\n{rendered}"
+    );
+
+    // 3. `--guide std/json` documents unquoted String token offsets cleanly.
+    let json_guide = format_ibex_guide(Some("std/json"), false).unwrap();
+    assert!(
+        json_guide.contains("unquoted"),
+        "std/json guide must document unquoted String start..end:\n{json_guide}"
+    );
+}

@@ -92,6 +92,13 @@ pub(crate) fn run_no_requires_ranged_closure(
                 diags,
             );
             for mut pkt in tmp_pkts {
+                // `verify_ranged_without_requires` only enforces erasable-`requires` non-forgery
+                // for `Ranged` obligations (`ranged`, `ranged-arg`, `ranged-return`, `ranged-field`,
+                // `ranged-brand`); never demote unrelated `call-requires`/`bounds`/`int-overflow`
+                // obligations that were proved under the function's real `requires(...)` contract!
+                if !pkt.kind.starts_with("ranged") {
+                    continue;
+                }
                 if let Some(ob) = obligations.iter_mut().find(|o| {
                     o.fn_name == pkt.fn_name
                         && o.kind == pkt.kind

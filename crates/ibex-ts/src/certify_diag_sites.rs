@@ -16,7 +16,50 @@ pub(crate) fn collect_direct_bounds_sites(module: &Module, func: &Function) -> V
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     collect_bounds_stmts(module, &meta, &func.body, &mut out, &mut seen);
+    if out.iter().any(|f| f.category == "format-bounds") {
+        enrich_format_bounds_findings(module, func, &meta, &mut out);
+    }
     out
+}
+
+fn is_two_var_add_sub(e: &Expr) -> bool {
+    let is_non_lit = |x: &Expr| {
+        !matches!(
+            x.kind,
+            ExprKind::LitI32(_)
+                | ExprKind::LitU32(_)
+                | ExprKind::LitI53(_)
+                | ExprKind::LitI64(_)
+                | ExprKind::LitU64(_)
+                | ExprKind::LitF64(_)
+        )
+    };
+    match &e.kind {
+        ExprKind::I53Bin {
+            op: BinOp::Add | BinOp::Sub,
+            left,
+            right,
+            ..
+        }
+        | ExprKind::Bin {
+            op: BinOp::Add | BinOp::Sub,
+            left,
+            right,
+        } => is_non_lit(left) && is_non_lit(right),
+        _ => false,
+    }
+}
+
+fn bounds_fix_hint(b: &str, i: &str, index: &Expr) -> String {
+    if is_two_var_add_sub(index) {
+        format!(
+            "Prove `0 <= {i} && {i} < {b}.length` via `requires(...)`, loop `invariant(...)`, or guard — for 3-variable sums like `a + b < len`, track a 2-variable `end` cursor (`0 <= i && i <= end && end <= {b}.length`) or guard before indexing."
+        )
+    } else {
+        format!(
+            "Prove `0 <= {i} && {i} < {b}.length` via a counted `for`, `requires(...)`, loop `invariant(...)`, or guard."
+        )
+    }
 }
 
 fn collect_bounds_stmts(
@@ -45,7 +88,7 @@ fn collect_bounds_stmts(
                         category: "bounds",
                         detail: format!("indexed write `{b}[{i}] = ...`"),
                         why: format!("Tier 1 DBM/Farkas could not statically prove `0 <= {i} < {b}.length`."),
-                        fix: format!("Prove `0 <= {i} && {i} < {b}.length` via a counted `for (let i: i32 = 0; i < n; i++)`, `requires(...)`, loop `invariant(...)`, or guard."),
+                        fix: bounds_fix_hint(&b, &i, index),
                         goal: format!("0 <= {i} && {i} < {b}.length"),
                     });
                 }
@@ -152,7 +195,7 @@ fn collect_bounds_expr(
                     category: "bounds",
                     detail: format!("indexed read `{b}[{i}]`"),
                     why: format!("Tier 1 DBM/Farkas could not statically prove `0 <= {i} < {b}.length`."),
-                    fix: format!("Prove `0 <= {i} && {i} < {b}.length` via a counted `for`, `requires(...)`, loop `invariant(...)`, or guard."),
+                    fix: bounds_fix_hint(&b, &i, index),
                     goal: format!("0 <= {i} && {i} < {b}.length"),
                 });
             }
@@ -410,6 +453,10 @@ pub(crate) fn collect_direct_trap_sites(
         }
     }
 
+    if out.iter().any(|f| f.category == "format-bounds") {
+        enrich_format_bounds_findings(module, func, &meta, &mut out);
+    }
+
     out
 }
 
@@ -435,7 +482,7 @@ fn collect_trap_stmts(
                         category: "bounds",
                         detail: format!("unchecked write `{b}[{i}] = ...`"),
                         why: format!("Could not prove `0 <= {i} < {b}.length`."),
-                        fix: format!("Prove `0 <= {i} && {i} < {b}.length` via counted `for`, `requires(...)`, `invariant(...)`, or guard."),
+                        fix: bounds_fix_hint(&b, &i, index),
                         goal: format!("0 <= {i} && {i} < {b}.length"),
                     });
                 }
@@ -616,7 +663,7 @@ fn collect_trap_expr(
                     category: "bounds",
                     detail: format!("unchecked read `{b}[{i}]`"),
                     why: format!("Could not prove `0 <= {i} < {b}.length`."),
-                    fix: format!("Prove `0 <= {i} && {i} < {b}.length` via counted `for`, `requires(...)`, `invariant(...)`, or guard."),
+                    fix: bounds_fix_hint(&b, &i, index),
                     goal: format!("0 <= {i} && {i} < {b}.length"),
                 });
             }
@@ -985,6 +1032,242 @@ fn collect_trap_expr(
         | ExprKind::ComptimeTable { .. }
         | ExprKind::FnRef(_)
         | ExprKind::ResultVal => {}
+    }
+}
+
+/// Compute exact Tier-1 worst-case byte formulas for lowered `fmt`/`jsonFmt` write sequences
+/// and attach them to `format-bounds` findings so agents never have to count static bytes by hand.
+fn enrich_format_bounds_findings(
+    module: &Module,
+    func: &Function,
+    meta: &PrettyMeta,
+    out: &mut [SiteFinding],
+) {
+    let mut by_span: BTreeMap<u32, (String, String)> = BTreeMap::new();
+    collect_fmt_formulas_stmts(module, func, meta, &func.body, &mut by_span);
+    for f in out.iter_mut() {
+        if f.category == "format-bounds"
+            && let Some((buf_s, formula)) = by_span.get(&f.span)
+        {
+            f.why.push_str(&format!(
+                " Exact worst-case bytes for this format sequence: `{formula}`."
+            ));
+            f.fix = format!(
+                "For this format sequence, require `maxOut({buf_s}, {formula})` or guard `if ({buf_s}.length < {formula}) return -1;`."
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct FmtChainAcc {
+    buf_s: String,
+    init_offset: Option<String>,
+    const_bytes: usize,
+    var_terms: Vec<String>,
+    spans: Vec<u32>,
+}
+
+fn fmt_step_cost(
+    module: &Module,
+    meta: &PrettyMeta,
+    temp_exprs: &BTreeMap<LocalId, String>,
+    kind: BufFormatKind,
+    val: &Expr,
+) -> (usize, Option<String>) {
+    let val_name = |v: &Expr| -> String {
+        if let ExprKind::Local(l) = v.kind
+            && let Some(orig) = temp_exprs.get(&l)
+        {
+            return orig.clone();
+        }
+        meta.expr(module, v)
+    };
+    match kind {
+        BufFormatKind::Bytes => match &val.kind {
+            ExprKind::BytesLit(b) => (b.len(), None),
+            _ => (0, Some(format!("{}.length", val_name(val)))),
+        },
+        BufFormatKind::I32Dec => (11, None),
+        BufFormatKind::U32Dec => (10, None),
+        BufFormatKind::F64Dec => (25, None),
+        BufFormatKind::JsonStr => match &val.kind {
+            ExprKind::BytesLit(b) => (2 + 6 * b.len(), None),
+            _ => (2, Some(format!("6 * {}.length", val_name(val)))),
+        },
+    }
+}
+
+fn branch_single_fmt_write(
+    stmts: &[Stmt],
+    cursor: LocalId,
+) -> Option<(BufFormatKind, &Expr, &Expr, u32)> {
+    if stmts.len() != 1 {
+        return None;
+    }
+    if let Stmt::Assign { local, value, .. } = &stmts[0]
+        && *local == cursor
+        && let ExprKind::BufFormatWrite {
+            kind,
+            buf,
+            offset,
+            value: fval,
+            ..
+        } = &value.kind
+        && matches!(offset.kind, ExprKind::Local(ol) if ol == cursor)
+    {
+        return Some((*kind, buf, fval, value.span));
+    }
+    None
+}
+
+fn format_chain_expr(acc: &FmtChainAcc) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(init) = &acc.init_offset
+        && init != "0"
+    {
+        parts.push(init.clone());
+    }
+    if acc.const_bytes > 0 || (parts.is_empty() && acc.var_terms.is_empty()) {
+        parts.push(acc.const_bytes.to_string());
+    }
+    parts.extend(acc.var_terms.iter().cloned());
+    parts.join(" + ")
+}
+
+fn collect_fmt_formulas_stmts(
+    module: &Module,
+    func: &Function,
+    meta: &PrettyMeta,
+    stmts: &[Stmt],
+    by_span: &mut BTreeMap<u32, (String, String)>,
+) {
+    let mut temp_exprs: BTreeMap<LocalId, String> = BTreeMap::new();
+    let mut init_offsets: BTreeMap<LocalId, String> = BTreeMap::new();
+    let mut chains: BTreeMap<LocalId, FmtChainAcc> = BTreeMap::new();
+
+    for s in stmts {
+        match s {
+            Stmt::Let { local, init, .. } => {
+                let lname = func.locals[local.0 as usize].name.as_str();
+                if lname.starts_with("__fmt_v") || lname.starts_with("__fmt_buf") {
+                    temp_exprs.insert(*local, meta.expr(module, init));
+                }
+                if lname.starts_with("__fmt_p") {
+                    let init_s = match &init.kind {
+                        ExprKind::Cast { arg, .. } => meta.expr(module, arg),
+                        _ => meta.expr(module, init),
+                    };
+                    init_offsets.insert(*local, init_s);
+                }
+            }
+            Stmt::Assign { local, value, .. } => {
+                if let ExprKind::BufFormatWrite {
+                    kind,
+                    buf,
+                    offset,
+                    value: fval,
+                    ..
+                } = &value.kind
+                    && matches!(offset.kind, ExprKind::Local(ol) if ol == *local)
+                {
+                    let buf_s = if let ExprKind::Local(bl) = buf.kind
+                        && let Some(orig) = temp_exprs.get(&bl)
+                    {
+                        orig.clone()
+                    } else {
+                        meta.expr(module, buf)
+                    };
+                    let entry = chains.entry(*local).or_insert_with(|| FmtChainAcc {
+                        buf_s,
+                        init_offset: init_offsets
+                            .get(local)
+                            .cloned()
+                            .or_else(|| Some(func.locals[local.0 as usize].name.clone())),
+                        ..Default::default()
+                    });
+                    let (cb, vt) = fmt_step_cost(module, meta, &temp_exprs, *kind, fval);
+                    entry.const_bytes += cb;
+                    if let Some(t) = vt {
+                        entry.var_terms.push(t);
+                    }
+                    entry.spans.push(value.span);
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                let mut handled = false;
+                if let [Stmt::Assign { local: cursor, .. }] = then_body.as_slice()
+                    && let Some((tk, tbuf, tval, tspan)) = branch_single_fmt_write(then_body, *cursor)
+                    && let Some((ek, _, eval, espan)) = branch_single_fmt_write(else_body, *cursor)
+                {
+                    let (tc, tv) = fmt_step_cost(module, meta, &temp_exprs, tk, tval);
+                    let (ec, ev) = fmt_step_cost(module, meta, &temp_exprs, ek, eval);
+                    if tv.is_none() && ev.is_none() {
+                        let buf_s = if let ExprKind::Local(bl) = tbuf.kind
+                            && let Some(orig) = temp_exprs.get(&bl)
+                        {
+                            orig.clone()
+                        } else {
+                            meta.expr(module, tbuf)
+                        };
+                        let entry = chains.entry(*cursor).or_insert_with(|| FmtChainAcc {
+                            buf_s,
+                            init_offset: init_offsets
+                                .get(cursor)
+                                .cloned()
+                                .or_else(|| Some(func.locals[cursor.0 as usize].name.clone())),
+                            ..Default::default()
+                        });
+                        entry.const_bytes += tc.max(ec);
+                        entry.spans.push(tspan);
+                        entry.spans.push(espan);
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    collect_fmt_formulas_stmts(module, func, meta, then_body, by_span);
+                    collect_fmt_formulas_stmts(module, func, meta, else_body, by_span);
+                }
+            }
+            Stmt::While { body, .. } => {
+                collect_fmt_formulas_stmts(module, func, meta, body, by_span);
+            }
+            Stmt::ForCounted(cf) => {
+                collect_fmt_formulas_stmts(module, func, meta, &cf.body, by_span);
+            }
+            Stmt::SwitchUnion {
+                arms,
+                default_body,
+                ..
+            } => {
+                for a in arms {
+                    collect_fmt_formulas_stmts(module, func, meta, &a.body, by_span);
+                }
+                collect_fmt_formulas_stmts(module, func, meta, default_body, by_span);
+            }
+            Stmt::SwitchInt {
+                arms,
+                default_body,
+                ..
+            } => {
+                for (_, b) in arms {
+                    collect_fmt_formulas_stmts(module, func, meta, b, by_span);
+                }
+                collect_fmt_formulas_stmts(module, func, meta, default_body, by_span);
+            }
+            _ => {}
+        }
+    }
+
+    for acc in chains.values() {
+        let formula = format_chain_expr(acc);
+        for &sp in &acc.spans {
+            by_span.insert(sp, (acc.buf_s.clone(), formula.clone()));
+        }
     }
 }
 

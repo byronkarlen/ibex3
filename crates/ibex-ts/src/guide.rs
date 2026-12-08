@@ -144,8 +144,15 @@ fn extract_preceding_doc(lines: &[&str], idx: usize) -> String {
         raw.reverse();
     }
     let joined = raw.join(" ");
-    if joined.len() > 140 {
-        format!("{}...", &joined[..137])
+    if joined.chars().count() > 260 {
+        let mut end = 0;
+        for (i, (byte_idx, _)) in joined.char_indices().enumerate() {
+            if i == 257 {
+                end = byte_idx;
+                break;
+            }
+        }
+        format!("{}...", &joined[..end])
     } else {
         joined
     }
@@ -345,7 +352,7 @@ const GUIDE_PRELUDE: &str = r#"# Ibex TS `@ibex/prelude` Compact Reference (`--g
 
 ## Pure Types (MUST use `type` specifier under `verbatimModuleSyntax`)
 - Scalars: `i32`, `u32`, `i53`, `i64`, `u64`, `f64`, `IntIndex`, `f32x4`, `i32x4`, `u8x16`
-- Buffer modes: `In<T>`, `Out<T>`, `InOut<T>` (wrappers over `TypedArray`s; `In<T>` is read-only, `Out<T>` is write-only, `InOut<T>` is read/write)
+- Buffer modes: `In<T>`, `Out<T>`, `InOut<T>` (wrappers over `TypedArray`s; `In<T>` is read-only, `Out<T>` is write-only, `InOut<T>` is read/write and accepted for `In<T>` or `Out<T>` callee params)
 - Views & values: `Value<T>`, `StrSlice`, `Bytes`, `BytesView`, `SlabView<Row>`, `StructView<Row>`, `FixedArray<T, N>`, `Brand<T, Tag>`, `Ranged<T, Lo, Hi>` / `Ranged<Lo, Hi>`
 
 ## Runtime Values & Intrinsics (import WITHOUT `type`)
