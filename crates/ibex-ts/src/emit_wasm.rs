@@ -645,10 +645,11 @@ fn stmts_use_print(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::SwitchInt { arms, default_body, .. } => {
-                if arms.iter().any(|(_, b)| stmts_use_print(b)) || stmts_use_print(default_body) {
-                    return true;
-                }
+            Stmt::SwitchInt { arms, default_body, .. }
+                if arms.iter().any(|(_, b)| stmts_use_print(b))
+                    || stmts_use_print(default_body) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -701,13 +702,12 @@ fn stmts_allocate(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::SwitchInt { scrutinee, arms, default_body, .. } => {
+            Stmt::SwitchInt { scrutinee, arms, default_body, .. }
                 if expr_allocates(scrutinee)
                     || arms.iter().any(|(_, b)| stmts_allocate(b))
-                    || stmts_allocate(default_body)
-                {
-                    return true;
-                }
+                    || stmts_allocate(default_body) =>
+            {
+                return true;
             }
             _ => {}
         }

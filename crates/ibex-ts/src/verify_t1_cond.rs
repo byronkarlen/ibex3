@@ -64,8 +64,6 @@ pub(crate) fn prove_buf_index(state: &Dbm, buf: &Expr, index: &Expr, vmap: &FnVa
     None
 }
 
-/// Evaluate linear form `x_var + off` with sound wrap-elimination lifting (`LLP 0020.005` §3.2).
-
 /// Refine DBM state by assuming boolean expression `cond == want_true`.
 pub(crate) fn refine_cond(state: &Dbm, cond: &Expr, want_true: bool, vmap: &FnVarMap) -> Dbm {
     if state.is_bottom() {

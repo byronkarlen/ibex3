@@ -415,7 +415,7 @@ pub fn link_module_path_with_entry_src(
                         sp.span,
                         format!("Imported binding `{}` uses compiler-reserved module prefix `ibxm_`", sp.local),
                         "The `ibxm_` prefix is reserved for ESM-scoped module isolation (`LLP 0020.010 §4.1`).",
-                        format!("Rename the local alias so it does not start with `ibxm_`."),
+                        "Rename the local alias so it does not start with `ibxm_`.",
                     );
                     continue;
                 }
