@@ -35,6 +35,10 @@ without JSON serialization. Everything not required by that does not exist.
   and `ArrayBuffer`s and laziness at the cursor boundary. Unblocked only if a measured wide
   or deeply nested unread-field Contract workload proves eager materialization misses budget.
 - **Browser-engine replacement on the web.** Web targets already have the browser's JS engine.
+- **Exact3 crate integration of `.ibx.ts` native C11 leaves before post-Beta reopening.** Exact 3
+  `LLP 1208.000` (`expo/exact3` `rules/DEFERRED.md`) keeps Exact 3's first-party Rust crates pure
+  Rust and defers `LLP 0020.004` §4–§6 (`js/ibex-leaf-api`, `js/ibex/src/leaves.rs`,
+  `js/ibex-search-kernel`) until after Beta and `LLP 1208` S2 under a new consumer-backed Spec.
 
 ## Process not doing
 
