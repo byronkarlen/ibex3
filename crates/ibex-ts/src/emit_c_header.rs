@@ -344,12 +344,12 @@ pub(crate) fn emit_standalone_main(
             }
         } else {
             let is_rec = recursive_fns.get(f.id.0 as usize).copied().unwrap_or(false);
-            let impl_sym = format!("ibx_impl_{}_{}", f.id.0, f.name);
+            let impl_sym = format!("ibx_impl_nf_{}_{}", f.id.0, f.name);
             let depth_arg = if is_rec { "0u, " } else { "" };
             if matches!(f.ret_ty, Ty::Void | Ty::Error) {
-                format!("{impl_sym}({depth_arg}NULL, &trap_msg)")
+                format!("{impl_sym}({depth_arg}&trap_msg)")
             } else {
-                format!("{impl_sym}({depth_arg}NULL, &res, &trap_msg)")
+                format!("{impl_sym}({depth_arg}&res, &trap_msg)")
             }
         };
         let rty = c_scalar_ty(f.ret_ty);

@@ -170,7 +170,7 @@ pub fn run_ibx_cli(args: &[OsString]) -> ExitCode {
     let mut auto_fix = false;
     let mut explicit_fix = false;
     let mut fix_dry_run = false;
-    let mut contracts_mode = ContractMode::Erase;
+    let mut contracts_mode = ContractMode::Boundary;
     let mut run_verify = false;
     let mut run_falsify = false;
     let mut run_explain = false;

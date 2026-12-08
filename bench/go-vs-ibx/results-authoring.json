@@ -1,0 +1,431 @@
+{
+  "track1": {
+    "k1-json-scan-fmt": {
+      "ibx": {
+        "conversation_id": "79845abf-de36-4d34-a3a1-83e459172489",
+        "wall_sec": 326.0,
+        "turns": 10,
+        "input_uncached": 73371,
+        "input_cached": 318364,
+        "input_total": 391735,
+        "output_tokens": 28221,
+        "billable_new_tokens": 101592,
+        "total_tokens": 419956,
+        "compile_test_cmds": 3,
+        "doc_query_cmds": 7,
+        "leaks": [],
+        "loc": 203
+      },
+      "go": {
+        "conversation_id": "b4c7e06f-a700-48f3-ab11-e0fcdec3ce62",
+        "wall_sec": 478.0,
+        "turns": 13,
+        "input_uncached": 76279,
+        "input_cached": 441994,
+        "input_total": 518273,
+        "output_tokens": 47509,
+        "billable_new_tokens": 123788,
+        "total_tokens": 565782,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 531
+      }
+    },
+    "k2-frame-sha256": {
+      "ibx": {
+        "conversation_id": "bdc678dc-bdd4-4f07-ae73-c04b512ff5fc",
+        "wall_sec": 277.0,
+        "turns": 15,
+        "input_uncached": 72342,
+        "input_cached": 546316,
+        "input_total": 618658,
+        "output_tokens": 25795,
+        "billable_new_tokens": 98137,
+        "total_tokens": 644453,
+        "compile_test_cmds": 7,
+        "doc_query_cmds": 6,
+        "leaks": [],
+        "loc": 67
+      },
+      "go": {
+        "conversation_id": "1934b64f-64b6-4f23-ba77-b4f109263ecd",
+        "wall_sec": 224.0,
+        "turns": 12,
+        "input_uncached": 36295,
+        "input_cached": 150365,
+        "input_total": 186660,
+        "output_tokens": 10841,
+        "billable_new_tokens": 47136,
+        "total_tokens": 197501,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 35
+      }
+    },
+    "k3-physics-aos": {
+      "ibx": {
+        "conversation_id": "ef93c67d-f52f-4998-9ed0-642251f5e789",
+        "wall_sec": 136.0,
+        "turns": 11,
+        "input_uncached": 38753,
+        "input_cached": 192527,
+        "input_total": 231280,
+        "output_tokens": 11648,
+        "billable_new_tokens": 50401,
+        "total_tokens": 242928,
+        "compile_test_cmds": 2,
+        "doc_query_cmds": 4,
+        "leaks": [],
+        "loc": 75
+      },
+      "go": {
+        "conversation_id": "352ca6f5-b649-4e5f-a6ac-24a7f5f7df74",
+        "wall_sec": 333.0,
+        "turns": 19,
+        "input_uncached": 75639,
+        "input_cached": 644873,
+        "input_total": 720512,
+        "output_tokens": 31800,
+        "billable_new_tokens": 107439,
+        "total_tokens": 752312,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 46
+      }
+    },
+    "k4-dfa-router": {
+      "ibx": {
+        "conversation_id": "947ac6bb-ab2f-4408-b535-8c4bd6cc82cd",
+        "wall_sec": 332.0,
+        "turns": 11,
+        "input_uncached": 57977,
+        "input_cached": 317186,
+        "input_total": 375163,
+        "output_tokens": 24802,
+        "billable_new_tokens": 82779,
+        "total_tokens": 399965,
+        "compile_test_cmds": 3,
+        "doc_query_cmds": 6,
+        "leaks": [],
+        "loc": 172
+      },
+      "go": {
+        "conversation_id": "e0ff4e65-d883-4e11-8e00-006203ddfd46",
+        "wall_sec": 399.0,
+        "turns": 20,
+        "input_uncached": 72470,
+        "input_cached": 558374,
+        "input_total": 630844,
+        "output_tokens": 31702,
+        "billable_new_tokens": 104172,
+        "total_tokens": 662546,
+        "compile_test_cmds": 8,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 120
+      }
+    },
+    "k5-pool-map-churn": {
+      "ibx": {
+        "conversation_id": "18979547-a94c-42cd-9e3f-453e34d01f76",
+        "wall_sec": 356.0,
+        "turns": 15,
+        "input_uncached": 64303,
+        "input_cached": 519730,
+        "input_total": 584033,
+        "output_tokens": 22598,
+        "billable_new_tokens": 86901,
+        "total_tokens": 606631,
+        "compile_test_cmds": 4,
+        "doc_query_cmds": 7,
+        "leaks": [],
+        "loc": 115
+      },
+      "go": {
+        "conversation_id": "fd07ed6c-f96f-485a-b8ee-b17a1c6c8353",
+        "wall_sec": 201.0,
+        "turns": 14,
+        "input_uncached": 45249,
+        "input_cached": 245985,
+        "input_total": 291234,
+        "output_tokens": 20324,
+        "billable_new_tokens": 65573,
+        "total_tokens": 311558,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 92
+      },
+      "go-tuned": {
+        "conversation_id": "510bed89-cccd-4127-bd8b-ca0583b1cd16",
+        "wall_sec": 1358.0,
+        "turns": 47,
+        "input_uncached": 266470,
+        "input_cached": 4760610,
+        "input_total": 5027080,
+        "output_tokens": 117950,
+        "billable_new_tokens": 384420,
+        "total_tokens": 5145030,
+        "compile_test_cmds": 21,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 164
+      }
+    },
+    "k6-stencil-dsp": {
+      "ibx": {
+        "conversation_id": "c7e71fd3-7936-45db-a75a-1f0c12f67539",
+        "wall_sec": 636.0,
+        "turns": 23,
+        "input_uncached": 119834,
+        "input_cached": 1310246,
+        "input_total": 1430080,
+        "output_tokens": 38496,
+        "billable_new_tokens": 158330,
+        "total_tokens": 1468576,
+        "compile_test_cmds": 7,
+        "doc_query_cmds": 7,
+        "leaks": [],
+        "loc": 164
+      },
+      "go": {
+        "conversation_id": "8e2df5f6-ee7f-4f72-8480-63efcabe41bd",
+        "wall_sec": 770.0,
+        "turns": 32,
+        "input_uncached": 120304,
+        "input_cached": 1723092,
+        "input_total": 1843396,
+        "output_tokens": 50158,
+        "billable_new_tokens": 170462,
+        "total_tokens": 1893554,
+        "compile_test_cmds": 26,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 110
+      }
+    }
+  },
+  "track2": {
+    "a1-logpipe": {
+      "go": {
+        "conversation_id": "a791069e-c613-4960-bf05-9bbd059c6048",
+        "wall_sec": 1166.0,
+        "turns": 25,
+        "input_uncached": 282677,
+        "input_cached": 2338651,
+        "input_total": 2621328,
+        "output_tokens": 151327,
+        "billable_new_tokens": 434004,
+        "total_tokens": 2772655,
+        "compile_test_cmds": 8,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 596,
+        "loc_by_file": {
+          "main.go": 596
+        }
+      },
+      "pure-ts": {
+        "conversation_id": "97b2d41f-04d6-4c85-8f92-ee2e7762f5b2",
+        "wall_sec": 767.0,
+        "turns": 33,
+        "input_uncached": 122706,
+        "input_cached": 1391104,
+        "input_total": 1513810,
+        "output_tokens": 63912,
+        "billable_new_tokens": 186618,
+        "total_tokens": 1577722,
+        "compile_test_cmds": 11,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 173,
+        "loc_by_file": {
+          "app.ts": 173
+        }
+      },
+      "hybrid": {
+        "conversation_id": "9e014ce8-f3e5-471c-b6c0-90ac5bfe7874",
+        "wall_sec": 797.0,
+        "turns": 31,
+        "input_uncached": 126678,
+        "input_cached": 1785256,
+        "input_total": 1911934,
+        "output_tokens": 58493,
+        "billable_new_tokens": 185171,
+        "total_tokens": 1970427,
+        "compile_test_cmds": 13,
+        "doc_query_cmds": 4,
+        "leaks": [],
+        "loc": 777,
+        "loc_by_file": {
+          "kernel.ibx.ts": 458,
+          "app.ts": 108,
+          "build.rs": 68,
+          "src/main.rs": 143
+        }
+      }
+    },
+    "a2-edge-router": {
+      "go": {
+        "conversation_id": "2889b68c-5d44-42d2-a2fc-4556936a5aff",
+        "wall_sec": 369.0,
+        "turns": 11,
+        "input_uncached": 90732,
+        "input_cached": 197522,
+        "input_total": 288254,
+        "output_tokens": 32664,
+        "billable_new_tokens": 123396,
+        "total_tokens": 320918,
+        "compile_test_cmds": 3,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 337,
+        "loc_by_file": {
+          "main.go": 337
+        }
+      },
+      "hybrid": {
+        "conversation_id": "e247b19f-d564-4c83-915f-56f802a4e77a",
+        "wall_sec": 527.0,
+        "turns": 21,
+        "input_uncached": 97883,
+        "input_cached": 1063966,
+        "input_total": 1161849,
+        "output_tokens": 54692,
+        "billable_new_tokens": 152575,
+        "total_tokens": 1216541,
+        "compile_test_cmds": 8,
+        "doc_query_cmds": 4,
+        "leaks": [],
+        "loc": 1144,
+        "loc_by_file": {
+          "kernel.ibx.ts": 342,
+          "app.ts": 32,
+          "build.rs": 68,
+          "src/main.rs": 702
+        }
+      }
+    },
+    "a3-simtick": {
+      "go": {
+        "conversation_id": "00a45951-d3b8-44fd-9960-a031d13f1c12",
+        "wall_sec": 476.0,
+        "turns": 19,
+        "input_uncached": 78673,
+        "input_cached": 644060,
+        "input_total": 722733,
+        "output_tokens": 43155,
+        "billable_new_tokens": 121828,
+        "total_tokens": 765888,
+        "compile_test_cmds": 6,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 271,
+        "loc_by_file": {
+          "main.go": 271
+        }
+      },
+      "pure-ts": {
+        "conversation_id": "781a40ed-9b15-442b-9cd0-e4ab1098f36b",
+        "wall_sec": 367.0,
+        "turns": 20,
+        "input_uncached": 102368,
+        "input_cached": 520754,
+        "input_total": 623122,
+        "output_tokens": 35063,
+        "billable_new_tokens": 137431,
+        "total_tokens": 658185,
+        "compile_test_cmds": 4,
+        "doc_query_cmds": 1,
+        "leaks": [],
+        "loc": 203,
+        "loc_by_file": {
+          "app.ts": 203
+        }
+      },
+      "hybrid": {
+        "conversation_id": "c20c7bf8-8f57-433f-abc8-60c6c0207b26",
+        "wall_sec": 527.0,
+        "turns": 22,
+        "input_uncached": 121205,
+        "input_cached": 1421275,
+        "input_total": 1542480,
+        "output_tokens": 42294,
+        "billable_new_tokens": 163499,
+        "total_tokens": 1584774,
+        "compile_test_cmds": 10,
+        "doc_query_cmds": 6,
+        "leaks": [],
+        "loc": 381,
+        "loc_by_file": {
+          "kernel.ibx.ts": 102,
+          "app.ts": 20,
+          "build.rs": 68,
+          "src/main.rs": 191
+        }
+      }
+    },
+    "a4-fastindex": {
+      "go": {
+        "conversation_id": "519904f3-4250-4d3c-b51b-7fc5dc5e8bc0",
+        "wall_sec": 294.0,
+        "turns": 12,
+        "input_uncached": 54946,
+        "input_cached": 287615,
+        "input_total": 342561,
+        "output_tokens": 32237,
+        "billable_new_tokens": 87183,
+        "total_tokens": 374798,
+        "compile_test_cmds": 4,
+        "doc_query_cmds": 0,
+        "leaks": [],
+        "loc": 475,
+        "loc_by_file": {
+          "main.go": 475
+        }
+      },
+      "pure-ts": {
+        "conversation_id": "808de158-4eec-4cff-b88f-46db3ca4be3d",
+        "wall_sec": 603.0,
+        "turns": 32,
+        "input_uncached": 102877,
+        "input_cached": 1199310,
+        "input_total": 1302187,
+        "output_tokens": 47559,
+        "billable_new_tokens": 150436,
+        "total_tokens": 1349746,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 1,
+        "leaks": [],
+        "loc": 277,
+        "loc_by_file": {
+          "app.ts": 277
+        }
+      },
+      "hybrid": {
+        "conversation_id": "1c5ecce1-11bd-4bc2-9170-c1cb4b350536",
+        "wall_sec": 532.0,
+        "turns": 19,
+        "input_uncached": 95977,
+        "input_cached": 878029,
+        "input_total": 974006,
+        "output_tokens": 49782,
+        "billable_new_tokens": 145759,
+        "total_tokens": 1023788,
+        "compile_test_cmds": 5,
+        "doc_query_cmds": 3,
+        "leaks": [],
+        "loc": 645,
+        "loc_by_file": {
+          "kernel.ibx.ts": 208,
+          "app.ts": 161,
+          "build.rs": 74,
+          "src/main.rs": 202
+        }
+      }
+    }
+  }
+}

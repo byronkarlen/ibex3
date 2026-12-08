@@ -244,7 +244,13 @@ fn v015_std_crypto_and_dfa_certify_and_nist_rfc_7arm_parity() {
         let checked = check_and_certify(name, src, true).unwrap_or_else(|e| {
             panic!("Embedded stdlib `{name}` failed certification:\n{}", format_diagnostics_human(&e));
         });
-        let js = emit_js(&checked.module, &JsEmitOptions::default());
+        let js = emit_js(
+            &checked.module,
+            &JsEmitOptions {
+                contracts: ContractMode::Erase,
+                ..Default::default()
+            },
+        );
         assert!(
             !js.contains("BigInt(") && !js.contains("BigUint64Array"),
             "Zero-GC stdlib `{name}` must not emit BigInt in JS:\n{js}"

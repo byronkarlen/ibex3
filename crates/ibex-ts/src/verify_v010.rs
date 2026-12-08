@@ -983,7 +983,8 @@ fn reset_runtime_unchecked_expr(e: &mut Expr) {
         | ExprKind::ConstTable(_)
         | ExprKind::ComptimeTable { .. }
         | ExprKind::ResultVal
-        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
+        | ExprKind::FnRef(_)
+        | ExprKind::Closure { .. } => {}
     }
 }
 
@@ -1048,6 +1049,7 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
             if let Some(s) = summaries.get_mut(callee.0 as usize) {
                 s.call_count += 1;
                 s.all_callers_proved_requires = false;
+                s.all_callers_proved_requires_boundary = false;
             }
             for a in args {
                 taint_callees_in_expr(a, summaries);
@@ -1124,9 +1126,28 @@ pub(crate) fn taint_callees_in_expr(e: &Expr, summaries: &mut [FnSummary]) {
         | ExprKind::Global(_)
         | ExprKind::BytesLit(_)
         | ExprKind::ConstTable(_)
-        | ExprKind::ComptimeTable { .. }
-        | ExprKind::ResultVal
-        | ExprKind::FnRef(_) | ExprKind::Closure { .. } => {}
+        | ExprKind::ResultVal => {}
+        ExprKind::ComptimeTable { fill_fn, .. } => {
+            if let Some(s) = summaries.get_mut(fill_fn.0 as usize) {
+                s.all_callers_proved_requires = false;
+                s.all_callers_proved_requires_boundary = false;
+            }
+        }
+        ExprKind::FnRef(id) => {
+            if let Some(s) = summaries.get_mut(id.0 as usize) {
+                s.all_callers_proved_requires = false;
+                s.all_callers_proved_requires_boundary = false;
+            }
+        }
+        ExprKind::Closure { fn_id, captures } => {
+            if let Some(s) = summaries.get_mut(fn_id.0 as usize) {
+                s.all_callers_proved_requires = false;
+                s.all_callers_proved_requires_boundary = false;
+            }
+            for c in captures {
+                taint_callees_in_expr(c, summaries);
+            }
+        }
     }
 }
 

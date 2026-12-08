@@ -1,0 +1,1560 @@
+{
+  "meta": {
+    "date": "2026-12-08",
+    "host": "Apple Silicon macOS (darwin/arm64)",
+    "toolchains": {
+      "go": "go1.27.1 darwin/arm64",
+      "rustc": "rustc 1.99.1",
+      "clang": "Apple clang 21.0.0",
+      "ibex3_commit": "5a5328d"
+    },
+    "hybrid_dev_incr_ms": {
+      "a1_kernel_ibx_ts": 1634.7,
+      "a1_app_ts": 1638.9,
+      "a1_src_main_rs": 1705.5
+    },
+    "a1_pre_smoke_typo_authoring": {
+      "go": {
+        "wall_sec": 126,
+        "turns": 4,
+        "input_uncached": 27957,
+        "output_tokens": 18182,
+        "total_tokens": 65903
+      },
+      "pure-ts": {
+        "wall_sec": 116,
+        "turns": 3,
+        "input_uncached": 19929,
+        "output_tokens": 11874,
+        "total_tokens": 45867
+      }
+    }
+  },
+  "track1": {
+    "meta": {
+      "date": "2026-12-08T16:30:25.350Z",
+      "arch": "arm64"
+    },
+    "kernels": {
+      "k1-json-scan-fmt": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 6.7023,
+            "p50_us": 6643,
+            "p99_us": 8044,
+            "max_us": 8044,
+            "wall_ms": 271.676459,
+            "rss_kib": 8384,
+            "cold_wall_ms": 22.52,
+            "binary_bytes": 34824,
+            "ibx_verify_emit_ms": 209.5,
+            "clang_o3_ms": 170.9,
+            "compile_total_ms": 380.4,
+            "compile_o1_total_ms": 356.5
+          },
+          "ibx-boundary": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 5.9291,
+            "p50_us": 5841,
+            "p99_us": 6553,
+            "max_us": 6553,
+            "wall_ms": 270.040084,
+            "rss_kib": 8384,
+            "cold_wall_ms": 20.23,
+            "binary_bytes": 34792,
+            "ibx_verify_emit_ms": 219.9,
+            "clang_o3_ms": 149.3,
+            "compile_total_ms": 369.1
+          },
+          "go": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 3.4236,
+            "p50_us": 3222.58,
+            "p99_us": 4220.88,
+            "max_us": 4220.88,
+            "wall_ms": 232.982416,
+            "rss_kib": 15232,
+            "cold_wall_ms": 16.19,
+            "binary_bytes": 2482258,
+            "compile_clean_ms": 1511.9,
+            "compile_cached_ms": 92.7
+          },
+          "go-stdlib": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 38.0204,
+            "p50_us": 37979.38,
+            "p99_us": 38361.83,
+            "max_us": 38361.83,
+            "wall_ms": 862.66725,
+            "rss_kib": 30720,
+            "cold_wall_ms": 52.98,
+            "binary_bytes": 3785378,
+            "compile_clean_ms": 1650.8,
+            "compile_cached_ms": 108.3
+          }
+        }
+      },
+      "k2-frame-sha256": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 11.2597,
+            "p50_us": 11264,
+            "p99_us": 11339,
+            "max_us": 11339,
+            "wall_ms": 322.137833,
+            "rss_kib": 7920,
+            "cold_wall_ms": 15.92,
+            "binary_bytes": 51048,
+            "ibx_verify_emit_ms": 52.3,
+            "clang_o3_ms": 177,
+            "compile_total_ms": 229.3,
+            "compile_o1_total_ms": 278.4
+          },
+          "ibx-boundary": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 11.3974,
+            "p50_us": 11266,
+            "p99_us": 12264,
+            "max_us": 12264,
+            "wall_ms": 348.841709,
+            "rss_kib": 7952,
+            "cold_wall_ms": 15.87,
+            "binary_bytes": 51080,
+            "ibx_verify_emit_ms": 46,
+            "clang_o3_ms": 175.1,
+            "compile_total_ms": 221.1
+          },
+          "go": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 2.8842,
+            "p50_us": 2791.04,
+            "p99_us": 3740,
+            "max_us": 3740,
+            "wall_ms": 209.990625,
+            "rss_kib": 11376,
+            "cold_wall_ms": 9.13,
+            "binary_bytes": 2770114,
+            "compile_clean_ms": 1504,
+            "compile_cached_ms": 99.4
+          }
+        }
+      },
+      "k3-physics-aos": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "1201307.786",
+            "mean_ms": 9.9762,
+            "p50_us": 9937,
+            "p99_us": 10338,
+            "max_us": 10338,
+            "wall_ms": 321.896208,
+            "rss_kib": 2480,
+            "cold_wall_ms": 13.31,
+            "binary_bytes": 34216,
+            "ibx_verify_emit_ms": 1612.5,
+            "clang_o3_ms": 93.1,
+            "compile_total_ms": 1705.6,
+            "compile_o1_total_ms": 1696.2
+          },
+          "ibx-boundary": {
+            "checksum": "1201307.786",
+            "mean_ms": 9.4979,
+            "p50_us": 9427,
+            "p99_us": 9966,
+            "max_us": 9966,
+            "wall_ms": 305.096042,
+            "rss_kib": 2496,
+            "cold_wall_ms": 12.76,
+            "binary_bytes": 34216,
+            "ibx_verify_emit_ms": 1596.9,
+            "clang_o3_ms": 86,
+            "compile_total_ms": 1682.9
+          },
+          "go": {
+            "checksum": "1201307.786",
+            "mean_ms": 5.0134,
+            "p50_us": 5011.08,
+            "p99_us": 5077.33,
+            "max_us": 5077.33,
+            "wall_ms": 219.129,
+            "rss_kib": 5152,
+            "cold_wall_ms": 8.96,
+            "binary_bytes": 2465762,
+            "compile_clean_ms": 1356.9,
+            "compile_cached_ms": 87.3
+          }
+        }
+      },
+      "k4-dfa-router": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 6.8819,
+            "p50_us": 6831,
+            "p99_us": 7237,
+            "max_us": 7237,
+            "wall_ms": 268.673333,
+            "rss_kib": 13120,
+            "cold_wall_ms": 18.03,
+            "binary_bytes": 67464,
+            "ibx_verify_emit_ms": 37.4,
+            "clang_o3_ms": 95.2,
+            "compile_total_ms": 132.5,
+            "compile_o1_total_ms": 127.2
+          },
+          "ibx-boundary": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 6.0071,
+            "p50_us": 5945,
+            "p99_us": 6517,
+            "max_us": 6517,
+            "wall_ms": 248.939208,
+            "rss_kib": 13104,
+            "cold_wall_ms": 17.85,
+            "binary_bytes": 67384,
+            "ibx_verify_emit_ms": 34.5,
+            "clang_o3_ms": 97.7,
+            "compile_total_ms": 132.2
+          },
+          "go": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 5.1775,
+            "p50_us": 4945.38,
+            "p99_us": 6540.75,
+            "max_us": 6540.75,
+            "wall_ms": 262.099708,
+            "rss_kib": 16448,
+            "cold_wall_ms": 13.11,
+            "binary_bytes": 2465570,
+            "compile_clean_ms": 1652.8,
+            "compile_cached_ms": 89.8
+          },
+          "go-stdlib": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 45.4746,
+            "p50_us": 45255.17,
+            "p99_us": 46574.29,
+            "max_us": 46574.29,
+            "wall_ms": 966.388292,
+            "rss_kib": 16848,
+            "cold_wall_ms": 53.66,
+            "binary_bytes": 2870290,
+            "compile_clean_ms": 1470.3,
+            "compile_cached_ms": 96.7
+          }
+        }
+      },
+      "k5-pool-map-churn": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 7.7802,
+            "p50_us": 151,
+            "p99_us": 190,
+            "max_us": 195,
+            "wall_ms": 171.504291,
+            "rss_kib": 7856,
+            "cold_wall_ms": 11.94,
+            "binary_bytes": 35064,
+            "ibx_verify_emit_ms": 48.4,
+            "clang_o3_ms": 161.8,
+            "compile_total_ms": 210.2,
+            "compile_o1_total_ms": 197.5
+          },
+          "ibx-boundary": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 7.6082,
+            "p50_us": 147,
+            "p99_us": 184,
+            "max_us": 188,
+            "wall_ms": 191.375291,
+            "rss_kib": 7856,
+            "cold_wall_ms": 11.55,
+            "binary_bytes": 35128,
+            "ibx_verify_emit_ms": 45.7,
+            "clang_o3_ms": 160,
+            "compile_total_ms": 205.8
+          },
+          "go": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 12.6396,
+            "p50_us": 147.04,
+            "p99_us": 2061,
+            "max_us": 2782.75,
+            "wall_ms": 240.06125,
+            "rss_kib": 13360,
+            "cold_wall_ms": 14.56,
+            "binary_bytes": 2482274,
+            "compile_clean_ms": 1397.6,
+            "compile_cached_ms": 118.6
+          },
+          "go-tuned": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 2.9198,
+            "p50_us": 57.46,
+            "p99_us": 76.08,
+            "max_us": 78.92,
+            "wall_ms": 151.3365,
+            "rss_kib": 12336,
+            "cold_wall_ms": 9.99,
+            "binary_bytes": 2465394,
+            "compile_clean_ms": 1502.4,
+            "compile_cached_ms": 94.2
+          }
+        }
+      },
+      "k6-stencil-dsp": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 10.3825,
+            "p50_us": 10384,
+            "p99_us": 10474,
+            "max_us": 10474,
+            "wall_ms": 309.000125,
+            "rss_kib": 8384,
+            "cold_wall_ms": 14.82,
+            "binary_bytes": 34440,
+            "ibx_verify_emit_ms": 35.3,
+            "clang_o3_ms": 131.4,
+            "compile_total_ms": 166.7,
+            "compile_o1_total_ms": 147.4
+          },
+          "ibx-boundary": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 7.0643,
+            "p50_us": 6975,
+            "p99_us": 7978,
+            "max_us": 7978,
+            "wall_ms": 265.388375,
+            "rss_kib": 8384,
+            "cold_wall_ms": 11.04,
+            "binary_bytes": 34440,
+            "ibx_verify_emit_ms": 35,
+            "clang_o3_ms": 133.4,
+            "compile_total_ms": 168.4
+          },
+          "go": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 7.6276,
+            "p50_us": 7496.08,
+            "p99_us": 8815.92,
+            "max_us": 8815.92,
+            "wall_ms": 301.755791,
+            "rss_kib": 11680,
+            "cold_wall_ms": 12.58,
+            "binary_bytes": 2482466,
+            "compile_clean_ms": 1414.8,
+            "compile_cached_ms": 88.8
+          }
+        }
+      }
+    }
+  },
+  "track2": {
+    "meta": {
+      "date": "2026-12-08T16:36:42.302Z",
+      "arch": "arm64"
+    },
+    "apps": {
+      "a1-logpipe": {
+        "input_lines": 200000,
+        "input_bytes": 16350147,
+        "arms": {
+          "go": {
+            "checksum": "200000:49964:13186:239a8be8",
+            "wall_ms": {
+              "mean": 22.46,
+              "p50": 21.65,
+              "p99": 27.64,
+              "max": 27.64
+            },
+            "exec_ms": {
+              "mean": 18.43,
+              "p50": 17.93,
+              "p99": 22.01,
+              "max": 22.01
+            },
+            "cold_wall_ms": 21.62,
+            "rss_kib": 5632,
+            "mb_per_sec": 846.1,
+            "build": {
+              "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a1/a1-logpipe-go",
+              "binary_bytes": 3835026,
+              "compile_clean_ms": 1798.6,
+              "compile_incr_ms": 135.4
+            }
+          },
+          "pure-ts-interp": {
+            "checksum": "200000:49964:13186:239a8be8",
+            "wall_ms": {
+              "mean": 115.58,
+              "p50": 115.5,
+              "p99": 116.14,
+              "max": 116.14
+            },
+            "exec_ms": {
+              "mean": 107.1,
+              "p50": 106.94,
+              "p99": 107.67,
+              "max": 107.67
+            },
+            "cold_wall_ms": 114.62,
+            "rss_kib": 105056,
+            "mb_per_sec": 145.6,
+            "build": {
+              "src_bytes": 4808,
+              "ibex_runtime_bytes": 6760464,
+              "compile_ms": 0
+            }
+          },
+          "pure-ts-aot": {
+            "checksum": "200000:49964:13186:239a8be8",
+            "wall_ms": {
+              "mean": 106.81,
+              "p50": 106.73,
+              "p99": 107.67,
+              "max": 107.67
+            },
+            "exec_ms": {
+              "mean": 99.77,
+              "p50": 99.68,
+              "p99": 100.64,
+              "max": 100.64
+            },
+            "cold_wall_ms": 106.03,
+            "rss_kib": 102512,
+            "mb_per_sec": 156.3,
+            "build": {
+              "binary_bytes": 3972952,
+              "compile_clean_ms": 1876.9
+            }
+          },
+          "hybrid-interp": {
+            "checksum": "200000:49964:13186:239a8be8",
+            "wall_ms": {
+              "mean": 29.94,
+              "p50": 29.73,
+              "p99": 31.93,
+              "max": 31.93
+            },
+            "exec_ms": {
+              "mean": 25.71,
+              "p50": 25.67,
+              "p99": 26.98,
+              "max": 26.98
+            },
+            "cold_wall_ms": 29.48,
+            "rss_kib": 20176,
+            "mb_per_sec": 606.5,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a1-logpipe-hybrid",
+              "binary_bytes": 3251200,
+              "compile_clean_ms": 30521.1,
+              "compile_incr_ibx_ms": 13450.5,
+              "compile_incr_ts_ms": 11288.2,
+              "compile_incr_rs_ms": 10591.1
+            }
+          },
+          "hybrid-aot": {
+            "checksum": "200000:49964:13186:239a8be8",
+            "wall_ms": {
+              "mean": 29.33,
+              "p50": 29.46,
+              "p99": 29.74,
+              "max": 29.74
+            },
+            "exec_ms": {
+              "mean": 25.39,
+              "p50": 25.52,
+              "p99": 25.63,
+              "max": 25.63
+            },
+            "cold_wall_ms": 29.04,
+            "rss_kib": 20160,
+            "mb_per_sec": 614.1,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a1-logpipe-hybrid",
+              "binary_bytes": 3251200,
+              "compile_clean_ms": 30521.1,
+              "compile_incr_ibx_ms": 13450.5,
+              "compile_incr_ts_ms": 11288.2,
+              "compile_incr_rs_ms": 10591.1
+            }
+          }
+        }
+      },
+      "a2-edge-router": {
+        "requests_measured": 20000,
+        "concurrency": 8,
+        "note": "pure-ts omitted (ibex-standalone has no node:http server)",
+        "arms": {
+          "go": {
+            "ready_ms": 194.76,
+            "req_per_sec": 106529.3,
+            "lat_us": {
+              "mean": 72.36,
+              "p50": 68,
+              "p99": 172,
+              "p999": 261,
+              "max": 392
+            },
+            "rss_kib": 20112,
+            "build": {
+              "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a2/a2-edge-router-go",
+              "binary_bytes": 9295074,
+              "compile_clean_ms": 4815.1,
+              "compile_incr_ms": 409.8
+            }
+          },
+          "hybrid-interp": {
+            "ready_ms": 161.44,
+            "req_per_sec": 175184.3,
+            "lat_us": {
+              "mean": 45.14,
+              "p50": 44,
+              "p99": 70,
+              "p999": 86,
+              "max": 105
+            },
+            "rss_kib": 9280,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a2-edge-router-hybrid",
+              "binary_bytes": 3213584,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 12923.4,
+              "compile_incr_ts_ms": 15902.2,
+              "compile_incr_rs_ms": 12360.4
+            }
+          },
+          "hybrid-aot": {
+            "ready_ms": 4.74,
+            "req_per_sec": 168206,
+            "lat_us": {
+              "mean": 47.59,
+              "p50": 46,
+              "p99": 74,
+              "p999": 97,
+              "max": 143
+            },
+            "rss_kib": 9344,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a2-edge-router-hybrid",
+              "binary_bytes": 3213584,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 12923.4,
+              "compile_incr_ts_ms": 15902.2,
+              "compile_incr_rs_ms": 12360.4
+            }
+          }
+        }
+      },
+      "a3-simtick": {
+        "entities": 4096,
+        "ticks": 1000,
+        "arms": {
+          "go": {
+            "checksum": "58397a18:815052",
+            "tick_us": {
+              "mean": 92.135,
+              "p50": 90.917,
+              "p99": 104.25,
+              "p999": 164.417,
+              "max": 180.459
+            },
+            "wall_ms": 96.07,
+            "wall_stats_ms": {
+              "mean": 130.98,
+              "p50": 96.29,
+              "p99": 269.39,
+              "max": 269.39
+            },
+            "rss_kib": 4592,
+            "build": {
+              "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a3/a3-simtick-go",
+              "binary_bytes": 2606626,
+              "compile_clean_ms": 2306.8,
+              "compile_incr_ms": 143.2
+            }
+          },
+          "pure-ts-interp": {
+            "checksum": "58397a18:815052",
+            "tick_us": {
+              "mean": 1438.29,
+              "p50": 1425.38,
+              "p99": 1655.62,
+              "p999": 1920.67,
+              "max": 2030
+            },
+            "wall_ms": 1455.65,
+            "wall_stats_ms": {
+              "mean": 1492.99,
+              "p50": 1530.34,
+              "p99": 1530.34,
+              "max": 1530.34
+            },
+            "rss_kib": 12576,
+            "build": {
+              "src_bytes": 6077,
+              "ibex_runtime_bytes": 6760464,
+              "compile_ms": 0
+            }
+          },
+          "pure-ts-aot": {
+            "checksum": "58397a18:815052",
+            "tick_us": {
+              "mean": 1397.85,
+              "p50": 1394.04,
+              "p99": 1505.75,
+              "p999": 1634.04,
+              "max": 1796.88
+            },
+            "wall_ms": 1407.95,
+            "wall_stats_ms": {
+              "mean": 1447.16,
+              "p50": 1408.5,
+              "p99": 1602.96,
+              "max": 1602.96
+            },
+            "rss_kib": 10368,
+            "build": {
+              "binary_bytes": 4105464,
+              "compile_clean_ms": 4111.8
+            }
+          },
+          "hybrid-interp": {
+            "checksum": "58397a18:815052",
+            "tick_us": {
+              "mean": 102.36,
+              "p50": 101.12,
+              "p99": 111.21,
+              "p999": 172.75,
+              "max": 172.75
+            },
+            "wall_ms": 106.25,
+            "wall_stats_ms": {
+              "mean": 149.35,
+              "p50": 106.44,
+              "p99": 321.38,
+              "max": 321.38
+            },
+            "rss_kib": 4064,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a3-simtick-hybrid",
+              "binary_bytes": 3147616,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 9587.1,
+              "compile_incr_ts_ms": 9623.3,
+              "compile_incr_rs_ms": 9658.1
+            }
+          },
+          "hybrid-aot": {
+            "checksum": "58397a18:815052",
+            "tick_us": {
+              "mean": 102.42,
+              "p50": 101.12,
+              "p99": 115.62,
+              "p999": 187.75,
+              "max": 187.75
+            },
+            "wall_ms": 106.18,
+            "wall_stats_ms": {
+              "mean": 106.51,
+              "p50": 106.22,
+              "p99": 107.51,
+              "max": 107.51
+            },
+            "rss_kib": 4032,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a3-simtick-hybrid",
+              "binary_bytes": 3147616,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 9587.1,
+              "compile_incr_ts_ms": 9623.3,
+              "compile_incr_rs_ms": 9658.1
+            }
+          }
+        }
+      },
+      "a4-fastindex": {
+        "files": 800,
+        "corpus_bytes": 8571155,
+        "query": "auth,token,parser,buffer,index,score",
+        "arms": {
+          "go": {
+            "checksum": "800:960000:608:d0c24a53",
+            "wall_ms": {
+              "mean": 12.16,
+              "p50": 11.44,
+              "p99": 15.48,
+              "max": 15.48
+            },
+            "exec_ms": {
+              "mean": 8.42,
+              "p50": 7.94,
+              "p99": 10.45,
+              "max": 10.45
+            },
+            "rss_kib": 6960,
+            "mb_per_sec": 672.2,
+            "build": {
+              "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a4/a4-fastindex-go",
+              "binary_bytes": 2607938,
+              "compile_clean_ms": 1433.9,
+              "compile_incr_ms": 131.7
+            }
+          },
+          "pure-ts-interp": {
+            "checksum": "800:960000:608:d0c24a53",
+            "wall_ms": {
+              "mean": 175.99,
+              "p50": 174.99,
+              "p99": 178.65,
+              "max": 178.65
+            },
+            "exec_ms": {
+              "mean": 167.67,
+              "p50": 167,
+              "p99": 170,
+              "max": 170
+            },
+            "rss_kib": 18480,
+            "mb_per_sec": 46.4,
+            "build": {
+              "src_bytes": 8494,
+              "ibex_runtime_bytes": 6760464,
+              "compile_ms": 0
+            }
+          },
+          "pure-ts-aot": {
+            "checksum": "800:960000:608:d0c24a53",
+            "wall_ms": {
+              "mean": 144,
+              "p50": 143.86,
+              "p99": 144.62,
+              "max": 144.62
+            },
+            "exec_ms": {
+              "mean": 137.57,
+              "p50": 138,
+              "p99": 138,
+              "max": 138
+            },
+            "rss_kib": 15696,
+            "mb_per_sec": 56.8,
+            "build": {
+              "binary_bytes": 4088632,
+              "compile_clean_ms": 3112.8
+            }
+          },
+          "hybrid-interp": {
+            "checksum": "800:960000:608:d0c24a53",
+            "wall_ms": {
+              "mean": 25.15,
+              "p50": 24.53,
+              "p99": 30.05,
+              "max": 30.05
+            },
+            "exec_ms": {
+              "mean": 21.57,
+              "p50": 21,
+              "p99": 24.88,
+              "max": 24.88
+            },
+            "rss_kib": 5152,
+            "mb_per_sec": 325,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a4-fastindex-hybrid",
+              "binary_bytes": 3366544,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 11741.8,
+              "compile_incr_ts_ms": 11576.3,
+              "compile_incr_rs_ms": 12031.6
+            }
+          },
+          "hybrid-aot": {
+            "checksum": "800:960000:608:d0c24a53",
+            "wall_ms": {
+              "mean": 24.24,
+              "p50": 24.19,
+              "p99": 25.03,
+              "max": 25.03
+            },
+            "exec_ms": {
+              "mean": 20.98,
+              "p50": 20.94,
+              "p99": 21.75,
+              "max": 21.75
+            },
+            "rss_kib": 5344,
+            "mb_per_sec": 337.2,
+            "build": {
+              "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a4-fastindex-hybrid",
+              "binary_bytes": 3366544,
+              "compile_clean_ms": null,
+              "compile_incr_ibx_ms": 11741.8,
+              "compile_incr_ts_ms": 11576.3,
+              "compile_incr_rs_ms": 12031.6
+            }
+          }
+        }
+      }
+    }
+  },
+  "authoring": {
+    "track1": {
+      "k1-json-scan-fmt": {
+        "ibx": {
+          "conversation_id": "79845abf-de36-4d34-a3a1-83e459172489",
+          "wall_sec": 326,
+          "turns": 10,
+          "input_uncached": 73371,
+          "input_cached": 318364,
+          "input_total": 391735,
+          "output_tokens": 28221,
+          "billable_new_tokens": 101592,
+          "total_tokens": 419956,
+          "compile_test_cmds": 3,
+          "doc_query_cmds": 7,
+          "leaks": [],
+          "loc": 203
+        },
+        "go": {
+          "conversation_id": "b4c7e06f-a700-48f3-ab11-e0fcdec3ce62",
+          "wall_sec": 478,
+          "turns": 13,
+          "input_uncached": 76279,
+          "input_cached": 441994,
+          "input_total": 518273,
+          "output_tokens": 47509,
+          "billable_new_tokens": 123788,
+          "total_tokens": 565782,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 531
+        }
+      },
+      "k2-frame-sha256": {
+        "ibx": {
+          "conversation_id": "bdc678dc-bdd4-4f07-ae73-c04b512ff5fc",
+          "wall_sec": 277,
+          "turns": 15,
+          "input_uncached": 72342,
+          "input_cached": 546316,
+          "input_total": 618658,
+          "output_tokens": 25795,
+          "billable_new_tokens": 98137,
+          "total_tokens": 644453,
+          "compile_test_cmds": 7,
+          "doc_query_cmds": 6,
+          "leaks": [],
+          "loc": 67
+        },
+        "go": {
+          "conversation_id": "1934b64f-64b6-4f23-ba77-b4f109263ecd",
+          "wall_sec": 224,
+          "turns": 12,
+          "input_uncached": 36295,
+          "input_cached": 150365,
+          "input_total": 186660,
+          "output_tokens": 10841,
+          "billable_new_tokens": 47136,
+          "total_tokens": 197501,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 35
+        }
+      },
+      "k3-physics-aos": {
+        "ibx": {
+          "conversation_id": "ef93c67d-f52f-4998-9ed0-642251f5e789",
+          "wall_sec": 136,
+          "turns": 11,
+          "input_uncached": 38753,
+          "input_cached": 192527,
+          "input_total": 231280,
+          "output_tokens": 11648,
+          "billable_new_tokens": 50401,
+          "total_tokens": 242928,
+          "compile_test_cmds": 2,
+          "doc_query_cmds": 4,
+          "leaks": [],
+          "loc": 75
+        },
+        "go": {
+          "conversation_id": "352ca6f5-b649-4e5f-a6ac-24a7f5f7df74",
+          "wall_sec": 333,
+          "turns": 19,
+          "input_uncached": 75639,
+          "input_cached": 644873,
+          "input_total": 720512,
+          "output_tokens": 31800,
+          "billable_new_tokens": 107439,
+          "total_tokens": 752312,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 46
+        }
+      },
+      "k4-dfa-router": {
+        "ibx": {
+          "conversation_id": "947ac6bb-ab2f-4408-b535-8c4bd6cc82cd",
+          "wall_sec": 332,
+          "turns": 11,
+          "input_uncached": 57977,
+          "input_cached": 317186,
+          "input_total": 375163,
+          "output_tokens": 24802,
+          "billable_new_tokens": 82779,
+          "total_tokens": 399965,
+          "compile_test_cmds": 3,
+          "doc_query_cmds": 6,
+          "leaks": [],
+          "loc": 172
+        },
+        "go": {
+          "conversation_id": "e0ff4e65-d883-4e11-8e00-006203ddfd46",
+          "wall_sec": 399,
+          "turns": 20,
+          "input_uncached": 72470,
+          "input_cached": 558374,
+          "input_total": 630844,
+          "output_tokens": 31702,
+          "billable_new_tokens": 104172,
+          "total_tokens": 662546,
+          "compile_test_cmds": 8,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 120
+        }
+      },
+      "k5-pool-map-churn": {
+        "ibx": {
+          "conversation_id": "18979547-a94c-42cd-9e3f-453e34d01f76",
+          "wall_sec": 356,
+          "turns": 15,
+          "input_uncached": 64303,
+          "input_cached": 519730,
+          "input_total": 584033,
+          "output_tokens": 22598,
+          "billable_new_tokens": 86901,
+          "total_tokens": 606631,
+          "compile_test_cmds": 4,
+          "doc_query_cmds": 7,
+          "leaks": [],
+          "loc": 115
+        },
+        "go": {
+          "conversation_id": "fd07ed6c-f96f-485a-b8ee-b17a1c6c8353",
+          "wall_sec": 201,
+          "turns": 14,
+          "input_uncached": 45249,
+          "input_cached": 245985,
+          "input_total": 291234,
+          "output_tokens": 20324,
+          "billable_new_tokens": 65573,
+          "total_tokens": 311558,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 92
+        },
+        "go-tuned": {
+          "conversation_id": "510bed89-cccd-4127-bd8b-ca0583b1cd16",
+          "wall_sec": 1358,
+          "turns": 47,
+          "input_uncached": 266470,
+          "input_cached": 4760610,
+          "input_total": 5027080,
+          "output_tokens": 117950,
+          "billable_new_tokens": 384420,
+          "total_tokens": 5145030,
+          "compile_test_cmds": 21,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 164
+        }
+      },
+      "k6-stencil-dsp": {
+        "ibx": {
+          "conversation_id": "c7e71fd3-7936-45db-a75a-1f0c12f67539",
+          "wall_sec": 636,
+          "turns": 23,
+          "input_uncached": 119834,
+          "input_cached": 1310246,
+          "input_total": 1430080,
+          "output_tokens": 38496,
+          "billable_new_tokens": 158330,
+          "total_tokens": 1468576,
+          "compile_test_cmds": 7,
+          "doc_query_cmds": 7,
+          "leaks": [],
+          "loc": 164
+        },
+        "go": {
+          "conversation_id": "8e2df5f6-ee7f-4f72-8480-63efcabe41bd",
+          "wall_sec": 770,
+          "turns": 32,
+          "input_uncached": 120304,
+          "input_cached": 1723092,
+          "input_total": 1843396,
+          "output_tokens": 50158,
+          "billable_new_tokens": 170462,
+          "total_tokens": 1893554,
+          "compile_test_cmds": 26,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 110
+        }
+      }
+    },
+    "track2": {
+      "a1-logpipe": {
+        "go": {
+          "conversation_id": "a791069e-c613-4960-bf05-9bbd059c6048",
+          "wall_sec": 1166,
+          "turns": 25,
+          "input_uncached": 282677,
+          "input_cached": 2338651,
+          "input_total": 2621328,
+          "output_tokens": 151327,
+          "billable_new_tokens": 434004,
+          "total_tokens": 2772655,
+          "compile_test_cmds": 8,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 596,
+          "loc_by_file": {
+            "main.go": 596
+          }
+        },
+        "pure-ts": {
+          "conversation_id": "97b2d41f-04d6-4c85-8f92-ee2e7762f5b2",
+          "wall_sec": 767,
+          "turns": 33,
+          "input_uncached": 122706,
+          "input_cached": 1391104,
+          "input_total": 1513810,
+          "output_tokens": 63912,
+          "billable_new_tokens": 186618,
+          "total_tokens": 1577722,
+          "compile_test_cmds": 11,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 173,
+          "loc_by_file": {
+            "app.ts": 173
+          }
+        },
+        "hybrid": {
+          "conversation_id": "9e014ce8-f3e5-471c-b6c0-90ac5bfe7874",
+          "wall_sec": 797,
+          "turns": 31,
+          "input_uncached": 126678,
+          "input_cached": 1785256,
+          "input_total": 1911934,
+          "output_tokens": 58493,
+          "billable_new_tokens": 185171,
+          "total_tokens": 1970427,
+          "compile_test_cmds": 13,
+          "doc_query_cmds": 4,
+          "leaks": [],
+          "loc": 777,
+          "loc_by_file": {
+            "kernel.ibx.ts": 458,
+            "app.ts": 108,
+            "build.rs": 68,
+            "src/main.rs": 143
+          }
+        }
+      },
+      "a2-edge-router": {
+        "go": {
+          "conversation_id": "2889b68c-5d44-42d2-a2fc-4556936a5aff",
+          "wall_sec": 369,
+          "turns": 11,
+          "input_uncached": 90732,
+          "input_cached": 197522,
+          "input_total": 288254,
+          "output_tokens": 32664,
+          "billable_new_tokens": 123396,
+          "total_tokens": 320918,
+          "compile_test_cmds": 3,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 337,
+          "loc_by_file": {
+            "main.go": 337
+          }
+        },
+        "hybrid": {
+          "conversation_id": "e247b19f-d564-4c83-915f-56f802a4e77a",
+          "wall_sec": 527,
+          "turns": 21,
+          "input_uncached": 97883,
+          "input_cached": 1063966,
+          "input_total": 1161849,
+          "output_tokens": 54692,
+          "billable_new_tokens": 152575,
+          "total_tokens": 1216541,
+          "compile_test_cmds": 8,
+          "doc_query_cmds": 4,
+          "leaks": [],
+          "loc": 1144,
+          "loc_by_file": {
+            "kernel.ibx.ts": 342,
+            "app.ts": 32,
+            "build.rs": 68,
+            "src/main.rs": 702
+          }
+        }
+      },
+      "a3-simtick": {
+        "go": {
+          "conversation_id": "00a45951-d3b8-44fd-9960-a031d13f1c12",
+          "wall_sec": 476,
+          "turns": 19,
+          "input_uncached": 78673,
+          "input_cached": 644060,
+          "input_total": 722733,
+          "output_tokens": 43155,
+          "billable_new_tokens": 121828,
+          "total_tokens": 765888,
+          "compile_test_cmds": 6,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 271,
+          "loc_by_file": {
+            "main.go": 271
+          }
+        },
+        "pure-ts": {
+          "conversation_id": "781a40ed-9b15-442b-9cd0-e4ab1098f36b",
+          "wall_sec": 367,
+          "turns": 20,
+          "input_uncached": 102368,
+          "input_cached": 520754,
+          "input_total": 623122,
+          "output_tokens": 35063,
+          "billable_new_tokens": 137431,
+          "total_tokens": 658185,
+          "compile_test_cmds": 4,
+          "doc_query_cmds": 1,
+          "leaks": [],
+          "loc": 203,
+          "loc_by_file": {
+            "app.ts": 203
+          }
+        },
+        "hybrid": {
+          "conversation_id": "c20c7bf8-8f57-433f-abc8-60c6c0207b26",
+          "wall_sec": 527,
+          "turns": 22,
+          "input_uncached": 121205,
+          "input_cached": 1421275,
+          "input_total": 1542480,
+          "output_tokens": 42294,
+          "billable_new_tokens": 163499,
+          "total_tokens": 1584774,
+          "compile_test_cmds": 10,
+          "doc_query_cmds": 6,
+          "leaks": [],
+          "loc": 381,
+          "loc_by_file": {
+            "kernel.ibx.ts": 102,
+            "app.ts": 20,
+            "build.rs": 68,
+            "src/main.rs": 191
+          }
+        }
+      },
+      "a4-fastindex": {
+        "go": {
+          "conversation_id": "519904f3-4250-4d3c-b51b-7fc5dc5e8bc0",
+          "wall_sec": 294,
+          "turns": 12,
+          "input_uncached": 54946,
+          "input_cached": 287615,
+          "input_total": 342561,
+          "output_tokens": 32237,
+          "billable_new_tokens": 87183,
+          "total_tokens": 374798,
+          "compile_test_cmds": 4,
+          "doc_query_cmds": 0,
+          "leaks": [],
+          "loc": 475,
+          "loc_by_file": {
+            "main.go": 475
+          }
+        },
+        "pure-ts": {
+          "conversation_id": "808de158-4eec-4cff-b88f-46db3ca4be3d",
+          "wall_sec": 603,
+          "turns": 32,
+          "input_uncached": 102877,
+          "input_cached": 1199310,
+          "input_total": 1302187,
+          "output_tokens": 47559,
+          "billable_new_tokens": 150436,
+          "total_tokens": 1349746,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 1,
+          "leaks": [],
+          "loc": 277,
+          "loc_by_file": {
+            "app.ts": 277
+          }
+        },
+        "hybrid": {
+          "conversation_id": "1c5ecce1-11bd-4bc2-9170-c1cb4b350536",
+          "wall_sec": 532,
+          "turns": 19,
+          "input_uncached": 95977,
+          "input_cached": 878029,
+          "input_total": 974006,
+          "output_tokens": 49782,
+          "billable_new_tokens": 145759,
+          "total_tokens": 1023788,
+          "compile_test_cmds": 5,
+          "doc_query_cmds": 3,
+          "leaks": [],
+          "loc": 645,
+          "loc_by_file": {
+            "kernel.ibx.ts": 208,
+            "app.ts": 161,
+            "build.rs": 74,
+            "src/main.rs": 202
+          }
+        }
+      }
+    }
+  },
+  "track1_post_0020_025": {
+    "meta": {
+      "date": "2026-12-08T17:32:41.316Z",
+      "arch": "arm64"
+    },
+    "kernels": {
+      "k1-json-scan-fmt": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 5.2741,
+            "p50_us": 5266,
+            "p99_us": 5394,
+            "max_us": 5394,
+            "wall_ms": 160.7195,
+            "rss_kib": 8400,
+            "cold_wall_ms": 20.46,
+            "binary_bytes": 51672,
+            "ibx_verify_emit_ms": 219.8,
+            "clang_o3_ms": 225.2,
+            "compile_total_ms": 445.1,
+            "compile_o1_total_ms": 420.9
+          },
+          "ibx-boundary": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 3.79,
+            "p50_us": 3804,
+            "p99_us": 3852,
+            "max_us": 3852,
+            "wall_ms": 122.0975,
+            "rss_kib": 8400,
+            "cold_wall_ms": 18.69,
+            "binary_bytes": 34648,
+            "ibx_verify_emit_ms": 196,
+            "clang_o3_ms": 170.3,
+            "compile_total_ms": 366.3
+          },
+          "go": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 3.3217,
+            "p50_us": 3316.42,
+            "p99_us": 3483.92,
+            "max_us": 3483.92,
+            "wall_ms": 207.596,
+            "rss_kib": 15360,
+            "cold_wall_ms": 16.93,
+            "binary_bytes": 2482258,
+            "compile_clean_ms": 1677.1,
+            "compile_cached_ms": 101.4
+          },
+          "go-stdlib": {
+            "checksum": "1129668:2f2cc02e",
+            "mean_ms": 41.1042,
+            "p50_us": 40946.71,
+            "p99_us": 44088.17,
+            "max_us": 44088.17,
+            "wall_ms": 900.569083,
+            "rss_kib": 31888,
+            "cold_wall_ms": 53.07,
+            "binary_bytes": 3785378,
+            "compile_clean_ms": 1890.4,
+            "compile_cached_ms": 113.6
+          }
+        }
+      },
+      "k2-frame-sha256": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 9.7606,
+            "p50_us": 9713,
+            "p99_us": 10063,
+            "max_us": 10063,
+            "wall_ms": 230.291292,
+            "rss_kib": 7952,
+            "cold_wall_ms": 14.32,
+            "binary_bytes": 51272,
+            "ibx_verify_emit_ms": 49,
+            "clang_o3_ms": 266.8,
+            "compile_total_ms": 315.8,
+            "compile_o1_total_ms": 303.6
+          },
+          "ibx-boundary": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 9.741,
+            "p50_us": 9728,
+            "p99_us": 9937,
+            "max_us": 9937,
+            "wall_ms": 236.748542,
+            "rss_kib": 7952,
+            "cold_wall_ms": 14.31,
+            "binary_bytes": 51304,
+            "ibx_verify_emit_ms": 46.7,
+            "clang_o3_ms": 271.6,
+            "compile_total_ms": 318.3
+          },
+          "go": {
+            "checksum": "17462:c73faa87:97c53a0b",
+            "mean_ms": 2.6251,
+            "p50_us": 2498.54,
+            "p99_us": 3180.29,
+            "max_us": 3180.29,
+            "wall_ms": 198.505042,
+            "rss_kib": 11472,
+            "cold_wall_ms": 9.61,
+            "binary_bytes": 2770114,
+            "compile_clean_ms": 1523.7,
+            "compile_cached_ms": 98.2
+          }
+        }
+      },
+      "k3-physics-aos": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "1201307.786",
+            "mean_ms": 10.0675,
+            "p50_us": 10037,
+            "p99_us": 10410,
+            "max_us": 10410,
+            "wall_ms": 318.564291,
+            "rss_kib": 2480,
+            "cold_wall_ms": 12.98,
+            "binary_bytes": 34264,
+            "ibx_verify_emit_ms": 35.8,
+            "clang_o3_ms": 102.1,
+            "compile_total_ms": 137.9,
+            "compile_o1_total_ms": 123.7
+          },
+          "ibx-boundary": {
+            "checksum": "1201307.786",
+            "mean_ms": 9.3353,
+            "p50_us": 9340,
+            "p99_us": 9376,
+            "max_us": 9376,
+            "wall_ms": 217.359166,
+            "rss_kib": 2496,
+            "cold_wall_ms": 12.77,
+            "binary_bytes": 34264,
+            "ibx_verify_emit_ms": 31.9,
+            "clang_o3_ms": 91.6,
+            "compile_total_ms": 123.6
+          },
+          "go": {
+            "checksum": "1201307.786",
+            "mean_ms": 5.3884,
+            "p50_us": 5011.38,
+            "p99_us": 7107.88,
+            "max_us": 7107.88,
+            "wall_ms": 256.699416,
+            "rss_kib": 5280,
+            "cold_wall_ms": 9.26,
+            "binary_bytes": 2465762,
+            "compile_clean_ms": 1412.6,
+            "compile_cached_ms": 87.6
+          }
+        }
+      },
+      "k4-dfa-router": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 5.8147,
+            "p50_us": 5770,
+            "p99_us": 6168,
+            "max_us": 6168,
+            "wall_ms": 169.61875,
+            "rss_kib": 13120,
+            "cold_wall_ms": 16.79,
+            "binary_bytes": 67560,
+            "ibx_verify_emit_ms": 36.1,
+            "clang_o3_ms": 107.4,
+            "compile_total_ms": 143.4,
+            "compile_o1_total_ms": 137.1
+          },
+          "ibx-boundary": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 5.0263,
+            "p50_us": 5030,
+            "p99_us": 5156,
+            "max_us": 5156,
+            "wall_ms": 138.087042,
+            "rss_kib": 13104,
+            "cold_wall_ms": 16.48,
+            "binary_bytes": 67432,
+            "ibx_verify_emit_ms": 36,
+            "clang_o3_ms": 102.8,
+            "compile_total_ms": 138.8
+          },
+          "go": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 5.2206,
+            "p50_us": 5070.75,
+            "p99_us": 6364.21,
+            "max_us": 6364.21,
+            "wall_ms": 255.712916,
+            "rss_kib": 16448,
+            "cold_wall_ms": 13.14,
+            "binary_bytes": 2465570,
+            "compile_clean_ms": 1349.4,
+            "compile_cached_ms": 91
+          },
+          "go-stdlib": {
+            "checksum": "419164565:41478:125313",
+            "mean_ms": 44.5657,
+            "p50_us": 44566.46,
+            "p99_us": 44787.42,
+            "max_us": 44787.42,
+            "wall_ms": 969.807417,
+            "rss_kib": 16912,
+            "cold_wall_ms": 53.41,
+            "binary_bytes": 2870290,
+            "compile_clean_ms": 1490.8,
+            "compile_cached_ms": 93.5
+          }
+        }
+      },
+      "k5-pool-map-churn": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 6.506,
+            "p50_us": 127,
+            "p99_us": 150,
+            "max_us": 154,
+            "wall_ms": 109.123542,
+            "rss_kib": 7872,
+            "cold_wall_ms": 10.37,
+            "binary_bytes": 51384,
+            "ibx_verify_emit_ms": 53.4,
+            "clang_o3_ms": 198.2,
+            "compile_total_ms": 251.6,
+            "compile_o1_total_ms": 249.7
+          },
+          "ibx-boundary": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 5.9772,
+            "p50_us": 118,
+            "p99_us": 134,
+            "max_us": 137,
+            "wall_ms": 99.509,
+            "rss_kib": 7872,
+            "cold_wall_ms": 10.09,
+            "binary_bytes": 51448,
+            "ibx_verify_emit_ms": 46.8,
+            "clang_o3_ms": 181,
+            "compile_total_ms": 227.8
+          },
+          "go": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 9.553,
+            "p50_us": 181.5,
+            "p99_us": 303.17,
+            "max_us": 328.92,
+            "wall_ms": 339.126042,
+            "rss_kib": 13440,
+            "cold_wall_ms": 14.59,
+            "binary_bytes": 2482274,
+            "compile_clean_ms": 1367.4,
+            "compile_cached_ms": 92.8
+          },
+          "go-tuned": {
+            "checksum": "-1367359811:2062",
+            "mean_ms": 3.9866,
+            "p50_us": 77.5,
+            "p99_us": 109.33,
+            "max_us": 135.88,
+            "wall_ms": 179.751625,
+            "rss_kib": 12288,
+            "cold_wall_ms": 11.43,
+            "binary_bytes": 2465394,
+            "compile_clean_ms": 1419.9,
+            "compile_cached_ms": 89.1
+          }
+        }
+      },
+      "k6-stencil-dsp": {
+        "arms": {
+          "ibx-erase": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 10.3793,
+            "p50_us": 10360,
+            "p99_us": 10636,
+            "max_us": 10636,
+            "wall_ms": 244.84025,
+            "rss_kib": 8400,
+            "cold_wall_ms": 14.56,
+            "binary_bytes": 34536,
+            "ibx_verify_emit_ms": 35.4,
+            "clang_o3_ms": 150.6,
+            "compile_total_ms": 186,
+            "compile_o1_total_ms": 162.7
+          },
+          "ibx-boundary": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 6.9213,
+            "p50_us": 6919,
+            "p99_us": 7066,
+            "max_us": 7066,
+            "wall_ms": 179.751209,
+            "rss_kib": 8384,
+            "cold_wall_ms": 11.15,
+            "binary_bytes": 51048,
+            "ibx_verify_emit_ms": 34.5,
+            "clang_o3_ms": 144.8,
+            "compile_total_ms": 179.3
+          },
+          "go": {
+            "checksum": "3304.636:43287.573",
+            "mean_ms": 7.8102,
+            "p50_us": 7601.58,
+            "p99_us": 9194,
+            "max_us": 9194,
+            "wall_ms": 316.053375,
+            "rss_kib": 11568,
+            "cold_wall_ms": 12.68,
+            "binary_bytes": 2482466,
+            "compile_clean_ms": 1404.9,
+            "compile_cached_ms": 94.6
+          }
+        }
+      }
+    }
+  }
+}

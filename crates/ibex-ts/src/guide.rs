@@ -339,6 +339,7 @@ const GUIDE_OVERVIEW: &str = r#"# Ibex TS (v0.18) Quick Authoring Guide (`ibex3c
 
 ## 5. Verification, Loops & Certification Profiles
 - Place `certify(...)` first, then `requires(...)` / `maxOut(...)`, then `ensures(...)`.
+- Default contracts mode is `--contracts=boundary` (checks `requires` once at exported entry and unlocks Tier-1 bounds/overflow elision across exports and internal/stdlib callees; pass `--contracts=erase` to disable entry checks and keep conservative defensive checks).
 - Profiles: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact")`, `certify("realtime-audio")`, `certify("rollback-deterministic")`, `certify("trap-atomic")`, `certify("finite")`.
 - Canonical counted loop: `for (let i: i32 = 0; i < n; i++)` (auto-eliminates bounds when `0 <= n <= buf.length`).
 - Verified `while` loop (binary search):

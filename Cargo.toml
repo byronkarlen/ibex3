@@ -24,7 +24,7 @@ members = [
     "crates/ibex-standalone",
     "crates/ibex-standalone-aot-rt",
 ]
-exclude = ["bench/real-embed-bench"]
+exclude = ["bench/real-embed-bench", "bench/go-vs-ibx/track2"]
 
 [workspace.package]
 version = "0.1.0"

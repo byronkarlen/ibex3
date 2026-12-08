@@ -85,12 +85,13 @@ impl CertReq {
 }
 
 /// How executable specification intrinsics (`requires`/`ensures`/`invariant`/`decreases`/`assert`) lower.
+/// @ref LLP 0020.025#5-pillar-4--bounded---falsify-step-cap--boundary-default-fork-c — Boundary default contract mode
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum ContractMode {
-    /// Erase all contracts in release codegen (zero runtime overhead).
-    #[default]
+    /// Erase all contracts in release codegen (conservatively retains defensive checks on `requires`-dependent ops).
     Erase,
-    /// Retain `requires(...)` as entry traps on exported FFI boundaries; erase internal contracts.
+    /// Retain `requires(...)` as entry traps on exported FFI boundaries; erase internal contracts and unlock full Tier-1 elision.
+    #[default]
     Boundary,
     /// Lower all contracts (including `old()` snapshots and bounded `forall`/`exists`) as live runtime checks.
     Check,
@@ -234,6 +235,11 @@ pub struct Function {
     /// `true` when Tier 1 assumed unverified `requires(...)` preconditions on this function.
     /// Under `ContractMode::Erase`, emitters MUST NOT trust `unchecked` flags when this is set!
     pub unchecked_depends_on_requires: bool,
+    /// `true` when this non-exported function's `requires(...)` preconditions were statically
+    /// discharged at every reachable call site under `ContractMode::Boundary` (all exported entry
+    /// points enforce `requires(...)` at runtime). Never consulted under `ContractMode::Erase`.
+    /// @ref LLP 0020.025#2-pillar-1--sound-transitive-boundary-verified-callee-elision — transitive boundary callee elision
+    pub unchecked_ok_under_boundary: bool,
     /// `true` for monomorphized HOF / generic function specializations (`LLP 0020.009 M1.3/M2.1`).
     pub is_monomorph_clone: bool,
     /// `true` for synthetic arrow callback functions lowered from inline arrows (`LLP 0020.009 M1.3`).

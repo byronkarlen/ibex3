@@ -10,7 +10,7 @@ use crate::emit_c::{FnCEmitter, c_fn_symbol, c_type};
 use crate::emit_c_contracts::{c_pod_struct_name, c_pod_union_name, expr_uses_non_param_local};
 use crate::ir::*;
 use crate::trap::IBX_MAX_RECURSION_DEPTH;
-use crate::types::{Ty, ValueElem};
+use crate::types::{SimdKind, Ty, TypeArena, ValueElem};
 use crate::verify_dbm::{I32_MAX_128, I32_MIN_128, I53_MAX_128, I53_MIN_128, U32_MAX_128};
 
 /// Unified entry-snapshot targets referenced by `old(...)` in `Ensures` or `Invariant` contracts.
@@ -203,7 +203,8 @@ impl<'a> FnCEmitter<'a> {
     ) {
         let is_rec = self.is_fn_recursive(self.func.id);
         let pfx = &self.opts.symbol_prefix;
-        let chk_name = format!("ibx_chkbody_{}", c_fn_symbol(self.func, pfx));
+        let nf_tag = if self.fueled_impl { "" } else { "nf_" };
+        let chk_name = format!("ibx_chkbody_{nf_tag}{}", c_fn_symbol(self.func, pfx));
 
         // 1. Emit inner `static uint32_t ibx_chkbody_{name}(..., old_snaps..., owned_vas...)` first.
         let _ = write!(self.out, "static uint32_t {chk_name}(");
@@ -237,7 +238,11 @@ impl<'a> FnCEmitter<'a> {
         if !first {
             self.out.push_str(", ");
         }
-        self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+        if self.fueled_impl {
+            self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+        } else {
+            self.out.push_str("const char **ibx_msg");
+        }
         for &pid in &targets.buf_params {
             let p = &self.func.locals[pid.0 as usize];
             let _ = write!(self.out, ", {} ibx_old_p_{}", c_type(&self.module.types, p.ty, pfx), pid.0);
@@ -258,7 +263,10 @@ impl<'a> FnCEmitter<'a> {
             );
         }
         self.out.push_str(") {\n");
-        self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
+        if self.fueled_impl {
+            self.out.push_str("    (void)ibx_budget;\n");
+        }
+        self.out.push_str("    (void)ibx_msg;\n");
         if is_rec {
             self.out.push_str("    (void)ibx_depth;\n");
         }
@@ -292,7 +300,7 @@ impl<'a> FnCEmitter<'a> {
         let has_req_prefix = self.func.body[..req_prefix]
             .iter()
             .any(|s| matches!(s, Stmt::Contract { kind: ContractKind::Requires, .. }));
-        let req_fn_name = format!("ibx_chkreq_{}", c_fn_symbol(self.func, pfx));
+        let req_fn_name = format!("ibx_chkreq_{nf_tag}{}", c_fn_symbol(self.func, pfx));
         if has_req_prefix && !va_temps.is_empty() {
             let _ = write!(self.out, "static uint32_t {req_fn_name}(");
             let mut rfirst = true;
@@ -318,7 +326,11 @@ impl<'a> FnCEmitter<'a> {
             if !rfirst {
                 self.out.push_str(", ");
             }
-            self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+            if self.fueled_impl {
+                self.out.push_str("IbxBudget *ibx_budget, const char **ibx_msg");
+            } else {
+                self.out.push_str("const char **ibx_msg");
+            }
             for (ti, (_, tty)) in va_temps.iter().enumerate() {
                 let _ = write!(
                     self.out,
@@ -326,7 +338,11 @@ impl<'a> FnCEmitter<'a> {
                     c_type(&self.module.types, *tty, pfx)
                 );
             }
-            self.out.push_str(") {\n    (void)ibx_budget;\n    (void)ibx_msg;\n");
+            if self.fueled_impl {
+                self.out.push_str(") {\n    (void)ibx_budget;\n    (void)ibx_msg;\n");
+            } else {
+                self.out.push_str(") {\n    (void)ibx_msg;\n");
+            }
             if is_rec {
                 self.out.push_str("    (void)ibx_depth;\n");
             }
@@ -353,9 +369,12 @@ impl<'a> FnCEmitter<'a> {
         }
 
         // 2. Emit outer `ibx_impl_{name}` performing guards + leading `requires` + deep snapshots + cleanup.
-        crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.out);
+        crate::emit_c::emit_impl_signature(self.module, self.func, pfx, is_rec, self.fueled_impl, self.out);
         self.out.push_str(" {\n");
-        self.out.push_str("    (void)ibx_budget;\n    (void)ibx_msg;\n");
+        if self.fueled_impl {
+            self.out.push_str("    (void)ibx_budget;\n");
+        }
+        self.out.push_str("    (void)ibx_msg;\n");
         for &pid in &self.func.params {
             let _ = writeln!(self.out, "    (void)l_{};", pid.0);
         }
@@ -395,7 +414,11 @@ impl<'a> FnCEmitter<'a> {
             if !rfirst {
                 self.out.push_str(", ");
             }
-            self.out.push_str("ibx_budget, ibx_msg");
+            if self.fueled_impl {
+                self.out.push_str("ibx_budget, ibx_msg");
+            } else {
+                self.out.push_str("ibx_msg");
+            }
             for ti in 0..va_temps.len() {
                 let _ = write!(self.out, ", &ibx_vatmp_{ti}");
             }
@@ -526,7 +549,11 @@ impl<'a> FnCEmitter<'a> {
         if !first {
             self.out.push_str(", ");
         }
-        self.out.push_str("ibx_budget, ibx_msg");
+        if self.fueled_impl {
+            self.out.push_str("ibx_budget, ibx_msg");
+        } else {
+            self.out.push_str("ibx_msg");
+        }
         for sa in &snap_args {
             let _ = write!(self.out, ", {sa}");
         }
@@ -807,6 +834,123 @@ pub(crate) fn stmts_may_trap_or_break(
         }
     }
     false
+}
+
+fn ty_contains_float(types: &TypeArena, ty: Ty) -> bool {
+    match ty {
+        Ty::F64 | Ty::Simd(SimdKind::F32x4) => true,
+        Ty::Struct(sid) => types
+            .struct_def(sid)
+            .fields
+            .iter()
+            .any(|f| ty_contains_float(types, f.ty)),
+        Ty::Union(uid) => types
+            .union_def(uid)
+            .arms
+            .iter()
+            .any(|a| ty_contains_float(types, Ty::Struct(a.struct_id))),
+        Ty::FixedArray(fid, _) => ty_contains_float(types, types.fixed_array_def(fid).elem),
+        _ => false,
+    }
+}
+
+fn collect_declared_locals(stmts: &[Stmt], out: &mut std::collections::BTreeSet<LocalId>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { local, .. } => {
+                out.insert(*local);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_declared_locals(then_body, out);
+                collect_declared_locals(else_body, out);
+            }
+            Stmt::While { body, .. } => collect_declared_locals(body, out),
+            Stmt::ForCounted(cf) => {
+                out.insert(cf.iv);
+                collect_declared_locals(&cf.body, out);
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                for a in arms {
+                    collect_declared_locals(&a.body, out);
+                }
+                collect_declared_locals(default_body, out);
+            }
+            Stmt::SwitchInt { arms, default_body, .. } => {
+                for (_, b) in arms {
+                    collect_declared_locals(b, out);
+                }
+                collect_declared_locals(default_body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_outer_float_assign(
+    types: &TypeArena,
+    func: &Function,
+    stmts: &[Stmt],
+    inner_locals: &std::collections::BTreeSet<LocalId>,
+) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Assign { local, .. } => {
+                if !inner_locals.contains(local)
+                    && ty_contains_float(types, func.locals[local.0 as usize].ty)
+                {
+                    return true;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                if has_outer_float_assign(types, func, then_body, inner_locals)
+                    || has_outer_float_assign(types, func, else_body, inner_locals)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if has_outer_float_assign(types, func, body, inner_locals) {
+                    return true;
+                }
+            }
+            Stmt::ForCounted(cf) => {
+                if has_outer_float_assign(types, func, &cf.body, inner_locals) {
+                    return true;
+                }
+            }
+            Stmt::SwitchUnion { arms, default_body, .. } => {
+                if arms
+                    .iter()
+                    .any(|a| has_outer_float_assign(types, func, &a.body, inner_locals))
+                    || has_outer_float_assign(types, func, default_body, inner_locals)
+                {
+                    return true;
+                }
+            }
+            Stmt::SwitchInt { arms, default_body, .. } => {
+                if arms
+                    .iter()
+                    .any(|(_, b)| has_outer_float_assign(types, func, b, inner_locals))
+                    || has_outer_float_assign(types, func, default_body, inner_locals)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True if `stmts` assigns to any floating-point (or float-containing) local declared outside the
+/// loop body. Used to block `#pragma clang loop vectorize(enable)` from reordering FP reductions
+/// (`LLP 0020.025 §3.2`).
+///
+/// @ref LLP 0020.025#3-pillar-2--dedicated-unfueled-c11-call-graph-sound-binaryreadbinarywrite-hoisting--fp-reduction-vectorize-guard — block FP reduction reordering
+pub(crate) fn stmts_carry_float_acc(module: &Module, func: &Function, stmts: &[Stmt]) -> bool {
+    let mut inner = std::collections::BTreeSet::new();
+    collect_declared_locals(stmts, &mut inner);
+    has_outer_float_assign(&module.types, func, stmts, &inner)
 }
 
 pub(crate) fn count_body_ops(stmts: &[Stmt]) -> u64 {

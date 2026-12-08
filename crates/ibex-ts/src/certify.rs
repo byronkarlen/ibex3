@@ -69,6 +69,7 @@ pub struct CertReport {
     pub loop_witnesses: Vec<LoopWitness>,
     pub vacuity_checked: bool,
     pub fn_summaries: Vec<FnSummary>,
+    pub fn_terminates_proved: Vec<bool>,
     pub repair_packets: Vec<RepairPacket>,
     pub line_facts: Vec<LineFacts>,
     pub farkas_certs: Vec<FarkasCert>,
@@ -501,6 +502,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
     let mut own_bounds_elim = vec![false; nf];
     let mut own_disjoint = vec![false; nf];
     let mut trans_unproved_while = t1.fn_unproved_while.clone();
+    let mut trans_vmap_overflow = t1.fn_vmap_overflow.clone();
     let mut trans_rec = recursive_fns.clone();
     for (i, func) in module.functions.iter().enumerate() {
         let entry = &mut fn_entries[i];
@@ -528,6 +530,10 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
                 }
                 if trans_unproved_while[ci] && !trans_unproved_while[i] {
                     trans_unproved_while[i] = true;
+                    changed = true;
+                }
+                if trans_vmap_overflow[ci] && !trans_vmap_overflow[i] {
+                    trans_vmap_overflow[i] = true;
                     changed = true;
                 }
                 if trans_rec[ci] && !trans_rec[i] {
@@ -701,6 +707,9 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         }
     }
 
+    let fn_terminates_proved: Vec<bool> = (0..nf)
+        .map(|i| !trans_vmap_overflow[i] && !trans_unproved_while[i] && !trans_rec[i])
+        .collect();
     let certified_ok = !diags.has_errors();
     CertReport {
         filename: module.filename.clone(),
@@ -711,6 +720,7 @@ pub fn certify_module(module: &mut Module, src: &str, strict: bool) -> CertRepor
         loop_witnesses: t1.loop_witnesses,
         vacuity_checked: t1.vacuity_checked,
         fn_summaries: t1.fn_summaries,
+        fn_terminates_proved,
         repair_packets: t1.repair_packets,
         line_facts: t1.line_facts,
         farkas_certs: t1.farkas_certs,

@@ -1412,6 +1412,7 @@ impl Checker {
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             unchecked_depends_on_requires: false,
+            unchecked_ok_under_boundary: false,
             is_monomorph_clone: false,
             is_synthetic_cb: false,
             is_comptime_only: false,

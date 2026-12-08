@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use crate::emit_c::{FnCEmitter, c_impl_symbol, c_type};
+use crate::emit_c::{FnCEmitter, c_impl_nf_symbol, c_impl_symbol, c_type};
 use crate::emit_c_contracts::{
     c_pod_struct_name, c_pod_union_name, c_pod_va_name, c_pod_va_u_name, c_va_new_fn,
     c_va_push_fn, c_va_u_new_fn, c_va_u_push_fn, write_c_byte_string, write_const_table_elems,
@@ -576,7 +576,7 @@ impl<'a> FnCEmitter<'a> {
                         evaled.push(v);
                     }
                 }
-                let sym = c_impl_symbol(f);
+                let sym = if self.fueled_impl { c_impl_symbol(f) } else { c_impl_nf_symbol(f) };
                 if self.is_fn_recursive(*callee) {
                     if self.is_fn_recursive(self.func.id) {
                         evaled.push("ibx_depth + 1u".to_owned());
@@ -585,7 +585,9 @@ impl<'a> FnCEmitter<'a> {
                     }
                 }
                 let st = self.fresh("st");
-                evaled.push("ibx_budget".to_owned());
+                if self.fueled_impl {
+                    evaled.push("ibx_budget".to_owned());
+                }
                 if matches!(f.ret_ty, Ty::Void | Ty::Error) {
                     evaled.push("ibx_msg".to_owned());
                     self.write_indent();
@@ -1258,7 +1260,7 @@ impl<'a> FnCEmitter<'a> {
                 }
                 let res = self.fresh("str");
                 let st = self.fresh("st");
-                evaled.push("ibx_budget".to_owned());
+                evaled.push(if self.fueled_impl { "ibx_budget" } else { "NULL" }.to_owned());
                 evaled.push(format!("&{res}"));
                 evaled.push("ibx_msg".to_owned());
                 self.write_indent();
@@ -1281,30 +1283,21 @@ impl<'a> FnCEmitter<'a> {
                 let res = self.fresh("rd");
                 let rty = c_type(&self.module.types, e.ty, &self.opts.symbol_prefix);
                 if *unchecked && self.allow_unchecked() && kind.is_le() {
+                    let b_ptr = match &buf.kind {
+                        ExprKind::Local(id) => self.lookup_ptr_alias(BufRef::Local(*id)).map(|p| format!("(const uint8_t *){p}")),
+                        ExprKind::Global(id) => self.lookup_ptr_alias(BufRef::Global(*id)).map(|p| format!("(const uint8_t *){p}")),
+                        _ => None,
+                    }.unwrap_or_else(|| format!("(const uint8_t *)({bv}).ptr"));
                     let off_expr = format!("(size_t)(uint32_t)({ov})");
                     self.write_indent();
                     match kind {
-                        BinaryKind::U16 => {
-                            let _ = writeln!(self.out, "uint16_t _raw_{res} = 0u; memcpy(&_raw_{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 2u); {rty} {res} = (int32_t)_raw_{res};");
-                        }
-                        BinaryKind::I16 => {
-                            let _ = writeln!(self.out, "int16_t _raw_{res} = 0; memcpy(&_raw_{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 2u); {rty} {res} = (int32_t)_raw_{res};");
-                        }
-                        BinaryKind::I32 => {
-                            let _ = writeln!(self.out, "{rty} {res} = 0; memcpy(&{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 4u);");
-                        }
-                        BinaryKind::U32 => {
-                            let _ = writeln!(self.out, "{rty} {res} = 0u; memcpy(&{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 4u);");
-                        }
-                        BinaryKind::F32 => {
-                            let _ = writeln!(self.out, "float _raw_{res} = 0.0f; memcpy(&_raw_{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 4u); {rty} {res} = (double)_raw_{res};");
-                        }
-                        BinaryKind::F64 => {
-                            let _ = writeln!(self.out, "{rty} {res} = 0.0; memcpy(&{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 8u);");
-                        }
-                        BinaryKind::I64 | BinaryKind::U64 => {
-                            let _ = writeln!(self.out, "{rty} {res} = 0; memcpy(&{res}, (const uint8_t *)({bv}).ptr + {off_expr}, 8u);");
-                        }
+                        BinaryKind::U16 => { let _ = writeln!(self.out, "uint16_t _raw_{res} = 0u; memcpy(&_raw_{res}, {b_ptr} + {off_expr}, 2u); {rty} {res} = (int32_t)_raw_{res};"); }
+                        BinaryKind::I16 => { let _ = writeln!(self.out, "int16_t _raw_{res} = 0; memcpy(&_raw_{res}, {b_ptr} + {off_expr}, 2u); {rty} {res} = (int32_t)_raw_{res};"); }
+                        BinaryKind::I32 => { let _ = writeln!(self.out, "{rty} {res} = 0; memcpy(&{res}, {b_ptr} + {off_expr}, 4u);"); }
+                        BinaryKind::U32 => { let _ = writeln!(self.out, "{rty} {res} = 0u; memcpy(&{res}, {b_ptr} + {off_expr}, 4u);"); }
+                        BinaryKind::F32 => { let _ = writeln!(self.out, "float _raw_{res} = 0.0f; memcpy(&_raw_{res}, {b_ptr} + {off_expr}, 4u); {rty} {res} = (double)_raw_{res};"); }
+                        BinaryKind::F64 => { let _ = writeln!(self.out, "{rty} {res} = 0.0; memcpy(&{res}, {b_ptr} + {off_expr}, 8u);"); }
+                        BinaryKind::I64 | BinaryKind::U64 => { let _ = writeln!(self.out, "{rty} {res} = 0; memcpy(&{res}, {b_ptr} + {off_expr}, 8u);"); }
                         _ => unreachable!(),
                     }
                 } else {
@@ -1418,23 +1411,21 @@ impl<'a> FnCEmitter<'a> {
                 };
                 let res = self.fresh("q");
                 let qi = self.fresh("qi");
-                let qp = self.fresh("qp");
+                let qp = if self.fueled_impl { Some(self.fresh("qp")) } else { None };
                 let init_b = if *is_forall { "1u" } else { "0u" };
                 self.write_indent();
                 let _ = writeln!(self.out, "uint8_t {res} = {init_b};");
+                if let Some(ref qp) = qp {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "uint64_t {qp} = 0u;");
+                }
                 self.write_indent();
-                let _ = writeln!(self.out, "uint64_t {qp} = 0u;");
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "for (int64_t {qi} = (int64_t)({lo_v}); {qi} < (int64_t)({hi_v}); {qi}++) {{"
-                );
+                let _ = writeln!(self.out, "for (int64_t {qi} = (int64_t)({lo_v}); {qi} < (int64_t)({hi_v}); {qi}++) {{");
                 self.indent += 1;
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "if (ibx_budget) {{ {qp}++; if (IBX_UNLIKELY({qp} >= 4096u)) {{ uint32_t _qst = ibx_budget_charge(ibx_budget, {qp}, ibx_msg); if (IBX_UNLIKELY(_qst != IBX_OK)) return _qst; {qp} = 0u; }} }}"
-                );
+                if let Some(ref qp) = qp {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (ibx_budget) {{ {qp}++; if (IBX_UNLIKELY({qp} >= 4096u)) {{ uint32_t _qst = ibx_budget_charge(ibx_budget, {qp}, ibx_msg); if (IBX_UNLIKELY(_qst != IBX_OK)) return _qst; {qp} = 0u; }} }}");
+                }
                 self.write_indent();
                 let _ = writeln!(self.out, "int32_t l_{} = (int32_t){qi};", var.0);
                 let bv = self.eval_expr(body);
@@ -1447,11 +1438,10 @@ impl<'a> FnCEmitter<'a> {
                 self.indent -= 1;
                 self.write_indent();
                 self.out.push_str("}\n");
-                self.write_indent();
-                let _ = writeln!(
-                    self.out,
-                    "if (ibx_budget && {qp} > 0u) {{ uint32_t _qst = ibx_budget_charge(ibx_budget, {qp}, ibx_msg); if (IBX_UNLIKELY(_qst != IBX_OK)) return _qst; }}"
-                );
+                if let Some(ref qp) = qp {
+                    self.write_indent();
+                    let _ = writeln!(self.out, "if (ibx_budget && {qp} > 0u) {{ uint32_t _qst = ibx_budget_charge(ibx_budget, {qp}, ibx_msg); if (IBX_UNLIKELY(_qst != IBX_OK)) return _qst; }}");
+                }
                 res
             }
             ExprKind::RangedCheck {

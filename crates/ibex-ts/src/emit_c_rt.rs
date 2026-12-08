@@ -208,6 +208,9 @@ __attribute__((import_module("env"), import_name("ibx_pow"))) extern double ibx_
 #include <math.h>
 #include <string.h>
 #endif
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wpass-failed"
+#endif
 #ifdef __cplusplus
 #include <type_traits>
 #endif

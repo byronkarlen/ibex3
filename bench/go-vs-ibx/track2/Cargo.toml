@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "a1-logpipe/hybrid",
+    "a2-edge-router/hybrid",
+    "a3-simtick/hybrid",
+    "a4-fastindex/hybrid",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

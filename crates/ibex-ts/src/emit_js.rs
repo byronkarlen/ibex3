@@ -304,7 +304,8 @@ impl<'a> JsEmitter<'a> {
         !self.opts.force_checked_bounds
             && (!self.func.unchecked_depends_on_requires
                 || self.opts.contracts == ContractMode::Check
-                || (self.opts.contracts == ContractMode::Boundary && self.func.exported))
+                || (self.opts.contracts == ContractMode::Boundary
+                    && (self.func.exported || self.func.unchecked_ok_under_boundary)))
     }
 
     pub(crate) fn write_indent(&mut self) {

@@ -67,6 +67,7 @@ Bare `+`, `-`, `*` on integers are **exact-or-trap** (overflow fails `no-trap`).
 
 Put `certify(...)` first, then `requires(...)` / `maxOut(...)`, then `ensures(...)`. Never weaken `certify` or `ensures` to get green.
 - Profiles: `certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact")`, `certify("realtime-audio")`, `certify("rollback-deterministic")`, `certify("trap-atomic")`, `certify("finite")`.
+- Contracts mode: `--contracts=boundary` is the default (checks `requires` once at exported entry and elides proved checks across exports and internal/stdlib callees; pass `--contracts=erase` to disable entry checks and keep defensive checks).
 - Counted loops: `for (let i: i32 = 0; i < n; i++)` (do NOT add `decreases(...)` to counted `for` loops).
 - Verified `while`: `while (lo < hi) { invariant(0 <= lo && lo <= hi && hi <= n); decreases(hi - lo); const mid: i32 = lo + ((hi - lo) >> 1); ... }`.
 - Overflow-safe multi-byte guard: `if (off < 0 || buf.length < W || off > buf.length - W) return -1;`.

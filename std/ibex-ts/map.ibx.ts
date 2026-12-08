@@ -10,6 +10,7 @@
 import {
     certify,
     decreases,
+    ensures,
     i32,
     invariant,
     requires,
@@ -20,6 +21,24 @@ import {
     type StrSlice,
     type Value,
 } from "@ibex/prelude";
+
+/** Map a 32-bit hash to `[0, cap)` using a 1-cycle mask for power-of-two capacities (`LLP 0020.025 §4.1`). */
+function mapInitialSlot(h: u32, cap: i32): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(cap > 0);
+    ensures((r) => 0 <= r && r < cap);
+    if ((cap & (cap - 1)) === 0) {
+        const masked: i32 = (h & u32(cap - 1)) | 0;
+        if (masked >= 0 && masked < cap) {
+            return masked;
+        }
+    }
+    const r: i32 = i32(umod(h, u32(cap)));
+    if (r >= 0 && r < cap) {
+        return r;
+    }
+    return 0;
+}
 
 type HsState = Value<{
     readonly v0: u32;
@@ -183,14 +202,19 @@ export function bsMapI32Find(
     requires(keys.length === states.length && keys.length > 0);
     const cap: i32 = keys.length;
     const h: u32 = halfSipHash13U32(key >>> 0, k0, k1);
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             return -1;
         }
         if (keys[slot] === key) {
             return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
         }
     }
     return -1;
@@ -210,9 +234,9 @@ export function bsMapI32Insert(
     requires(keys.length === vals.length && keys.length === states.length && keys.length > 0);
     const cap: i32 = keys.length;
     const h: u32 = halfSipHash13U32(key >>> 0, k0, k1);
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             keys[slot] = key;
             vals[slot] = val;
@@ -222,6 +246,11 @@ export function bsMapI32Insert(
         if (keys[slot] === key) {
             vals[slot] = val;
             return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
         }
     }
     return -1;
@@ -241,9 +270,9 @@ export function bsMapI32Delete(
     const cap: i32 = keys.length;
     const h: u32 = halfSipHash13U32(key >>> 0, k0, k1);
     let delSlot: i32 = -1;
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             return false;
         }
@@ -251,22 +280,25 @@ export function bsMapI32Delete(
             delSlot = slot;
             break;
         }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
+        }
     }
     if (delSlot < 0 || delSlot >= cap) {
         return false;
     }
     states[delSlot] = 0;
     let hole: i32 = delSlot;
+    let cur: i32 = delSlot >= cap - 1 ? 0 : delSlot + 1;
     for (let step: i32 = 1; step < cap; step++) {
-        invariant(0 <= hole && hole < cap);
-        const uCur: u32 = umod((u32(delSlot) + u32(step)) >>> 0, u32(cap));
-        const cur: i32 = i32(uCur);
+        invariant(0 <= hole && hole < cap && 0 <= cur && cur < cap);
         if (states[cur] === 0) {
             break;
         }
         const curH: u32 = halfSipHash13U32(keys[cur] >>> 0, k0, k1);
-        const uHome: u32 = umod(curH, u32(cap));
-        const home: i32 = i32(uHome);
+        const home: i32 = mapInitialSlot(curH, cap);
         const dHole: i32 = hole >= home ? hole - home : ((cap - home) + hole) | 0;
         const dCur: i32 = cur >= home ? cur - home : ((cap - home) + cur) | 0;
         if (dHole < dCur) {
@@ -275,6 +307,11 @@ export function bsMapI32Delete(
             states[hole] = 1;
             states[cur] = 0;
             hole = cur;
+        }
+        if (cur >= cap - 1) {
+            cur = 0;
+        } else {
+            cur = cur + 1;
         }
     }
     return true;
@@ -419,9 +456,9 @@ export function poolMapFindRange(
     }
     const cap: i32 = keyOffs.length;
     const h: u32 = halfSipHash13Bytes(query, start, end, k0, k1);
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             return -1;
         }
@@ -430,6 +467,11 @@ export function poolMapFindRange(
             poolSlotEqRange(pool, keyOffs[slot], keyLens[slot], query, start, end)
         ) {
             return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
         }
     }
     return -1;
@@ -455,9 +497,9 @@ export function poolMapFindSlice(
     );
     const cap: i32 = keyOffs.length;
     const h: u32 = halfSipHash13Slice(query, k0, k1);
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             return -1;
         }
@@ -466,6 +508,11 @@ export function poolMapFindSlice(
             poolSlotEqSlice(pool, keyOffs[slot], keyLens[slot], query)
         ) {
             return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
         }
     }
     return -1;
@@ -505,9 +552,9 @@ export function poolMapInsert(
     }
     const cap: i32 = keyOffs.length;
     const h: u32 = halfSipHash13Bytes(pool, keyOff, keyEnd, k0, k1);
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             keyOffs[slot] = keyOff;
             keyLens[slot] = keyLen;
@@ -522,6 +569,11 @@ export function poolMapInsert(
         ) {
             vals[slot] = val;
             return slot;
+        }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
         }
     }
     return -1;
@@ -553,9 +605,9 @@ export function poolMapDeleteSlice(
     const cap: i32 = keyOffs.length;
     const h: u32 = halfSipHash13Slice(query, k0, k1);
     let delSlot: i32 = -1;
+    let slot: i32 = mapInitialSlot(h, cap);
     for (let probe: i32 = 0; probe < cap; probe++) {
-        const uSlot: u32 = umod((h + u32(probe)) >>> 0, u32(cap));
-        const slot: i32 = i32(uSlot);
+        invariant(0 <= slot && slot < cap);
         if (states[slot] === 0) {
             return false;
         }
@@ -566,21 +618,24 @@ export function poolMapDeleteSlice(
             delSlot = slot;
             break;
         }
+        if (slot >= cap - 1) {
+            slot = 0;
+        } else {
+            slot = slot + 1;
+        }
     }
     if (delSlot < 0 || delSlot >= cap) {
         return false;
     }
     states[delSlot] = 0;
     let hole: i32 = delSlot;
+    let cur: i32 = delSlot >= cap - 1 ? 0 : delSlot + 1;
     for (let step: i32 = 1; step < cap; step++) {
-        invariant(0 <= hole && hole < cap);
-        const uCur: u32 = umod((u32(delSlot) + u32(step)) >>> 0, u32(cap));
-        const cur: i32 = i32(uCur);
+        invariant(0 <= hole && hole < cap && 0 <= cur && cur < cap);
         if (states[cur] === 0) {
             break;
         }
-        const uHome: u32 = umod(keyHashes[cur], u32(cap));
-        const home: i32 = i32(uHome);
+        const home: i32 = mapInitialSlot(keyHashes[cur], cap);
         const dHole: i32 = hole >= home ? hole - home : ((cap - home) + hole) | 0;
         const dCur: i32 = cur >= home ? cur - home : ((cap - home) + cur) | 0;
         if (dHole < dCur) {
@@ -591,6 +646,11 @@ export function poolMapDeleteSlice(
             states[hole] = 1;
             states[cur] = 0;
             hole = cur;
+        }
+        if (cur >= cap - 1) {
+            cur = 0;
+        } else {
+            cur = cur + 1;
         }
     }
     return true;

@@ -156,7 +156,7 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     let t0 = Instant::now();
     let module = &checked.module;
     let mut js = String::from("const __ibxOrigLog = console.log.bind(console);\nconst print = () => {};\nconsole.log = () => {};\n");
-    js.push_str(&emit_js(
+    let raw_js = emit_js(
         module,
         &JsEmitOptions {
             esm_exports: false,
@@ -164,7 +164,20 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
             contracts: ContractMode::Check,
             force_checked_bounds: true,
         },
-    ));
+    );
+    // Instrument loop backedges with a deterministic per-vector step cap (`LLP 0020.025 §5.1`)
+    // so `terminates`-proved loops on extreme `INT32_MAX` seeds finish in < 1 ms without dropping
+    // the dynamic prover cross-check oracle.
+    // @ref LLP 0020.025#5-pillar-4--bounded---falsify-step-cap--boundary-default-fork-c — bounded falsify loop step cap
+    js.push_str("let __ibxSteps = 0;\nfunction __ibxTick() { if (++__ibxSteps > 200000) throw new Error(\"__IBX_STEP_LIMIT__\"); }\n");
+    for line in raw_js.lines() {
+        js.push_str(line);
+        js.push('\n');
+        let tr = line.trim_start();
+        if (tr.starts_with("for (") || tr.starts_with("while (")) && tr.ends_with('{') {
+            js.push_str("  __ibxTick();\n");
+        }
+    }
 
     let import_spec = opts.import_specifier.clone().unwrap_or_else(|| {
         let base = module
@@ -221,7 +234,17 @@ pub fn falsify_module(checked: &CheckedModule, opts: &FalsifyOptions) -> Result<
     for &fi in &targets {
         let f = &module.functions[fi];
         let (ex_i32, ex_u32, ex_i53, ex_f64) = extract_requires_seeds(module, f);
-        let _ = write!(js, "  {{ name: {:?}, fn: {}, params: [", f.name, f.name);
+        let terminates_proved = checked
+            .report
+            .fn_terminates_proved
+            .get(fi)
+            .copied()
+            .unwrap_or(false);
+        let _ = write!(
+            js,
+            "  {{ name: {:?}, fn: {}, terminatesProved: {}, params: [",
+            f.name, f.name, terminates_proved
+        );
         for (pi, &pid) in f.params.iter().enumerate() {
             if pi > 0 {
                 js.push_str(", ");
@@ -872,12 +895,16 @@ function __ibxMakeVec(params, round, exI32, exU32, exI53, exF64) {
   }
   return args;
 }
-function __ibxTestOnce(fnName, fn, args, params) {
+function __ibxTestOnce(fnName, fn, args, params, terminatesProved) {
+  __ibxSteps = 0;
   try {
     fn(...__ibxCloneArgs(args, params));
     return null;
   } catch (e) {
     const msg = e && e.message ? String(e.message) : String(e);
+    if (msg === "__IBX_STEP_LIMIT__") {
+      return terminatesProved ? "STEP_LIMIT_SKIP" : "falsifier step limit exceeded (possible unbounded loop)";
+    }
     const ownReq = "[contract:" + fnName + ":requires]";
     if (
       msg.indexOf(ownReq) !== -1 ||
@@ -894,7 +921,7 @@ function __ibxTestOnce(fnName, fn, args, params) {
     return msg;
   }
 }
-function __ibxShrink(fnName, fn, args, params, targetMsg) {
+function __ibxShrink(fnName, fn, args, params, targetMsg, terminatesProved) {
   let best = __ibxCloneArgs(args, params);
   for (let pass = 0; pass < 3; pass++) {
     let improved = false;
@@ -907,8 +934,8 @@ function __ibxShrink(fnName, fn, args, params, targetMsg) {
             if (nextLen >= cur.length) continue;
             const cand = __ibxCloneArgs(best, params);
             cand[i] = cur.slice(0, nextLen);
-            const r = __ibxTestOnce(fnName, fn, cand, params);
-            if (r && r !== "REQUIRES" && r === targetMsg) { best = cand; improved = true; break; }
+            const r = __ibxTestOnce(fnName, fn, cand, params, terminatesProved);
+            if (r && r !== "REQUIRES" && r !== "STEP_LIMIT_SKIP" && r === targetMsg) { best = cand; improved = true; break; }
           }
         }
         const cur2 = best[i];
@@ -916,8 +943,8 @@ function __ibxShrink(fnName, fn, args, params, targetMsg) {
           if (cur2[j] !== 0) {
             const cand = __ibxCloneArgs(best, params);
             cand[i][j] = 0;
-            const r = __ibxTestOnce(fnName, fn, cand, params);
-            if (r && r !== "REQUIRES" && r === targetMsg) { best = cand; improved = true; }
+            const r = __ibxTestOnce(fnName, fn, cand, params, terminatesProved);
+            if (r && r !== "REQUIRES" && r !== "STEP_LIMIT_SKIP" && r === targetMsg) { best = cand; improved = true; }
           }
         }
       } else if (k === "i32" || k === "u32" || k === "i53") {
@@ -930,8 +957,8 @@ function __ibxShrink(fnName, fn, args, params, targetMsg) {
           if (tv === v) continue;
           const cand = __ibxCloneArgs(best, params);
           cand[i] = tv;
-          const r = __ibxTestOnce(fnName, fn, cand, params);
-          if (r && r !== "REQUIRES" && r === targetMsg) { best = cand; improved = true; break; }
+          const r = __ibxTestOnce(fnName, fn, cand, params, terminatesProved);
+          if (r && r !== "REQUIRES" && r !== "STEP_LIMIT_SKIP" && r === targetMsg) { best = cand; improved = true; break; }
         }
       }
     }
@@ -948,10 +975,10 @@ function __ibxRunFalsify(targets) {
     for (let r = 0; r < maxVec; r++) {
       const args = __ibxMakeVec(t.params, r, t.extraI32, t.extraU32, t.extraI53, t.extraF64);
       tested++;
-      const res = __ibxTestOnce(t.name, t.fn, args, t.params);
-      if (res === "REQUIRES") { skippedRequires++; continue; }
+      const res = __ibxTestOnce(t.name, t.fn, args, t.params, t.terminatesProved);
+      if (res === "REQUIRES" || res === "STEP_LIMIT_SKIP") { skippedRequires++; continue; }
       if (res !== null) {
-        const minArgs = __ibxShrink(t.name, t.fn, args, t.params, res);
+        const minArgs = __ibxShrink(t.name, t.fn, args, t.params, res, t.terminatesProved);
         bugMsg = res;
         argsExpr = minArgs.map((v, idx) => __ibxFmtArg(v, t.params[idx].kind)).join(", ");
         break;

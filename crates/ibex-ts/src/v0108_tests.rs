@@ -595,8 +595,8 @@ export function mixedLoop(dst: InOut<Int32Array>, src: In<Int32Array>): i32 {
     let cm_rm = check_and_certify("restrict_mixed.ibx.ts", restrict_mixed, false).unwrap();
     let c_rm = emit_c(&cm_rm.module, &CEmitOptions { emit_main: false, ..Default::default() });
     assert!(
-        !c_rm.contains("int32_t * restrict ibx_t_p_"),
-        "dst passed to peek0(dst) inside loop must NOT get restrict:\n{c_rm}"
+        !c_rm.lines().any(|l| l.contains("restrict") && l.contains("l_0.ptr")),
+        "dst (l_0) passed to peek0(dst) inside loop must NOT get restrict:\n{c_rm}"
     );
 
     // 4. Seat 2 #4 & Seat 5 #1, #2, #3: compositional trap-atomic, subview, VA, unproved loop/assert, recursion!

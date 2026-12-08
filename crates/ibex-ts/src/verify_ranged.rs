@@ -678,6 +678,7 @@ pub(crate) fn check_ranged_in_contract(v: &mut FnVerifier<'_>, e: &Expr, state: 
             if let Some(s) = v.fn_summaries.get_mut(callee.0 as usize) {
                 s.call_count += 1;
                 s.all_callers_proved_requires = false;
+                s.all_callers_proved_requires_boundary = false;
             }
         }
         ExprKind::StructLit {

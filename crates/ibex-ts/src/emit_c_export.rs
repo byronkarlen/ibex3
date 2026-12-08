@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::emit_c::{FnCEmitter, c_impl_symbol};
+use crate::emit_c::{FnCEmitter, c_impl_nf_symbol, c_impl_symbol};
 use crate::emit_c_contracts::c_pod_struct_name;
 use crate::emit_c_rt::{c_scalar_ty, emit_flat_export_sig, emit_flat_fueled_export_sig};
 use crate::types::*;
@@ -218,7 +218,9 @@ impl<'a> FnCEmitter<'a> {
         if self.is_fn_recursive(f.id) {
             impl_args.push("0u".to_owned());
         }
-        impl_args.push(if fueled { "ibx_budget" } else { "NULL" }.to_owned());
+        if fueled {
+            impl_args.push("ibx_budget".to_owned());
+        }
         if has_ret {
             if let Ty::Struct(sid) = f.ret_ty {
                 let cname = c_pod_struct_name(&self.module.types.struct_def(sid).name, &self.opts.symbol_prefix);
@@ -231,9 +233,9 @@ impl<'a> FnCEmitter<'a> {
         }
         impl_args.push("&ibx_err".to_owned());
 
-        let impl_sym = c_impl_symbol(f);
+        let impl_sym = if fueled { c_impl_symbol(f) } else { c_impl_nf_symbol(f) };
         if f.req.bit_exact {
-            // Invoke `IBX_NOINLINE` `ibx_impl_*` via a `volatile` function pointer inside the
+            // Invoke `IBX_NOINLINE` `ibx_impl[_nf]_*` via a `volatile` function pointer inside the
             // FP save/restore window so `-O3` cannot inline or hoist/sink FP ops across the pin.
             let mut param_tys: Vec<String> = Vec::with_capacity(f.params.len() + 4);
             for &pid in &f.params {
@@ -247,7 +249,9 @@ impl<'a> FnCEmitter<'a> {
             if self.is_fn_recursive(f.id) {
                 param_tys.push("uint32_t".to_owned());
             }
-            param_tys.push("IbxBudget *".to_owned());
+            if fueled {
+                param_tys.push("IbxBudget *".to_owned());
+            }
             if has_ret {
                 let mut rt = crate::emit_c::c_type(&self.module.types, f.ret_ty, &self.opts.symbol_prefix);
                 rt.push_str(" *");

@@ -1,0 +1,450 @@
+{
+  "meta": {
+    "date": "2026-12-08T16:36:42.302Z",
+    "arch": "arm64"
+  },
+  "apps": {
+    "a1-logpipe": {
+      "input_lines": 200000,
+      "input_bytes": 16350147,
+      "arms": {
+        "go": {
+          "checksum": "200000:49964:13186:239a8be8",
+          "wall_ms": {
+            "mean": 22.46,
+            "p50": 21.65,
+            "p99": 27.64,
+            "max": 27.64
+          },
+          "exec_ms": {
+            "mean": 18.43,
+            "p50": 17.93,
+            "p99": 22.01,
+            "max": 22.01
+          },
+          "cold_wall_ms": 21.62,
+          "rss_kib": 5632,
+          "mb_per_sec": 846.1,
+          "build": {
+            "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a1/a1-logpipe-go",
+            "binary_bytes": 3835026,
+            "compile_clean_ms": 1798.6,
+            "compile_incr_ms": 135.4
+          }
+        },
+        "pure-ts-interp": {
+          "checksum": "200000:49964:13186:239a8be8",
+          "wall_ms": {
+            "mean": 115.58,
+            "p50": 115.5,
+            "p99": 116.14,
+            "max": 116.14
+          },
+          "exec_ms": {
+            "mean": 107.1,
+            "p50": 106.94,
+            "p99": 107.67,
+            "max": 107.67
+          },
+          "cold_wall_ms": 114.62,
+          "rss_kib": 105056,
+          "mb_per_sec": 145.6,
+          "build": {
+            "src_bytes": 4808,
+            "ibex_runtime_bytes": 6760464,
+            "compile_ms": 0
+          }
+        },
+        "pure-ts-aot": {
+          "checksum": "200000:49964:13186:239a8be8",
+          "wall_ms": {
+            "mean": 106.81,
+            "p50": 106.73,
+            "p99": 107.67,
+            "max": 107.67
+          },
+          "exec_ms": {
+            "mean": 99.77,
+            "p50": 99.68,
+            "p99": 100.64,
+            "max": 100.64
+          },
+          "cold_wall_ms": 106.03,
+          "rss_kib": 102512,
+          "mb_per_sec": 156.3,
+          "build": {
+            "binary_bytes": 3972952,
+            "compile_clean_ms": 1876.9
+          }
+        },
+        "hybrid-interp": {
+          "checksum": "200000:49964:13186:239a8be8",
+          "wall_ms": {
+            "mean": 29.94,
+            "p50": 29.73,
+            "p99": 31.93,
+            "max": 31.93
+          },
+          "exec_ms": {
+            "mean": 25.71,
+            "p50": 25.67,
+            "p99": 26.98,
+            "max": 26.98
+          },
+          "cold_wall_ms": 29.48,
+          "rss_kib": 20176,
+          "mb_per_sec": 606.5,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a1-logpipe-hybrid",
+            "binary_bytes": 3251200,
+            "compile_clean_ms": 30521.1,
+            "compile_incr_ibx_ms": 13450.5,
+            "compile_incr_ts_ms": 11288.2,
+            "compile_incr_rs_ms": 10591.1
+          }
+        },
+        "hybrid-aot": {
+          "checksum": "200000:49964:13186:239a8be8",
+          "wall_ms": {
+            "mean": 29.33,
+            "p50": 29.46,
+            "p99": 29.74,
+            "max": 29.74
+          },
+          "exec_ms": {
+            "mean": 25.39,
+            "p50": 25.52,
+            "p99": 25.63,
+            "max": 25.63
+          },
+          "cold_wall_ms": 29.04,
+          "rss_kib": 20160,
+          "mb_per_sec": 614.1,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a1-logpipe-hybrid",
+            "binary_bytes": 3251200,
+            "compile_clean_ms": 30521.1,
+            "compile_incr_ibx_ms": 13450.5,
+            "compile_incr_ts_ms": 11288.2,
+            "compile_incr_rs_ms": 10591.1
+          }
+        }
+      }
+    },
+    "a2-edge-router": {
+      "requests_measured": 20000,
+      "concurrency": 8,
+      "note": "pure-ts omitted (ibex-standalone has no node:http server)",
+      "arms": {
+        "go": {
+          "ready_ms": 194.76,
+          "req_per_sec": 106529.3,
+          "lat_us": {
+            "mean": 72.36,
+            "p50": 68,
+            "p99": 172,
+            "p999": 261,
+            "max": 392
+          },
+          "rss_kib": 20112,
+          "build": {
+            "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a2/a2-edge-router-go",
+            "binary_bytes": 9295074,
+            "compile_clean_ms": 4815.1,
+            "compile_incr_ms": 409.8
+          }
+        },
+        "hybrid-interp": {
+          "ready_ms": 161.44,
+          "req_per_sec": 175184.3,
+          "lat_us": {
+            "mean": 45.14,
+            "p50": 44,
+            "p99": 70,
+            "p999": 86,
+            "max": 105
+          },
+          "rss_kib": 9280,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a2-edge-router-hybrid",
+            "binary_bytes": 3213584,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 12923.4,
+            "compile_incr_ts_ms": 15902.2,
+            "compile_incr_rs_ms": 12360.4
+          }
+        },
+        "hybrid-aot": {
+          "ready_ms": 4.74,
+          "req_per_sec": 168206,
+          "lat_us": {
+            "mean": 47.59,
+            "p50": 46,
+            "p99": 74,
+            "p999": 97,
+            "max": 143
+          },
+          "rss_kib": 9344,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a2-edge-router-hybrid",
+            "binary_bytes": 3213584,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 12923.4,
+            "compile_incr_ts_ms": 15902.2,
+            "compile_incr_rs_ms": 12360.4
+          }
+        }
+      }
+    },
+    "a3-simtick": {
+      "entities": 4096,
+      "ticks": 1000,
+      "arms": {
+        "go": {
+          "checksum": "58397a18:815052",
+          "tick_us": {
+            "mean": 92.135,
+            "p50": 90.917,
+            "p99": 104.25,
+            "p999": 164.417,
+            "max": 180.459
+          },
+          "wall_ms": 96.07,
+          "wall_stats_ms": {
+            "mean": 130.98,
+            "p50": 96.29,
+            "p99": 269.39,
+            "max": 269.39
+          },
+          "rss_kib": 4592,
+          "build": {
+            "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a3/a3-simtick-go",
+            "binary_bytes": 2606626,
+            "compile_clean_ms": 2306.8,
+            "compile_incr_ms": 143.2
+          }
+        },
+        "pure-ts-interp": {
+          "checksum": "58397a18:815052",
+          "tick_us": {
+            "mean": 1438.29,
+            "p50": 1425.38,
+            "p99": 1655.62,
+            "p999": 1920.67,
+            "max": 2030
+          },
+          "wall_ms": 1455.65,
+          "wall_stats_ms": {
+            "mean": 1492.99,
+            "p50": 1530.34,
+            "p99": 1530.34,
+            "max": 1530.34
+          },
+          "rss_kib": 12576,
+          "build": {
+            "src_bytes": 6077,
+            "ibex_runtime_bytes": 6760464,
+            "compile_ms": 0
+          }
+        },
+        "pure-ts-aot": {
+          "checksum": "58397a18:815052",
+          "tick_us": {
+            "mean": 1397.85,
+            "p50": 1394.04,
+            "p99": 1505.75,
+            "p999": 1634.04,
+            "max": 1796.88
+          },
+          "wall_ms": 1407.95,
+          "wall_stats_ms": {
+            "mean": 1447.16,
+            "p50": 1408.5,
+            "p99": 1602.96,
+            "max": 1602.96
+          },
+          "rss_kib": 10368,
+          "build": {
+            "binary_bytes": 4105464,
+            "compile_clean_ms": 4111.8
+          }
+        },
+        "hybrid-interp": {
+          "checksum": "58397a18:815052",
+          "tick_us": {
+            "mean": 102.36,
+            "p50": 101.12,
+            "p99": 111.21,
+            "p999": 172.75,
+            "max": 172.75
+          },
+          "wall_ms": 106.25,
+          "wall_stats_ms": {
+            "mean": 149.35,
+            "p50": 106.44,
+            "p99": 321.38,
+            "max": 321.38
+          },
+          "rss_kib": 4064,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a3-simtick-hybrid",
+            "binary_bytes": 3147616,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 9587.1,
+            "compile_incr_ts_ms": 9623.3,
+            "compile_incr_rs_ms": 9658.1
+          }
+        },
+        "hybrid-aot": {
+          "checksum": "58397a18:815052",
+          "tick_us": {
+            "mean": 102.42,
+            "p50": 101.12,
+            "p99": 115.62,
+            "p999": 187.75,
+            "max": 187.75
+          },
+          "wall_ms": 106.18,
+          "wall_stats_ms": {
+            "mean": 106.51,
+            "p50": 106.22,
+            "p99": 107.51,
+            "max": 107.51
+          },
+          "rss_kib": 4032,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a3-simtick-hybrid",
+            "binary_bytes": 3147616,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 9587.1,
+            "compile_incr_ts_ms": 9623.3,
+            "compile_incr_rs_ms": 9658.1
+          }
+        }
+      }
+    },
+    "a4-fastindex": {
+      "files": 800,
+      "corpus_bytes": 8571155,
+      "query": "auth,token,parser,buffer,index,score",
+      "arms": {
+        "go": {
+          "checksum": "800:960000:608:d0c24a53",
+          "wall_ms": {
+            "mean": 12.16,
+            "p50": 11.44,
+            "p99": 15.48,
+            "max": 15.48
+          },
+          "exec_ms": {
+            "mean": 8.42,
+            "p50": 7.94,
+            "p99": 10.45,
+            "max": 10.45
+          },
+          "rss_kib": 6960,
+          "mb_per_sec": 672.2,
+          "build": {
+            "bin": "/var/folders/yp/_12yp6653wn7x0_vvt87c5q80000gn/T/go-vs-ibx-t2-76261/a4/a4-fastindex-go",
+            "binary_bytes": 2607938,
+            "compile_clean_ms": 1433.9,
+            "compile_incr_ms": 131.7
+          }
+        },
+        "pure-ts-interp": {
+          "checksum": "800:960000:608:d0c24a53",
+          "wall_ms": {
+            "mean": 175.99,
+            "p50": 174.99,
+            "p99": 178.65,
+            "max": 178.65
+          },
+          "exec_ms": {
+            "mean": 167.67,
+            "p50": 167,
+            "p99": 170,
+            "max": 170
+          },
+          "rss_kib": 18480,
+          "mb_per_sec": 46.4,
+          "build": {
+            "src_bytes": 8494,
+            "ibex_runtime_bytes": 6760464,
+            "compile_ms": 0
+          }
+        },
+        "pure-ts-aot": {
+          "checksum": "800:960000:608:d0c24a53",
+          "wall_ms": {
+            "mean": 144,
+            "p50": 143.86,
+            "p99": 144.62,
+            "max": 144.62
+          },
+          "exec_ms": {
+            "mean": 137.57,
+            "p50": 138,
+            "p99": 138,
+            "max": 138
+          },
+          "rss_kib": 15696,
+          "mb_per_sec": 56.8,
+          "build": {
+            "binary_bytes": 4088632,
+            "compile_clean_ms": 3112.8
+          }
+        },
+        "hybrid-interp": {
+          "checksum": "800:960000:608:d0c24a53",
+          "wall_ms": {
+            "mean": 25.15,
+            "p50": 24.53,
+            "p99": 30.05,
+            "max": 30.05
+          },
+          "exec_ms": {
+            "mean": 21.57,
+            "p50": 21,
+            "p99": 24.88,
+            "max": 24.88
+          },
+          "rss_kib": 5152,
+          "mb_per_sec": 325,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a4-fastindex-hybrid",
+            "binary_bytes": 3366544,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 11741.8,
+            "compile_incr_ts_ms": 11576.3,
+            "compile_incr_rs_ms": 12031.6
+          }
+        },
+        "hybrid-aot": {
+          "checksum": "800:960000:608:d0c24a53",
+          "wall_ms": {
+            "mean": 24.24,
+            "p50": 24.19,
+            "p99": 25.03,
+            "max": 25.03
+          },
+          "exec_ms": {
+            "mean": 20.98,
+            "p50": 20.94,
+            "p99": 21.75,
+            "max": 21.75
+          },
+          "rss_kib": 5344,
+          "mb_per_sec": 337.2,
+          "build": {
+            "bin": "/Users/ccheever/projects/ibex3/bench/go-vs-ibx/track2/target/release/a4-fastindex-hybrid",
+            "binary_bytes": 3366544,
+            "compile_clean_ms": null,
+            "compile_incr_ibx_ms": 11741.8,
+            "compile_incr_ts_ms": 11576.3,
+            "compile_incr_rs_ms": 12031.6
+          }
+        }
+      }
+    }
+  }
+}

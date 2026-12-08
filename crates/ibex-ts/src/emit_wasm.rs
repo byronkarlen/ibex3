@@ -36,7 +36,7 @@ pub struct WasmEmitOptions {
 impl Default for WasmEmitOptions {
     fn default() -> Self {
         Self {
-            contracts: ContractMode::Erase,
+            contracts: ContractMode::Boundary,
             enable_simd: None,
             symbol_prefix: String::new(),
         }
@@ -197,8 +197,9 @@ pub fn prepare_wasm_module(
         }
     }
 
-    // 3. Reject allocating `old(buf)` contract snapshots when contracts are not erased.
-    if opts.contracts != ContractMode::Erase
+    // 3. Reject allocating `old(buf)` contract snapshots only when `ContractMode::Check` emits `ensures`.
+    // Under `ContractMode::Boundary`, `ensures` are erased and no heap snapshot is allocated (`LLP 0020.025 §5.2`).
+    if opts.contracts == ContractMode::Check
         && crate::emit_c_old::module_uses_old_buf_snaps(&pruned)
     {
         push_err(

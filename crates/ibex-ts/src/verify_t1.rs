@@ -79,6 +79,7 @@ pub struct VerifyT1Summary {
     pub loop_witnesses: Vec<LoopWitness>,
     pub vacuity_checked: bool,
     pub fn_unproved_while: Vec<bool>,
+    pub fn_vmap_overflow: Vec<bool>,
     pub fn_summaries: Vec<FnSummary>,
     pub repair_packets: Vec<RepairPacket>,
     pub line_facts: Vec<LineFacts>,
@@ -212,6 +213,7 @@ pub fn verify_module_t1(
                 param_ranges,
                 ret_range: f.ret_range,
                 all_callers_proved_requires: true,
+                all_callers_proved_requires_boundary: true,
                 ..Default::default()
             }
         })
@@ -222,6 +224,7 @@ pub fn verify_module_t1(
         loop_witnesses: Vec::new(),
         vacuity_checked: true,
         fn_unproved_while: vec![false; nf],
+        fn_vmap_overflow: vec![false; nf],
         fn_summaries: Vec::new(),
         repair_packets: Vec::new(),
         line_facts: Vec::new(),
@@ -273,6 +276,7 @@ pub fn verify_module_t1(
     for fi in order {
         let diag_before = diags.len();
         let Some(mut vmap) = FnVarMap::build(module, &module.functions[fi], sealed_const_tables) else {
+            summary.fn_vmap_overflow[fi] = true;
             summary.fn_unproved_while[fi] = has_any_while(&module.functions[fi].body);
             crate::verify_v010::taint_callees_in_stmts(&module.functions[fi].body, &mut fn_summaries);
             fail_closed_ranged_on_vmap_overflow(module, &module.functions[fi], &mut fn_summaries, fi, diags);
@@ -474,9 +478,11 @@ pub fn verify_module_t1(
         let reqs = fn_summaries[fi].requires_clauses.clone();
         let prev_calls = fn_summaries[fi].call_count;
         let prev_all_ok = fn_summaries[fi].all_callers_proved_requires;
+        let prev_all_ok_boundary = fn_summaries[fi].all_callers_proved_requires_boundary;
         let mut extracted = extract_fn_summary(&module.functions[fi], &all_exits, &vmap, reqs, Vec::new());
         extracted.call_count = prev_calls;
         extracted.all_callers_proved_requires = prev_all_ok;
+        extracted.all_callers_proved_requires_boundary = prev_all_ok_boundary;
         fn_summaries[fi] = extracted;
         fn_had_error[fi] = diags.len() > diag_before;
     }
@@ -497,6 +503,14 @@ pub fn verify_module_t1(
         &mut summary.obligations,
         &mut summary.repair_packets,
         diags,
+    );
+
+    // Transitive boundary-verified callee elision (`LLP 0020.025 §2`):
+    crate::verify_summary::compute_boundary_unchecked_closure(
+        module,
+        &mut fn_summaries,
+        &fn_had_error,
+        &summary.fn_vmap_overflow,
     );
 
     summary.fn_summaries = fn_summaries;

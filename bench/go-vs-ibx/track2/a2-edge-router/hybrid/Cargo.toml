@@ -1,0 +1,15 @@
+[package]
+name = "a2-edge-router-hybrid"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ibex-seam = { path = "../../../../../crates/ibex-seam", features = ["serde"] }
+ibex-value = { path = "../../../../../crates/ibex-value" }
+ibex-vm = { path = "../../../../../crates/ibex-vm" }
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+ibex-compile = { path = "../../../../../crates/ibex-compile" }
+ibex-aot = { path = "../../../../../crates/ibex-aot" }
+cc = "1"

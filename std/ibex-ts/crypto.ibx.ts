@@ -6,8 +6,10 @@
 
 import {
     certify,
+    decreases,
     i32,
     i32Table,
+    invariant,
     requires,
     u32,
     u32Table,
@@ -179,6 +181,19 @@ function readWordBePadded(
     return acc;
 }
 
+/** Direct bounds-eliminated big-endian `u32` word load for full 64-byte SHA-256 blocks (`LLP 0020.025 §4.2`). */
+function readWordBeFast(src: In<Uint8Array>, off: i32): u32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(0 <= off && off <= src.length - 4);
+    return u32(
+        ((u32(src[off]) << u32(24)) |
+            (u32(src[off + 1]) << u32(16)) |
+            (u32(src[off + 2]) << u32(8)) |
+            u32(src[off + 3])) >>>
+            0,
+    );
+}
+
 function shaFinalizeRange(
     initState: ShaState,
     prefixBytes: i32,
@@ -188,32 +203,35 @@ function shaFinalizeRange(
 ): ShaState {
     certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
     let st: ShaState = initState;
+    if (start < 0 || start > end || end > src.length) {
+        return st;
+    }
     let p: i32 = start;
-    // Process all full 64-byte blocks inside `src[start..end]`.
-    for (let blk: i32 = 0; blk < src.length; blk++) {
-        if (((end - p) | 0) < 64) {
-            break;
-        }
+    // Process all full 64-byte blocks inside `src[start..end]` with direct unchecked word loads.
+    const limit: i32 = end - 64;
+    while (p <= limit) {
+        invariant(start <= p && p <= end);
+        decreases(end - p);
         st = shaCompress16(
             st,
-            readWordBePadded(src, p, end, 0, false),
-            readWordBePadded(src, p, end, 1, false),
-            readWordBePadded(src, p, end, 2, false),
-            readWordBePadded(src, p, end, 3, false),
-            readWordBePadded(src, p, end, 4, false),
-            readWordBePadded(src, p, end, 5, false),
-            readWordBePadded(src, p, end, 6, false),
-            readWordBePadded(src, p, end, 7, false),
-            readWordBePadded(src, p, end, 8, false),
-            readWordBePadded(src, p, end, 9, false),
-            readWordBePadded(src, p, end, 10, false),
-            readWordBePadded(src, p, end, 11, false),
-            readWordBePadded(src, p, end, 12, false),
-            readWordBePadded(src, p, end, 13, false),
-            readWordBePadded(src, p, end, 14, false),
-            readWordBePadded(src, p, end, 15, false),
+            readWordBeFast(src, p),
+            readWordBeFast(src, p + 4),
+            readWordBeFast(src, p + 8),
+            readWordBeFast(src, p + 12),
+            readWordBeFast(src, p + 16),
+            readWordBeFast(src, p + 20),
+            readWordBeFast(src, p + 24),
+            readWordBeFast(src, p + 28),
+            readWordBeFast(src, p + 32),
+            readWordBeFast(src, p + 36),
+            readWordBeFast(src, p + 40),
+            readWordBeFast(src, p + 44),
+            readWordBeFast(src, p + 48),
+            readWordBeFast(src, p + 52),
+            readWordBeFast(src, p + 56),
+            readWordBeFast(src, p + 60),
         );
-        p = (p + 64) | 0;
+        p = p + 64;
     }
 
     const rem: i32 = (end - p) | 0;

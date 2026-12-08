@@ -238,6 +238,8 @@ pub fn verify_compiled_stack_usage(
     let mut known_mod_syms: BTreeSet<String> = BTreeSet::new();
     let mut impl_frames: Vec<u32> = vec![0u32; nf];
     let mut impl_dynamic: Vec<bool> = vec![false; nf];
+    let mut impl_nf_frames: Vec<u32> = vec![0u32; nf];
+    let mut impl_nf_dynamic: Vec<bool> = vec![false; nf];
     for (i, f) in module.functions.iter().enumerate() {
         let impl_sym = crate::emit_c::c_impl_symbol(f);
         if let Some(&(b, d)) = su_map.get(&impl_sym) {
@@ -245,6 +247,12 @@ pub fn verify_compiled_stack_usage(
             impl_dynamic[i] = d;
         }
         known_mod_syms.insert(impl_sym);
+        let impl_nf_sym = crate::emit_c::c_impl_nf_symbol(f);
+        if let Some(&(b, d)) = su_map.get(&impl_nf_sym) {
+            impl_nf_frames[i] = b;
+            impl_nf_dynamic[i] = d;
+        }
+        known_mod_syms.insert(impl_nf_sym);
         if f.exported {
             known_mod_syms.insert(crate::emit_c::c_fn_symbol(f, symbol_prefix));
             known_mod_syms.insert(crate::emit_c::c_fueled_fn_symbol(f, symbol_prefix));
@@ -264,7 +272,10 @@ pub fn verify_compiled_stack_usage(
     }
 
     let dag_impl = compute_dag_max_stack(&impl_frames, &direct_calls, &recursive_fns);
-    let mut trans_dyn = impl_dynamic;
+    let dag_impl_nf = compute_dag_max_stack(&impl_nf_frames, &direct_calls, &recursive_fns);
+    let mut trans_dyn: Vec<bool> = (0..nf)
+        .map(|i| impl_dynamic[i] || impl_nf_dynamic[i])
+        .collect();
     let mut trans_rec = recursive_fns;
     loop {
         let mut changed = false;
@@ -300,16 +311,24 @@ pub fn verify_compiled_stack_usage(
                 f.name
             ));
         }
-        let mut wrap_bytes = 0u32;
+        let mut wrap_unfueled = 0u32;
+        let mut wrap_fueled = 0u32;
         let mut wrap_dyn = false;
         for wsym in [
             crate::emit_c::c_fn_symbol(f, symbol_prefix),
-            crate::emit_c::c_fueled_fn_symbol(f, symbol_prefix),
             crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, false),
+        ] {
+            if let Some(&(b, d)) = su_map.get(&wsym) {
+                wrap_unfueled = wrap_unfueled.max(b);
+                wrap_dyn |= d;
+            }
+        }
+        for wsym in [
+            crate::emit_c::c_fueled_fn_symbol(f, symbol_prefix),
             crate::emit_wasm::wasm_export_symbol(f, symbol_prefix, true),
         ] {
             if let Some(&(b, d)) = su_map.get(&wsym) {
-                wrap_bytes = wrap_bytes.max(b);
+                wrap_fueled = wrap_fueled.max(b);
                 wrap_dyn |= d;
             }
         }
@@ -319,8 +338,9 @@ pub fn verify_compiled_stack_usage(
                 f.name
             ));
         }
-        let total = wrap_bytes
-            .saturating_add(dag_impl[i])
+        let total = wrap_unfueled
+            .saturating_add(dag_impl_nf[i])
+            .max(wrap_fueled.saturating_add(dag_impl[i]))
             .saturating_add(helper_extra);
         if total > limit {
             return Err(format!(

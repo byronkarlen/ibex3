@@ -33,7 +33,7 @@ pub struct CEmitOptions {
     pub fast_build: bool,
     /// Enable Clang UBSan/ASan sanitizers.
     pub ubsan: bool,
-    /// Specification contract execution mode (`Erase` default for release builds).
+    /// Specification contract execution mode (`Boundary` default for production native builds).
     pub contracts: ContractMode,
 }
 
@@ -44,7 +44,7 @@ impl Default for CEmitOptions {
             symbol_prefix: String::new(),
             fast_build: false,
             ubsan: false,
-            contracts: ContractMode::Erase,
+            contracts: ContractMode::Boundary,
         }
     }
 }
@@ -94,11 +94,15 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
     emit_fn_prototypes(module, opts, &recursive_fns, &mut out);
 
     for func in &module.functions {
-        let mut fe = FnCEmitter {
+        // Emit dedicated unfueled impl (`ibx_impl_nf_*`) with zero `ibx_budget` overhead,
+        // plus fueled impl (`ibx_impl_*`) for library builds with `ibx_fueled_*` exports (`LLP 0020.025 §3.1`).
+        // @ref LLP 0020.025#3-pillar-2--dedicated-unfueled-c11-call-graph-sound-binaryreadbinarywrite-hoisting--fp-reduction-vectorize-guard — unfueled C11 call graph
+        let mut fe_nf = FnCEmitter {
             module,
             func,
             opts,
             recursive_fns: &recursive_fns,
+            fueled_impl: false,
             out: &mut out,
             indent: 1,
             ptr_aliases: Vec::new(),
@@ -112,11 +116,52 @@ pub fn emit_c(module: &Module, opts: &CEmitOptions) -> String {
             while_measures: Vec::new(),
             tmp_counter: 0,
         };
-        fe.emit_impl_fn();
+        fe_nf.emit_impl_fn();
+        if !opts.emit_main {
+            let mut fe_f = FnCEmitter {
+                module,
+                func,
+                opts,
+                recursive_fns: &recursive_fns,
+                fueled_impl: true,
+                out: &mut out,
+                indent: 1,
+                ptr_aliases: Vec::new(),
+                slab_aliases: Vec::new(),
+                old_snapshots: Vec::new(),
+                old_param_snaps: Vec::new(),
+                owned_va_ptrs: Vec::new(),
+                va_temp_slots: Vec::new(),
+                in_old_eval: false,
+                cur_result_var: None,
+                while_measures: Vec::new(),
+                tmp_counter: 0,
+            };
+            fe_f.emit_impl_fn();
+        }
         if func.exported {
-            fe.emit_export_wrapper(false);
+            let mut fe_exp = FnCEmitter {
+                module,
+                func,
+                opts,
+                recursive_fns: &recursive_fns,
+                fueled_impl: false,
+                out: &mut out,
+                indent: 1,
+                ptr_aliases: Vec::new(),
+                slab_aliases: Vec::new(),
+                old_snapshots: Vec::new(),
+                old_param_snaps: Vec::new(),
+                owned_va_ptrs: Vec::new(),
+                va_temp_slots: Vec::new(),
+                in_old_eval: false,
+                cur_result_var: None,
+                while_measures: Vec::new(),
+                tmp_counter: 0,
+            };
+            fe_exp.emit_export_wrapper(false);
             if !opts.emit_main {
-                fe.emit_export_wrapper(true);
+                fe_exp.emit_export_wrapper(true);
             }
         }
     }
@@ -232,14 +277,23 @@ pub(crate) fn c_impl_symbol(f: &Function) -> String {
     format!("ibx_impl_{}_{}", f.id.0, f.name)
 }
 
+pub(crate) fn c_impl_nf_symbol(f: &Function) -> String {
+    format!("ibx_impl_nf_{}_{}", f.id.0, f.name)
+}
+
 pub(crate) fn emit_impl_signature(
     module: &Module,
     f: &Function,
     prefix: &str,
     is_recursive: bool,
+    fueled: bool,
     out: &mut String,
 ) {
-    let sym = c_impl_symbol(f);
+    let sym = if fueled {
+        c_impl_symbol(f)
+    } else {
+        c_impl_nf_symbol(f)
+    };
     let noinline = if f.exported && f.req.bit_exact {
         "IBX_NOINLINE "
     } else {
@@ -267,16 +321,25 @@ pub(crate) fn emit_impl_signature(
         first = false;
         out.push_str("uint32_t ibx_depth");
     }
-    if !first {
-        out.push_str(", ");
+    if fueled {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str("IbxBudget *ibx_budget");
     }
-    out.push_str("IbxBudget *ibx_budget");
     if !matches!(f.ret_ty, Ty::Void | Ty::Error) {
-        out.push_str(", ");
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
         write_c_type(&module.types, f.ret_ty, prefix, out);
         out.push_str(" *ibx_out");
     }
-    out.push_str(", const char **ibx_msg)");
+    if !first {
+        out.push_str(", ");
+    }
+    out.push_str("const char **ibx_msg)");
 }
 
 fn emit_fn_prototypes(
@@ -287,8 +350,12 @@ fn emit_fn_prototypes(
 ) {
     for f in &module.functions {
         let is_rec = recursive_fns.get(f.id.0 as usize).copied().unwrap_or(false);
-        emit_impl_signature(module, f, &opts.symbol_prefix, is_rec, out);
+        emit_impl_signature(module, f, &opts.symbol_prefix, is_rec, false, out);
         out.push_str(";\n");
+        if !opts.emit_main {
+            emit_impl_signature(module, f, &opts.symbol_prefix, is_rec, true, out);
+            out.push_str(";\n");
+        }
     }
     for f in &module.functions {
         if f.exported {
@@ -339,6 +406,7 @@ fn emit_fn_prototypes(
             guaranteed_disjoint_pairs: Vec::new(),
             written_params: Vec::new(),
             unchecked_depends_on_requires: false,
+            unchecked_ok_under_boundary: false,
             is_monomorph_clone: false,
             is_synthetic_cb: false,
             is_comptime_only: false,
@@ -352,6 +420,7 @@ fn emit_fn_prototypes(
             func: &dummy_fn,
             opts,
             recursive_fns,
+            fueled_impl: false,
             out,
             indent: 1,
             ptr_aliases: Vec::new(),
@@ -390,6 +459,7 @@ pub(crate) struct FnCEmitter<'a> {
     pub(crate) func: &'a Function,
     pub(crate) opts: &'a CEmitOptions,
     pub(crate) recursive_fns: &'a [bool],
+    pub(crate) fueled_impl: bool,
     pub(crate) out: &'a mut String,
     pub(crate) indent: usize,
     pub(crate) ptr_aliases: Vec<(BufRef, String)>,
@@ -475,10 +545,13 @@ impl<'a> FnCEmitter<'a> {
             self.func,
             &self.opts.symbol_prefix,
             is_rec,
+            self.fueled_impl,
             self.out,
         );
         self.out.push_str(" {\n");
-        self.out.push_str("    (void)ibx_budget;\n");
+        if self.fueled_impl {
+            self.out.push_str("    (void)ibx_budget;\n");
+        }
         self.out.push_str("    (void)ibx_msg;\n");
         for &pid in &self.func.params {
             let _ = writeln!(self.out, "    (void)l_{};", pid.0);
@@ -552,7 +625,8 @@ impl<'a> FnCEmitter<'a> {
     pub(crate) fn allow_unchecked(&self) -> bool {
         !self.func.unchecked_depends_on_requires
             || self.opts.contracts == ContractMode::Check
-            || (self.opts.contracts == ContractMode::Boundary && self.func.exported)
+            || (self.opts.contracts == ContractMode::Boundary
+                && (self.func.exported || self.func.unchecked_ok_under_boundary))
     }
 
     pub(crate) fn buf_c_expr(&self, b: BufRef) -> String {
@@ -660,32 +734,42 @@ impl<'a> FnCEmitter<'a> {
                 let o_val = self.eval_expr_for_lhs(offset, &[value]);
                 let v_val = self.eval_expr(value);
                 if *unchecked && self.allow_unchecked() && kind.is_le() {
+                    let b_ptr = match &buf.kind {
+                        ExprKind::Local(id) => self
+                            .lookup_ptr_alias(BufRef::Local(*id))
+                            .map(|p| format!("(uint8_t *){p}")),
+                        ExprKind::Global(id) => self
+                            .lookup_ptr_alias(BufRef::Global(*id))
+                            .map(|p| format!("(uint8_t *){p}")),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| format!("({b_val}).ptr"));
                     let off_expr = format!("(size_t)(uint32_t)({o_val})");
                     self.write_indent();
                     match kind {
                         BinaryKind::U16 => {
-                            let _ = writeln!(self.out, "{{ uint16_t _bv = (uint16_t)(uint32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 2u); }}");
+                            let _ = writeln!(self.out, "{{ uint16_t _bv = (uint16_t)(uint32_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 2u); }}");
                         }
                         BinaryKind::I16 => {
-                            let _ = writeln!(self.out, "{{ int16_t _bv = (int16_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 2u); }}");
+                            let _ = writeln!(self.out, "{{ int16_t _bv = (int16_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 2u); }}");
                         }
                         BinaryKind::I32 => {
-                            let _ = writeln!(self.out, "{{ int32_t _bv = (int32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                            let _ = writeln!(self.out, "{{ int32_t _bv = (int32_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 4u); }}");
                         }
                         BinaryKind::U32 => {
-                            let _ = writeln!(self.out, "{{ uint32_t _bv = (uint32_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                            let _ = writeln!(self.out, "{{ uint32_t _bv = (uint32_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 4u); }}");
                         }
                         BinaryKind::F32 => {
-                            let _ = writeln!(self.out, "{{ float _bv = ibx_canon_f32((float)({v_val})); memcpy(({b_val}).ptr + {off_expr}, &_bv, 4u); }}");
+                            let _ = writeln!(self.out, "{{ float _bv = ibx_canon_f32((float)({v_val})); memcpy({b_ptr} + {off_expr}, &_bv, 4u); }}");
                         }
                         BinaryKind::F64 => {
-                            let _ = writeln!(self.out, "{{ double _bv = ibx_canon_f64((double)({v_val})); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                            let _ = writeln!(self.out, "{{ double _bv = ibx_canon_f64((double)({v_val})); memcpy({b_ptr} + {off_expr}, &_bv, 8u); }}");
                         }
                         BinaryKind::I64 => {
-                            let _ = writeln!(self.out, "{{ int64_t _bv = (int64_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                            let _ = writeln!(self.out, "{{ int64_t _bv = (int64_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 8u); }}");
                         }
                         BinaryKind::U64 => {
-                            let _ = writeln!(self.out, "{{ uint64_t _bv = (uint64_t)({v_val}); memcpy(({b_val}).ptr + {off_expr}, &_bv, 8u); }}");
+                            let _ = writeln!(self.out, "{{ uint64_t _bv = (uint64_t)({v_val}); memcpy({b_ptr} + {off_expr}, &_bv, 8u); }}");
                         }
                         _ => unreachable!(),
                     }
@@ -1158,7 +1242,17 @@ impl<'a> FnCEmitter<'a> {
             ">"
         };
         let iv_c = c_type(&self.module.types, cf.iv_ty, &self.opts.symbol_prefix);
-        if leaf_hoistable {
+        let can_vectorize = use_restrict
+            && cf.cert.disjoint_buffers
+            && !self.opts.ubsan
+            && !self.opts.fast_build
+            && !crate::emit_c_old::stmts_carry_float_acc(self.module, self.func, &cf.body);
+        if !self.fueled_impl {
+            if leaf_hoistable && can_vectorize {
+                self.out.push_str("#if defined(__clang__) && defined(__OPTIMIZE__)\n#pragma clang loop vectorize(enable)\n#endif\n");
+            }
+            self.emit_for_loop_range(cf, &iv_c, init_var, lim_var, cmp, false);
+        } else if leaf_hoistable {
             let body_ops = count_body_ops(&cf.body).max(1);
             let chunk_iters = (65_536u64 / body_ops).max(1);
             let trip = self.fresh("trip");
@@ -1195,8 +1289,8 @@ impl<'a> FnCEmitter<'a> {
             self.indent -= 1;
             self.write_indent();
             self.out.push_str("}\n");
-            if use_restrict && cf.cert.disjoint_buffers {
-                self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
+            if can_vectorize {
+                self.out.push_str("#if defined(__clang__) && defined(__OPTIMIZE__)\n#pragma clang loop vectorize(enable)\n#endif\n");
             }
             self.emit_for_loop_range(cf, &iv_c, init_var, lim_var, cmp, false);
             self.indent -= 1;
@@ -1225,8 +1319,8 @@ impl<'a> FnCEmitter<'a> {
             );
             let ci = self.fresh("ci");
             self.write_indent();
-            if use_restrict && cf.cert.disjoint_buffers {
-                self.out.push_str("#ifdef __clang__\n#pragma clang loop vectorize(enable)\n#endif\n");
+            if can_vectorize {
+                self.out.push_str("#if defined(__clang__) && defined(__OPTIMIZE__)\n#pragma clang loop vectorize(enable)\n#endif\n");
                 self.write_indent();
             }
             let _ = writeln!(self.out, "for (uint64_t {ci} = 0u; {ci} < {ch_c}; {ci}++) {{");
@@ -1284,6 +1378,9 @@ impl<'a> FnCEmitter<'a> {
     }
 
     fn emit_loop_fuel_tick(&mut self) {
+        if !self.fueled_impl {
+            return;
+        }
         self.write_indent();
         self.out.push_str(
             "if (ibx_budget) { uint32_t _fst = ibx_budget_charge(ibx_budget, 1u, ibx_msg); if (IBX_UNLIKELY(_fst != IBX_OK)) return _fst; }\n",

@@ -659,7 +659,10 @@ impl<'a> FnVerifier<'a> {
                                     );
                                 }
                             }
-                            if !all_ok || self.caller_depends_on_requires {
+                            if !all_ok {
+                                self.fn_summaries[ci].all_callers_proved_requires = false;
+                                self.fn_summaries[ci].all_callers_proved_requires_boundary = false;
+                            } else if self.caller_depends_on_requires {
                                 self.fn_summaries[ci].all_callers_proved_requires = false;
                             }
                         }
